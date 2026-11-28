@@ -1,6 +1,9 @@
 use postgres::{Row, Transaction};
 
-use super::{json_value, resolve_work, work_scope_overlaps};
+use super::{
+    PgStore, json_value, lock_work_capacity, pg_try_backfill_catchup_publications, resolve_work,
+    work_scope_overlaps, work_who,
+};
 use crate::hub::Result;
 use crate::hub::catchup::{
     CatchupMergeObservation, parse_source, repository_namespace, source_name,
@@ -328,4 +331,24 @@ pub(super) fn evaluate(
         complete,
         operational: Vec::new(),
     })
+}
+
+impl PgStore {
+    pub(super) fn work_preflight(
+        &self,
+        token: &str,
+        start: &WorkStart,
+        now: i64,
+    ) -> Result<crate::hub::work_preflight::WorkPreflightResult> {
+        self.run(false, |client| {
+            let mut tx = client.transaction()?;
+            let who = work_who(&mut tx, token, now)?;
+            lock_work_capacity(&mut tx, &who)?;
+            pg_try_backfill_catchup_publications(&mut tx, &who, now)?;
+            let scope = start.validate(&who)?;
+            let result = evaluate(&mut tx, &who, start, &scope, now)?;
+            tx.commit()?;
+            Ok(result)
+        })
+    }
 }

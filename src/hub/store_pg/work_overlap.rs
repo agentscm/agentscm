@@ -561,3 +561,20 @@ pub(super) fn agreed_intent_paths(
     paths.dedup();
     Ok(paths)
 }
+
+impl PgStore {
+    pub(super) fn work_overlap_preflight(
+        &self,
+        token: &str,
+        request: &crate::hub::work_overlap::WorkOverlapStart,
+        now: i64,
+    ) -> Result<crate::hub::work_preflight::WorkPreflightResult> {
+        match self.overlap_start(token, request, true, None, now) {
+            Err(HubError::WorkPreflight(result)) => Ok(*result),
+            Err(e) => Err(e),
+            Ok(_) => Err(HubError::Invalid(
+                "unexpected overlap preflight mutation".into(),
+            )),
+        }
+    }
+}

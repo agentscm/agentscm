@@ -1439,3 +1439,68 @@ impl PgStore {
         Ok(CatchupAckResult{status,event_through,merge_through,current_event_ack:current.0,current_merge_ack:current.1})})
     }
 }
+
+impl PgStore {
+    pub(super) fn recent_branch_merges(
+        &self,
+        scope: &CatchupRepositoryScope,
+        since: i64,
+        until: i64,
+        limit: usize,
+    ) -> Result<(Vec<RecentMergeRow>, bool)> {
+        scope.validate()?;
+        let repository = repository_namespace(&scope.repository, scope.repository_id);
+        let key = catchup_repository_key(scope.repository_id);
+        let fetch = i64::try_from(limit.saturating_add(1)).unwrap_or(i64::MAX);
+        let mut rows = self.run(true, |client| {
+            client
+                .query(
+                    "SELECT w.id, m.pull_number, m.occurred_at, (l.number IS NOT NULL), m.branch
+             FROM hub_catchup_merges m
+             JOIN hub_work_items w ON (w.branch = m.branch OR m.branch IN (SELECT
+                 jsonb_array_elements_text(COALESCE(w.snapshot::jsonb->'branches','[]'::jsonb))))
+               AND m.occurred_at >= w.created_at
+             LEFT JOIN hub_work_pr_links l ON l.work = w.id AND m.branch = w.branch
+             WHERE m.provider=$1 AND m.host=$2 AND m.repository=$3 AND m.repository_key=$4
+               AND m.same_repository_head = $5 AND m.occurred_at >= $6 AND m.occurred_at <= $7
+               AND w.provider=$1 AND w.host=$2 AND w.repository=$8 AND w.repository_id IS NOT DISTINCT FROM $9::BIGINT
+               AND (l.number = m.pull_number OR (l.number IS NULL AND NOT EXISTS (
+                 SELECT 1 FROM hub_catchup_merges o
+                 WHERE o.provider=m.provider AND o.host=m.host AND o.repository=m.repository
+                   AND o.repository_key=m.repository_key AND o.branch=m.branch
+                   AND o.same_repository_head IS TRUE AND o.pull_number <> m.pull_number
+                   AND o.occurred_at >= w.created_at)
+                 AND NOT EXISTS (SELECT 1 FROM hub_catchup_branch_merges b
+                   WHERE b.provider=m.provider AND b.host=m.host AND b.repository=m.repository
+                     AND b.repository_key=m.repository_key AND b.branch=m.branch AND b.is_base=1)))
+             ORDER BY m.occurred_at DESC, m.pull_number DESC, w.id ASC LIMIT $10",
+                    &[
+                        &scope.provider,
+                        &scope.host,
+                        &repository,
+                        &key,
+                        &true,
+                        &since,
+                        &until,
+                        &scope.repository,
+                        &scope.repository_id,
+                        &fetch,
+                    ],
+                )?
+                .iter()
+                .map(|row| {
+                    Ok(RecentMergeRow {
+                        work_id: row.get(0),
+                        pull_number: row.get(1),
+                        merged_at: row.get(2),
+                        explicit_link: row.get(3),
+                        branch: row.get(4),
+                    })
+                })
+                .collect::<Result<Vec<_>>>()
+        })?;
+        let complete = rows.len() <= limit;
+        rows.truncate(limit);
+        Ok((rows, complete))
+    }
+}

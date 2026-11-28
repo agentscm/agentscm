@@ -1,6 +1,9 @@
 use rusqlite::{OptionalExtension, Row, Transaction, params};
 
-use super::{json_value, resolve_work, work_scope_overlaps};
+use super::{
+    SqliteStore, TransactionBehavior, json_value, resolve_work,
+    sqlite_try_backfill_catchup_publications, work_scope_overlaps, work_who,
+};
 use crate::hub::Result;
 use crate::hub::catchup::{
     CatchupMergeObservation, parse_source, repository_namespace, source_name,
@@ -383,4 +386,22 @@ pub(super) fn evaluate(
         complete,
         operational: Vec::new(),
     })
+}
+
+impl SqliteStore {
+    pub(super) fn work_preflight(
+        &self,
+        token: &str,
+        start: &WorkStart,
+        now: i64,
+    ) -> Result<crate::hub::work_preflight::WorkPreflightResult> {
+        let mut conn = self.conn();
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let who = work_who(&tx, token, now)?;
+        sqlite_try_backfill_catchup_publications(&tx, &who, now)?;
+        let scope = start.validate(&who)?;
+        let result = evaluate(&tx, &who, start, &scope, now)?;
+        tx.commit()?;
+        Ok(result)
+    }
 }
