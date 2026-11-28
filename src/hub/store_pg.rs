@@ -156,6 +156,7 @@ mod notices;
 mod preflight;
 mod repository_rename;
 mod session_lifecycle;
+mod settings;
 mod validation_evidence;
 mod work_dependencies;
 mod work_intent;
@@ -11028,27 +11029,15 @@ impl Store for PgStore {
     }
 
     fn get_setting(&self, key: &str) -> Result<Option<String>> {
-        self.run(true, |client| {
-            Ok(client
-                .query_opt(store_sql::GET_SETTING, &[&key])?
-                .map(|row| row.get(0)))
-        })
+        PgStore::get_setting(self, key)
     }
 
     fn set_setting(&self, key: &str, value: &str, actor: &str) -> Result<()> {
-        let now = unix_now();
-        self.run(false, |client| {
-            client.execute(store_sql::SET_SETTING, &[&key, &value, &now, &actor])?;
-            Ok(())
-        })
+        PgStore::set_setting(self, key, value, actor)
     }
 
     fn get_or_create_setting(&self, key: &str, value: &str, actor: &str) -> Result<String> {
-        let now = unix_now();
-        self.run(false, |client| {
-            client.execute(store_sql::CREATE_SETTING, &[&key, &value, &now, &actor])?;
-            Ok(client.query_one(store_sql::GET_SETTING, &[&key])?.get(0))
-        })
+        PgStore::get_or_create_setting(self, key, value, actor)
     }
 
     fn native_question_coverage_mark(

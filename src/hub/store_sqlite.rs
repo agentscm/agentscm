@@ -154,6 +154,7 @@ mod notices;
 mod preflight;
 mod repository_rename;
 mod session_lifecycle;
+mod settings;
 mod validation_evidence;
 mod work_dependencies;
 mod work_intent;
@@ -11075,35 +11076,15 @@ impl Store for SqliteStore {
     }
 
     fn get_setting(&self, key: &str) -> Result<Option<String>> {
-        Ok(self
-            .conn()
-            .query_row(
-                &store_sql::sqlite(store_sql::GET_SETTING),
-                params![key],
-                |row| row.get(0),
-            )
-            .optional()?)
+        SqliteStore::get_setting(self, key)
     }
 
     fn set_setting(&self, key: &str, value: &str, actor: &str) -> Result<()> {
-        self.conn().execute(
-            &store_sql::sqlite(store_sql::SET_SETTING),
-            params![key, value, unix_now(), actor],
-        )?;
-        Ok(())
+        SqliteStore::set_setting(self, key, value, actor)
     }
 
     fn get_or_create_setting(&self, key: &str, value: &str, actor: &str) -> Result<String> {
-        let conn = self.conn();
-        conn.execute(
-            &store_sql::sqlite(store_sql::CREATE_SETTING),
-            params![key, value, unix_now(), actor],
-        )?;
-        Ok(conn.query_row(
-            &store_sql::sqlite(store_sql::GET_SETTING),
-            params![key],
-            |row| row.get(0),
-        )?)
+        SqliteStore::get_or_create_setting(self, key, value, actor)
     }
 
     fn native_question_coverage_mark(
