@@ -150,6 +150,7 @@ use super::{HubError, Result, store_sql};
 use crate::local_ci::DeviceAuthorization;
 
 mod memory;
+mod native_question_coverage;
 mod notices;
 mod preflight;
 mod repository_rename;
@@ -11094,14 +11095,7 @@ impl Store for SqliteStore {
         native: &str,
         rejected_offset: u64,
     ) -> Result<()> {
-        super::store::validate_native_question_coverage_keys(&[owner, scope, native])?;
-        self.conn().execute(
-            "INSERT INTO hub_native_question_coverage(owner_hash, scope_hash, native_hash, rejected_offset)
-             VALUES (?1, ?2, ?3, ?4) ON CONFLICT(owner_hash, scope_hash, native_hash)
-             DO UPDATE SET rejected_offset = MAX(hub_native_question_coverage.rejected_offset, excluded.rejected_offset)",
-            params![owner, scope, native, format!("{rejected_offset:020}")],
-        )?;
-        Ok(())
+        SqliteStore::native_question_coverage_mark(self, owner, scope, native, rejected_offset)
     }
 
     fn native_question_coverage_floor(
@@ -11110,11 +11104,7 @@ impl Store for SqliteStore {
         scope: &str,
         native: &str,
     ) -> Result<Option<u64>> {
-        super::store::validate_native_question_coverage_keys(&[owner, scope, native])?;
-        self.conn().query_row(
-            "SELECT rejected_offset FROM hub_native_question_coverage WHERE owner_hash = ?1 AND scope_hash = ?2 AND native_hash = ?3",
-            params![owner, scope, native], |row| row.get::<_, String>(0),
-        ).optional()?.map(|value| value.parse().map_err(|_| HubError::Unavailable("invalid native question retry offset".into()))).transpose()
+        SqliteStore::native_question_coverage_floor(self, owner, scope, native)
     }
 
     fn native_question_coverage_unavailable(
@@ -11123,19 +11113,7 @@ impl Store for SqliteStore {
         scope: &str,
         native: Option<&str>,
     ) -> Result<bool> {
-        super::store::validate_native_question_coverage_keys(&[owner, scope])?;
-        if let Some(native) = native {
-            super::store::validate_native_question_coverage_keys(&[native])?;
-            Ok(self.conn().query_row(
-                "SELECT EXISTS(SELECT 1 FROM hub_native_question_coverage WHERE owner_hash = ?1 AND scope_hash = ?2 AND native_hash = ?3)",
-                params![owner, scope, native], |row| row.get(0),
-            )?)
-        } else {
-            Ok(self.conn().query_row(
-                "SELECT EXISTS(SELECT 1 FROM hub_native_question_coverage WHERE owner_hash = ?1 AND scope_hash = ?2)",
-                params![owner, scope], |row| row.get(0),
-            )?)
-        }
+        SqliteStore::native_question_coverage_unavailable(self, owner, scope, native)
     }
 
     fn native_question_coverage_resolve(
@@ -11145,26 +11123,7 @@ impl Store for SqliteStore {
         native: &str,
         through_offset: Option<u64>,
     ) -> Result<bool> {
-        super::store::validate_native_question_coverage_keys(&[owner, native])?;
-        if let Some(scope) = scope {
-            super::store::validate_native_question_coverage_keys(&[scope])?;
-            let conn = self.conn();
-            let through_offset = through_offset.map(|offset| format!("{offset:020}"));
-            conn.execute(
-                "DELETE FROM hub_native_question_coverage WHERE owner_hash = ?1 AND scope_hash = ?2 AND native_hash = ?3 AND (?4 IS NULL OR rejected_offset <= ?4)",
-                params![owner, scope, native, through_offset],
-            )?;
-            Ok(!conn.query_row(
-                "SELECT EXISTS(SELECT 1 FROM hub_native_question_coverage WHERE owner_hash = ?1 AND scope_hash = ?2 AND native_hash = ?3)",
-                params![owner, scope, native], |row| row.get::<_, bool>(0),
-            )?)
-        } else {
-            self.conn().execute(
-                "DELETE FROM hub_native_question_coverage WHERE owner_hash = ?1 AND native_hash = ?2",
-                params![owner, native],
-            )?;
-            Ok(true)
-        }
+        SqliteStore::native_question_coverage_resolve(self, owner, scope, native, through_offset)
     }
 
     fn set_next_poll(&self, id: &str, at: i64) -> Result<()> {
