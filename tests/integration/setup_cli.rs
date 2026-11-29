@@ -9,7 +9,6 @@ use std::path::Path;
 use std::process::{Command, Output, Stdio};
 
 use agentscm::authority::Authority;
-use agentscm::local_recovery::IssueWorkflowRecoveryConfig;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use tempfile::TempDir;
@@ -58,10 +57,6 @@ fn begin(temp: &TempDir, root: &Path) -> String {
     assert_eq!(value["operation"], "begin");
     assert_eq!(value["next_operation"], "resume");
     assert_eq!(value["installation"]["root"], root.to_str().unwrap());
-    assert_eq!(
-        value["installation"]["issue_recovery_config_path"],
-        root.join("issue-recovery.json").to_str().unwrap()
-    );
     let id = value["installation"]["installation_id"].as_str().unwrap();
     assert_eq!(id.len(), 32);
     id.to_owned()
@@ -372,56 +367,4 @@ fn setup_cli_non_utf8_root_is_a_parse_error_without_installation_effects() {
     assert!(output.stdout.is_empty());
     assert!(!root.exists());
     assert!(!temp.path().join(".agentscm").exists());
-}
-
-#[test]
-fn setup_cli_recovery_config_parser_roundtrip_and_mismatch_doctor_are_actual_and_external() {
-    let temp = TempDir::new().unwrap();
-    let root = parent(&temp).join("installation");
-    let id = begin(&temp, &root);
-    let result = success(owned(&temp, "resume", &root, &id));
-    let path = root.join("issue-recovery.json");
-    assert_eq!(
-        result["report"]["issue_recovery_config_path"],
-        path.to_str().unwrap()
-    );
-    assert_eq!(
-        result["report"]["issue_recovery_config"]["status"],
-        "observed"
-    );
-    let native = Authority::open_read_only(root.join("data"))
-        .unwrap()
-        .repository_id()
-        .unwrap();
-    let profile = IssueWorkflowRecoveryConfig::read(&path).unwrap();
-    assert_eq!(profile.native_repository(), native);
-    assert_eq!(profile.installation_id(), id);
-    assert!(!root.join("data/issue-workflow").exists());
-    assert!(!root.join("data/issue-recovery.json").exists());
-    let mismatched = IssueWorkflowRecoveryConfig::new(&native, "other-installed-id").unwrap();
-    let bytes = serde_json::to_vec(&mismatched).unwrap();
-    fs::write(&path, &bytes).unwrap();
-    assert_eq!(
-        IssueWorkflowRecoveryConfig::read(&path).unwrap(),
-        mismatched
-    );
-    let doctor = success(owned(&temp, "doctor", &root, &id));
-    assert_eq!(
-        doctor["report"]["issue_recovery_config_path"],
-        path.to_str().unwrap()
-    );
-    assert_eq!(
-        doctor["report"]["issue_recovery_config"],
-        json!({"status":"blocked","reason":"issue_recovery_config_mismatch"})
-    );
-    let error = failure(owned(&temp, "resume", &root, &id), "resume", "blocked");
-    assert_eq!(error["error"]["blocker"], "issue_recovery_config_mismatch");
-    assert_eq!(fs::read(&path).unwrap(), bytes);
-    assert_eq!(
-        Authority::open_read_only(root.join("data"))
-            .unwrap()
-            .repository_id()
-            .unwrap(),
-        native
-    );
 }

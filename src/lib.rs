@@ -69,7 +69,6 @@ pub use error::{Error, Result};
 pub mod forge;
 #[cfg(unix)]
 pub mod intent_review_host;
-pub mod issue_workflow;
 
 pub(crate) mod skill_bundle;
 pub mod skill_workflow;

@@ -183,73 +183,6 @@ pub struct RecoveryManifest {
     pub entries: Vec<InventoryEntry>,
 }
 
-/// Ordinary installation configuration supplied independently of journal metadata.
-/// These identifiers confer no authorization, writer fencing or readiness.
-#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
-#[serde(deny_unknown_fields)]
-pub struct IssueWorkflowRecoveryConfig {
-    version: u32,
-    native_repository: String,
-    installation_id: String,
-}
-
-impl IssueWorkflowRecoveryConfig {
-    pub fn new(native_repository: &str, installation_id: &str) -> Result<Self> {
-        let value = Self {
-            version: 1,
-            native_repository: native_repository.into(),
-            installation_id: installation_id.into(),
-        };
-        value.validate()?;
-        Ok(value)
-    }
-
-    /// Read only a bounded regular configuration file, never a journal.
-    pub fn read(path: &Path) -> Result<Self> {
-        Self::from_json(&read_bounded(path, 16 * 1024)?)
-    }
-
-    pub fn from_json(bytes: &[u8]) -> Result<Self> {
-        if bytes.len() > 16 * 1024 {
-            return Err(Error::Limit(
-                "issue recovery configuration exceeds 16 KiB".into(),
-            ));
-        }
-        let value: Self = serde_json::from_slice(bytes)?;
-        value.validate()?;
-        Ok(value)
-    }
-
-    pub fn native_repository(&self) -> &str {
-        &self.native_repository
-    }
-
-    pub fn installation_id(&self) -> &str {
-        &self.installation_id
-    }
-
-    fn validate(&self) -> Result<()> {
-        if self.version != 1
-            || self.native_repository.len() != 32
-            || !self
-                .native_repository
-                .bytes()
-                .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
-            || self.installation_id.is_empty()
-            || self.installation_id.len() > 128
-            || !self
-                .installation_id
-                .bytes()
-                .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.'))
-        {
-            return Err(Error::Invalid(
-                "invalid configured issue recovery identity".into(),
-            ));
-        }
-        Ok(())
-    }
-}
-
 /// All writers, editors and older binaries must already be stopped and isolated.
 /// Attachments are explicit: receipts, transfer state, and the entire Git mirror.
 pub fn backup(
@@ -258,36 +191,6 @@ pub fn backup(
     workspaces: &[PathBuf],
     attachments: &[PathBuf],
     quiesced: bool,
-) -> Result<RecoveryManifest> {
-    backup_inner(data, output, workspaces, attachments, quiesced, None)
-}
-
-pub fn backup_with_issue_config(
-    data: &Path,
-    output: &Path,
-    workspaces: &[PathBuf],
-    attachments: &[PathBuf],
-    quiesced: bool,
-    config: &IssueWorkflowRecoveryConfig,
-) -> Result<RecoveryManifest> {
-    config.validate()?;
-    backup_inner(
-        data,
-        output,
-        workspaces,
-        attachments,
-        quiesced,
-        Some(config),
-    )
-}
-
-fn backup_inner(
-    data: &Path,
-    output: &Path,
-    workspaces: &[PathBuf],
-    attachments: &[PathBuf],
-    quiesced: bool,
-    issue_config: Option<&IssueWorkflowRecoveryConfig>,
 ) -> Result<RecoveryManifest> {
     if !quiesced {
         return Err(Error::Invalid(
@@ -343,7 +246,7 @@ fn backup_inner(
     }
     let mut databases = Vec::new();
     for (root, destination) in &roots {
-        for (path, kind) in database_paths(root, destination, issue_config)? {
+        for (path, kind) in database_paths(root, destination)? {
             let db = quiesce_database(&path)?;
             validate_database(&db, kind)?;
             databases.push((path, kind, db));
@@ -360,18 +263,17 @@ fn backup_inner(
         [],
         |row| row.get(0),
     )?;
-    validate_issue_authority(&repository, issue_config)?;
     let policy_epoch = authority.query_row(
         "SELECT policy_epoch FROM authority_state WHERE singleton=1",
         [],
         |row| row.get(0),
     )?;
     // No public Engine opener or second SQLite connection under the exclusive lease.
-    verify_source(&roots[0].0, authority, issue_config)?;
+    verify_source(&roots[0].0, authority)?;
     let objects = Objects(roots[0].0.join("objects"));
     let source = SourceReader::new(&objects);
     for (_, kind, db) in &databases {
-        validate_journal(db, *kind, &repository, &source, issue_config)?;
+        validate_journal(db, *kind, &repository, &source)?;
     }
     // Validate every source entry and aggregate bound before publishing output.
     // Later I/O failure may leave a partial directory; unsupported input does not.
@@ -379,11 +281,7 @@ fn backup_inner(
     let mut count = 0usize;
     let mut bytes = 0u64;
     for (source, destination) in &roots {
-        let entries = scan(
-            source,
-            true,
-            &ignored_paths(source, destination, issue_config)?,
-        )?;
+        let entries = scan(source, true, &ignored_paths(source, destination)?)?;
         count = count
             .checked_add(entries.len())
             .ok_or_else(|| Error::Limit("backup entry overflow".into()))?;
@@ -456,33 +354,18 @@ fn backup_inner(
     sync_directory(&output)?;
     drop(databases);
     drop(guards);
-    verify_inner(&output, issue_config)
+    verify(&output)
 }
 
 pub fn verify(backup: &Path) -> Result<RecoveryManifest> {
-    verify_inner(backup, None)
-}
-
-pub fn verify_with_issue_config(
-    backup: &Path,
-    config: &IssueWorkflowRecoveryConfig,
-) -> Result<RecoveryManifest> {
-    config.validate()?;
-    verify_inner(backup, Some(config))
-}
-
-fn verify_inner(
-    backup: &Path,
-    issue_config: Option<&IssueWorkflowRecoveryConfig>,
-) -> Result<RecoveryManifest> {
     require_directory(backup)?;
     let manifest: RecoveryManifest =
         serde_json::from_slice(&read_bounded(&backup.join(MANIFEST), MAX_MANIFEST)?)?;
     validate_manifest(&manifest)?;
     verify_inventory(&backup.join("payload"), &manifest, false)?;
-    verify_databases(&backup.join("payload"), &manifest, issue_config)?;
+    verify_databases(&backup.join("payload"), &manifest)?;
     let db = open_readonly(&backup.join("payload/data/state.sqlite"))?;
-    verify_source(&backup.join("payload/data"), &db, issue_config)?;
+    verify_source(&backup.join("payload/data"), &db)?;
     Ok(manifest)
 }
 
@@ -513,24 +396,7 @@ pub fn restore_instance(root: &Path) -> Result<String> {
 /// Restore is quarantined, with the completion record written last. A failed
 /// restore leaves its new owned directory for inspection; existing data is untouched.
 pub fn restore(backup: &Path, destination: &Path) -> Result<RecoveryManifest> {
-    restore_inner(backup, destination, None)
-}
-
-pub fn restore_with_issue_config(
-    backup: &Path,
-    destination: &Path,
-    config: &IssueWorkflowRecoveryConfig,
-) -> Result<RecoveryManifest> {
-    config.validate()?;
-    restore_inner(backup, destination, Some(config))
-}
-
-fn restore_inner(
-    backup: &Path,
-    destination: &Path,
-    issue_config: Option<&IssueWorkflowRecoveryConfig>,
-) -> Result<RecoveryManifest> {
-    let manifest = verify_inner(backup, issue_config)?;
+    let manifest = verify(backup)?;
     let destination = new_destination(destination)?;
     let backup_root = fs::canonicalize(backup)?;
     if destination.starts_with(&backup_root) || backup_root.starts_with(&destination) {
@@ -569,9 +435,9 @@ fn restore_inner(
         set_mode(&destination.join(&entry.path), entry.mode)?;
     }
     verify_inventory(&destination, &manifest, true)?;
-    verify_databases(&destination, &manifest, issue_config)?;
+    verify_databases(&destination, &manifest)?;
     let db = open_readonly(&destination.join("data/state.sqlite"))?;
-    verify_source(&destination.join("data"), &db, issue_config)?;
+    verify_source(&destination.join("data"), &db)?;
     drop(db);
     #[cfg(all(test, unix))]
     crash_tests::boundary("restore_verified", &destination)?;
@@ -589,35 +455,6 @@ pub fn activate(
     old_writer_disabled: bool,
     external_state_reconciled: bool,
 ) -> Result<u64> {
-    activate_inner(
-        destination,
-        old_writer_disabled,
-        external_state_reconciled,
-        None,
-    )
-}
-
-pub fn activate_with_issue_config(
-    destination: &Path,
-    old_writer_disabled: bool,
-    external_state_reconciled: bool,
-    config: &IssueWorkflowRecoveryConfig,
-) -> Result<u64> {
-    config.validate()?;
-    activate_inner(
-        destination,
-        old_writer_disabled,
-        external_state_reconciled,
-        Some(config),
-    )
-}
-
-fn activate_inner(
-    destination: &Path,
-    old_writer_disabled: bool,
-    external_state_reconciled: bool,
-    issue_config: Option<&IssueWorkflowRecoveryConfig>,
-) -> Result<u64> {
     if !old_writer_disabled || !external_state_reconciled {
         return Err(Error::Invalid(
             "activation requires --old-writer-disabled and --external-state-reconciled".into(),
@@ -631,9 +468,9 @@ fn activate_inner(
     let _guard = AccessGuard::acquire(&destination.join("data"), true, true, false)?;
     // This check also prevents activation of an interrupted or altered restore.
     verify_inventory(destination, &manifest, true)?;
-    verify_databases(destination, &manifest, issue_config)?;
+    verify_databases(destination, &manifest)?;
     let db = open_readonly(&destination.join("data/state.sqlite"))?;
-    verify_source(&destination.join("data"), &db, issue_config)?;
+    verify_source(&destination.join("data"), &db)?;
     drop(db);
     let mut connection = Connection::open_with_flags(
         destination.join("data/state.sqlite"),
@@ -832,27 +669,15 @@ fn verify_inventory(root: &Path, manifest: &RecoveryManifest, check_modes: bool)
     Ok(())
 }
 
-fn verify_databases(
-    root: &Path,
-    manifest: &RecoveryManifest,
-    issue_config: Option<&IssueWorkflowRecoveryConfig>,
-) -> Result<()> {
+fn verify_databases(root: &Path, manifest: &RecoveryManifest) -> Result<()> {
     for selected in &manifest.roots {
-        for (path, kind) in database_paths(
-            &root.join(&selected.destination),
-            &selected.destination,
-            issue_config,
-        )? {
+        for (path, kind) in
+            database_paths(&root.join(&selected.destination), &selected.destination)?
+        {
             let db = open_readonly(&path)?;
             validate_database(&db, kind)?;
             let reader = Objects(root.join("data/objects"));
-            validate_journal(
-                &db,
-                kind,
-                &manifest.repository,
-                &SourceReader::new(&reader),
-                issue_config,
-            )?;
+            validate_journal(&db, kind, &manifest.repository, &SourceReader::new(&reader))?;
         }
     }
     let db = open_readonly(&root.join("data/state.sqlite"))?;
@@ -867,7 +692,6 @@ fn verify_databases(
             "authority and manifest identity mismatch".into(),
         ));
     }
-    validate_issue_authority(&repository, issue_config)?;
     Ok(())
 }
 
@@ -876,7 +700,6 @@ fn validate_journal(
     kind: DbKind,
     repository: &str,
     source: &SourceReader<'_>,
-    issue_config: Option<&IssueWorkflowRecoveryConfig>,
 ) -> Result<()> {
     let sql = if kind == DbKind::Workspace {
         let bound: String = db.query_row(
@@ -921,18 +744,6 @@ fn validate_journal(
         {
             return Err(Error::Invalid("pipeline recovery requires Unix".into()));
         }
-    } else if kind == DbKind::Issue {
-        let config = issue_config.ok_or_else(|| {
-            Error::Invalid(
-                "issue-workflow recovery is unsupported without explicit configuration".into(),
-            )
-        })?;
-        crate::issue_workflow::recovery::validate_recovery(
-            db,
-            config.native_repository(),
-            config.installation_id(),
-        )?;
-        None
     } else {
         None
     };
@@ -967,7 +778,6 @@ enum DbKind {
     SkillWorkflow,
     Export,
     GitReconcile,
-    Issue,
     Pipeline,
 }
 fn validate_database(db: &Connection, kind: DbKind) -> Result<()> {
@@ -990,7 +800,6 @@ fn validate_database(db: &Connection, kind: DbKind) -> Result<()> {
         DbKind::SkillWorkflow => app == 0x4153_5746 && matches!(version, 1..=6),
         DbKind::Export => app == 1095190616 && matches!(version, 1 | 2),
         DbKind::GitReconcile => (app, version) == (0x4153_4752, 1),
-        DbKind::Issue => return Ok(()),
         // Both versions still pass the exact table/payload/foreign-key validator in
         // validate_journal before backup publication, verification, restore or activation.
         // Recovery preserves v1 and v2 bytes; only the ordinary journal opener migrates.
@@ -1099,41 +908,18 @@ fn is_publication_scratch(shard: &str, name: &str) -> bool {
             .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
 }
 
-fn reject_unqualified_issue_workflow(data: &Path) -> Result<()> {
+fn reject_issue_workflow_data(data: &Path) -> Result<()> {
     match fs::symlink_metadata(data.join("issue-workflow")) {
         Ok(_) => Err(Error::Invalid(
-            "issue-workflow recovery is unsupported until a typed journal adapter is available"
-                .into(),
+            "issue-workflow data is unsupported by recovery".into(),
         )),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
         Err(error) => Err(error.into()),
     }
 }
 
-fn validate_issue_authority(
-    repository: &str,
-    issue_config: Option<&IssueWorkflowRecoveryConfig>,
-) -> Result<()> {
-    let Some(config) = issue_config else {
-        return Ok(());
-    };
-    config.validate()?;
-    if config.native_repository() != repository {
-        return Err(Error::Invalid(
-            "configured issue recovery repository does not match authority".into(),
-        ));
-    }
-    Ok(())
-}
-
-fn verify_source(
-    data: &Path,
-    db: &Connection,
-    issue_config: Option<&IssueWorkflowRecoveryConfig>,
-) -> Result<()> {
-    if issue_config.is_none() {
-        reject_unqualified_issue_workflow(data)?;
-    }
+fn verify_source(data: &Path, db: &Connection) -> Result<()> {
+    reject_issue_workflow_data(data)?;
     let objects = data.join("objects");
     require_directory(&objects)?;
     let mut revisions = BTreeSet::new();
@@ -1270,19 +1056,15 @@ fn lease_root(root: &Path, destination: &str) -> Result<Option<PathBuf>> {
         Ok(None)
     }
 }
-fn database_paths(
-    root: &Path,
-    destination: &str,
-    issue_config: Option<&IssueWorkflowRecoveryConfig>,
-) -> Result<Vec<(PathBuf, DbKind)>> {
+fn database_paths(root: &Path, destination: &str) -> Result<Vec<(PathBuf, DbKind)>> {
     if destination == "data"
         && root.join("attachments").try_exists()?
         && retained_attachments(root)?
     {
         return Err(Error::Invalid("backup/restore of nonempty attached stores is not qualified; attachment journals must not be copied as unmanaged files".into()));
     }
-    if destination == "data" && issue_config.is_none() {
-        reject_unqualified_issue_workflow(root)?;
+    if destination == "data" {
+        reject_issue_workflow_data(root)?;
     }
     let names: &[(&str, DbKind)] = if destination == "data" {
         &[
@@ -1322,11 +1104,6 @@ fn database_paths(
             Err(e) => return Err(e.into()),
         }
     }
-    if destination == "data"
-        && let Some(path) = crate::issue_workflow::recovery::database_path(root)?
-    {
-        paths.push((path, DbKind::Issue));
-    }
     Ok(paths)
 }
 
@@ -1339,11 +1116,7 @@ fn retained_attachments(root: &Path) -> Result<bool> {
 fn retained_attachments(_root: &Path) -> Result<bool> {
     Ok(true)
 }
-fn ignored_paths(
-    root: &Path,
-    destination: &str,
-    issue_config: Option<&IssueWorkflowRecoveryConfig>,
-) -> Result<BTreeSet<PathBuf>> {
+fn ignored_paths(root: &Path, destination: &str) -> Result<BTreeSet<PathBuf>> {
     let mut ignored = BTreeSet::new();
     if !destination.starts_with("attachments/")
         && let Some(lease) = lease_root(root, destination)?
@@ -1355,7 +1128,7 @@ fn ignored_paths(
             ignored.insert(lease.join(crate::workspace::TIMELINE_PROBES_DIRECTORY));
         }
     }
-    for (database, _) in database_paths(root, destination, issue_config)? {
+    for (database, _) in database_paths(root, destination)? {
         let mut wal = database.as_os_str().to_os_string();
         wal.push("-wal");
         ignored.insert(PathBuf::from(wal));
@@ -1711,69 +1484,7 @@ fn git_reconciliation_recovery_requires_unix() {
             DbKind::GitReconcile,
             &"a".repeat(32),
             &SourceReader::new(&objects),
-            None,
         ),
         Err(Error::Invalid(message)) if message == "Git reconciliation recovery is unsupported on non-Unix platforms"
     ));
-}
-
-#[cfg(test)]
-mod issue_recovery_configuration_tests {
-    use super::IssueWorkflowRecoveryConfig;
-
-    #[test]
-    fn configured_issue_identity_is_strict_and_not_inferred() {
-        let configured =
-            IssueWorkflowRecoveryConfig::new(&"a".repeat(32), "installation-one").unwrap();
-        let bytes = serde_json::to_vec(&configured).unwrap();
-        assert_eq!(
-            IssueWorkflowRecoveryConfig::from_json(&bytes).unwrap(),
-            configured
-        );
-        assert_eq!(configured.native_repository(), "a".repeat(32));
-        assert_eq!(configured.installation_id(), "installation-one");
-        let original: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
-        for (key, value) in [
-            ("version", serde_json::json!(2)),
-            ("native_repository", serde_json::json!("A".repeat(32))),
-            ("installation_id", serde_json::json!("")),
-            ("installation_id", serde_json::json!("x".repeat(129))),
-            ("installation_id", serde_json::json!("path/identifier")),
-            ("unexpected", serde_json::json!(true)),
-        ] {
-            let mut invalid = original.clone();
-            invalid[key] = value;
-            assert!(
-                IssueWorkflowRecoveryConfig::from_json(&serde_json::to_vec(&invalid).unwrap())
-                    .is_err(),
-                "{key}"
-            );
-        }
-        assert!(IssueWorkflowRecoveryConfig::from_json(&vec![b' '; 16 * 1024 + 1]).is_err());
-    }
-
-    #[test]
-    fn configured_issue_file_is_bounded_regular_and_explicit() {
-        let temp = tempfile::TempDir::new().unwrap();
-        let file = temp.path().join("issue-recovery.json");
-        let configured =
-            IssueWorkflowRecoveryConfig::new(&"b".repeat(32), "installation-two").unwrap();
-        std::fs::write(&file, serde_json::to_vec(&configured).unwrap()).unwrap();
-        assert_eq!(
-            IssueWorkflowRecoveryConfig::read(&file).unwrap(),
-            configured
-        );
-        assert!(IssueWorkflowRecoveryConfig::read(temp.path()).is_err());
-        #[cfg(unix)]
-        {
-            let link = temp.path().join("linked-config");
-            std::os::unix::fs::symlink(&file, &link).unwrap();
-            assert!(IssueWorkflowRecoveryConfig::read(&link).is_err());
-        }
-        std::fs::write(&file, vec![b' '; 16 * 1024 + 1]).unwrap();
-        assert!(matches!(
-            IssueWorkflowRecoveryConfig::read(&file),
-            Err(crate::Error::Limit(_))
-        ));
-    }
 }

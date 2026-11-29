@@ -147,7 +147,6 @@ fn execute(command: SetupCommand, operation: Operation) -> setup::Result<Value> 
                 profile: profile.into(),
             })?;
             Ok(json!({"ok":true,"operation":operation,"installation":{
-                "issue_recovery_config_path":owned.root.join(setup::ISSUE_RECOVERY_CONFIG_FILE),
                 "root":owned.root,"installation_id":owned.installation_id},"next_operation":"resume"}))
         }
         SetupCommand::Resume {

@@ -7,7 +7,6 @@ use std::path::{Component, Path, PathBuf};
 
 use agentscm::authority::Authority;
 use agentscm::context::{ChangeId, InputIdentity, REVIEW_CONTEXT_VERSION, ReviewContext};
-use agentscm::local_recovery::IssueWorkflowRecoveryConfig;
 use agentscm::model::FileChange;
 use agentscm::store::Engine;
 use agentscm::workspace::Workspace;
@@ -20,8 +19,6 @@ const LOCK: &str = ".agentscm-setup.lock";
 const MAX_RECEIPT: u64 = 16 * 1024;
 const MAX_MANIFEST: u64 = 64 * 1024;
 const MAX_EXECUTABLE: u64 = 128 * 1024 * 1024;
-pub const ISSUE_RECOVERY_CONFIG_FILE: &str = "issue-recovery.json";
-const MAX_ISSUE_CONFIG: u64 = 16 * 1024;
 
 #[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
@@ -125,12 +122,6 @@ pub enum Blocker {
     SelfCheckAlreadyRecorded,
     NativeNotInitialized,
     BundleNotPackaged,
-    IssueRecoveryConfigNotWritten,
-    InterruptedIssueRecoveryConfig,
-    IssueRecoveryConfigMissing,
-    IssueRecoveryConfigInvalid,
-    IssueRecoveryConfigMismatch,
-    UnexpectedIssueRecoveryConfig,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
@@ -154,12 +145,6 @@ enum Progress {
     Claimed,
     InitializingNative,
     NativeInitialized {
-        native: NativeIdentity,
-    },
-    WritingIssueRecoveryConfig {
-        native: NativeIdentity,
-    },
-    IssueRecoveryConfigWritten {
         native: NativeIdentity,
     },
     PackagingNative {
@@ -223,8 +208,6 @@ pub struct DoctorReport {
     pub model: Check,
     pub platform_services: Check,
     pub host_resources: Check,
-    pub issue_recovery_config_path: PathBuf,
-    pub issue_recovery_config: Check,
 }
 
 /// Reserve a new private root and persist ownership before native initialization.
@@ -296,24 +279,6 @@ pub fn resume(request: &OwnedRequest) -> Result<DoctorReport> {
             }
             Progress::NativeInitialized { native } => {
                 validate_native(&root, &native)?;
-                if exists(&root.join(ISSUE_RECOVERY_CONFIG_FILE))? {
-                    return Err(SetupError::Blocked(Blocker::UnexpectedIssueRecoveryConfig));
-                }
-                receipt.progress = Progress::WritingIssueRecoveryConfig { native };
-                write_receipt(&root, &receipt)?;
-            }
-            Progress::WritingIssueRecoveryConfig { native } => {
-                validate_native(&root, &native)?;
-                if exists(&root.join(ISSUE_RECOVERY_CONFIG_FILE))? {
-                    return Err(SetupError::Blocked(Blocker::InterruptedIssueRecoveryConfig));
-                }
-                write_issue_config(&root, &native, &receipt.installation_id)?;
-                receipt.progress = Progress::IssueRecoveryConfigWritten { native };
-                write_receipt(&root, &receipt)?;
-            }
-            Progress::IssueRecoveryConfigWritten { native } => {
-                validate_native(&root, &native)?;
-                require_issue_config(&root, &native, &receipt.installation_id)?;
                 if exists(&root.join("bundle"))? {
                     return Err(SetupError::ForeignInstallation);
                 }
@@ -322,7 +287,6 @@ pub fn resume(request: &OwnedRequest) -> Result<DoctorReport> {
             }
             Progress::PackagingNative { native } => {
                 validate_native(&root, &native)?;
-                require_issue_config(&root, &native, &receipt.installation_id)?;
                 if exists(&root.join("bundle"))? {
                     return Err(SetupError::Blocked(Blocker::InterruptedPackaging));
                 }
@@ -333,15 +297,13 @@ pub fn resume(request: &OwnedRequest) -> Result<DoctorReport> {
                 // The packager reopens current_exe independently. Bind the actual copy
                 // to our earlier pin before publishing Installed, even if that path changed.
                 validate_bundle(&root, &manifest_sha256, &receipt.executable_sha256)?;
-                require_issue_config(&root, &native, &receipt.installation_id)?;
                 receipt.progress = Progress::Installed {
                     native,
                     manifest_sha256,
                 };
                 write_receipt(&root, &receipt)?;
             }
-            Progress::Installed { native, .. } => {
-                require_issue_config(&root, &native, &receipt.installation_id)?;
+            Progress::Installed { .. } => {
                 return inspect(&root, &receipt);
             }
         }
@@ -361,9 +323,6 @@ pub fn self_check(request: &OwnedRequest) -> Result<DoctorReport> {
     inspect(&root, &receipt)?;
     if !matches!(receipt.progress, Progress::Installed { .. }) {
         return Err(SetupError::Blocked(Blocker::NativeNotInitialized));
-    }
-    if let Progress::Installed { native, .. } = &receipt.progress {
-        require_issue_config(&root, native, &receipt.installation_id)?;
     }
     match &receipt.self_check {
         SelfCheck::NotRun => (),
@@ -457,9 +416,7 @@ fn inspect(root: &Path, receipt: &Receipt) -> Result<DoctorReport> {
                 reason: Blocker::BundleNotPackaged,
             },
         ),
-        Progress::NativeInitialized { native }
-        | Progress::WritingIssueRecoveryConfig { native }
-        | Progress::IssueRecoveryConfigWritten { native } => {
+        Progress::NativeInitialized { native } => {
             validate_native(root, native)?;
             (
                 Check::Observed {
@@ -508,27 +465,6 @@ fn inspect(root: &Path, receipt: &Receipt) -> Result<DoctorReport> {
             detail: "recorded isolated exercise; current sample workspace not re-probed".into(),
         },
     };
-    let issue_recovery_config = match &receipt.progress {
-        Progress::Claimed | Progress::InitializingNative => Check::Blocked {
-            reason: Blocker::IssueRecoveryConfigNotWritten,
-        },
-        Progress::NativeInitialized { .. } => Check::Blocked {
-            reason: if exists(&root.join(ISSUE_RECOVERY_CONFIG_FILE))? {
-                Blocker::UnexpectedIssueRecoveryConfig
-            } else { Blocker::IssueRecoveryConfigNotWritten },
-        },
-        Progress::WritingIssueRecoveryConfig { .. } => Check::Blocked {
-            reason: Blocker::InterruptedIssueRecoveryConfig,
-        },
-        Progress::IssueRecoveryConfigWritten { native }
-        | Progress::PackagingNative { native }
-        | Progress::Installed { native, .. } => match check_issue_config(root, native, &receipt.installation_id) {
-            Ok(()) => Check::Observed {
-                detail: "canonical external installation configuration; recovery admission not qualified".into(),
-            },
-            Err(reason) => Check::Blocked { reason },
-        },
-    };
     Ok(DoctorReport {
         root: root.into(),
         installation_id: receipt.installation_id.clone(),
@@ -543,69 +479,7 @@ fn inspect(root: &Path, receipt: &Receipt) -> Result<DoctorReport> {
         model: Check::NotConfigured,
         platform_services: Check::Unsupported,
         host_resources: Check::NotRun,
-        issue_recovery_config_path: root.join(ISSUE_RECOVERY_CONFIG_FILE),
-        issue_recovery_config,
     })
-}
-
-fn issue_config_bytes(native: &NativeIdentity, installation_id: &str) -> Result<Vec<u8>> {
-    // Both inputs come from setup's owned receipt/current native identity, never a journal.
-    let config = IssueWorkflowRecoveryConfig::new(&native.repository, installation_id)?;
-    let bytes = serde_json::to_vec(&config)?;
-    if bytes.len() as u64 > MAX_ISSUE_CONFIG {
-        return Err(SetupError::Blocked(Blocker::IssueRecoveryConfigInvalid));
-    }
-    Ok(bytes)
-}
-
-fn write_issue_config(root: &Path, native: &NativeIdentity, installation_id: &str) -> Result<()> {
-    let bytes = issue_config_bytes(native, installation_id)?;
-    let mut file = options()
-        .write(true)
-        .create_new(true)
-        .open(root.join(ISSUE_RECOVERY_CONFIG_FILE))
-        .map_err(|error| {
-            if error.kind() == std::io::ErrorKind::AlreadyExists {
-                SetupError::Blocked(Blocker::InterruptedIssueRecoveryConfig)
-            } else {
-                SetupError::Io(error)
-            }
-        })?;
-    file.write_all(&bytes)?;
-    file.sync_all()?;
-    File::open(root)?.sync_all()?;
-    require_issue_config(root, native, installation_id)
-}
-
-fn check_issue_config(
-    root: &Path,
-    native: &NativeIdentity,
-    installation_id: &str,
-) -> std::result::Result<(), Blocker> {
-    let path = root.join(ISSUE_RECOVERY_CONFIG_FILE);
-    match exists(&path) {
-        Ok(false) => return Err(Blocker::IssueRecoveryConfigMissing),
-        Err(_) => return Err(Blocker::IssueRecoveryConfigInvalid),
-        Ok(true) => (),
-    }
-    private_file(&path).map_err(|_| Blocker::IssueRecoveryConfigInvalid)?;
-    let bytes =
-        read_small(&path, MAX_ISSUE_CONFIG).map_err(|_| Blocker::IssueRecoveryConfigInvalid)?;
-    let actual = IssueWorkflowRecoveryConfig::from_json(&bytes)
-        .map_err(|_| Blocker::IssueRecoveryConfigInvalid)?;
-    let expected = issue_config_bytes(native, installation_id)
-        .map_err(|_| Blocker::IssueRecoveryConfigInvalid)?;
-    if actual.native_repository() != native.repository.as_str()
-        || actual.installation_id() != installation_id
-        || bytes != expected
-    {
-        return Err(Blocker::IssueRecoveryConfigMismatch);
-    }
-    Ok(())
-}
-
-fn require_issue_config(root: &Path, native: &NativeIdentity, installation_id: &str) -> Result<()> {
-    check_issue_config(root, native, installation_id).map_err(SetupError::Blocked)
 }
 
 fn owned(request: &OwnedRequest) -> Result<(PathBuf, agentscm::lease::Lease, Receipt)> {

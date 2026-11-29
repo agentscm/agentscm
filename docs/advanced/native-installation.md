@@ -56,7 +56,6 @@ receipts and the setup lock are private files (0600):
 INSTALLATION/
   .agentscm-installation.json
   .agentscm-setup.lock
-  issue-recovery.json           ordinary external recovery configuration, not authority
   data/                         existing Engine and Authority state
   bundle/                       existing native-bundle/v1 output
   self-check/                   optional separate synthetic repository/workspace
@@ -89,9 +88,8 @@ serialized into the setup error object.
 
 ## Durable steps and resume
 
-The sequence is claimed → initializing native → native initialized → writing
-issue recovery configuration → configuration written → packaging native →
-installed. Receipt writes use a bounded create-new temporary file,
+The sequence is claimed → initializing native → native initialized →
+packaging native → installed. Receipt writes use a bounded create-new temporary file,
 file sync, rename and directory sync. A leftover temporary file is retained and
 blocks automatic retry. The installation lock serializes these setup operations;
 native APIs retain their own access locks and invariants.
@@ -110,14 +108,13 @@ the unbound state or initialize another repository over it. The same rule
 applies to a bundle present during `PackagingNative`: the partial or uncertain
 output is retained and `InterruptedPackaging` blocks automatic replacement.
 An interruption before creating the relevant output can resume the pending
-step. A configuration file present during its pending write is also retained
-and blocked, even if its bytes happen to match the expected profile; setup does
-not adopt an unconfirmed or foreign output. Interrupted self-check directories
-also remain intact and blocked.
+step. Interrupted self-check directories also remain intact and blocked.
+Earlier builds wrote `issue-recovery.json` beside the receipt. Setup now ignores
+that file, and a receipt saved at its removed writing or written step no longer
+parses.
 
 An installed resume checks the existing native identity and bounded bundle
-inventory and requires the exact external configuration described below. It
-returns observations without rewriting the receipt or configuration. Changed
+inventory. It returns observations without rewriting the receipt. Changed
 executables, versions, physical roots, native identities or bundle bytes refuse
 reuse. Upgrades, relocation, rollback, automatic partial-directory repair and
 uninstall are unsupported; this foundation never deletes those directories.
@@ -136,39 +133,6 @@ inventory format; it does not authenticate a publisher, qualify a release or
 execute the copied binary. Under a test harness, the current executable is that
 harness, so those fixtures do not establish CLI artifact identity or release
 installation success.
-
-## External issue recovery configuration
-
-Successful owned setup durably writes the fixed
-`INSTALLATION/issue-recovery.json`, outside DATA, through the existing
-`IssueWorkflowRecoveryConfig` DTO. Its version is 1; `native_repository` is the
-actual initialized native repository ID, and `installation_id` is the independent
-ownership ID returned by `begin`. Neither comes from an issue journal. The file
-is bounded to 16 KiB, serialized as compact canonical DTO bytes, created only
-with create-new semantics and mode 0600, then file/directory-synced before the
-receipt records completion. Configuration production never opens or creates an
-issue journal, service or provider.
-
-Begin output includes the intended fixed path. Resume and doctor reports expose
-`issue_recovery_config_path` and a separate `issue_recovery_config` check. Current
-inspection requires a private regular singly linked file, strict DTO parsing,
-both expected identifiers and exact canonical bytes. Missing, corrupt,
-extra-field, symlink, public-mode, noncanonical or mismatched configuration is
-blocked. Resume and self-check refuse it; doctor can still report the real
-native/bundle observations alongside the blocked configuration field. They do
-not rewrite, adopt or regenerate it from receipt or journal contents.
-
-Preserve this exact external file and the ownership receipt alongside DATA
-backups. DATA-only backups do not include it automatically; include it as an
-explicit ordinary attachment when using a supported backup operation, while
-retaining the existing physical-quiescence and recovery requirements. Presence
-of this file is not authorization, writer fencing, service health or recovery
-qualification, and does not mean that an issue journal exists. Default recovery
-still rejects every `issue-workflow` namespace entry. To use the explicit
-trusted-local journal recovery profile, pass this external file through
-`--issue-config PATH` on each backup, verify, restore and activate command.
-Its schema, identity and physical quiescence requirements are defined in
-`src/local_recovery.rs`. Setup itself does not invoke or activate recovery.
 
 ## Doctor and optional self-check
 
@@ -211,10 +175,3 @@ doctor fields, typed failures and isolated self-checks. All fixtures own
 disposable synthetic roots. They never target an existing user repository or
 installation. Run the `setup` test binary and the `setup_cli::` tests of the `integration` test binary locally to exercise
 these fixtures.
-
-Recovery configuration fixtures independently compare both IDs with the actual
-native authority and public ownership value, then change each field separately.
-They cover strict parser roundtrip, missing/corrupt/extra-field/noncanonical
-bytes, private mode, symlink and interrupted/unexpected writes without adoption
-or overwrite. The CLI fixture validates the reported real path and configuration
-through the actual DTO parser and checks a blocked mismatch.

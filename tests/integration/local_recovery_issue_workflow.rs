@@ -10,8 +10,7 @@ use std::fs;
 use std::path::Path;
 use tempfile::TempDir;
 
-const UNSUPPORTED: &str =
-    "issue-workflow recovery is unsupported until a typed journal adapter is available";
+const UNSUPPORTED: &str = "issue-workflow data is unsupported by recovery";
 
 fn assert_unsupported<T>(result: Result<T>) {
     assert!(matches!(result, Err(Error::Invalid(message)) if message == UNSUPPORTED));

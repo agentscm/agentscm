@@ -327,10 +327,8 @@ the `agentscm intent` command with a Claude Code hook (multi-user, alpha).
 **Proposed:** comparing intents with Git branches and worktrees (today intents
 are compared only with other intents, and collision scans only with Git); push
 delivery. Related
-pieces: the review context's `scope` field records declared paths (**Implemented**
-as data; nothing compares scopes across Changes), and the
-issue intake library detects existing work for the same
-issue (**Partial**: library only, no CLI).
+piece: the review context's `scope` field records declared paths (**Implemented**
+as data; nothing compares scopes across Changes).
 
 ### 4.4 Isolated checks and agent candidates
 

@@ -225,10 +225,6 @@ mod intent_cli;
 #[cfg(unix)]
 mod intent_review_host;
 #[cfg(unix)]
-mod issue_workflow;
-#[cfg(unix)]
-mod issue_workflow_recovery;
-#[cfg(unix)]
 mod license;
 mod local_ci;
 #[cfg(unix)]
@@ -241,8 +237,6 @@ mod local_read_http;
 mod local_recovery;
 #[cfg(unix)]
 mod local_recovery_git_reconcile;
-#[cfg(unix)]
-mod local_recovery_issue_config_cli;
 #[cfg(unix)]
 mod local_recovery_issue_workflow;
 #[cfg(unix)]
