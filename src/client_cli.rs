@@ -37,7 +37,7 @@ fn invalid(message: &str) -> Error {
 }
 
 #[derive(Debug, Subcommand)]
-pub(crate) enum ClientCommand {
+pub enum ClientCommand {
     /// Run native report retries, qualified exit observation and dependency refresh in the foreground.
     Run,
     /// Start, stop or inspect this computer's native maintenance service.
@@ -76,7 +76,7 @@ pub(crate) enum ClientCommand {
 }
 
 #[derive(Debug, Subcommand)]
-pub(crate) enum ReportingCommand {
+pub enum ReportingCommand {
     /// Enable completion reporting for native hooks and the Hub MCP proxy.
     On(RootArgs),
     /// Disable completion reporting.
@@ -86,7 +86,7 @@ pub(crate) enum ReportingCommand {
 }
 
 #[derive(Debug, Default, Args)]
-pub(crate) struct ConnectArgs {
+pub struct ConnectArgs {
     /// Hub URL, such as https://hub.example.com (default: AGENTSCM_HUB, then the only saved Hub).
     #[arg(long)]
     pub(crate) hub: Option<String>,
@@ -130,7 +130,7 @@ impl std::fmt::Debug for Preminted {
 
 #[cfg(unix)]
 #[derive(Debug, Args)]
-pub(crate) struct SetupArgs {
+pub struct SetupArgs {
     /// Coding agent whose native hooks should be installed.
     #[arg(long, value_enum)]
     agent: crate::client_setup::Agent,
@@ -144,7 +144,7 @@ pub(crate) struct SetupArgs {
 }
 
 #[derive(Debug, Args)]
-pub(crate) struct AutoConnectArgs {
+pub struct AutoConnectArgs {
     #[command(flatten)]
     checkout: RootArgs,
     /// The agent whose hook asked, recorded on the connection like `client setup` records it.
@@ -153,14 +153,14 @@ pub(crate) struct AutoConnectArgs {
 }
 
 #[derive(Debug, Args)]
-pub(crate) struct RootArgs {
+pub struct RootArgs {
     /// Checkout root, or any existing path inside it (default: current directory).
     #[arg(long)]
     root: Option<PathBuf>,
 }
 
 #[derive(Debug, Args)]
-pub(crate) struct StatusArgs {
+pub struct StatusArgs {
     /// Exact configured checkout selected from any existing path inside it.
     #[arg(long)]
     root: Option<PathBuf>,
@@ -173,7 +173,7 @@ pub(crate) struct StatusArgs {
 }
 
 #[derive(Debug, Args)]
-pub(crate) struct DoctorArgs {
+pub struct DoctorArgs {
     /// Native coding-agent name (default: the checkout's only agent).
     #[arg(long)]
     agent: Option<String>,
@@ -191,7 +191,7 @@ pub(crate) struct DoctorArgs {
 }
 
 #[derive(Debug, Args)]
-pub(crate) struct RemoveArgs {
+pub struct RemoveArgs {
     /// Exact absolute registered root (default: current directory); it may no longer exist.
     #[arg(long)]
     root: Option<PathBuf>,
@@ -595,7 +595,7 @@ fn removal_root(given: Option<&Path>) -> Result<PathBuf> {
     Ok(normalized)
 }
 
-pub(crate) fn read_token(path: &Path) -> Result<String> {
+pub fn read_token(path: &Path) -> Result<String> {
     use std::io::Read;
     let mut options = std::fs::OpenOptions::new();
     options.read(true);

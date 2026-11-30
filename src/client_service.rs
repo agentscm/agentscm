@@ -20,7 +20,7 @@ const START_WAIT: Duration = Duration::from_secs(10);
 const CONTROL_WAIT: Duration = Duration::from_secs(10);
 
 #[derive(Debug, Subcommand)]
-pub(crate) enum ServiceCommand {
+pub enum ServiceCommand {
     /// Enable and start this installed native engine's resident.
     Start,
     /// Stop the resident and keep it stopped across setup, updates and login.

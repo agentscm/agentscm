@@ -7,7 +7,7 @@ fn version(manifest: &str) -> Result<String, String> {
     let mut found = Vec::new();
     for line in manifest.lines() {
         if line.starts_with('[') {
-            package = line == "[package]";
+            package = matches!(line, "[package]" | "[workspace.package]");
         }
         if package && let Some(value) = line.strip_prefix("version = \"") {
             found.push(value.strip_suffix('"').ok_or("invalid Cargo version")?);
@@ -54,11 +54,21 @@ fn npm(input: &str, version: &str) -> Result<String, String> {
 
 fn lock(input: &str, version: &str) -> Result<String, String> {
     let mut output = String::new();
-    let mut packages = 0;
+    let mut packages = std::collections::BTreeSet::new();
     for block in input.split("[[package]]") {
-        let target = block.lines().any(|l| l == "name = \"agentscm\"");
-        if target {
-            packages += 1;
+        let target = block.lines().find(|l| {
+            matches!(
+                *l,
+                "name = \"agentscm\""
+                    | "name = \"agentscm-hub\""
+                    | "name = \"agentscm-client\""
+                    | "name = \"agentscm-labs\""
+            )
+        });
+        if let Some(name) = target {
+            if !packages.insert(name) {
+                return Err(format!("duplicate lockfile package: {name}"));
+            }
             let mut versions = 0;
             for line in block.split_inclusive('\n') {
                 if line.starts_with("version = \"") {
@@ -80,7 +90,7 @@ fn lock(input: &str, version: &str) -> Result<String, String> {
         output.push_str("[[package]]");
     }
     output.truncate(output.len() - "[[package]]".len());
-    if packages != 1 {
+    if !packages.contains("name = \"agentscm\"") {
         return Err("expected one agentscm package in lockfile".into());
     }
     Ok(output)
@@ -141,6 +151,17 @@ mod tests {
         let old = "version = 4\n\n[[package]]\nname = \"other\"\nversion = \"9.8.7\"\n\n[[package]]\nname = \"agentscm\"\nversion = \"1.0.0-alpha.9\"\ndependencies = [\"other\"]\n";
         let expected = old.replace("1.0.0-alpha.9", "2.3.4");
         assert_eq!(lock(old, "2.3.4").unwrap(), expected);
+        let mut workspace = old.to_owned();
+        for name in ["agentscm-hub", "agentscm-client", "agentscm-labs"] {
+            workspace.push_str(&format!(
+                "\n[[package]]\nname = \"{name}\"\nversion = \"1.0.0-alpha.9\"\n"
+            ));
+        }
+        workspace.push_str("\n[[package]]\nname = \"agentscm-native\"\nversion = \"0.1.0\"\n");
+        assert_eq!(
+            lock(&workspace, "2.3.4").unwrap(),
+            workspace.replace("1.0.0-alpha.9", "2.3.4")
+        );
         assert_eq!(lock(&expected, "2.3.4").unwrap(), expected);
         assert!(lock("[[package]]\nname = \"other\"\n", "2.3.4").is_err());
         assert!(lock(&format!("{old}{old}"), "2.3.4").is_err());

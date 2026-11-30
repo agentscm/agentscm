@@ -59,8 +59,9 @@ src/hook_relay.rs serde_json::from_slice::<Option<(u16, Value)>>(&reply)
 # src/hosted_workflow_client.rs: the client's own journal file
 src/hosted_workflow_client.rs serde_json::from_slice(&read_bounded(path, maximum)?)
 
-# src/hub_cli.rs: the session file, a request file
-src/hub_cli.rs serde_json::from_slice(&bytes).map_err(|_| invalid("request file is not valid JSON"))
+# crates/labs/src/hub_commands.rs: a request file
+crates/labs/src/hub_commands.rs serde_json::from_slice(&bytes).map_err(|_| invalid("request file is not valid JSON"))
+# src/hub_cli.rs: the session file
 src/hub_cli.rs serde_json::from_str(text).map_err(|_| invalid("bad session file"))?;
 src/hub_cli.rs serde_json::from_str(text).map_err(|_| invalid("bad session file"))?;
 

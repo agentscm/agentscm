@@ -8,11 +8,9 @@ on:
       - src/execution/**
       - src/checks.rs
       - src/authority.rs
-      - src/context.rs
+      - crates/native/**
+      - src/hub_lib.rs
       - src/lib.rs
-      - src/store.rs
-      - src/model.rs
-      - src/error.rs
       - tests/integration/main.rs
       - tests/integration/execution.rs
       - tests/integration/command_checks.rs

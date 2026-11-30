@@ -16,7 +16,7 @@ use serde::{Deserialize, Serialize};
 use crate::intent_cli::Hub;
 
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
-pub(crate) struct Identity {
+pub struct Identity {
     token: Token,
     owner: Owner,
 }
@@ -38,11 +38,11 @@ struct Owner {
 }
 
 impl Identity {
-    pub(crate) fn token_id(&self) -> &str {
+    pub fn token_id(&self) -> &str {
         &self.token.id
     }
 
-    pub(crate) fn actor(&self) -> String {
+    pub fn actor(&self) -> String {
         format!(
             "{}:{}:{}",
             self.owner.provider, self.owner.host, self.owner.user_id
@@ -68,27 +68,27 @@ impl Identity {
     }
 }
 
-pub(crate) struct ManagedWork {
+pub struct ManagedWork {
     root: PathBuf,
     scope: WorkRepositoryScope,
     hub: Hub,
-    pub(crate) identity: Identity,
+    pub identity: Identity,
 }
 
-pub(crate) enum CheckpointAttempt {
+pub enum CheckpointAttempt {
     Recorded(Box<WorkCheckpointResult>),
     /// The Hub proved this operation absent before refusing its stale sequence.
     RejectedSequence(i64),
 }
 
 impl ManagedWork {
-    pub(crate) async fn connect(root: &Path, scope: WorkRepositoryScope) -> Result<Self> {
+    pub async fn connect(root: &Path, scope: WorkRepositoryScope) -> Result<Self> {
         let (managed, _) = Self::discover(root).await?;
         managed.identity.validate(&scope)?;
         Ok(managed)
     }
 
-    pub(crate) async fn discover(root: &Path) -> Result<(Self, WorkRepositoryScope)> {
+    pub async fn discover(root: &Path) -> Result<(Self, WorkRepositoryScope)> {
         let root = root.canonicalize()?;
         let hub = Hub::connect_in(Duration::from_secs(10), &root)?;
         let identity: Identity =
@@ -112,7 +112,7 @@ impl ManagedWork {
         ))
     }
 
-    pub(crate) fn identity_commitment(&self) -> Result<String> {
+    pub fn identity_commitment(&self) -> Result<String> {
         Ok(agentscm::store::digest(&serde_json::to_vec(
             &serde_json::json!({
                 "domain": "agentscm/managed-work-identity/v1",
@@ -124,7 +124,7 @@ impl ManagedWork {
         )?))
     }
 
-    pub(crate) async fn authenticate(&self) -> Result<()> {
+    pub async fn authenticate(&self) -> Result<()> {
         validate_origin(&self.root, &self.scope)?;
         let current = Hub::connect_in(Duration::from_secs(10), &self.root)?;
         if current.base != self.hub.base || current.token != self.hub.token {
@@ -141,7 +141,7 @@ impl ManagedWork {
         Ok(())
     }
 
-    pub(crate) async fn read(&self, id: &str) -> Result<WorkItem> {
+    pub async fn read(&self, id: &str) -> Result<WorkItem> {
         if id.is_empty()
             || id.len() > 255
             || !id
@@ -164,7 +164,7 @@ impl ManagedWork {
         Ok(item)
     }
 
-    pub(crate) async fn start(&self, request: &WorkStart) -> Result<WorkItem> {
+    pub async fn start(&self, request: &WorkStart) -> Result<WorkItem> {
         self.authenticate().await?;
         let result: WorkStartResult = reply::decode(
             &self
@@ -190,10 +190,7 @@ impl ManagedWork {
         Ok(result.item)
     }
 
-    pub(crate) async fn read_change_record(
-        &self,
-        work: &WorkItem,
-    ) -> Result<ChangeRecordResponseV1> {
+    pub async fn read_change_record(&self, work: &WorkItem) -> Result<ChangeRecordResponseV1> {
         self.authenticate().await?;
         let current = self.read(&work.id).await?;
         if current.generation != work.generation || current.updated_seq != work.updated_seq {
@@ -219,7 +216,7 @@ impl ManagedWork {
         Ok(record)
     }
 
-    pub(crate) async fn check_current(&self, expected: &WorkItem) -> Result<WorkItem> {
+    pub async fn check_current(&self, expected: &WorkItem) -> Result<WorkItem> {
         self.authenticate().await?;
         let current = self.read(&expected.id).await?;
         if current.generation != expected.generation
@@ -236,10 +233,7 @@ impl ManagedWork {
         Ok(current)
     }
 
-    pub(crate) async fn checkpoint(
-        &self,
-        request: &WorkCheckpoint,
-    ) -> Result<WorkCheckpointResult> {
+    pub async fn checkpoint(&self, request: &WorkCheckpoint) -> Result<WorkCheckpointResult> {
         self.authenticate().await?;
         let result: WorkCheckpointResult = reply::decode(
             &self
@@ -265,7 +259,7 @@ impl ManagedWork {
 
     /// Only the dedicated server response proves rejection without commit. Other
     /// errors preserve the retained request, including malformed/oversized responses.
-    pub(crate) async fn checkpoint_for_recovery(
+    pub async fn checkpoint_for_recovery(
         &self,
         request: &WorkCheckpoint,
     ) -> Result<CheckpointAttempt> {

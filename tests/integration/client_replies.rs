@@ -95,7 +95,7 @@ fn the_shared_status_reads_with_a_newer_hubs_fields_and_values() {
 fn client_code_reads_hub_replies_only_through_the_lenient_reader() {
     let root = Path::new(env!("CARGO_MANIFEST_DIR"));
     let mut found: BTreeMap<(String, String), usize> = BTreeMap::new();
-    let mut folders = vec![root.join("src")];
+    let mut folders = vec![root.join("src"), root.join("crates/labs/src")];
     while let Some(folder) = folders.pop() {
         for entry in std::fs::read_dir(folder).unwrap() {
             let path = entry.unwrap().path();

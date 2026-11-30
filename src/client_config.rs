@@ -416,7 +416,7 @@ fn remove_unreferenced_at(
 }
 
 /// Canonical Git root for an explicit path or a path inside the checkout.
-pub(crate) fn canonical_root(path: &Path) -> Result<PathBuf> {
+pub fn canonical_root(path: &Path) -> Result<PathBuf> {
     let canonical = path
         .canonicalize()
         .map_err(|_| invalid("repository path does not exist"))?;
@@ -664,6 +664,21 @@ pub(crate) fn connection_for_checkout<'a>(
                 && common_dir(&connection.root).as_deref() == Some(common.as_path())
         })
         .map(|connection| (connection, checkout))
+}
+
+/// Read the registered, current connection for an authenticated checkout operation.
+pub fn credentials_for_checkout(dir: &Path) -> Result<(String, String, String)> {
+    let connections = load()?;
+    let (connection, _) = connection_for_checkout(&connections, dir)
+        .filter(|(c, checkout)| is_current_in(c, checkout))
+        .ok_or_else(|| {
+            invalid("no client connection for this checkout; run `agentscm client connect` first")
+        })?;
+    Ok((
+        connection.hub.clone(),
+        connection.repo.clone(),
+        crate::client_cli::read_token(&connection.token_file)?,
+    ))
 }
 
 /// The main worktree of the checkout at `root`: its own root unless it is a verified linked

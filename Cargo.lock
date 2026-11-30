@@ -6,15 +6,15 @@ version = 4
 name = "agentscm"
 version = "0.10.0"
 dependencies = [
+ "agentscm-client",
+ "agentscm-hub",
+ "agentscm-labs",
  "axum",
  "base64 0.22.1",
  "clap",
- "diffy",
  "ed25519-dalek",
  "getrandom 0.4.3",
  "http-body",
- "hyper",
- "hyper-util",
  "libc",
  "postgres",
  "proc-macro2",
@@ -28,9 +28,93 @@ dependencies = [
  "syn 2.0.119",
  "tempfile",
  "tokio",
+]
+
+[[package]]
+name = "agentscm-client"
+version = "0.10.0"
+dependencies = [
+ "agentscm-hub",
+ "axum",
+ "base64 0.22.1",
+ "clap",
+ "diffy",
+ "getrandom 0.4.3",
+ "libc",
+ "reqwest",
+ "rusqlite",
+ "semver",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "tempfile",
+ "tokio",
  "toml_edit",
+]
+
+[[package]]
+name = "agentscm-hub"
+version = "0.10.0"
+dependencies = [
+ "agentscm-native",
+ "axum",
+ "base64 0.22.1",
+ "clap",
+ "diffy",
+ "ed25519-dalek",
+ "getrandom 0.4.3",
+ "http-body",
+ "hyper",
+ "hyper-util",
+ "libc",
+ "postgres",
+ "reqwest",
+ "ring",
+ "rusqlite",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "tempfile",
+ "tokio",
  "tower-service",
  "windows-sys 0.61.2",
+]
+
+[[package]]
+name = "agentscm-labs"
+version = "0.10.0"
+dependencies = [
+ "agentscm-client",
+ "agentscm-hub",
+ "clap",
+ "ed25519-dalek",
+ "getrandom 0.4.3",
+ "libc",
+ "reqwest",
+ "rusqlite",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "tempfile",
+ "tokio",
+ "toml_edit",
+]
+
+[[package]]
+name = "agentscm-native"
+version = "0.1.0"
+dependencies = [
+ "agentscm-hub",
+ "ed25519-dalek",
+ "getrandom 0.4.3",
+ "libc",
+ "reqwest",
+ "rusqlite",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "tempfile",
+ "tokio",
 ]
 
 [[package]]

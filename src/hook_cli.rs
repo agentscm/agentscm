@@ -97,7 +97,7 @@ pub async fn run(args: HookArgs) {
 }
 
 /// A host that dropped a hook's argv must not turn CLI usage (exit 2) into a tool refusal.
-pub(crate) fn missing_arguments_reply() -> Option<Value> {
+pub fn missing_arguments_reply() -> Option<Value> {
     use std::io::IsTerminal;
     if std::io::stdin().is_terminal() {
         return None;

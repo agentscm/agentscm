@@ -3,6 +3,7 @@ WORKDIR /build
 COPY Cargo.toml Cargo.lock build.rs ./
 COPY LICENSE THIRD_PARTY_NOTICES.md ./
 COPY src ./src
+COPY crates ./crates
 COPY examples/slack-manifest.json ./examples/slack-manifest.json
 COPY docs/assets/agentscm-icon.png ./docs/assets/agentscm-icon.png
 COPY tools/portable-verifier ./tools/portable-verifier

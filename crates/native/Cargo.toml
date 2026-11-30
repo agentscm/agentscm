@@ -1,0 +1,29 @@
+[package]
+name = "agentscm-native"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.96.0"
+publish = false
+license = "FSL-1.1-ALv2"
+
+[lib]
+path = "../../src/native_lib.rs"
+
+[lints]
+workspace = true
+
+[dependencies]
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+rusqlite.workspace = true
+getrandom.workspace = true
+libc.workspace = true
+ed25519-dalek.workspace = true
+reqwest.workspace = true
+tokio = { workspace = true, features = ["macros", "rt-multi-thread", "net", "signal", "sync", "time"] }
+
+# Recovery tests exercise the hosted composition against a real native store.
+[dev-dependencies]
+agentscm-hub = { path = "../hub" }
+tempfile.workspace = true

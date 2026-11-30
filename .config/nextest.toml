@@ -22,5 +22,5 @@ filter = 'binary(integration) & test(/^backend_s3::/)'
 test-group = 'backend-s3'
 
 [[profile.default.overrides]]
-filter = 'binary(integration) & test(/^hub_workspace_execution::two_git_worktrees_/)'
+filter = 'binary(hub_client) & test(/^hub_workspace_execution::two_git_worktrees_/)'
 test-group = 'hub-worktree-lifecycle'

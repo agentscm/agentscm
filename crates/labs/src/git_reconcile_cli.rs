@@ -29,7 +29,7 @@ pub enum GitReconcileCommand {
     },
 }
 
-pub(crate) fn telemetry_action(command: &GitReconcileCommand) -> bool {
+pub fn telemetry_action(command: &GitReconcileCommand) -> bool {
     matches!(
         command,
         GitReconcileCommand::Init { .. }

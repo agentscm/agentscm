@@ -1,5 +1,6 @@
 use serde_json::Value;
 
+#[allow(dead_code)] // Shared by integration targets that use different helpers.
 pub fn assert_legacy_fields(actual: &Value, expected: &Value) {
     match (actual, expected) {
         (Value::Array(actual), Value::Array(expected)) => {

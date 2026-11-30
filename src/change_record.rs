@@ -7,6 +7,10 @@
 use serde::{Deserialize, Serialize};
 
 use crate::hub::{HubError, Result};
+pub use agentscm_native::change_record::{
+    ArtifactMediaV1, ArtifactRefV1, AssuranceBasisV1, CaptureOmissionV1, ContentAvailabilityV1,
+    CoverageV1, RetentionClassV1, SourceBindingV1, SubjectKindV1,
+};
 
 pub const SCHEMA_VERSION_V1: u16 = 1;
 pub const MAX_EVENTS_PER_BATCH: usize = 100;
@@ -115,37 +119,6 @@ pub struct SubagentFactV1 {
     pub agent_type: Option<String>,
 }
 
-#[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
-#[serde(rename_all = "snake_case")]
-pub enum ArtifactMediaV1 {
-    Json,
-    Text,
-    JsonLines,
-    Binary,
-}
-
-#[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
-#[serde(rename_all = "snake_case")]
-pub enum RetentionClassV1 {
-    EphemeralLocal,
-    WorkLocal,
-    SharedApproved,
-}
-
-#[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
-#[serde(rename_all = "snake_case")]
-pub enum ContentAvailabilityV1 {
-    Local,
-    Shared,
-    External,
-    Missing,
-    Expired,
-    Deleted,
-    Denied,
-    IntegrityFailure,
-    Mixed,
-}
-
 #[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq, PartialOrd, Ord)]
 #[serde(rename_all = "snake_case")]
 pub enum SetupComponentV1 {
@@ -167,17 +140,6 @@ pub struct SetupObservationV1 {
     pub artifact: ArtifactRefV1,
     /// Components the adapter could not observe at this event boundary.
     pub unknown_components: Vec<SetupComponentV1>,
-}
-
-#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
-#[serde(deny_unknown_fields)]
-pub struct ArtifactRefV1 {
-    /// SHA-256 of the retained bytes. It is an identity, not evidence that content is available.
-    pub digest: String,
-    pub size_bytes: u64,
-    pub media: ArtifactMediaV1,
-    pub retention: RetentionClassV1,
-    pub availability: ContentAvailabilityV1,
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
@@ -246,42 +208,6 @@ pub enum CaptureEnvelopeV1 {
 
 #[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
-pub enum CaptureOmissionV1 {
-    UntrackedContent,
-    IgnoredContent,
-    WorkingTreeContent,
-    IndexState,
-    SubmoduleContent,
-    SymlinkTarget,
-}
-
-#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
-#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
-pub enum SourceBindingV1 {
-    Native {
-        repository: String,
-        revision: String,
-        change_id: String,
-        context_digest: String,
-        source_generation: u64,
-    },
-    Git {
-        repository: String,
-        worktree_id: String,
-        head: String,
-        tree: String,
-        base: String,
-        dirty: bool,
-        untracked_count: u32,
-        omissions: Vec<CaptureOmissionV1>,
-        /// Content-addressed manifest of the captured working source, never a host path.
-        captured_snapshot: Option<ArtifactRefV1>,
-        snapshot_coverage: CoverageV1,
-    },
-}
-
-#[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
-#[serde(rename_all = "snake_case")]
 pub enum ActionKindV1 {
     Execution,
     Verification,
@@ -331,23 +257,6 @@ pub enum CheckResultV1 {
 pub enum ApplicabilityV1 {
     Current,
     Stale,
-    Unknown,
-}
-
-#[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
-#[serde(rename_all = "snake_case")]
-pub enum AssuranceBasisV1 {
-    CallerAsserted,
-    ObservedTrustedLocal,
-    ProtectedExecution,
-    IndependentVerification,
-}
-
-#[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
-#[serde(rename_all = "snake_case")]
-pub enum CoverageV1 {
-    Complete,
-    Partial,
     Unknown,
 }
 
@@ -405,13 +314,6 @@ pub struct ActionMutationReceiptV1 {
     pub operation_id: String,
     pub action_id: String,
     pub replayed: bool,
-}
-
-#[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
-#[serde(rename_all = "snake_case")]
-pub enum SubjectKindV1 {
-    Native,
-    Git,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
@@ -1107,7 +1009,11 @@ impl SetupObservationV1 {
     }
 }
 
-impl ArtifactRefV1 {
+trait ValidateBinding {
+    fn validate(&self) -> Result<()>;
+}
+
+impl ValidateBinding for ArtifactRefV1 {
     fn validate(&self) -> Result<()> {
         digest("artifact digest", &self.digest)?;
         if self.size_bytes > 1024 * 1024 * 1024 {
@@ -1140,7 +1046,7 @@ impl ActionStartV1 {
     }
 }
 
-impl SourceBindingV1 {
+impl ValidateBinding for SourceBindingV1 {
     fn validate(&self) -> Result<()> {
         match self {
             Self::Native {
@@ -1198,47 +1104,6 @@ impl SourceBindingV1 {
             }
         }
         Ok(())
-    }
-
-    pub fn stable_id(&self) -> Result<String> {
-        let encoded =
-            serde_json::to_vec(self).map_err(|_| invalid("source binding could not be encoded"))?;
-        Ok(crate::hub::store::lower_hex_of(&encoded))
-    }
-
-    pub fn kind(&self) -> SubjectKindV1 {
-        match self {
-            Self::Native { .. } => SubjectKindV1::Native,
-            Self::Git { .. } => SubjectKindV1::Git,
-        }
-    }
-
-    pub fn repository(&self) -> &str {
-        match self {
-            Self::Native { repository, .. } | Self::Git { repository, .. } => repository,
-        }
-    }
-
-    pub fn coverage(&self) -> CoverageV1 {
-        match self {
-            Self::Native { .. } => CoverageV1::Complete,
-            Self::Git {
-                dirty,
-                untracked_count,
-                omissions,
-                captured_snapshot,
-                snapshot_coverage,
-                ..
-            } => {
-                if !dirty && *untracked_count == 0 && omissions.is_empty() {
-                    CoverageV1::Complete
-                } else if captured_snapshot.is_some() {
-                    *snapshot_coverage
-                } else {
-                    CoverageV1::Partial
-                }
-            }
-        }
     }
 }
 

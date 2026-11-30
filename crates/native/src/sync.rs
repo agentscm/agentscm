@@ -182,7 +182,7 @@ pub fn qualify_reader(reader: &SourceReader<'_>, roots: &[String]) -> Result<Qua
 /// Validate an offline recovery retention union, not an exchange offer. Retained
 /// references may include ancestors and more than 256 independent heads. Object
 /// discovery and full qualification still share their original aggregate bounds.
-pub(crate) fn validate_retained_reader(reader: &SourceReader<'_>, roots: &[String]) -> Result<()> {
+pub fn validate_retained_reader(reader: &SourceReader<'_>, roots: &[String]) -> Result<()> {
     if roots.is_empty() || roots.len() > MAX_SYNC_OBJECTS {
         return Err(Error::Limit(format!(
             "recovery requires between 1 and {MAX_SYNC_OBJECTS} retained roots"
@@ -1393,7 +1393,7 @@ fn verify_file(path: &Path, id: &str, expected: &[u8]) -> Result<()> {
     Ok(())
 }
 
-pub(crate) fn read_bounded(path: &Path, limit: u64, label: &str) -> Result<Vec<u8>> {
+pub fn read_bounded(path: &Path, limit: u64, label: &str) -> Result<Vec<u8>> {
     let mut file = File::open(path)?;
     let length = file.metadata()?.len();
     if length > limit {
@@ -1409,7 +1409,7 @@ pub(crate) fn read_bounded(path: &Path, limit: u64, label: &str) -> Result<Vec<u
     Ok(bytes)
 }
 
-pub(crate) fn write_new<F>(path: &Path, write: F) -> Result<()>
+pub fn write_new<F>(path: &Path, write: F) -> Result<()>
 where
     F: FnOnce(&mut File) -> std::io::Result<()>,
 {

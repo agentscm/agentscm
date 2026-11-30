@@ -31,7 +31,7 @@ use crate::git_export::remote::{
 use crate::git_export::{
     CandidateExportRecord, CandidateExportRequest, CommitMetadata, ExportState, Mirror,
 };
-use crate::skill_workflow::{AgentTaskService, CollectorAction};
+use crate::skill_workflow::AgentTaskService;
 
 fn publication<T>(result: crate::Result<T>) -> Result<T> {
     result.map_err(|error| match error {
@@ -433,10 +433,9 @@ impl ExecutionService {
             &profile.mirror,
             &task.native_repository,
         ))?;
-        let mut subject = publication(service.with_live_imported_origins(
+        let mut subject = publication(service.with_publication_origins(
             &actor.authorization_identity(),
             &context,
-            CollectorAction::PublishCandidate,
             |origins| {
                 crate::candidate::qualify_attached_candidate_from_comparison(
                     &task.data_dir,
@@ -483,26 +482,21 @@ impl ExecutionService {
             &candidate.subject.baseline_commit,
         ))?;
         let record = publication(mirror.export_candidate_guarded(&engine, &candidate, || {
-            service.with_live_imported_origins(
-                &actor.authorization_identity(),
-                &context,
-                CollectorAction::PublishCandidate,
-                |origins| {
-                    let mut current = crate::candidate::qualify_attached_candidate_from_comparison(
-                        &task.data_dir,
-                        &task.native_repository,
-                        &compared,
-                        Some(origins),
-                    )?;
-                    current.id = candidate.subject.id.clone();
-                    current.parent_commit = candidate.subject.parent_commit.clone();
-                    if current == candidate.subject {
-                        Ok(())
-                    } else {
-                        Err(crate::Error::Conflict("prepared subject is stale".into()))
-                    }
-                },
-            )
+            service.with_publication_origins(&actor.authorization_identity(), &context, |origins| {
+                let mut current = crate::candidate::qualify_attached_candidate_from_comparison(
+                    &task.data_dir,
+                    &task.native_repository,
+                    &compared,
+                    Some(origins),
+                )?;
+                current.id = candidate.subject.id.clone();
+                current.parent_commit = candidate.subject.parent_commit.clone();
+                if current == candidate.subject {
+                    Ok(())
+                } else {
+                    Err(crate::Error::Conflict("prepared subject is stale".into()))
+                }
+            })
         }))?;
         Ok(PublicationStatus {
             request_id: request.request_id,
@@ -575,10 +569,9 @@ impl ExecutionService {
             &clock,
             &guard,
         ))?;
-        let mut current = publication(service.with_live_imported_origins(
+        let mut current = publication(service.with_publication_origins(
             &actor.authorization_identity(),
             &context,
-            CollectorAction::PublishCandidate,
             |origins| {
                 crate::candidate::qualify_attached_candidate_from_comparison(
                     &task.data_dir,
@@ -1207,10 +1200,9 @@ impl ExecutionService {
                 &clock,
                 &guard,
             ))?;
-            publication(service.with_live_imported_origins(
+            publication(service.with_publication_origins(
                 &binding.actor.authorization_identity(),
                 &context,
-                CollectorAction::PublishCandidate,
                 |origins| {
                     Ok(super::forge_check::native_state_with_origins(
                         &task, &subject, origins,

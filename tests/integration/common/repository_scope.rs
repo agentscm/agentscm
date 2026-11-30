@@ -4,6 +4,7 @@ use agentscm::hub::store;
 
 /// The scope of the repository connected as `full_name`; panics when none is connected.
 #[cfg(unix)] // its callers are the Unix-only forge test modules
+#[allow(dead_code)] // Shared by integration targets that use different helpers.
 pub(crate) fn connected(store: &dyn store::Store, full_name: &str) -> String {
     store
         .connections()

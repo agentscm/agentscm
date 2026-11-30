@@ -10,7 +10,7 @@ use std::time::{Duration, Instant};
 
 use super::Cancellation;
 
-pub(crate) struct Capture {
+pub struct Capture {
     pub code: Option<i32>,
     pub signal: Option<i32>,
     pub stdout: Vec<u8>,
@@ -22,7 +22,7 @@ pub(crate) struct Capture {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum Stop {
+pub enum Stop {
     Timeout,
     Cancelled,
     Output,
@@ -128,7 +128,7 @@ pub(super) fn capture(
 
 // `input` is submitted incrementally alongside output collection so neither
 // direction can block the other. Stdin is null when input is absent.
-pub(crate) fn capture_with_input(
+pub fn capture_with_input(
     command: &mut Command,
     input: Option<Vec<u8>>,
     timeout: Duration,
@@ -157,7 +157,7 @@ pub(crate) fn capture_with_input(
 // the supervisor finite. A stalled writer worker may be abandoned after that wait; this does not
 // claim that the sink itself was interrupted.
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn capture_with_input_tee_after_spawn<Out, Err, After>(
+pub fn capture_with_input_tee_after_spawn<Out, Err, After>(
     command: &mut Command,
     input: Option<Vec<u8>>,
     timeout: Duration,

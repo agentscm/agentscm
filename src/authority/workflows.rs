@@ -543,7 +543,7 @@ pub(super) fn require_current_success(
 
 /// Result of the single-snapshot qualification read.
 #[derive(Debug, PartialEq, Eq)]
-pub(crate) enum CurrentEvidence {
+pub enum CurrentEvidence {
     /// The Change, context, policy or target no longer match the queried subject.
     SubjectChanged,
     /// The subject is current but the admission evidence checks do not pass.
@@ -556,7 +556,7 @@ impl Authority {
     /// One deferred read snapshot that runs admission's current-subject check and evidence
     /// checks (source paths, workflow receipt, command unless the receipt is imported).
     /// It never writes or commits.
-    pub(crate) fn current_qualification(
+    pub fn current_qualification(
         &self,
         context: &ReviewContext,
         imported_origins: &crate::skill_workflow::LiveImportedOrigins,

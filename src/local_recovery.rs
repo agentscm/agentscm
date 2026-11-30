@@ -1,11 +1,15 @@
 //! Offline recovery for a physically isolated, trusted local operator.
 //! Advisory leases cover this binary's local handles, not older binaries or editors.
-use crate::lease::Lease;
+pub use agentscm_native::access::AccessGuard;
+use agentscm_native::access::sync_directory;
+use agentscm_native::access::{
+    LOCK, QUARANTINE, hold_for_activation, new_options, require_directory, require_regular,
+};
+pub(crate) use agentscm_native::access::{check_before_create, create_private_directory};
 use std::collections::BTreeSet;
-use std::fs::{self, File, OpenOptions};
+use std::fs::{self, File};
 use std::io::{Read, Write};
 use std::path::{Component, Path, PathBuf};
-use std::sync::Arc;
 
 use rusqlite::{Connection, OpenFlags};
 use serde::{Deserialize, Serialize};
@@ -15,8 +19,6 @@ use crate::store::{EncodedObject, EncodedObjectReader, MAX_OBJECT_BYTES, SourceR
 use crate::{Error, Result};
 
 pub(crate) const WORKSPACE_METADATA_DIRECTORY: &str = ".agentscm-workspace";
-const LOCK: &str = ".agentscm-local-access.lock";
-const QUARANTINE: &str = ".agentscm-recovery/quarantine.json";
 const MANIFEST: &str = "recovery-manifest.json";
 const COMPLETE: &str = ".agentscm-recovery/restore-complete.json";
 const INSTANCE: &str = ".agentscm-recovery/instance.json";
@@ -27,133 +29,6 @@ const MAX_MANIFEST: u64 = 32 * 1024 * 1024;
 
 #[cfg(all(test, unix))]
 mod crash_tests;
-
-/// A lifetime lease. Clones retain the same open file description and lease.
-#[derive(Clone, Debug)]
-pub struct AccessGuard {
-    _file: Arc<Lease>,
-}
-
-impl AccessGuard {
-    pub fn shared(root: &Path) -> Result<Self> {
-        Self::acquire(root, false, false, false)
-    }
-
-    /// Read-only callers require an already provisioned control file. Missing
-    /// state fails closed; this opener never creates a lock or data directory.
-    pub fn shared_existing(root: &Path) -> Result<Self> {
-        Self::acquire_existing(root, false, false, false, true)
-    }
-
-    pub fn exclusive(root: &Path) -> Result<Self> {
-        Self::acquire(root, true, false, false)
-    }
-
-    pub(crate) fn workspace(metadata: &Path) -> Result<Self> {
-        Self::acquire(metadata, false, false, true)
-    }
-
-    /// Existing workspace lock only; never creates one.
-    pub(crate) fn workspace_existing(metadata: &Path) -> Result<Self> {
-        Self::acquire_existing(metadata, false, false, true, true)
-    }
-
-    fn acquire(root: &Path, exclusive: bool, quarantined: bool, workspace: bool) -> Result<Self> {
-        Self::acquire_existing(root, exclusive, quarantined, workspace, false)
-    }
-
-    fn acquire_existing(
-        root: &Path,
-        exclusive: bool,
-        quarantined: bool,
-        workspace: bool,
-        existing_only: bool,
-    ) -> Result<Self> {
-        require_directory(root)?;
-        let root = fs::canonicalize(root)?;
-        if !quarantined {
-            check_quarantine(&root, workspace)?;
-        }
-        let file = if existing_only {
-            require_regular(&root.join(LOCK))?;
-            File::open(root.join(LOCK))?
-        } else {
-            new_options()
-                .read(true)
-                .write(true)
-                .create(true)
-                .truncate(false)
-                .open(root.join(LOCK))?
-        };
-        let lease = if exclusive {
-            Lease::try_exclusive(file)
-        } else {
-            Lease::try_shared(file)
-        }
-        .map_err(|error| {
-            Error::Conflict(format!(
-                "local access is active at {}: {error}",
-                root.display()
-            ))
-        })?;
-        if !quarantined {
-            check_quarantine(&root, workspace)?;
-        }
-        Ok(Self {
-            _file: Arc::new(lease),
-        })
-    }
-}
-
-pub(crate) fn check_before_create(path: &Path, workspace: bool) -> Result<()> {
-    let absolute = if path.is_absolute() {
-        path.to_path_buf()
-    } else {
-        std::env::current_dir()?.join(path)
-    };
-    let mut existing = absolute.as_path();
-    let mut missing = Vec::new();
-    let mut resolved = loop {
-        match fs::canonicalize(existing) {
-            Ok(path) => break path,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                // An unresolved parent traversal can make mkdir_all create a
-                // temporary prefix outside the final canonical ancestry.
-                let name = existing.file_name().ok_or_else(|| {
-                    Error::Invalid(
-                        "cannot resolve missing recovery path with parent traversal".into(),
-                    )
-                })?;
-                missing.push(name.to_os_string());
-                existing = existing.parent().ok_or_else(|| {
-                    Error::Invalid("recovery path has no existing ancestor".into())
-                })?;
-            }
-            Err(error) => return Err(error.into()),
-        }
-    };
-    for component in missing.into_iter().rev() {
-        resolved.push(component);
-    }
-    check_quarantine(&resolved, workspace)
-}
-
-fn check_quarantine(root: &Path, workspace: bool) -> Result<()> {
-    // Kind is provided by the managed caller, never inferred from user filenames.
-    let skip = if workspace { 2 } else { 0 };
-    for ancestor in root.ancestors().skip(skip) {
-        match fs::symlink_metadata(ancestor.join(QUARANTINE)) {
-            Ok(_) => {
-                return Err(Error::Conflict(
-                    "restored state requires explicit recovery activation".into(),
-                ));
-            }
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => (),
-            Err(error) => return Err(error.into()),
-        }
-    }
-    Ok(())
-}
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
@@ -242,7 +117,11 @@ pub fn backup(
         .collect::<Result<_>>()?;
     lock_roots.sort();
     for (root, workspace) in lock_roots {
-        guards.push(AccessGuard::acquire(&root, true, false, workspace)?);
+        guards.push(if workspace {
+            AccessGuard::exclusive_workspace(&root)?
+        } else {
+            AccessGuard::exclusive(&root)?
+        });
     }
     let mut databases = Vec::new();
     for (root, destination) in &roots {
@@ -465,7 +344,7 @@ pub fn activate(
     let manifest: RecoveryManifest =
         serde_json::from_slice(&read_bounded(&destination.join(COMPLETE), MAX_MANIFEST)?)?;
     validate_manifest(&manifest)?;
-    let _guard = AccessGuard::acquire(&destination.join("data"), true, true, false)?;
+    let _guard = hold_for_activation(&destination.join("data"))?;
     // This check also prevents activation of an interrupted or altered restore.
     verify_inventory(destination, &manifest, true)?;
     verify_databases(destination, &manifest)?;
@@ -1233,26 +1112,6 @@ fn reject_ancestors(root: &Path, path: &Path) -> Result<()> {
     }
     Err(Error::Invalid("path outside recovery root".into()))
 }
-fn require_regular(path: &Path) -> Result<()> {
-    let m = fs::symlink_metadata(path)?;
-    if !m.is_file() || m.file_type().is_symlink() {
-        return Err(Error::Invalid(format!(
-            "not a regular file: {}",
-            path.display()
-        )));
-    }
-    Ok(())
-}
-fn require_directory(path: &Path) -> Result<()> {
-    let m = fs::symlink_metadata(path)?;
-    if !m.is_dir() || m.file_type().is_symlink() {
-        return Err(Error::Invalid(format!(
-            "not a directory: {}",
-            path.display()
-        )));
-    }
-    Ok(())
-}
 fn path_text(path: &Path) -> Result<String> {
     path.to_str()
         .map(str::to_owned)
@@ -1278,17 +1137,6 @@ fn new_destination(path: &Path) -> Result<PathBuf> {
         )),
     }
 }
-fn new_options() -> OpenOptions {
-    #[cfg_attr(not(unix), allow(unused_mut))]
-    let mut o = OpenOptions::new();
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        o.mode(0o600)
-            .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC);
-    }
-    o
-}
 fn create_private_root(path: &Path) -> Result<()> {
     #[cfg(unix)]
     {
@@ -1300,32 +1148,6 @@ fn create_private_root(path: &Path) -> Result<()> {
     if let Some(parent) = path.parent() {
         sync_directory(parent)?;
     }
-    Ok(())
-}
-pub(crate) fn create_private_directory(path: &Path) -> Result<()> {
-    if path.exists() {
-        require_directory(path)?;
-        return Ok(());
-    }
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::DirBuilderExt;
-        let mut b = fs::DirBuilder::new();
-        b.mode(0o700).recursive(true).create(path)?;
-    }
-    #[cfg(not(unix))]
-    fs::create_dir_all(path)?;
-    if let Some(parent) = path.parent() {
-        sync_directory(parent)?;
-    }
-    Ok(())
-}
-// Windows cannot open a directory as a file; NTFS journals renames, so there is nothing to sync.
-fn sync_directory(path: &Path) -> Result<()> {
-    #[cfg(unix)]
-    File::open(path)?.sync_all()?;
-    #[cfg(not(unix))]
-    let _ = path;
     Ok(())
 }
 fn write_new(path: &Path, bytes: &[u8]) -> Result<()> {

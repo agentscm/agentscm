@@ -71,7 +71,7 @@ enum GitRemoteCommand {
     Recover { operation_id: String },
 }
 
-pub(crate) fn telemetry_action(args: &GitRemoteArgs) -> bool {
+pub fn telemetry_action(args: &GitRemoteArgs) -> bool {
     matches!(
         args.command,
         GitRemoteCommand::Bind { .. }

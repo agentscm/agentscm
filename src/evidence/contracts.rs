@@ -16,7 +16,7 @@ pub const MAX_SUPPLIED_ARTIFACT_BYTES: usize = 64 * 1024 * 1024;
 
 pub(crate) const MAX_IDENTIFIER_BYTES: usize = 128;
 pub(crate) const MAX_TEXT_BYTES: usize = 2 * 1024;
-pub(crate) const SIGNATURE_DOMAIN: &[u8] = b"agentscm.portable-evidence.v1";
+pub const SIGNATURE_DOMAIN: &[u8] = b"agentscm.portable-evidence.v1";
 
 #[derive(Clone, Debug, Serialize, PartialEq, Eq)]
 pub struct EvidenceEnvelope {
@@ -639,7 +639,7 @@ fn validate_unique_text(kind: &str, values: &[String]) -> Result<()> {
     Ok(())
 }
 
-pub(crate) fn validate_identifier(kind: &str, value: &str) -> Result<()> {
+pub fn validate_identifier(kind: &str, value: &str) -> Result<()> {
     if value.is_empty() || value.len() > MAX_IDENTIFIER_BYTES {
         return Err(Error::Limit(format!(
             "{kind} must contain 1 to {MAX_IDENTIFIER_BYTES} bytes"
@@ -664,7 +664,7 @@ fn validate_text(kind: &str, value: &str) -> Result<()> {
     Ok(())
 }
 
-pub(crate) fn validate_lower_hex(kind: &str, value: &str, byte_len: usize) -> Result<()> {
+pub fn validate_lower_hex(kind: &str, value: &str, byte_len: usize) -> Result<()> {
     if value.len() != byte_len * 2
         || !value
             .bytes()

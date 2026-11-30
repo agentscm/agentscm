@@ -452,7 +452,7 @@ fn run_library(data_dir: &Path, command: LibraryCommand) -> Result<()> {
     Ok(())
 }
 
-pub(crate) fn library_value(data_dir: &Path, command: LibraryCommand) -> Result<serde_json::Value> {
+pub fn library_value(data_dir: &Path, command: LibraryCommand) -> Result<serde_json::Value> {
     let (change, path) = match &command {
         LibraryCommand::Inspect { change, library } => (change, library),
         #[cfg(unix)]
@@ -481,7 +481,7 @@ fn handoff(data_dir: &Path, run_id: &str) -> Result<()> {
     Ok(())
 }
 
-pub(crate) fn handoff_value(data_dir: &Path, run_id: &str) -> Result<serde_json::Value> {
+pub fn handoff_value(data_dir: &Path, run_id: &str) -> Result<serde_json::Value> {
     let run = skill_workflow::status(data_dir, run_id)?;
     let definition = skill_workflow::runtime::retained_definition(data_dir, run_id)?;
     let mut command_context_bindings = Vec::new();

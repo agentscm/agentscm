@@ -80,7 +80,7 @@ type StagedObjects = BTreeMap<String, Vec<u8>>;
 #[derive(Clone, Debug)]
 pub struct Engine {
     objects: PathBuf,
-    _access: crate::local_recovery::AccessGuard,
+    _access: crate::access::AccessGuard,
     read_budget: Option<Arc<ReadBudgetState>>,
     /// Private to a derived engine; never set on the shared engine.
     staged: Option<Arc<Mutex<StagedObjects>>>,
@@ -93,7 +93,7 @@ struct ReadBudgetState {
 }
 
 #[derive(Clone, Debug)]
-pub(crate) struct ReadBudget {
+pub struct ReadBudget {
     state: Arc<ReadBudgetState>,
 }
 
@@ -103,7 +103,7 @@ struct BudgetedRead<R> {
 }
 
 #[derive(Clone, Debug)]
-pub(crate) struct BlobChange {
+pub struct BlobChange {
     pub path: String,
     pub blob: Option<String>,
 }
@@ -155,7 +155,7 @@ pub trait SourceRead {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(u8)]
-pub(crate) enum Namespace {
+pub enum Namespace {
     Exact = 1,
     Portable = 2,
     Prefix = 3,
@@ -208,7 +208,7 @@ pub struct DiffPage {
 }
 
 #[derive(Clone, Debug)]
-pub(crate) enum EncodedObject {
+pub enum EncodedObject {
     Blob,
     Tree {
         exact: String,
@@ -283,12 +283,11 @@ impl ReadBudgetState {
 }
 
 impl ReadBudget {
-    #[cfg(test)]
-    pub(crate) fn remaining(&self) -> u64 {
+    pub fn remaining(&self) -> u64 {
         self.state.remaining.load(Ordering::Acquire)
     }
 
-    pub(crate) fn finish<T>(&self, result: Result<T>) -> Result<T> {
+    pub fn finish<T>(&self, result: Result<T>) -> Result<T> {
         if self.state.exceeded.load(Ordering::Acquire) {
             Err(Error::Limit(READ_BUDGET_EXCEEDED.into()))
         } else {
@@ -335,19 +334,19 @@ impl<R: Read> Read for BudgetedRead<R> {
 
 impl Engine {
     #[cfg(unix)]
-    pub(crate) fn data_root(&self) -> &Path {
+    pub fn data_root(&self) -> &Path {
         self.objects
             .parent()
             .expect("engine objects have a data root")
     }
 
     pub fn open(path: impl AsRef<Path>) -> Result<Self> {
-        crate::local_recovery::check_before_create(path.as_ref(), false)?;
+        crate::access::check_before_create(path.as_ref(), false)?;
         if let Some(engine) = Self::open_published(path.as_ref())? {
             return Ok(engine);
         }
         let root = create_directory_durable(path)?;
-        let access = crate::local_recovery::AccessGuard::shared(&root)?;
+        let access = crate::access::AccessGuard::shared(&root)?;
         let objects = create_directory_durable(root.join("objects"))?;
         Ok(Self {
             objects,
@@ -372,7 +371,7 @@ impl Engine {
         if !published {
             return Ok(None);
         }
-        let access = crate::local_recovery::AccessGuard::shared(&root)?;
+        let access = crate::access::AccessGuard::shared(&root)?;
         Ok(Some(Self {
             objects,
             _access: access,
@@ -385,7 +384,7 @@ impl Engine {
     /// Missing state fails closed.
     pub fn open_existing(path: impl AsRef<Path>) -> Result<Self> {
         let root = fs::canonicalize(path.as_ref())?;
-        let access = crate::local_recovery::AccessGuard::shared_existing(&root)?;
+        let access = crate::access::AccessGuard::shared_existing(&root)?;
         let objects = root.join("objects");
         if !fs::symlink_metadata(&objects)?.is_dir() {
             return Err(Error::Invalid(
@@ -484,7 +483,7 @@ impl Engine {
         Ok(())
     }
 
-    pub(crate) fn with_read_budget(&self, maximum: u64) -> (Self, ReadBudget) {
+    pub fn with_read_budget(&self, maximum: u64) -> (Self, ReadBudget) {
         let state = Arc::new(ReadBudgetState {
             remaining: AtomicU64::new(maximum),
             exceeded: AtomicBool::new(false),
@@ -674,7 +673,7 @@ impl Engine {
     /// the ordinary checkpoint validation even when their tree writes are skipped.
     /// Qualification uses a private aggregate read budget. A qualification limit
     /// selects the existing builder; incomplete qualification never authorizes reuse.
-    pub(crate) fn checkpoint_captured_batches<'a>(
+    pub fn checkpoint_captured_batches<'a>(
         &self,
         parent: &str,
         snapshot: &str,
@@ -756,7 +755,7 @@ impl Engine {
         self.publish_revision_tree(parents, &tree)
     }
 
-    pub(crate) fn checkpoint_with_blob_changes(
+    pub fn checkpoint_with_blob_changes(
         &self,
         parents: &[String],
         changes: &[BlobChange],
@@ -781,7 +780,7 @@ impl Engine {
         self.publish_revision_tree(parents, &tree)
     }
 
-    pub(crate) fn publish_blob(&self, content: &[u8]) -> Result<String> {
+    pub fn publish_blob(&self, content: &[u8]) -> Result<String> {
         if content.len() > MAX_FILE_BYTES {
             return Err(Error::Limit(format!(
                 "blob content exceeds {MAX_FILE_BYTES} bytes"
@@ -790,7 +789,7 @@ impl Engine {
         self.publish(encode_blob(content))
     }
 
-    pub(crate) fn publish_revision_tree(&self, parents: &[String], tree: &str) -> Result<String> {
+    pub fn publish_revision_tree(&self, parents: &[String], tree: &str) -> Result<String> {
         validate_v2_parents(parents)?;
         for parent in parents {
             self.load_revision(parent)?;
@@ -983,7 +982,7 @@ impl Engine {
 
     /// Resolve membership before reading a regular blob within a payload allowance.
     /// `None` is a size refusal, never a successful or qualified source observation.
-    pub(crate) fn read_regular_file_bounded(
+    pub fn read_regular_file_bounded(
         &self,
         revision: &str,
         path: &str,
@@ -1004,11 +1003,7 @@ impl Engine {
     /// Refuse a blob outside the caller's payload allowance before allocating
     /// its body. None is an unverified size refusal, never object qualification.
     /// In-bound bytes use one retained FD and full canonical blob/hash checks.
-    pub(crate) fn blob_by_digest_bounded(
-        &self,
-        id: &str,
-        allowance: usize,
-    ) -> Result<Option<Vec<u8>>> {
+    pub fn blob_by_digest_bounded(&self, id: &str, allowance: usize) -> Result<Option<Vec<u8>>> {
         let (mut reader, header, length) = self.open_blob(id)?;
         if length > allowance as u64 {
             return Ok(None);
@@ -1032,7 +1027,7 @@ impl Engine {
 
     /// Declared payload length of a blob, from its header and file size only.
     /// The payload is neither read nor hashed, so this is not object qualification.
-    pub(crate) fn blob_length(&self, id: &str) -> Result<u64> {
+    pub fn blob_length(&self, id: &str) -> Result<u64> {
         Ok(self.open_blob(id)?.2)
     }
 
@@ -1116,7 +1111,7 @@ impl Engine {
         }
     }
 
-    pub(crate) fn read_encoded_object(&self, id: &str) -> Result<Vec<u8>> {
+    pub fn read_encoded_object(&self, id: &str) -> Result<Vec<u8>> {
         self.load_object(id)
     }
 
@@ -1124,7 +1119,7 @@ impl Engine {
         ReadObjects::read_encoded_impl(self, id)
     }
 
-    pub(crate) fn inspect_encoded_object(&self, id: &str, bytes: &[u8]) -> Result<EncodedObject> {
+    pub fn inspect_encoded_object(&self, id: &str, bytes: &[u8]) -> Result<EncodedObject> {
         inspect_encoded_object(id, bytes)
     }
 
@@ -2482,7 +2477,7 @@ impl SourceRead for SourceReader<'_> {
     }
 }
 
-pub(crate) fn inspect_encoded_object(id: &str, bytes: &[u8]) -> Result<EncodedObject> {
+pub fn inspect_encoded_object(id: &str, bytes: &[u8]) -> Result<EncodedObject> {
     validate_id(id)?;
     if bytes.len() as u64 > MAX_OBJECT_BYTES {
         return Err(Error::Limit(format!("object {id} exceeds size limit")));
@@ -2837,7 +2832,7 @@ fn first_differing_nibble(
 }
 
 /// Once fed exactly `length` payload bytes, finalizes to the id `publish_blob` gives them.
-pub(crate) fn blob_id_hasher(length: u64) -> Sha256 {
+pub fn blob_id_hasher(length: u64) -> Sha256 {
     let mut hasher = Sha256::new();
     hasher.update(BLOB_MAGIC);
     hasher.update(length.to_be_bytes());
@@ -3333,7 +3328,7 @@ fn sync_directory(path: &Path) -> Result<()> {
     Ok(())
 }
 
-pub(crate) fn create_directory_durable(path: impl AsRef<Path>) -> Result<PathBuf> {
+pub fn create_directory_durable(path: impl AsRef<Path>) -> Result<PathBuf> {
     let path = if path.as_ref().is_absolute() {
         path.as_ref().to_path_buf()
     } else {

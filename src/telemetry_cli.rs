@@ -6,7 +6,7 @@ use agentscm::Result;
 use crate::telemetry::{self, Profile};
 
 #[derive(Debug, Subcommand)]
-pub(crate) enum TelemetryCommand {
+pub enum TelemetryCommand {
     /// Show the requested preference and whether sending is currently effective.
     Status,
     /// Inspect local pseudonymous IDs, queued categories and retry state.

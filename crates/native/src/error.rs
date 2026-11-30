@@ -1,7 +1,7 @@
 use std::fmt;
 #[derive(Debug)]
 pub enum Error {
-    Hub(Box<crate::hub::error_envelope::ErrorEnvelope>),
+    Hub(Box<crate::error_envelope::ErrorEnvelope>),
     Invalid(String),
     UnsupportedGitVersion {
         minimum: &'static str,

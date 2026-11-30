@@ -634,19 +634,12 @@ struct Hub {
 
 impl Hub {
     fn for_dir(dir: &Path) -> Result<Self> {
-        let connections = client_config::load()?;
-        let (connection, _) = client_config::connection_for_checkout(&connections, dir)
-            .filter(|(c, checkout)| client_config::is_current_in(c, checkout))
-            .ok_or_else(|| {
-                invalid(
-                    "no client connection for this checkout; run `agentscm client connect` first",
-                )
-            })?;
+        let (base, raw_repo, token) = client_config::credentials_for_checkout(dir)?;
         Ok(Self {
-            base: connection.hub.clone(),
-            raw_repo: connection.repo.clone(),
-            repo: encode_path_segment(&connection.repo),
-            token: crate::client_cli::read_token(&connection.token_file)?,
+            base,
+            repo: encode_path_segment(&raw_repo),
+            raw_repo,
+            token,
         })
     }
 

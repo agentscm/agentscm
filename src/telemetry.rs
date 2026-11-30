@@ -35,7 +35,7 @@ pub(crate) const DISCLOSURE: &str = "AgentSCM can send pseudonymous daily featur
 
 #[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq, clap::ValueEnum)]
 #[serde(rename_all = "snake_case")]
-pub(crate) enum Profile {
+pub enum Profile {
     PermittedDefault,
     ConsentRequired,
     Unknown,
@@ -58,7 +58,7 @@ pub(crate) enum SourceKind {
 
 #[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
-pub(crate) enum Feature {
+pub enum Feature {
     Installation,
     FirstUse,
     Quickstart,
@@ -79,7 +79,7 @@ pub(crate) enum Feature {
 
 #[derive(Clone, Copy, Debug, Deserialize, Serialize)]
 #[serde(rename_all = "snake_case")]
-pub(crate) enum Outcome {
+pub enum Outcome {
     Succeeded,
     Failed,
 }
@@ -703,7 +703,7 @@ fn trim_dedup_keys(config: &mut Config) {
     }
 }
 
-pub(crate) fn record(feature: Feature, outcome: Outcome, invocation_off: bool) {
+pub fn record(feature: Feature, outcome: Outcome, invocation_off: bool) {
     // The lock creates its parent directory, so first confirm collection could be effective.
     let Ok(config) = load() else { return };
     if effective(&config, invocation_off).0 != "enabled" {
@@ -751,7 +751,7 @@ fn activation_feature(feature: Feature) -> bool {
     )
 }
 
-pub(crate) fn record_installation(invocation_off: bool) {
+pub fn record_installation(invocation_off: bool) {
     record(Feature::Installation, Outcome::Succeeded, invocation_off);
 }
 

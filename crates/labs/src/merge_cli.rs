@@ -94,7 +94,7 @@ pub enum MergeCommand {
     },
 }
 
-pub(crate) fn telemetry_action(command: &MergeCommand) -> bool {
+pub fn telemetry_action(command: &MergeCommand) -> bool {
     matches!(
         command,
         MergeCommand::Begin { .. }

@@ -1,45 +1,72 @@
+[workspace]
+members = ["crates/native", "crates/hub", "crates/labs", "crates/client"]
+default-members = [".", "crates/native", "crates/hub", "crates/labs", "crates/client"]
+exclude = ["tools/portable-verifier"]
+resolver = "3"
+
+[workspace.package]
+version = "0.10.0"
+
+[workspace.dependencies]
+axum = "=0.8.8"
+base64 = "=0.22.1"
+clap = { version = "=4.5.57", features = ["derive"] }
+diffy = { version = "=0.5.2", default-features = false }
+ed25519-dalek = { version = "=2.2.0", default-features = false, features = ["std", "zeroize"] }
+getrandom = "=0.4.3"
+http-body = "=1.1.0"
+libc = "=0.2.189"
+postgres = "=0.19.14"
+reqwest = { version = "=0.12.28", default-features = false, features = ["rustls-tls"] }
+ring = "=0.17.14"
+rusqlite = { version = "=0.41.0", features = ["bundled", "fallible_uint"] }
+semver = "=1.0.28"
+serde = { version = "=1.0.228", features = ["derive"] }
+serde_json = "=1.0.151"
+sha2 = "=0.10.9"
+tempfile = "=3.25.0"
+tokio = "=1.53.3"
+toml_edit = "=0.25.17"
+
+[workspace.lints.rust]
+warnings = "deny"
+
 [package]
 name = "agentscm"
-version = "0.10.0"
+version.workspace = true
 edition = "2024"
 rust-version = "1.96.0"
 license = "FSL-1.1-ALv2"
 publish = false
 
-[lints.rust]
-warnings = "deny" # CI runs clippy with -D warnings; fail the same way locally
+[lints]
+workspace = true
 
 [dependencies]
-serde = { version = "=1.0.228", features = ["derive"] }
-serde_json = "=1.0.151"
-sha2 = "=0.10.9"
-ed25519-dalek = { version = "=2.2.0", default-features = false, features = ["std", "zeroize"] }
-rusqlite = { version = "=0.41.0", features = ["bundled", "fallible_uint"] }
-postgres = "=0.19.14"
-getrandom = "=0.4.3"
-libc = "=0.2.189"
-clap = { version = "=4.5.57", features = ["derive"] }
-axum = "=0.8.8"
-http-body = "=1.1.0"
-hyper = { version = "=1.11.1", features = ["server", "http1"] }
-hyper-util = { version = "=0.1.21", features = ["tokio"] }
-tower-service = "=0.3.3"
-diffy = { version = "=0.5.2", default-features = false }
-reqwest = { version = "=0.12.28", default-features = false, features = ["rustls-tls"] }
-base64 = "=0.22.1"
-ring = "=0.17.14"
-tokio = { version = "=1.53.3", features = ["macros", "rt-multi-thread", "net", "signal", "sync", "time"] }
-toml_edit = "=0.25.17"
-semver = "=1.0.28"
-tempfile = "=3.25.0"
-
-[target.'cfg(windows)'.dependencies]
-windows-sys = { version = "=0.61.2", features = ["Win32_Foundation", "Win32_Security", "Win32_Security_Authorization", "Win32_System_Pipes", "Win32_System_Threading"] }
+agentscm-client = { path = "crates/client" }
+agentscm-hub = { path = "crates/hub" }
+agentscm-labs = { path = "crates/labs" }
+serde.workspace = true
+serde_json.workspace = true
+clap.workspace = true
+axum.workspace = true
+http-body.workspace = true
+tokio = { workspace = true, features = ["macros", "rt-multi-thread", "net", "signal", "sync", "time"] }
 
 [dev-dependencies]
+tempfile.workspace = true
+sha2.workspace = true
+ed25519-dalek.workspace = true
+rusqlite.workspace = true
+postgres.workspace = true
+getrandom.workspace = true
+libc.workspace = true
+reqwest.workspace = true
+base64.workspace = true
+ring.workspace = true
+semver.workspace = true
 proc-macro2 = { version = "=1.0.107", features = ["span-locations"] }
 syn = { version = "=2.0.119", features = ["full"] }
-tokio = { version = "=1.53.3", features = ["test-util"] }
 
 [profile.release]
 strip = true
@@ -61,3 +88,7 @@ opt-level = 2
 strip = true
 # Test builds are one-shot; incremental state was ~60% of a gate run's target/.
 incremental = false
+
+[[test]]
+name = "hub_client"
+path = "tests/integration/hub_client.rs"

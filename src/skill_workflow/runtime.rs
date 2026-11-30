@@ -1424,7 +1424,7 @@ pub(crate) fn validate_schema(connection: &Connection) -> Result<()> {
 }
 
 /// Inspect supported retained shapes without migrating recovery artifacts.
-pub(crate) fn validate_recovery_schema(connection: &Connection) -> Result<()> {
+pub fn validate_recovery_schema(connection: &Connection) -> Result<()> {
     let application: i64 =
         connection.pragma_query_value(None, "application_id", |row| row.get(0))?;
     let version: i64 = connection.pragma_query_value(None, "user_version", |row| row.get(0))?;

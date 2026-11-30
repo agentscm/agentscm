@@ -10,7 +10,7 @@ use crate::local_service::{self, ServiceRecord};
 const STOP_TIMEOUT: Duration = Duration::from_secs(10);
 
 #[derive(Debug, Args)]
-pub(crate) struct OpenArgs {
+pub struct OpenArgs {
     /// Stop a local dashboard left running by an earlier version.
     #[arg(long)]
     stop: bool,

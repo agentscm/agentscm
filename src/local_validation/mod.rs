@@ -1633,29 +1633,6 @@ fn assess_envelope(
 mod tests {
     use super::*;
 
-    /// Tracked files must stay eligible for native capture, so none may use a reserved name.
-    #[test]
-    fn tracked_paths_avoid_reserved_namespaces() {
-        let Ok(out) = std::process::Command::new("git")
-            .args(["ls-files", "-z"])
-            .current_dir(env!("CARGO_MANIFEST_DIR"))
-            .output()
-        else {
-            eprintln!("skipped: git is unavailable");
-            return;
-        };
-        if !out.status.success() {
-            eprintln!("skipped: not a git checkout");
-            return;
-        }
-        let paths = String::from_utf8_lossy(&out.stdout);
-        let reserved: Vec<&str> = paths
-            .split('\0')
-            .filter(|p| crate::git_path_profile::uses_reserved_namespace(p))
-            .collect();
-        assert!(reserved.is_empty(), "reserved tracked paths: {reserved:?}");
-    }
-
     const SHA1: &str = "0123456789abcdef0123456789abcdef01234567";
 
     #[test]

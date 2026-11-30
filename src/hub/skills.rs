@@ -2133,6 +2133,8 @@ pub(super) async fn mcp_call(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use supported::LocalBundle;
+    include!("../../tests/support/local_skill_bundle.rs");
 
     #[test]
     fn equal_repository_ids_on_different_hosts_keep_forge_status_separate() {
@@ -2172,7 +2174,7 @@ mod tests {
 
     #[test]
     fn stored_repository_skills_fit_the_column() {
-        let mut bundle = supported::tests::local_bundle("skills/s.json");
+        let mut bundle = local_bundle("skills/s.json");
         let skill = bundle.skill().unwrap();
         let lock = SkillLock {
             version: 1,
@@ -2180,7 +2182,7 @@ mod tests {
         };
         assert!(stored_local(&lock, vec![bundle.clone()]).is_some());
         // An unpinned path is not kept.
-        let other = supported::tests::local_bundle("elsewhere.json");
+        let other = local_bundle("elsewhere.json");
         assert_eq!(stored_local(&lock, vec![other]), None);
         // Control characters escape six-fold: a valid 64 KiB procedure of them is kept only
         // while the encoded total stays within the column's bound.

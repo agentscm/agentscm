@@ -194,7 +194,7 @@ async fn upload_and_run(
     Ok(result)
 }
 
-pub(crate) struct CandidatePublication<'a> {
+pub struct CandidatePublication<'a> {
     pub mirror: &'a Mirror,
     pub subject: agentscm::git_export::CandidateSubject,
     pub endpoint: String,
@@ -204,7 +204,7 @@ pub(crate) struct CandidatePublication<'a> {
     pub previous_publication: Option<String>,
 }
 
-pub(crate) async fn publish_candidate(
+pub async fn publish_candidate(
     request: CandidatePublication<'_>,
     mut qualify: impl FnMut() -> Result<()>,
 ) -> Result<Value> {
@@ -259,7 +259,7 @@ pub(crate) async fn publish_candidate(
 }
 
 /// Read-only recovery through the existing Hub publication controller.
-pub(crate) async fn recover_candidate(
+pub async fn recover_candidate(
     endpoint: &str,
     attachment: &str,
     publication: &str,

@@ -1,6 +1,6 @@
-//! The integration tests, built as one binary so the crate links once.
+//! Native and client integration tests. The Hub suites have their own targets.
 //!
-//! Every file in this directory is a module declared here. Shared helpers are declared once
+//! Each suite declares the modules it runs. Shared helpers are declared
 //! below and imported with `use crate::<helper>;`. Only the modules declared without
 //! `#[cfg(unix)]` (the Windows set) compile on Windows.
 
@@ -12,13 +12,16 @@ mod fake_docker;
 mod fake_github;
 #[path = "../support/fake_gitlab.rs"]
 mod fake_gitlab;
+#[cfg(unix)]
 #[path = "common/hub_error_assert.rs"]
 mod hub_error_assert;
+#[cfg(unix)]
 #[path = "common/hub_pg.rs"]
 mod hub_pg;
 #[cfg(unix)]
 #[path = "common/pinned_git.rs"]
 mod pinned_git;
+#[cfg(unix)]
 #[path = "common/repository_scope.rs"]
 mod repository_scope;
 #[cfg(unix)]
@@ -61,8 +64,6 @@ mod cli;
 mod client_completion;
 #[cfg(unix)]
 mod client_feedback;
-#[cfg(unix)]
-mod client_replies;
 #[cfg(unix)]
 mod client_status;
 #[cfg(unix)]
@@ -122,103 +123,6 @@ mod hook_relay;
 mod hosted_laptop_workflow;
 #[cfg(unix)]
 mod http;
-#[cfg(unix)]
-mod hub_app_prompts;
-#[cfg(unix)]
-mod hub_capacity;
-#[cfg(unix)]
-mod hub_catchup;
-#[cfg(unix)]
-mod hub_catchup_preflight;
-#[cfg(unix)]
-mod hub_catchup_startup;
-#[cfg(unix)]
-mod hub_change_record;
-#[cfg(unix)]
-mod hub_change_record_http;
-#[cfg(unix)]
-mod hub_change_record_migration;
-#[cfg(unix)]
-mod hub_context_source;
-#[cfg(unix)]
-mod hub_coordination;
-#[cfg(unix)]
-mod hub_devices;
-#[cfg(unix)]
-mod hub_digest;
-mod hub_duplicate_starts;
-#[cfg(unix)]
-mod hub_external_runs;
-#[cfg(unix)]
-mod hub_forge_check;
-mod hub_gitlab;
-#[cfg(unix)]
-mod hub_gitlab_forge_check;
-#[cfg(unix)]
-mod hub_gitlab_publish;
-#[cfg(unix)]
-mod hub_handoffs;
-mod hub_hooks;
-#[cfg(unix)]
-mod hub_http;
-#[cfg(unix)]
-mod hub_insights_http;
-#[cfg(unix)]
-mod hub_insights_store;
-mod hub_intents;
-mod hub_leases;
-mod hub_login;
-mod hub_mcp;
-mod hub_memory;
-#[cfg(unix)]
-mod hub_merge_queue;
-#[cfg(unix)]
-mod hub_merged_release;
-#[cfg(unix)]
-mod hub_narrative;
-mod hub_notice_delivery;
-mod hub_planned_issues;
-#[cfg(unix)]
-mod hub_promises;
-#[cfg(unix)]
-mod hub_publication_store;
-#[cfg(unix)]
-mod hub_publish;
-#[cfg(unix)]
-mod hub_read_only;
-mod hub_recovery;
-mod hub_refusal_outcomes;
-mod hub_reply_budget;
-mod hub_session_end;
-mod hub_session_privacy;
-mod hub_session_tree;
-mod hub_sessions;
-#[cfg(unix)]
-mod hub_skill_workflow;
-#[cfg(unix)]
-mod hub_skills;
-#[cfg(unix)]
-mod hub_standup_http;
-#[cfg(unix)]
-mod hub_store_conformance;
-#[cfg(unix)]
-mod hub_sync;
-#[cfg(unix)]
-mod hub_ui;
-#[cfg(unix)]
-mod hub_work;
-#[cfg(unix)]
-mod hub_work_auto_compaction;
-#[cfg(unix)]
-mod hub_work_intent;
-#[cfg(unix)]
-mod hub_work_reconcile;
-#[cfg(unix)]
-mod hub_workflow;
-#[cfg(unix)]
-mod hub_workspace;
-#[cfg(unix)]
-mod hub_workspace_execution;
 mod init_repo;
 #[cfg(unix)]
 mod intent_cli;
@@ -346,20 +250,29 @@ mod workspace_timeline_service;
 /// A test file that is not declared above would silently never run.
 #[test]
 fn every_test_file_is_declared_in_main() {
-    let source = include_str!("main.rs");
+    let sources = [
+        include_str!("main.rs"),
+        include_str!("hub_suites.rs"),
+        include_str!("hub_client.rs"),
+    ];
     let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/integration");
     let mut missing = Vec::new();
     for entry in std::fs::read_dir(&dir).unwrap() {
         let path = entry.unwrap().path();
         if path.extension().is_some_and(|e| e == "rs") {
             let stem = path.file_stem().unwrap().to_str().unwrap().to_owned();
-            if stem != "main" && !source.lines().any(|l| l == format!("mod {stem};")) {
+            if !matches!(stem.as_str(), "main" | "hub_suites" | "hub_client")
+                && !sources
+                    .iter()
+                    .flat_map(|s| s.lines())
+                    .any(|l| l == format!("mod {stem};"))
+            {
                 missing.push(stem);
             }
         }
     }
     assert!(
         missing.is_empty(),
-        "declare in tests/integration/main.rs: {missing:?}"
+        "declare in an integration suite: {missing:?}"
     );
 }

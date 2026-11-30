@@ -83,7 +83,7 @@ pub struct LiveImportedOrigins {
 impl LiveImportedOrigins {
     /// No imported-origin grants: only native receipts can qualify.
     #[cfg(any(unix, test))]
-    pub(crate) fn native_only(repository: String) -> Self {
+    pub fn native_only(repository: String) -> Self {
         Self {
             repository,
             origins: Vec::new(),
@@ -322,11 +322,11 @@ impl<'a> AgentTaskService<'a> {
         }
     }
 
-    pub(crate) fn with_live_imported_origins<T>(
+    /// Borrows the origin grants for publication while the candidate publication guard is held.
+    pub fn with_publication_origins<T>(
         &self,
         actor: &AuthenticatedAgentIdentity,
         context: &ReviewContext,
-        action: CollectorAction,
         callback: impl FnOnce(&LiveImportedOrigins) -> Result<T>,
     ) -> Result<T> {
         let origins =
@@ -335,7 +335,7 @@ impl<'a> AgentTaskService<'a> {
         let mut result = None;
         self.with_combined_authorization(
             actor,
-            action,
+            CollectorAction::PublishCandidate,
             &origins,
             &context.change.repository,
             &mut || {

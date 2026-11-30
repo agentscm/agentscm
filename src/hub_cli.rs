@@ -138,12 +138,6 @@ pub enum HubCommand {
         #[command(subcommand)]
         command: TokenCommand,
     },
-    /// [experimental] Review a repository's memory with the saved session: list notes, promote
-    /// or unpromote one (needs write access), or remove one (its owner or a Hub admin).
-    Memory {
-        #[command(subcommand)]
-        command: MemoryCommand,
-    },
     /// Connect GitHub (administrators).
     Github {
         #[command(subcommand)]
@@ -153,12 +147,6 @@ pub enum HubCommand {
     Connections {
         #[command(subcommand)]
         command: ConnectionCommand,
-    },
-    /// [experimental] Enroll, rotate, revoke and list trusted local CI devices (administrators).
-    #[command(hide = true)]
-    LocalCiDevice {
-        #[command(subcommand)]
-        command: LocalCiDeviceCommand,
     },
     /// Publish a git-export mirror's exported revision as a GitHub branch and pull request,
     /// through the hub. Uses the agent token configured like `agentscm intent`.
@@ -240,49 +228,6 @@ pub enum ConnectionCommand {
 }
 
 #[derive(Debug, Subcommand)]
-pub enum MemoryCommand {
-    /// List notes, promoted first, then newest first.
-    List {
-        #[arg(long)]
-        repo: String,
-        /// Keep notes whose text contains this.
-        #[arg(long)]
-        query: Option<String>,
-        /// The `next_after` value a previous page printed.
-        #[arg(long)]
-        after: Option<String>,
-        #[arg(long)]
-        limit: Option<usize>,
-        #[arg(long)]
-        hub: Option<String>,
-    },
-    /// Mark a note reviewed and promoted.
-    Promote {
-        id: String,
-        #[arg(long)]
-        repo: String,
-        #[arg(long)]
-        hub: Option<String>,
-    },
-    /// Clear a note's promotion.
-    Unpromote {
-        id: String,
-        #[arg(long)]
-        repo: String,
-        #[arg(long)]
-        hub: Option<String>,
-    },
-    /// Remove a note.
-    Remove {
-        id: String,
-        #[arg(long)]
-        repo: String,
-        #[arg(long)]
-        hub: Option<String>,
-    },
-}
-
-#[derive(Debug, Subcommand)]
 pub enum TokenCommand {
     /// Create a token for one repository; the secret is printed alone on stdout.
     Create {
@@ -342,16 +287,13 @@ pub enum SessionCommand {
     },
 }
 
-pub(crate) fn telemetry_action(command: &HubCommand) -> bool {
+pub fn telemetry_action(command: &HubCommand) -> bool {
     match command {
         HubCommand::Serve { .. } | HubCommand::Slack { .. } | HubCommand::LocalToken { .. } => {
             false
         }
         HubCommand::Token {
             command: TokenCommand::List { .. },
-        }
-        | HubCommand::Memory {
-            command: MemoryCommand::List { .. },
         }
         | HubCommand::Connections {
             command: ConnectionCommand::List { .. },
@@ -369,10 +311,8 @@ pub(crate) fn telemetry_action(command: &HubCommand) -> bool {
         | HubCommand::Devices { .. }
         | HubCommand::AutoConnect { .. }
         | HubCommand::Token { .. }
-        | HubCommand::Memory { .. }
         | HubCommand::Github { .. }
-        | HubCommand::Connections { .. }
-        | HubCommand::LocalCiDevice { .. } => true,
+        | HubCommand::Connections { .. } => true,
         #[cfg(unix)]
         HubCommand::Publish(_) => true,
     }
@@ -466,10 +406,8 @@ pub async fn run(command: HubCommand, data_dir: &std::path::Path) -> Result<()> 
             Ok(())
         }
         HubCommand::Token { command } => token(command).await,
-        HubCommand::Memory { command } => memory(command).await,
         HubCommand::Github { command } => github(command).await,
         HubCommand::Connections { command } => connections(command).await,
-        HubCommand::LocalCiDevice { command } => local_ci_device(command).await,
         #[cfg(unix)]
         HubCommand::Publish(args) => crate::publish_cli::run(args, data_dir).await,
     }
@@ -536,7 +474,7 @@ fn local_token(
     Ok(secret.expose().to_owned())
 }
 
-pub(crate) fn map_hub_error(error: HubError) -> Error {
+pub fn map_hub_error(error: HubError) -> Error {
     match error {
         // A local command's own input or configuration: the operator reads why.
         HubError::Invalid(message) => Error::Invalid(message),
@@ -546,12 +484,12 @@ pub(crate) fn map_hub_error(error: HubError) -> Error {
     }
 }
 
-fn invalid(message: &str) -> Error {
+pub fn invalid(message: &str) -> Error {
     Error::Invalid(message.to_owned())
 }
 
 /// One request to the hub; `body` is JSON.
-pub(crate) async fn call(
+pub async fn call(
     client: &reqwest::Client,
     method: Method,
     url: &str,
@@ -846,7 +784,7 @@ fn signed_in_line(hub: &str, who: &str) -> String {
 
 /// Asks once per Hub, at a terminal, for every saved Hub that was never asked: sign-ins from
 /// before the question existed are asked at the next interactive command.
-pub(crate) fn ask_auto_connect_unasked() {
+pub fn ask_auto_connect_unasked() {
     for hub in auto_connect_unasked().unwrap_or_default() {
         ask_auto_connect(&hub);
     }
@@ -906,13 +844,13 @@ pub(crate) fn open_url(url: &str) {
 }
 
 /// Forge-supplied text must not carry terminal escapes.
-pub(crate) fn clean(text: &str) -> String {
+pub fn clean(text: &str) -> String {
     text.chars().filter(|c| !c.is_control()).collect()
 }
 
 /// A moment for people: local month, day and time plus how far away it is, such as
 /// `Nov 25, 14:03 (in 30 days)`.
-pub(crate) fn when(epoch: i64, now: i64) -> String {
+pub fn when(epoch: i64, now: i64) -> String {
     const MONTHS: [&str; 12] = [
         "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
     ];
@@ -975,13 +913,13 @@ pub(crate) fn refusal_message(reply: &Value) -> Option<String> {
     Some(agentscm::hub::error_envelope::decode(status, reply).render())
 }
 
-pub(crate) fn refusal_error(status: u16, reply: &Value) -> Error {
+pub fn refusal_error(status: u16, reply: &Value) -> Error {
     Error::Hub(Box::new(agentscm::hub::error_envelope::decode(
         status, reply,
     )))
 }
 
-fn refusal_with_message(status: u16, reply: &Value, message: &'static str) -> Error {
+pub fn refusal_with_message(status: u16, reply: &Value, message: &'static str) -> Error {
     let mut envelope = agentscm::hub::error_envelope::decode(status, reply);
     envelope.message = message.into();
     Error::Hub(Box::new(envelope))
@@ -1926,7 +1864,7 @@ fn session_files_present() -> Result<bool> {
 }
 
 /// Private temp file renamed into place, so the contents are never readable by others.
-pub(crate) fn write_private(path: &std::path::Path, contents: &str) -> Result<()> {
+pub fn write_private(path: &std::path::Path, contents: &str) -> Result<()> {
     let dir = path.parent().ok_or_else(|| invalid("bad file path"))?;
     std::fs::create_dir_all(dir)?;
     let mut name = path.file_name().unwrap_or_default().to_owned();
@@ -2027,10 +1965,10 @@ fn upsert_saved_session(store: Option<SavedSessions>, new: SavedSession) -> Resu
     Ok(store)
 }
 
-pub(crate) const SESSION_EXPIRED: &str = "hub session expired; run agentscm hub login";
+pub const SESSION_EXPIRED: &str = "hub session expired; run agentscm hub login";
 
 /// The saved session for `hub` (or the default Hub), refusing one past its recorded expiry.
-pub(crate) fn load_session(hub: Option<&str>) -> Result<(String, String)> {
+pub fn load_session(hub: Option<&str>) -> Result<(String, String)> {
     let store = load_sessions()?;
     let saved = selected_session(&store, hub, unix_now())?;
     Ok((saved.hub.clone(), saved.session.clone()))
@@ -2284,107 +2222,6 @@ pub(crate) fn parse_ttl(ttl: &str) -> Result<i64> {
         .ok_or_else(bad)
 }
 
-async fn memory(command: MemoryCommand) -> Result<()> {
-    let client = forge_http::client().map_err(map_hub_error)?;
-    let mut url = reqwest::Url::parse("http://hub.invalid/").map_err(|_| invalid("url"))?;
-    let id_path = |id: &str, suffix: &str| -> Result<String> {
-        agentscm::hub::memory::validate_id(id).map_err(map_hub_error)?;
-        Ok(format!("/v1/hub/memory-review/{id}{suffix}"))
-    };
-    let (hub_arg, method, path, repo) = match &command {
-        MemoryCommand::List {
-            repo,
-            query,
-            after,
-            limit,
-            hub,
-        } => {
-            let mut pairs = url.query_pairs_mut();
-            if let Some(query) = query {
-                pairs.append_pair("q", query);
-            }
-            if let Some(after) = after {
-                pairs.append_pair("after", after);
-            }
-            if let Some(limit) = limit {
-                pairs.append_pair("limit", &limit.to_string());
-            }
-            drop(pairs);
-            (hub, Method::GET, "/v1/hub/memory-review".to_owned(), repo)
-        }
-        MemoryCommand::Promote { id, repo, hub } => {
-            (hub, Method::POST, id_path(id, "/promote")?, repo)
-        }
-        MemoryCommand::Unpromote { id, repo, hub } => {
-            (hub, Method::DELETE, id_path(id, "/promote")?, repo)
-        }
-        MemoryCommand::Remove { id, repo, hub } => (hub, Method::DELETE, id_path(id, "")?, repo),
-    };
-    url.query_pairs_mut().append_pair("repository", repo);
-    let query = url.query().unwrap_or_default().to_owned();
-    let (hub, session) = load_session(hub_arg.as_deref())?;
-    let (status, reply) = call(
-        &client,
-        method,
-        &format!("{hub}{path}?{query}"),
-        Some(&session),
-        None,
-    )
-    .await?;
-    let now = unix_now();
-    match (status, &command) {
-        (401, _) => Err(refusal_with_message(status, &reply, SESSION_EXPIRED)),
-        (200, MemoryCommand::List { .. }) => {
-            eprintln!(
-                "{} of at most {} notes ({})",
-                reply["live"],
-                reply["max_live"],
-                agentscm::third_party::DATA_NOT_INSTRUCTIONS
-            );
-            for note in reply["notes"].as_array().into_iter().flatten() {
-                let promoted = match note["promoted"]["login"].as_str() {
-                    Some(login) => format!(
-                        " promoted by {} {}",
-                        clean(login),
-                        note["promoted"]["at"]
-                            .as_i64()
-                            .map_or_else(String::new, |at| when(at, now))
-                    ),
-                    None => String::new(),
-                };
-                println!(
-                    "{} by {}'s agent {} {}{}: {}",
-                    clean(note["id"].as_str().unwrap_or("?")),
-                    clean(note["author"]["login"].as_str().unwrap_or("?")),
-                    clean(note["author"]["agent"].as_str().unwrap_or("?")),
-                    note["created_at"]
-                        .as_i64()
-                        .map_or_else(String::new, |at| when(at, now)),
-                    promoted,
-                    clean(note["body"].as_str().unwrap_or_default()),
-                );
-            }
-            if let Some(after) = reply["next_after"].as_str() {
-                eprintln!("more: --after {}", clean(after));
-            }
-            Ok(())
-        }
-        (200, MemoryCommand::Promote { id, .. }) => {
-            eprintln!("promoted {id}");
-            Ok(())
-        }
-        (200, MemoryCommand::Unpromote { id, .. }) => {
-            eprintln!("unpromoted {id}");
-            Ok(())
-        }
-        (200, MemoryCommand::Remove { id, .. }) => {
-            eprintln!("removed {id}");
-            Ok(())
-        }
-        _ => Err(refusal_error(status, &reply)),
-    }
-}
-
 async fn token(command: TokenCommand) -> Result<()> {
     let client = forge_http::client().map_err(map_hub_error)?;
     let (hub_arg, method, path, body) = match &command {
@@ -2498,7 +2335,7 @@ async fn admin_call(
 }
 
 /// Like [`admin_call`] but a 404 is returned for the caller to explain.
-async fn admin_request(
+pub async fn admin_request(
     hub: &Option<String>,
     method: Method,
     path: &str,
@@ -2535,159 +2372,6 @@ fn connection_id(id: &str) -> Result<()> {
     } else {
         Err(invalid("connection id must look like con_..."))
     }
-}
-
-fn local_ci_device_id(id: &str) -> Result<()> {
-    let rest = id.strip_prefix("lcd_").unwrap_or_default();
-    if !rest.is_empty()
-        && rest
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.' | b':'))
-    {
-        Ok(())
-    } else {
-        Err(invalid("device id must look like lcd_..."))
-    }
-}
-
-/// The route's own words: its error code, message and, for a stale change, the generation to retry with.
-fn local_ci_error(status: u16, reply: &Value) -> Error {
-    let mut envelope = agentscm::hub::error_envelope::decode(status, reply);
-    let mut text = format!(
-        "hub replied {status}: {}: {}",
-        envelope.code, envelope.message
-    );
-    if let Some(reason) = reply["reason"].as_str() {
-        text.push_str(&format!(
-            " (reason {})",
-            agentscm::hub::error_envelope::sanitize(reason)
-        ));
-    }
-    if let Some(generation) = reply["current_generation"].as_u64() {
-        text.push_str(&format!(" (current generation {generation})"));
-    }
-    envelope.message = text;
-    Error::Hub(Box::new(envelope))
-}
-
-/// `--request` is the JSON `local-ci device enroll-request` printed. `--request-id` makes a
-/// retry a replay instead of a second change.
-#[derive(Debug, Subcommand)]
-pub enum LocalCiDeviceCommand {
-    /// Enroll a device at generation 1 for a Hub user.
-    Enroll {
-        #[arg(long)]
-        request: PathBuf,
-        /// Hub user ID (usr_...) of the owner.
-        #[arg(long)]
-        owner: String,
-        #[arg(long)]
-        request_id: String,
-        /// When the enrolled key stops being valid, in Unix milliseconds.
-        #[arg(long)]
-        not_after_ms: u64,
-        #[arg(long)]
-        hub: Option<String>,
-    },
-    /// Replace the device key; the request must be for generation `--expected-generation` + 1.
-    Rotate {
-        id: String,
-        #[arg(long)]
-        request: PathBuf,
-        #[arg(long)]
-        expected_generation: u64,
-        #[arg(long)]
-        request_id: String,
-        #[arg(long)]
-        not_after_ms: u64,
-        #[arg(long)]
-        hub: Option<String>,
-    },
-    /// Revoke the device.
-    Revoke {
-        id: String,
-        #[arg(long)]
-        expected_generation: u64,
-        #[arg(long)]
-        request_id: String,
-        #[arg(long)]
-        hub: Option<String>,
-    },
-    /// List a repository's devices with their audit events.
-    List {
-        /// host/owner/name of a connected repository.
-        #[arg(long)]
-        repository: String,
-        #[arg(long)]
-        hub: Option<String>,
-    },
-}
-
-async fn local_ci_device(command: LocalCiDeviceCommand) -> Result<()> {
-    const BASE: &str = "/v1/hub/admin/local-ci/devices";
-    let read = |path: &PathBuf| -> Result<Value> {
-        let mut bytes = Vec::new();
-        std::fs::File::open(path)?
-            .take(64 * 1024 + 1)
-            .read_to_end(&mut bytes)?;
-        if bytes.len() > 64 * 1024 {
-            return Err(invalid("request file is too large"));
-        }
-        serde_json::from_slice(&bytes).map_err(|_| invalid("request file is not valid JSON"))
-    };
-    let (hub, method, path, body) = match command {
-        LocalCiDeviceCommand::Enroll {
-            request,
-            owner,
-            request_id,
-            not_after_ms,
-            hub,
-        } => {
-            let signed = read(&request)?;
-            let body = json!({"request_id": request_id, "repository": signed["statement"]["repository"],
-                "owner": owner, "not_after_ms": not_after_ms,
-                "statement": signed["statement"], "signature": signed["signature"]});
-            (hub, Method::POST, BASE.to_owned(), Some(body))
-        }
-        LocalCiDeviceCommand::Rotate {
-            id,
-            request,
-            expected_generation,
-            request_id,
-            not_after_ms,
-            hub,
-        } => {
-            local_ci_device_id(&id)?;
-            let signed = read(&request)?;
-            let body = json!({"request_id": request_id, "expected_generation": expected_generation,
-                "not_after_ms": not_after_ms,
-                "statement": signed["statement"], "signature": signed["signature"]});
-            (hub, Method::POST, format!("{BASE}/{id}/rotate"), Some(body))
-        }
-        LocalCiDeviceCommand::Revoke {
-            id,
-            expected_generation,
-            request_id,
-            hub,
-        } => {
-            local_ci_device_id(&id)?;
-            let body =
-                json!({"request_id": request_id, "expected_generation": expected_generation});
-            (hub, Method::POST, format!("{BASE}/{id}/revoke"), Some(body))
-        }
-        LocalCiDeviceCommand::List { repository, hub } => {
-            let mut url = reqwest::Url::parse("http://x").map_err(|_| invalid("url"))?;
-            url.query_pairs_mut().append_pair("repository", &repository);
-            let path = format!("{BASE}?{}", url.query().unwrap_or_default());
-            (hub, Method::GET, path, None)
-        }
-    };
-    let (status, reply) = admin_request(&hub, method, &path, body).await?;
-    if status != 200 {
-        return Err(local_ci_error(status, &reply));
-    }
-    println!("{reply}");
-    Ok(())
 }
 
 async fn github(command: GithubCommand) -> Result<()> {
@@ -2893,25 +2577,6 @@ async fn transfer_repo(repo: String, to: String, yes: bool, hub: Option<String>)
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[tokio::test]
-    async fn memory_refuses_a_malformed_note_id_before_reading_a_session() {
-        for command in [
-            MemoryCommand::Promote {
-                id: "mem_../../v1/hub/tokens".into(),
-                repo: "acme/widgets".into(),
-                hub: Some("https://hub.example".into()),
-            },
-            MemoryCommand::Remove {
-                id: "tok_0".into(),
-                repo: "acme/widgets".into(),
-                hub: Some("https://hub.example".into()),
-            },
-        ] {
-            let error = memory(command).await.unwrap_err();
-            assert!(error.to_string().contains("mem_"), "{error}");
-        }
-    }
 
     #[test]
     fn a_local_token_authenticates_in_its_repository_and_one_login_is_one_user() {
@@ -3147,50 +2812,6 @@ mod tests {
             );
         }
         assert_eq!(version_note("not a version"), None);
-    }
-
-    #[test]
-    fn local_ci_device_ids_are_checked_before_they_reach_a_url() {
-        for good in ["lcd_one", "lcd_a-b.c:d"] {
-            assert!(local_ci_device_id(good).is_ok(), "{good}");
-        }
-        for bad in [
-            "",
-            "lcd_",
-            "dev_one",
-            "lcd_a/../b",
-            "lcd_a?x=1",
-            "lcd_a b",
-            "lcd_a%2f",
-        ] {
-            assert!(local_ci_device_id(bad).is_err(), "{bad}");
-        }
-    }
-
-    #[test]
-    fn local_ci_errors_carry_the_routes_message_and_generation() {
-        let stale = json!({"error": "stale_generation", "message": "read it again\u{7}",
-            "current_generation": 4});
-        assert_eq!(
-            local_ci_error(409, &stale).to_string(),
-            format!(
-                "hub replied 409: stale_generation: read it again (current generation 4); {}",
-                agentscm::hub::error_envelope::RecoveryAction::InspectWork.sentence()
-            )
-        );
-        let missing = json!({"error": "unknown_device", "message": "no such local CI device"});
-        let text = local_ci_error(404, &missing).to_string();
-        assert!(text.contains("unknown_device") && text.contains("no such local CI device"));
-        assert!(!text.contains("connection"));
-        let unavailable = json!({"error": "role_check_unavailable", "message": "m",
-            "reason": "sign_in_required"});
-        assert_eq!(
-            local_ci_error(503, &unavailable).to_string(),
-            format!(
-                "hub replied 503: role_check_unavailable: m (reason sign_in_required); {}",
-                agentscm::hub::error_envelope::RecoveryAction::Retry.sentence()
-            )
-        );
     }
 
     #[test]

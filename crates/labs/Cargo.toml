@@ -1,0 +1,32 @@
+[package]
+name = "agentscm-labs"
+version.workspace = true
+edition = "2024"
+rust-version = "1.96.0"
+publish = false
+license = "FSL-1.1-ALv2"
+
+[lib]
+path = "../../src/labs_lib.rs"
+
+[lints]
+workspace = true
+
+[dependencies]
+agentscm-client = { path = "../client" }
+agentscm = { package = "agentscm-hub", path = "../hub" }
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+ed25519-dalek.workspace = true
+rusqlite.workspace = true
+getrandom.workspace = true
+libc.workspace = true
+clap.workspace = true
+reqwest.workspace = true
+tokio = { workspace = true, features = ["macros", "rt-multi-thread", "net", "signal", "sync", "time"] }
+toml_edit.workspace = true
+tempfile.workspace = true
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["test-util"] }

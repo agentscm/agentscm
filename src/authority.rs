@@ -203,7 +203,7 @@ impl Authority {
             .map_err(Error::from)
     }
 
-    pub(crate) fn data_root(&self) -> &Path {
+    pub fn data_root(&self) -> &Path {
         &self.data_root
     }
 
@@ -1008,14 +1008,14 @@ impl Authority {
 }
 
 /// Required table shapes for read-only opens and consistent local recovery.
-pub(crate) fn validate_current_tables(connection: &Connection) -> Result<()> {
+pub fn validate_current_tables(connection: &Connection) -> Result<()> {
     validate_v8_tables(connection)?;
     connection.prepare("SELECT profile_id,digest,registration_id,registration_epoch,repository,step_id,installed_policy_epoch,canonical_json FROM workflow_collector_profiles LIMIT 0")?;
     Ok(())
 }
 
 /// Parent authority shape retained by recovery without running a migration.
-pub(crate) fn validate_v8_tables(connection: &Connection) -> Result<()> {
+pub fn validate_v8_tables(connection: &Connection) -> Result<()> {
     for sql in [
         "SELECT digest,version,canonical_json FROM review_contexts LIMIT 0",
         "SELECT repository,change_id,version,context_digest FROM changes LIMIT 0",

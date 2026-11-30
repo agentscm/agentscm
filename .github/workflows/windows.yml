@@ -38,7 +38,7 @@ jobs:
           # Only main (the nightly run) saves, so every pull request restores one shared cache and none evicts another.
           save-if: ${{ github.ref == 'refs/heads/main' }}
       # The same targets the `windows` job tests; the other integration tests use Unix-only APIs.
-      - run: cargo check --locked --lib --bin agentscm --test integration
+      - run: cargo check --locked --lib --bin agentscm --test integration --test hub --test hub_client
       # The `#[cfg(test)]` unit-test modules in src/, which `cargo test` compiles in the `windows` job.
       - run: cargo check --locked --profile test --lib --bin agentscm
 
@@ -83,5 +83,5 @@ jobs:
         env:
           # This job has no PostgreSQL: the postgres variants skip instead of failing under CI=true.
           CI: "false"
-        # tests/integration/main.rs compiles only the modules that are meaningful on Windows; the rest use Unix-only APIs.
-        run: cargo test --locked --no-fail-fast --lib --bin agentscm --test integration
+        # Each integration target selects Windows-compatible modules with cfg attributes.
+        run: cargo test --locked --no-fail-fast --lib --bin agentscm --test integration --test hub --test hub_client

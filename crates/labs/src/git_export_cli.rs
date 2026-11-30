@@ -70,7 +70,7 @@ pub enum GitExportCommand {
     },
 }
 
-pub(crate) fn telemetry_action(command: &GitExportCommand) -> bool {
+pub fn telemetry_action(command: &GitExportCommand) -> bool {
     matches!(
         command,
         GitExportCommand::Init { .. }

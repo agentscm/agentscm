@@ -13,13 +13,13 @@ use crate::{Error, Result};
 pub const AGENT_TASK_CONTRACT_VERSION: u32 = 1;
 pub const AGENT_TASK_CAPABILITY: &str = "agentscm.agent-workflow-tasks/v1";
 
-pub(crate) const MAX_SUPPORTED_SCHEMA_VERSIONS: usize = 16;
-pub(crate) const MAX_WIRE_BYTES: usize = 256 * 1024;
-pub(crate) const MAX_ID_BYTES: usize = 128;
-pub(crate) const MAX_TEXT_BYTES: usize = 2 * 1024;
+pub const MAX_SUPPORTED_SCHEMA_VERSIONS: usize = 16;
+pub const MAX_WIRE_BYTES: usize = 256 * 1024;
+pub const MAX_ID_BYTES: usize = 128;
+pub const MAX_TEXT_BYTES: usize = 2 * 1024;
 pub(crate) const MAX_REFERENCE_BYTES: usize = 128 * 1024;
 const MAX_REFERENCE_ENVELOPE_BYTES: usize = MAX_REFERENCE_BYTES + 16 * 1024;
-pub(crate) const MAX_LEASE_MS: u64 = 24 * 60 * 60 * 1_000;
+pub const MAX_LEASE_MS: u64 = 24 * 60 * 60 * 1_000;
 const TASK_DOMAIN: &[u8] = b"agentscm.agent-workflow-task.v1\0";
 const ATTEMPT_DOMAIN: &[u8] = b"agentscm.agent-workflow-attempt.v1\0";
 const ASSERTION_DOMAIN: &[u8] = b"agentscm.agent-workflow-assertion.v1\0";
