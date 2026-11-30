@@ -2155,15 +2155,36 @@ impl Call {
         } else {
             "not linked to a current assignment of this session"
         };
-        if applied {
-            return format!(
+        let message = if applied {
+            format!(
                 "{}\nAgentSCM: {EDIT_UNLINKED}: these files are {cause}. {recovery} No new file intent was announced.",
                 self.observed_line()
-            );
+            )
+        } else {
+            format!(
+                "AgentSCM: {EDIT_UNLINKED}: this edit was not applied because it is {cause}. {recovery} Repeating the edit unchanged meets this refusal again. {NO_BYPASS} No new file intent was announced."
+            )
+        };
+        if message.encode_utf16().count() <= CONTEXT_LIMIT {
+            return message;
         }
-        format!(
-            "AgentSCM: {EDIT_UNLINKED}: this edit was not applied because it is {cause}. {recovery} Repeating the edit unchanged meets this refusal again. {NO_BYPASS} No new file intent was announced."
-        )
+        let action = match work {
+            Some((item, true)) if scope_id.is_some() && !self.child => format!(
+                "Read the full scope of {} from agentscm_work_overview with detail full (CLI: agentscm work overview). Preserve its paths and add the paths from this edit. Call agentscm_work_checkpoint (CLI: agentscm work checkpoint --request -) with that complete scope, work_id {}, session {named}, generation {}, expected_updated_seq {}, kind progress, a summary and a new operation_id.",
+                item.id, item.id, item.generation, item.updated_seq
+            ),
+            _ => {
+                // The recovery wording distinguishes parent, helper and lead. Only the
+                // potentially large JSON path list can be omitted in these cases.
+                recovery.replace(&paths, "the paths from this edit")
+            }
+        };
+        let result = if applied {
+            "already applied"
+        } else {
+            "not applied"
+        };
+        format!("AgentSCM: {EDIT_UNLINKED}: edit {result}, {cause}. {action} {NO_BYPASS}")
     }
 
     fn render(&self, outcome: &Outcome) -> Value {
@@ -3239,6 +3260,23 @@ mod tests {
             lead.contains("\"scope\":[\"src/a.rs\",\"src/shared.rs\"]"),
             "{lead}"
         );
+        let mut large = active.clone();
+        large.scope = (0..180)
+            .map(|i| format!("src/{i}-{}", "界".repeat(60)))
+            .collect();
+        let refusal = edit(json!({})).unlinked_refusal(Some((&large, true)));
+        assert!(refusal.encode_utf16().count() <= CONTEXT_LIMIT);
+        for required in [
+            "not applied",
+            "native-id",
+            "wrk_a",
+            "expected_updated_seq",
+            "full scope",
+            "agentscm work checkpoint --request -",
+            NO_BYPASS,
+        ] {
+            assert!(refusal.contains(required), "{refusal}");
+        }
         // The CLI example decodes as a strict checkpoint, with or without a session ID.
         for call in [edit(json!({})), edit(json!({"session_id": null}))] {
             let text = call.unlinked_refusal(Some((&active, true)));
@@ -3522,16 +3560,32 @@ mod tests {
                 START_CONTEXT,
             )],
         );
-        for agent in [Agent::Claude, Agent::Codex] {
-            let call = Call::parse(
-                agent,
-                br#"{"hook_event_name":"SessionStart","session_id":"native-id"}"#,
-                None,
-            );
+        for (agent, payload, field) in [
+            (
+                Agent::Claude,
+                json!({"hook_event_name":"SessionStart","session_id":"native-id"}),
+                "/hookSpecificOutput/additionalContext",
+            ),
+            (
+                Agent::Codex,
+                json!({"hook_event_name":"SessionStart","session_id":"native-id"}),
+                "/hookSpecificOutput/additionalContext",
+            ),
+            (
+                Agent::Cursor,
+                json!({"hook_event_name":"sessionStart","conversation_id":"native-id","session_id":"native-id"}),
+                "/additional_context",
+            ),
+            (
+                Agent::Copilot,
+                json!({"source":"new","sessionId":"native-id"}),
+                "/additionalContext",
+            ),
+        ] {
+            let call = Call::parse(agent, &serde_json::to_vec(&payload).unwrap(), None);
             let reply = call.render(&Outcome::advice(text.clone(), false));
-            let context = reply["hookSpecificOutput"]["additionalContext"]
-                .as_str()
-                .unwrap();
+            let context = reply.pointer(field).and_then(Value::as_str).unwrap();
+            assert!(context.contains("native-id") && context.ends_with(SHORTENED));
             assert!(context.encode_utf16().count() <= START_CONTEXT);
             assert!(
                 context.contains("Needs coordination: LiveOne") && context.contains("LiveTwo"),

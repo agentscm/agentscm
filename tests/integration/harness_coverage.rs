@@ -154,12 +154,31 @@ impl Bench {
             "{agent}: {}",
             String::from_utf8_lossy(&output.stderr)
         );
-        serde_json::from_slice(&output.stdout).unwrap_or_else(|_| {
+        let reply: Value = serde_json::from_slice(&output.stdout).unwrap_or_else(|_| {
             panic!(
                 "{agent} printed {}",
                 String::from_utf8_lossy(&output.stdout)
             )
-        })
+        });
+        for pointer in [
+            HOOK_CONTEXT,
+            "/additionalContext",
+            "/additional_context",
+            "/context",
+            "/systemMessage",
+            "/hookSpecificOutput/permissionDecisionReason",
+            "/permissionDecisionReason",
+            "/reason",
+        ] {
+            if let Some(message) = reply.pointer(pointer).and_then(Value::as_str) {
+                eprintln!("{agent} {pointer}: {} UTF-8 bytes", message.len());
+                assert!(
+                    message.encode_utf16().count() <= agentscm::hub::hook::CONTEXT_LIMIT,
+                    "{agent} {pointer}"
+                );
+            }
+        }
+        reply
     }
 
     /// One request straight to the Hub as `secret`, as a client with no AgentSCM hook sends it.
@@ -592,6 +611,16 @@ fn gemini_cli_gets_what_its_row_says() {
     let request = bench.request();
     let started = bench.hook("gemini", &pascal(&bench.root, "SessionStart"));
     assert!(text(&started, HOOK_CONTEXT).contains(&request), "{started}");
+    let status = bench.tool(
+        &bench.own,
+        "agentscm_work_status",
+        json!({"session": SESSION}),
+    );
+    assert!(
+        status.contains("hold-widget") && status.contains("; outcome "),
+        "{status}"
+    );
+    assert!(!text(&started, HOOK_CONTEXT).contains("; outcome "));
     let noted = bench.hook("gemini", &edit(&bench, LED));
     assert!(text(&noted, "/systemMessage").contains(&request), "{noted}");
     assert!(noted.get("decision").is_none(), "{noted}");
