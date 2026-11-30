@@ -3,9 +3,11 @@
 use serde_json::json;
 
 use super::advice::{ascii, session_kind};
-use super::intent::{Intent, display_all, spec_key};
+use super::intent::{Intent, display, display_all, spec_key};
 use super::session::{HOLD_CAP_SECONDS, Held, SessionCall, never_hold, same_agent};
-use super::store::{Event, session_key};
+use super::store::{Event, new_id, session_key};
+use super::work::WorkItem;
+use super::work_transition::{WorkTransitionKind, WorkTransitionRequest};
 use super::{HubError, Result};
 
 const MAX_NOTE_CHARS: usize = 200;
@@ -212,6 +214,8 @@ pub(super) struct Request {
     pub requester_session: String,
     pub requester: SessionRef,
     pub holder_session: String,
+    /// The hold the request was made to: a session intent or a Work (`hub_handoffs.holder_intent`).
+    pub holder_hold: String,
     /// The requester's token name and owner login.
     pub agent: String,
     pub login: String,
@@ -306,6 +310,36 @@ pub(super) fn grant_call(session: &str, key: &str, via_json: Option<&str>) -> Se
         deny: false,
         report: false,
     }
+}
+
+/// The holder Work's side of a grant: its lead releases the file, or the whole reservation when
+/// the file was all it held.
+pub(super) fn grant_release(
+    item: &WorkItem,
+    session: &str,
+    key: &str,
+    whole: bool,
+) -> Result<WorkTransitionRequest> {
+    Ok(WorkTransitionRequest {
+        work_id: item.id.clone(),
+        operation_id: new_id("op")?,
+        generation: item.generation,
+        expected_updated_seq: item.updated_seq,
+        session: Some(session.to_owned()),
+        transition: if whole {
+            WorkTransitionKind::Release
+        } else {
+            WorkTransitionKind::ReleasePaths
+        },
+        reason: "Handed the file over on request.".into(),
+        superseded_by: None,
+        participants: Vec::new(),
+        paths: if whole {
+            Vec::new()
+        } else {
+            vec![display(key)]
+        },
+    })
 }
 
 /// The note kind of a decided request.

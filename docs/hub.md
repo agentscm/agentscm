@@ -635,7 +635,6 @@ on no others:
 
 - `GET /v1/hub/whoami` (its `token` has `"read_only": true`)
 - `DELETE /v1/hub/token`, which revokes the read-only token itself
-- `GET /v1/hub/repos/{repo}/intents`
 - `GET /v1/hub/repos/{repo}/work`
 - `GET /v1/hub/repos/{repo}/activity`
 - `GET /v1/hub/repos/{repo}/forge-coordination` and `GET /v1/hub/repos/{repo}/slack` (what is
@@ -733,41 +732,27 @@ poll that finds nothing new write no event.
 
 ## Intents and notices
 
-An agent announces the files and task it is starting. Overlapping live intents
-of other agents in the same repository are returned in the reply, and the
-agents holding them get a notice. An overlap never makes an announce request fail, and nothing
-is locked or reserved. The one refusal the hub makes is the warn-once refusal of an agent's own edit
-by a pre-edit hook, described under [Warn once](#warn-once).
+A hold is how the Hub knows who is working on a file ([who holds a file](intents.md)). A
+session with Work holds the files its Work declares, through the Work's reservation. A session
+with no Work holds the files its edit hooks report, in a session intent. When a session adds a
+file another hold overlaps, the holder gets a notice, addressed to its intent or Work. Nothing
+is locked. The one refusal the hub makes is the warn-once refusal of an agent's own edit by a
+pre-edit hook, described under [Warn once](#warn-once).
 
 `{repo}` is the token's repository as one percent-encoded path segment
 (`acme%2Fwidgets`). Any other repository, or an invalid one, is a 404, so other
 repositories are not revealed. All routes need the bearer token; a malformed
 body or query string is a 400 with a fixed body.
 
-- `POST /v1/hub/repos/{repo}/intents` with `{intent_id, task, branch?, base?,
-  machine?, paths, ttl_s}` returns `{"intent": I, "overlaps": [{"intent": I,
-  "their_paths": [...], "your_paths": [...]}], "pull_requests": [...]}`
-  (see GitHub sync for `pull_requests`). `intent_id` is chosen by the
-  client: `int_` and 32 lowercase hex. Repeating an identical announce is
-  idempotent: it writes no event and sends no notice (only the expiry moves, as
-  a renewal, if `ttl_s` gives a different one). A changed announce of the same
-  id replaces it and notices only the intents that overlap a path added by the
-  change. A change of only the paths of a live intent writes an `intent_paths_changed` event
-  (`{paths, expires_at}`), which the activity route does not list; a new or expired id, or a
-  changed task, branch, base or machine, writes `intent_announced`. A session that adds one
-  file per edit therefore shows one announce. An id held by another token, or one that was released, is a 400; a released id also carries the `message` "intent was released". An announce is also a 400 with a `message` that names the Work and says to resume it when a path lies in the scope of unfinished Work that the token no longer holds (see [stand-up](standup.md)). When a Work is released, finished or abandoned, the Hub releases the live intents of its participant sessions and, if the Work held a reservation, the token's session-less intents that overlap its scope, except those another Work with an eligible session of the token covers. Work that held no reservation releases no session-less intent, and a session that is eligible on other Work keeps its whole intent, including paths of the ended Work. A refused announce lists the refused paths in `refused_paths` (sorted, at most 32); the `agentscm intent` hook drops them and announces the others once. A token with more than 100 unfinished Work items that declare a scope is refused with `work_overlap_incomplete` (a 503; the `agentscm intent` hook shows that reason). Work with an empty scope does not count, and releasing, finishing or abandoning Work never fails on this bound.
-- `GET /v1/hub/repos/{repo}/intents` returns `{"intents": [I...], "truncated":
-  bool}`: the live intents, by id, at most 1000.
-- `POST /v1/hub/repos/{repo}/intents/{id}/renew` with `{ttl_s}` returns
-  `{"intent": I}`, or 404 if the id is unknown, not the caller's, released or
-  expired.
-- `DELETE /v1/hub/repos/{repo}/intents/{id}` returns `{"released": bool}`. It
-  is true once, for the caller's own live-or-expired intent; unknown, foreign
-  and already released ids all give false.
+- `POST` and `GET /v1/hub/repos/{repo}/intents`, `POST .../intents/{id}/renew` and
+  `DELETE .../intents/{id}` were retired (#353) and answer `410 gone` with a `message` that names
+  `agentscm_start`. Holds are read through `GET /v1/hub/repos/{repo}/work`, whose `intents` lists
+  every live hold: session intents (`int_` ids) and the held reservations of Work (`wrk_` ids,
+  the Work's title as `task`, its scope as `paths`, its lead session as `session`).
 - `GET /v1/hub/repos/{repo}/notices?after=<seq>&wait=<seconds>` returns
   `{"notices": [{"seq", "id", "at", "kind", "intent", "notice"}], "cursor"}` for the
-  caller's own intents, oldest first, at most 100; `intent` is the notified
-  intent and `cursor` is the last `seq` returned (or `after`, default 0). With
+  caller's own intents and the Work it leads, oldest first, at most 100; `intent` is the
+  notified intent or Work and `cursor` is the last `seq` returned (or `after`, default 0). With
   `wait` (0 to 25, default 0) and no notice yet, the request waits until one
   arrives or the time is up. A notice is published in the same process at
   once; otherwise the hub looks again every second, so a notice written by
@@ -932,9 +917,9 @@ hub never refuses a file twice in a session for one hold, but a new holder or a
 fresh hold of it is refused once again and named. A call with several contested files is refused once and
 lists them. At most 3 refusals per session in 10 minutes: past that, edits pass
 with the overlap note as context. Only an exact file held by another session
-is refused, and only if that session's intent comes from hooks or MCP; an
-intent announced through the intent API or `agentscm intent`, a directory
-overlap, an open pull request or a later notice is a note. A file refused once
+is refused: a file its intent holds, or a file its Work names, even before the Work's lead
+session has called. A file a Work covers only by a folder (`src/**`), an open pull request or
+a later notice is a note. A file refused once
 stays acknowledged for the session and that hold, even after the session's own
 hold lapses. A failure never refuses. The holder's task is cut to 80 printable ASCII
 characters without quotes, backticks, angle brackets or markup, so it cannot
@@ -1760,8 +1745,8 @@ The hub holds no native data and the forge credentials never leave it, so the cl
 reads the [git-export](advanced/git-export.md) mirror (read-only) and the hub does the forge
 calls. The mirror must be seeded from the commit the forge already has as `--base`:
 the exported commit needs exactly one parent, and the pull request is the difference
-from it. The command authenticates with the agent token, configured as for
-`agentscm intent`. The steps:
+from it. The command authenticates with the agent token, configured as for the
+other `agentscm hub` client commands. The steps:
 
 1. `POST /v1/hub/repos/{repo}/publications` sends a manifest: the commit's metadata
    and message, its changed files (path, mode, git blob SHA-1, SHA-256, size), and the
@@ -2366,10 +2351,10 @@ What the hub keeps, in its database and object store:
 - The task from a hook payload. A prompt in a `SessionStart` payload
   (`initial_prompt`, or `initialPrompt` in a Copilot CLI one) is not stored:
   a prompt would otherwise become the session's task and its intent's task,
-  which teammates' warnings and the intents API show. A
+  which teammates' warnings and the `/work` route's `intents` show. A
   generic hook's `task` field is still stored (control characters replaced
   with spaces, cut to 500 bytes), and the task can come from `agentscm_start`
-  or `agentscm intent`. An agent's hook sends the hub its whole hook JSON,
+  An agent's hook sends the hub its whole hook JSON,
   which for an edit includes the edit's contents; the hub reads only the
   event and tool names, the session id, the edited file paths, the working
   directory, workspace roots and root header (to make paths

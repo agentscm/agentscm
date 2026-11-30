@@ -397,12 +397,6 @@ const REGISTER: &[Gate] = &[
                  check)",
     },
     Gate {
-        file: "src/intent_cli.rs",
-        item: "enum Hook",
-        agents: "claude",
-        reason: "unknown",
-    },
-    Gate {
         file: "src/message_wait.rs",
         item: "can_wait",
         agents: "copilot",

@@ -1,17 +1,20 @@
-//! Intents and notices: store cases run against SQLite always and PostgreSQL
-//! when AGENTSCM_TEST_DATABASE_URL is set; HTTP cases run against SQLite.
+//! Who holds a file (#353): a session with Work holds through its Work, one with no Work through
+//! its own edit hold. Store cases run against SQLite always and PostgreSQL when
+//! AGENTSCM_TEST_DATABASE_URL is set; HTTP cases run against SQLite.
 use crate::hub_pg;
 
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use agentscm::backend::LocalBackend;
-use agentscm::hub::intent::{Announced, MAX_INTENT_TTL_SECONDS, NewIntent};
+use agentscm::hub::handoff::Answered;
 use agentscm::hub::session::SessionCall;
+use agentscm::hub::session::Touched;
 use agentscm::hub::store::{
-    self, ForgeIdentity, HubEvent, Store, User, agent_token_digest, mint_agent_token, unix_now,
+    self, ForgeIdentity, HubEvent, Store, agent_token_digest, mint_agent_token, unix_now,
 };
-use agentscm::hub::{HubError, HubState, router};
+use agentscm::hub::work::{WorkItem, WorkStart};
+use agentscm::hub::{HubState, router};
 use hub_pg::PgSchema;
 use serde_json::{Value, json};
 use tempfile::TempDir;
@@ -52,7 +55,6 @@ impl Db {
 
 struct Agent {
     token: String,
-    owner: User,
 }
 
 fn agent_in(store: &dyn Store, repo: &str, provider: &str, user_id: i64, name: &str) -> Agent {
@@ -66,533 +68,206 @@ fn agent_in(store: &dyn Store, repo: &str, provider: &str, user_id: i64, name: &
         .upsert_user(&identity, &format!("user{user_id}"))
         .unwrap();
     let (token, _) = mint_agent_token(store, &owner.id, name, repo, TTL).unwrap();
-    Agent { token, owner }
+    Agent { token }
 }
 
 fn agent(store: &dyn Store, user_id: i64, name: &str) -> Agent {
     agent_in(store, REPO, "github", user_id, name)
 }
 
-fn intent(n: u128, paths: &[&str]) -> NewIntent {
-    NewIntent {
-        id: format!("int_{n:032x}"),
-        task: "refactor".into(),
-        branch: Some("feat".into()),
-        base: Some("main".into()),
-        machine: Some("laptop".into()),
-        paths: paths.iter().map(|path| (*path).to_owned()).collect(),
-        ttl_seconds: 600,
-    }
+fn touch(store: &dyn Store, agent: &Agent, session: &str, paths: &[&str], now: i64) -> Touched {
+    store
+        .touch_session(
+            &agent.token,
+            &SessionCall {
+                session: Some(session.into()),
+                via: "hook:claude".into(),
+                task: Some(format!("{session} task")),
+                paths: paths.iter().map(|path| (*path).to_owned()).collect(),
+                deny: true,
+                report: true,
+            },
+            now,
+        )
+        .unwrap()
 }
 
-fn announce(store: &dyn Store, agent: &Agent, n: u128, paths: &[&str], now: i64) -> Announced {
-    store
-        .announce_intent(&agent.token, &intent(n, paths), now)
+fn start(store: &dyn Store, agent: &Agent, session: &str, scope: &[&str], now: i64) -> WorkItem {
+    let start: WorkStart = serde_json::from_value(json!({
+        "request_key": session, "title": format!("{session} work"), "session": session,
+        "scope": scope
+    }))
+    .unwrap();
+    store.work_start(&agent.token, &start, now).unwrap().item
+}
+
+fn holds(store: &dyn Store, now: i64) -> Vec<(String, Vec<String>)> {
+    let mut holds: Vec<(String, Vec<String>)> = store
+        .live_intents(&crate::repository_scope::github(REPO, None), now, 100)
         .unwrap()
+        .into_iter()
+        .map(|hold| (hold.id, hold.paths))
+        .collect();
+    holds.sort();
+    holds
 }
 
 fn notices(store: &dyn Store, agent: &Agent) -> Vec<HubEvent> {
     store.notices_after(&agent.token, 0, 1000).unwrap()
 }
 
-fn data(event: &HubEvent) -> Value {
-    serde_json::from_str(&event.data).unwrap()
-}
-
-fn intent_events(store: &dyn Store) -> Vec<(String, String)> {
-    let events = store.events_after(0, 1000).unwrap();
-    events
-        .into_iter()
-        .filter(|event| event.kind.starts_with("intent_"))
-        .map(|event| (event.kind, event.subject))
-        .collect()
-}
-
-fn id(n: u128) -> String {
-    format!("int_{n:032x}")
-}
-
-fn attributed_overlap_and_notice(db: &Db) {
+/// A session with Work holds through it: no intent is written, the Work is the hold others see,
+/// and an intent the session held before it started the Work is released on its next touch.
+fn a_session_with_work_holds_through_it(db: &Db) {
     let store = db.open();
-    let alice = agent_in(&*store, REPO, "github", 1, "billing-agent");
-    let bob = agent_in(&*store, REPO, "github", 2, "docs-agent");
-    let first = announce(&*store, &alice, 1, &["src/billing/**"], T0);
-    assert!(first.overlaps.is_empty());
-    let second = announce(&*store, &bob, 2, &["src/billing/invoice.rs"], T0);
-    assert_eq!(second.overlaps.len(), 1);
-    let overlap = &second.overlaps[0];
-    assert_eq!(overlap.intent.id, id(1));
-    assert_eq!(overlap.intent.agent, "billing-agent");
-    assert_eq!(overlap.intent.owner.login, "user1");
-    assert_eq!(overlap.intent.owner.identity.provider, "github");
-    assert_eq!(overlap.intent.paths, ["src/billing/**"]);
-    assert_eq!(overlap.their_paths, ["src/billing/**"]);
-    assert_eq!(overlap.your_paths, ["src/billing/invoice.rs"]);
-    assert_eq!(second.intent.expires_at, T0 + 600);
-
-    let got = notices(&*store, &alice);
-    assert_eq!(got.len(), 1);
-    assert_eq!(got[0].kind, "intent_notice");
-    assert_eq!(got[0].subject, id(1));
-    let notice = data(&got[0]);
-    assert_eq!(notice["about"], json!(id(2)));
-    assert_eq!(notice["agent"], "docs-agent");
-    assert_eq!(notice["owner"]["login"], "user2");
-    assert_eq!(notice["owner"]["provider"], "github");
-    assert_eq!(notice["owner"]["id"], json!(bob.owner.id));
-    assert_eq!(notice["repository"], REPO);
-    assert_eq!(notice["their_paths"], json!(["src/billing/invoice.rs"]));
-    assert_eq!(notice["your_paths"], json!(["src/billing/**"]));
-    assert!(notices(&*store, &bob).is_empty());
+    let alice = agent(&*store, 1, "a");
+    touch(&*store, &alice, "w", &["docs/old.md"], T0);
+    let before = holds(&*store, T0);
+    assert_eq!(before.len(), 1);
+    assert!(before[0].0.starts_with("int_"), "{before:?}");
+    let work = start(
+        &*store,
+        &alice,
+        "w",
+        &["src/a.rs", "src/b.rs", "docs/old.md"],
+        T0 + 1,
+    );
+    let touched = touch(&*store, &alice, "w", &["src/a.rs"], T0 + 2);
+    assert!(touched.denied.is_empty());
+    assert_eq!(
+        touched.intent.as_ref().map(|hold| hold.id.as_str()),
+        Some(work.id.as_str())
+    );
+    assert_eq!(
+        holds(&*store, T0 + 2),
+        [(
+            work.id.clone(),
+            vec![
+                "docs/old.md".to_owned(),
+                "src/a.rs".to_owned(),
+                "src/b.rs".to_owned()
+            ]
+        )]
+    );
+    // The same file again is not new to the session, so it is reported once.
     assert!(
-        store
-            .notices_after(&alice.token, got[0].seq, 10)
-            .unwrap()
+        touch(&*store, &alice, "w", &["src/a.rs"], T0 + 3)
+            .added
             .is_empty()
     );
 }
 
-fn overlap_rules(db: &Db) {
+/// A file another session's Work holds is refused once, its holder is asked, and a repeat goes
+/// through; the holder hears of it once, under its Work.
+fn a_work_hold_refuses_once_and_asks_its_lead(db: &Db) {
     let store = db.open();
-    let a = agent(&*store, 1, "a");
-    let b = agent(&*store, 2, "b");
-    let table = [
-        ("src/a.rs", "src/a.rs", true),
-        ("src/a.rs", "src/a.rs.bak", false),
-        ("src/**", "srcx/a", false),
-        ("src/**", "src/x/y", true),
-        ("src/a/**", "src/**", true),
-        ("src", "src/**", false),
-        ("a/b/**", "a/bc/d", false),
-    ];
-    for (row, (first, second, expected)) in table.iter().enumerate() {
-        // A distinct prefix per row keeps rows independent in one repository.
-        let (first, second) = (format!("t{row}/{first}"), format!("t{row}/{second}"));
-        let n = row as u128 * 2 + 1;
-        announce(&*store, &a, n, &[&first], T0);
-        let got = announce(&*store, &b, n + 1, &[&second], T0);
-        assert_eq!(!got.overlaps.is_empty(), *expected, "{first} {second}");
-    }
-    let expected = table.iter().filter(|row| row.2).count();
-    assert_eq!(notices(&*store, &a).len(), expected);
-    assert!(notices(&*store, &b).is_empty());
+    let alice = agent(&*store, 1, "a");
+    let bob = agent(&*store, 2, "b");
+    let work = start(&*store, &alice, "w", &["src/a.rs", "src/b.rs"], T0);
+    let refused = touch(&*store, &bob, "b", &["src/a.rs"], T0 + 1);
+    assert_eq!(refused.denied.len(), 1);
+    assert_eq!(refused.denied[0].intent.id, work.id);
+    assert_eq!(refused.denied[0].intent.session.as_deref(), Some("w"));
+    assert_eq!(refused.requested.len(), 1);
+    assert_eq!(refused.requested[0].1.id, work.id);
+    let repeat = touch(&*store, &bob, "b", &["src/a.rs"], T0 + 2);
+    assert!(repeat.denied.is_empty());
+    assert_eq!(repeat.repeated, ["src/a.rs"]);
+    // A file the Work covers only by a folder is not refused: a folder hold stays advisory.
+    start(&*store, &alice, "x", &["lib/**"], T0 + 3);
+    let folder = touch(&*store, &bob, "b", &["lib/c.rs"], T0 + 4);
+    assert!(folder.denied.is_empty());
+    assert_eq!(folder.overlaps.len(), 1);
+    assert_eq!(folder.overlaps[0].their_paths, ["lib/**"]);
+    // The holder's lead session is told of the request on its next touch.
+    let told = touch(&*store, &alice, "w", &[], T0 + 5);
+    assert!(
+        told.handoffs
+            .iter()
+            .any(|note| note.kind == "request" && note.path == "src/a.rs")
+    );
+    assert!(!notices(&*store, &alice).is_empty());
 }
 
-fn invalid_requests_are_rejected_without_events(db: &Db) {
+/// Granting a request to a Work hold releases the file from the Work's scope, and the requester
+/// with no Work then holds it.
+fn a_work_holder_grant_releases_the_file_from_its_scope(db: &Db) {
     let store = db.open();
-    let a = agent(&*store, 1, "a");
-    let control = "a\u{1}b";
-    for spec in [
-        "../x",
-        "a/../b",
-        "/etc/passwd",
-        "a//b",
-        "a/",
-        "",
-        "a/./b",
-        "a\\b",
-        "C:/x",
-        "a/**/b",
-        "*.rs",
-        "**",
-        "a/*",
-        control,
-        "a\0b",
-    ] {
-        let result = store.announce_intent(&a.token, &intent(1, &[spec]), T0);
-        assert!(matches!(result, Err(HubError::Invalid(_))), "{spec:?}");
-    }
-    let many: Vec<String> = (0..257).map(|i| format!("p{i}")).collect();
-    let mut cases = vec![
-        NewIntent {
-            paths: vec![],
-            ..intent(1, &["a"])
-        },
-        NewIntent {
-            paths: many,
-            ..intent(1, &["a"])
-        },
-        NewIntent {
-            ttl_seconds: 0,
-            ..intent(1, &["a"])
-        },
-        NewIntent {
-            ttl_seconds: MAX_INTENT_TTL_SECONDS + 1,
-            ..intent(1, &["a"])
-        },
-        NewIntent {
-            id: "int_nothex".into(),
-            ..intent(1, &["a"])
-        },
-        NewIntent {
-            task: String::new(),
-            ..intent(1, &["a"])
-        },
-    ];
-    cases.push(NewIntent {
-        id: id(1).to_uppercase(),
-        ..intent(1, &["a"])
-    });
-    for case in cases {
-        let result = store.announce_intent(&a.token, &case, T0);
-        assert!(matches!(result, Err(HubError::Invalid(_))), "{case:?}");
-    }
-    assert!(matches!(
-        store.renew_intent(&a.token, &id(1), 0, T0),
-        Err(HubError::Invalid(_))
-    ));
-    assert!(intent_events(&*store).is_empty());
-    assert!(
-        store
-            .live_intents(&crate::repository_scope::github(REPO, None), T0, 10)
-            .unwrap()
-            .is_empty()
-    );
-    // The maximum is accepted.
-    let max = NewIntent {
-        ttl_seconds: MAX_INTENT_TTL_SECONDS,
-        ..intent(1, &["a"])
-    };
-    let got = store.announce_intent(&a.token, &max, T0).unwrap();
-    assert_eq!(got.intent.expires_at, T0 + MAX_INTENT_TTL_SECONDS);
-}
-
-fn server_clock_expiry_and_renew(db: &Db) {
-    let store = db.open();
-    let a = agent(&*store, 1, "a");
-    let b = agent(&*store, 2, "b");
-    let short = NewIntent {
-        ttl_seconds: 60,
-        ..intent(1, &["x/f.rs"])
-    };
-    store.announce_intent(&a.token, &short, T0).unwrap();
-    let probe = |n: u128, now: i64| {
-        let probe = NewIntent {
-            ttl_seconds: 1,
-            ..intent(n, &["x/f.rs"])
-        };
-        store
-            .announce_intent(&b.token, &probe, now)
-            .unwrap()
-            .overlaps
-    };
-    assert_eq!(probe(2, T0 + 59).len(), 1);
-    assert!(probe(3, T0 + 60).is_empty());
-    assert!(
-        store
-            .renew_intent(&a.token, &id(1), 100, T0 + 61)
-            .unwrap()
-            .is_none()
-    );
-    assert!(
-        store
-            .live_intents(&crate::repository_scope::github(REPO, None), T0 + 61, 10)
-            .unwrap()
-            .is_empty()
-    );
-
-    let second = NewIntent {
-        ttl_seconds: 60,
-        ..intent(4, &["y/f.rs"])
-    };
-    store.announce_intent(&a.token, &second, T0).unwrap();
-    let renewed = store
-        .renew_intent(&a.token, &id(4), 100, T0 + 30)
+    let alice = agent(&*store, 1, "a");
+    let bob = agent(&*store, 2, "b");
+    let work = start(&*store, &alice, "w", &["src/a.rs", "src/b.rs"], T0);
+    touch(&*store, &bob, "b", &["src/a.rs"], T0 + 1);
+    let granted = store
+        .answer_handoff(&alice.token, Some("w"), "src/a.rs", true, None, T0 + 2)
+        .unwrap();
+    assert!(matches!(granted, Answered::Granted { .. }), "{granted:?}");
+    let after = store
+        .work_get(&alice.token, &work.id, T0 + 2)
         .unwrap()
         .unwrap();
-    assert_eq!(renewed.expires_at, T0 + 130);
-    let probe = NewIntent {
-        ttl_seconds: 1,
-        ..intent(5, &["y/f.rs"])
-    };
-    let seen = store.announce_intent(&b.token, &probe, T0 + 100).unwrap();
-    assert_eq!(seen.overlaps.len(), 1);
-    assert_eq!(seen.overlaps[0].intent.expires_at, T0 + 130);
-    let live = store
-        .live_intents(&crate::repository_scope::github(REPO, None), T0 + 100, 10)
-        .unwrap();
-    assert!(live.iter().any(|intent| intent.id == id(4)));
+    assert_eq!(after.scope, ["src/b.rs"]);
+    let held = holds(&*store, T0 + 2);
     assert!(
-        store
-            .live_intents(&crate::repository_scope::github(REPO, None), T0 + 130, 10)
-            .unwrap()
-            .is_empty()
+        held.iter()
+            .any(|(id, paths)| id.starts_with("int_") && paths == &["src/a.rs"]),
+        "{held:?}"
     );
-}
-
-fn release_stops_notices(db: &Db) {
-    let store = db.open();
-    let a = agent(&*store, 1, "a");
-    let b = agent(&*store, 2, "b");
-    announce(&*store, &a, 1, &["r/**"], T0);
-    // Another token can neither renew nor release it.
-    assert!(
-        store
-            .renew_intent(&b.token, &id(1), 60, T0 + 1)
-            .unwrap()
-            .is_none()
-    );
-    assert!(!store.release_intent(&b.token, &id(1), T0 + 1).unwrap());
-    assert_eq!(
-        store
-            .live_intents(&crate::repository_scope::github(REPO, None), T0 + 1, 10)
-            .unwrap()
-            .len(),
-        1
-    );
-    assert!(store.release_intent(&a.token, &id(1), T0 + 10).unwrap());
-    assert!(!store.release_intent(&a.token, &id(1), T0 + 11).unwrap());
-    assert!(!store.release_intent(&a.token, &id(99), T0 + 11).unwrap());
-    assert!(
-        store
-            .renew_intent(&a.token, &id(1), 60, T0 + 12)
-            .unwrap()
-            .is_none()
-    );
-    assert!(
-        store
-            .live_intents(&crate::repository_scope::github(REPO, None), T0 + 12, 10)
-            .unwrap()
-            .is_empty()
-    );
-    let got = announce(&*store, &b, 2, &["r/f"], T0 + 20);
-    assert!(got.overlaps.is_empty());
-    assert!(notices(&*store, &a).is_empty());
-    let result = store.announce_intent(&a.token, &intent(1, &["r/**"]), T0 + 30);
-    assert!(matches!(result, Err(HubError::Invalid(_))));
-}
-
-fn repository_scope(db: &Db) {
-    let store = db.open();
-    let a = agent(&*store, 1, "a");
-    let x = agent_in(&*store, "acme/other", "github", 2, "x");
-    let c = agent(&*store, 3, "c");
-    announce(&*store, &a, 1, &["a/**"], T0);
-    let got = announce(&*store, &x, 2, &["a/f"], T0);
-    assert!(got.overlaps.is_empty());
-    assert!(notices(&*store, &a).is_empty());
-    assert!(notices(&*store, &x).is_empty());
-    let widgets = store
-        .live_intents(&crate::repository_scope::github(REPO, None), T0, 10)
-        .unwrap();
-    assert_eq!(widgets.iter().map(|i| &i.id).collect::<Vec<_>>(), [&id(1)]);
-    let other = store
-        .live_intents(&crate::repository_scope::github("acme/other", None), T0, 10)
-        .unwrap();
-    assert_eq!(other.iter().map(|i| &i.id).collect::<Vec<_>>(), [&id(2)]);
-    // An id held by another token is refused, in the same repository or another.
-    for taker in [&x, &c] {
-        let result = store.announce_intent(&taker.token, &intent(1, &["z"]), T0);
-        assert!(matches!(result, Err(HubError::Invalid(_))));
-    }
-    assert_eq!(
-        store
-            .live_intents(&crate::repository_scope::github(REPO, None), T0, 10)
-            .unwrap()
-            .len(),
-        1
-    );
-}
-
-fn idempotent_and_incremental(db: &Db) {
-    let store = db.open();
-    let a = agent(&*store, 1, "a");
-    let b = agent(&*store, 2, "b");
-    let c = agent(&*store, 3, "c");
-    announce(&*store, &a, 1, &["s/**"], T0);
-    announce(&*store, &c, 3, &["t/**"], T0);
-    let first = announce(&*store, &b, 2, &["s/f"], T0);
-    let events = store.events_after(0, 1000).unwrap().len();
-    let again = announce(&*store, &b, 2, &["s/f"], T0);
-    assert_eq!(again, first);
-    assert_eq!(store.events_after(0, 1000).unwrap().len(), events);
-    assert_eq!(
-        (notices(&*store, &a).len(), notices(&*store, &c).len()),
-        (1, 0)
-    );
-
-    // Adding a path notifies only the intent that overlaps the added path.
-    let wider = announce(&*store, &b, 2, &["s/f", "t/g"], T0);
-    assert_eq!(wider.overlaps.len(), 2);
-    assert_eq!(
-        (notices(&*store, &a).len(), notices(&*store, &c).len()),
-        (1, 1)
-    );
-    let got = notices(&*store, &c);
-    assert_eq!(data(&got[0])["their_paths"], json!(["t/g"]));
-    // Dropping a path notifies nobody.
-    announce(&*store, &b, 2, &["s/f"], T0);
-    assert_eq!(
-        (notices(&*store, &a).len(), notices(&*store, &c).len()),
-        (1, 1)
-    );
-}
-
-fn events_are_appended_once(db: &Db) {
-    let store = db.open();
-    let a = agent(&*store, 1, "a");
-    let b = agent(&*store, 2, "b");
-    announce(&*store, &a, 1, &["e/**"], T0);
-    announce(&*store, &b, 2, &["e/f"], T0);
+    // The file was all the Work had left: a second grant releases the whole reservation.
+    touch(&*store, &bob, "b", &["src/b.rs"], T0 + 3);
     store
-        .renew_intent(&a.token, &id(1), 900, T0 + 5)
-        .unwrap()
+        .answer_handoff(&alice.token, Some("w"), "src/b.rs", true, None, T0 + 4)
         .unwrap();
-    // The same announce with a new lifetime only moves the expiry.
-    let same = NewIntent {
-        ttl_seconds: 700,
-        ..intent(2, &["e/f"])
-    };
-    store.announce_intent(&b.token, &same, T0 + 6).unwrap();
-    // A change of only the paths, wider or narrower, is no new announce; a new branch is.
-    announce(&*store, &b, 2, &["e/f", "e/g"], T0 + 6);
-    announce(&*store, &b, 2, &["e/f"], T0 + 6);
-    let moved = NewIntent {
-        branch: Some("other".into()),
-        ..intent(2, &["e/f"])
-    };
-    store.announce_intent(&b.token, &moved, T0 + 6).unwrap();
-    assert!(store.release_intent(&a.token, &id(1), T0 + 7).unwrap());
-    let kinds: Vec<(&str, String)> = vec![
-        ("intent_announced", id(1)),
-        ("intent_announced", id(2)),
-        ("intent_notice", id(1)),
-        ("intent_renewed", id(1)),
-        ("intent_renewed", id(2)),
-        ("intent_paths_changed", id(2)),
-        ("intent_notice", id(1)),
-        ("intent_paths_changed", id(2)),
-        ("intent_announced", id(2)),
-        ("intent_released", id(1)),
-    ];
-    let got = intent_events(&*store);
-    let got: Vec<(&str, String)> = got.iter().map(|(k, s)| (k.as_str(), s.clone())).collect();
-    assert_eq!(got, kinds);
-    for event in store.events_after(0, 1000).unwrap() {
-        assert!(event.id.starts_with("evt_"), "{}", event.id);
-        let data = data(&event);
-        let text = event.data.to_lowercase();
-        assert!(
-            !text.contains("digest") && !text.contains("secret"),
-            "{text}"
-        );
-        if event.kind == "intent_announced" {
-            assert_eq!(data["repository"], REPO);
-            assert!(data["paths"].is_array());
-        }
-    }
+    assert!(holds(&*store, T0 + 4).iter().all(|(id, _)| id != &work.id));
 }
 
-fn inactive_tokens_are_refused(db: &Db) {
+/// The live holds of a repository list its own Work only, filtered before the limit applies, so
+/// Work in other repositories never crowds them out, and a caller asking one past its cap sees
+/// that more exist.
+fn live_holds_list_only_the_repositorys_work(db: &Db) {
     let store = db.open();
-    let revoked = agent(&*store, 1, "revoked");
-    let expired = agent(&*store, 2, "expired");
-    let disabled = agent(&*store, 3, "disabled");
-    for (n, who) in [(1, &revoked), (2, &expired), (3, &disabled)] {
-        announce(&*store, who, n, &[&format!("u{n}/f")], T0);
+    let alice = agent(&*store, 1, "a");
+    let elsewhere = agent_in(&*store, "acme/other", "github", 2, "b");
+    for n in 0..3 {
+        start(
+            &*store,
+            &elsewhere,
+            &format!("o{n}"),
+            &[&format!("src/{n}.rs")],
+            T0,
+        );
     }
-    let before = intent_events(&*store);
-    store.revoke_agent_token(&revoked.token).unwrap();
-    store.set_user_disabled(&disabled.owner.id, true).unwrap();
-    let later = unix_now() + TTL + 10;
-    for (n, who, now) in [
-        (1, &revoked, T0 + 1),
-        (2, &expired, later),
-        (3, &disabled, T0 + 1),
-    ] {
-        let result = store.announce_intent(&who.token, &intent(n + 10, &["v"]), now);
-        assert!(matches!(result, Err(HubError::Unauthorized)), "{n}");
-        let result = store.renew_intent(&who.token, &id(n), 60, now);
-        assert!(matches!(result, Err(HubError::Unauthorized)), "{n}");
-        let result = store.release_intent(&who.token, &id(n), now);
-        assert!(matches!(result, Err(HubError::Unauthorized)), "{n}");
-    }
-    assert_eq!(intent_events(&*store), before);
+    let first = start(&*store, &alice, "w1", &["src/a.rs"], T0);
+    let second = start(&*store, &alice, "w2", &["src/b.rs"], T0);
+    let ids: Vec<String> = holds(&*store, T0).into_iter().map(|(id, _)| id).collect();
+    let mut want = vec![first.id, second.id];
+    want.sort();
+    assert_eq!(ids, want);
+    let scope = crate::repository_scope::github(REPO, None);
+    assert_eq!(store.live_intents(&scope, T0, 1).unwrap().len(), 1);
 }
 
-const REPEATS: u128 = 5;
-
-/// The fastest of `REPEATS` timed announces over `n` held intents of 50 paths each: a 50-path
-/// announce overlapping five of them, and a broad one overlapping all of them. Load only adds
-/// time, so the minimum is the least noisy estimate of the work.
-fn announce_costs(store: &dyn Store, n: u128) -> (Duration, Duration) {
-    let a = agent(store, n as i64, &format!("a{n}"));
-    let root = format!("app{n}");
-    let base = n * 100;
-    let long = NewIntent {
-        ttl_seconds: TTL,
-        ..intent(0, &["x"])
-    };
-    for i in 0..n {
-        let mut paths: Vec<String> = (0..45).map(|j| format!("{root}/svc{i}/f{j}.rs")).collect();
-        paths.extend((0..5).map(|j| format!("{root}/svc{i}/d{j}/**")));
-        let new = NewIntent {
-            id: id(base + i),
-            paths,
-            ..long.clone()
-        };
-        store.announce_intent(&a.token, &new, T0).unwrap();
-    }
-    let mut few = Duration::MAX;
-    for r in 0..REPEATS {
-        let mut paths: Vec<String> = (5 * r + 1..=5 * r + 5)
-            .flat_map(|k| {
-                [
-                    format!("{root}/svc{k}/f0.rs"),
-                    format!("{root}/svc{k}/d0/y.rs"),
-                ]
-            })
-            .collect();
-        paths.extend((0..40).map(|j| format!("elsewhere{n}/r{r}/n{j}.rs")));
-        assert_eq!(paths.len(), 50);
-        let new = NewIntent {
-            id: id(base + n + r),
-            paths,
-            ..long.clone()
-        };
-        let started = Instant::now();
-        let announced = store.announce_intent(&a.token, &new, T0).unwrap();
-        few = few.min(started.elapsed());
-        assert_eq!(announced.overlaps.len(), 5);
-        assert!(announced.overlaps.iter().all(|o| o.their_paths.len() == 2));
-    }
-    let mut broad = Duration::MAX;
-    for r in 0..REPEATS {
-        let new = NewIntent {
-            id: id(base + n + REPEATS + r),
-            paths: vec![format!("{root}/**")],
-            ..long.clone()
-        };
-        let started = Instant::now();
-        let announced = store.announce_intent(&a.token, &new, T0).unwrap();
-        broad = broad.min(started.elapsed());
-        // The setup intents, the 50-path ones and the earlier broad ones.
-        assert_eq!(announced.overlaps.len() as u128, n + REPEATS + r);
-    }
-    // Every broad announce notifies the holder of each overlapped intent.
-    assert!(notices(store, &a).len() as u128 >= n.min(1000));
-    (few, broad)
-}
-
-/// Announce must stay at most linear in held intents. Comparing 10N with N in one run cancels
-/// host speed and load: linear work grows about 10x and quadratic 100x, so 30x (their
-/// geometric midpoint) separates them without a wall-clock budget.
-fn scale(db: &Db) {
-    let store = db.open();
-    let (few_small, broad_small) = announce_costs(&*store, 100);
-    let (few_large, broad_large) = announce_costs(&*store, 1000);
-    for (name, small, large) in [
-        ("50-path", few_small, few_large),
-        ("broad", broad_small, broad_large),
-    ] {
-        let ratio = large.as_secs_f64() / small.as_secs_f64();
-        eprintln!(
-            "{name} announce: {small:?} over 100 intents, {large:?} over 1,000 ({ratio:.1}x)"
-        );
-        assert!(
-            ratio < 30.0,
-            "{name} announce grew {ratio:.1}x for 10x intents"
-        );
+/// Two hub processes on one database: racing overlapping first edits see each other.
+fn racing_touches_see_each_other(db: &Db) {
+    let (first, second) = (db.open(), db.open());
+    let alice = agent(&*first, 1, "a");
+    let bob = agent(&*first, 2, "b");
+    for round in 0..20_u128 {
+        let path = format!("src/{round}.rs");
+        let barrier = std::sync::Barrier::new(2);
+        let seen: usize = std::thread::scope(|scope| {
+            let a = scope.spawn(|| {
+                barrier.wait();
+                let touched = touch(&*first, &alice, &format!("a{round}"), &[&path], T0);
+                touched.overlaps.len() + touched.denied.len()
+            });
+            let b = scope.spawn(|| {
+                barrier.wait();
+                let touched = touch(&*second, &bob, &format!("b{round}"), &[&path], T0);
+                touched.overlaps.len() + touched.denied.len()
+            });
+            a.join().unwrap() + b.join().unwrap()
+        });
+        assert_eq!(seen, 1, "round {round}");
     }
 }
 
@@ -609,94 +284,12 @@ macro_rules! conformance {
     };
 }
 
-/// Keys that sort between `a/b/` and `a/b0` only in byte order; Postgres needs COLLATE "C".
-fn byte_order_matching(db: &Db) {
-    let store = db.open();
-    let alice = agent(&*store, 1, "a");
-    let bob = agent(&*store, 2, "b");
-    let keys = ["a/B/x", "a/b-x", "a/b.rs", "a/b_c", "a/b0", "a/b/c"];
-    for (n, key) in keys.iter().enumerate() {
-        announce(&*store, &alice, 10 + n as u128, &[key], T0);
-    }
-    let overlapping = |n: u128, path: &str| -> Vec<String> {
-        announce(&*store, &bob, n, &[path], T0)
-            .overlaps
-            .into_iter()
-            .map(|overlap| overlap.intent.id)
-            .collect()
-    };
-    assert_eq!(overlapping(20, "a/b/**"), [id(15)]);
-    assert_eq!(overlapping(21, "a/B/**"), [id(10)]);
-    assert_eq!(overlapping(22, "a/b0"), [id(14)]);
-}
-
-fn reannounce_after_expiry_notices_again(db: &Db) {
-    let store = db.open();
-    let alice = agent(&*store, 1, "a");
-    let bob = agent(&*store, 2, "b");
-    announce(&*store, &alice, 1, &["src/a.rs"], T0);
-    announce(&*store, &bob, 2, &["src/a.rs"], T0);
-    assert_eq!(notices(&*store, &alice).len(), 1);
-    store
-        .renew_intent(&alice.token, &id(1), 600, T0 + 500)
-        .unwrap()
-        .unwrap();
-    // Bob's intent expired at T0 + 600, so coming back is new work again.
-    announce(&*store, &bob, 2, &["src/a.rs"], T0 + 700);
-    assert_eq!(notices(&*store, &alice).len(), 2);
-    let mut retask = intent(2, &["src/a.rs"]);
-    retask.task = "another task".into();
-    store
-        .announce_intent(&bob.token, &retask, T0 + 701)
-        .unwrap();
-    assert_eq!(
-        notices(&*store, &alice).len(),
-        2,
-        "a task-only change adds no path"
-    );
-}
-
-/// Two hub processes on one database: racing overlapping announces see each other.
-fn racing_announces_see_each_other(db: &Db) {
-    let (first, second) = (db.open(), db.open());
-    let alice = agent(&*first, 1, "a");
-    let bob = agent(&*first, 2, "b");
-    for round in 0..20_u128 {
-        let path = format!("src/{round}.rs");
-        let barrier = std::sync::Barrier::new(2);
-        let seen: usize = std::thread::scope(|scope| {
-            let a = scope.spawn(|| {
-                barrier.wait();
-                announce(&*first, &alice, 100 + round, &[&path], T0)
-                    .overlaps
-                    .len()
-            });
-            let b = scope.spawn(|| {
-                barrier.wait();
-                announce(&*second, &bob, 200 + round, &[&path], T0)
-                    .overlaps
-                    .len()
-            });
-            a.join().unwrap() + b.join().unwrap()
-        });
-        assert_eq!(seen, 1, "round {round}");
-    }
-}
-
 conformance!(
-    attributed_overlap_and_notice,
-    overlap_rules,
-    invalid_requests_are_rejected_without_events,
-    server_clock_expiry_and_renew,
-    release_stops_notices,
-    repository_scope,
-    idempotent_and_incremental,
-    events_are_appended_once,
-    inactive_tokens_are_refused,
-    scale,
-    byte_order_matching,
-    reannounce_after_expiry_notices_again,
-    racing_announces_see_each_other,
+    a_session_with_work_holds_through_it,
+    a_work_hold_refuses_once_and_asks_its_lead,
+    a_work_holder_grant_releases_the_file_from_its_scope,
+    racing_touches_see_each_other,
+    live_holds_list_only_the_repositorys_work,
 );
 
 struct Hub {
@@ -765,29 +358,70 @@ impl Hub {
     }
 }
 
-fn announce_body(n: u128, paths: &[&str]) -> String {
-    json!({"intent_id": id(n), "task": "t", "paths": paths, "ttl_s": 600}).to_string()
-}
-
 const INTENTS: &str = "/v1/hub/repos/acme%2Fwidgets/intents";
 const NOTICES: &str = "/v1/hub/repos/acme%2Fwidgets/notices";
 const ACTIVITY: &str = "/v1/hub/repos/acme%2Fwidgets/activity";
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn long_poll_delivers_a_notice_and_overlap_is_not_a_denial() {
+async fn plain_intent_routes_are_gone() {
+    let hub = Hub::start().await;
+    let alice = hub.secret(1, "a");
+    let body = json!({"intent_id": format!("int_{}", "1".repeat(32)), "task": "t",
+        "paths": ["src/a.rs"], "ttl_s": 600})
+    .to_string();
+    let id = format!("int_{}", "1".repeat(32));
+    for (method, path, body) in [
+        (
+            reqwest::Method::POST,
+            INTENTS.to_owned(),
+            Some(body.as_str()),
+        ),
+        (reqwest::Method::GET, INTENTS.to_owned(), None),
+        (
+            reqwest::Method::POST,
+            format!("{INTENTS}/{id}/renew"),
+            Some(r#"{"ttl_s":600}"#),
+        ),
+        (reqwest::Method::DELETE, format!("{INTENTS}/{id}"), None),
+    ] {
+        let (status, reply) = hub.call(method.clone(), &path, Some(&alice), body).await;
+        assert_eq!(status, 410, "{method} {path}");
+        assert_eq!(reply["error"], "gone", "{method} {path}");
+        assert!(
+            reply["message"]
+                .as_str()
+                .unwrap()
+                .contains("agentscm_start"),
+            "{reply}"
+        );
+    }
+    assert!(
+        hub.store
+            .events_after(0, 100)
+            .unwrap()
+            .iter()
+            .all(|e| !e.kind.starts_with("intent_"))
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn long_poll_delivers_a_notice_to_a_work_hold() {
     let hub = Hub::start().await;
     let alice = hub.secret(1, "billing-agent");
     let bob = hub.secret(2, "docs-agent");
-    let post = reqwest::Method::POST;
-    let (status, _) = hub
-        .call(
-            post.clone(),
-            INTENTS,
-            Some(&alice),
-            Some(&announce_body(1, &["src/**"])),
-        )
-        .await;
-    assert_eq!(status, 200);
+    let token = |secret: &str| {
+        let digest = agent_token_digest(secret).unwrap();
+        let principal = hub
+            .store
+            .authenticate(&digest, unix_now())
+            .unwrap()
+            .unwrap();
+        Agent {
+            token: principal.token_id,
+        }
+    };
+    let (alice_agent, bob_agent) = (token(&alice), token(&bob));
+    let work = start(&*hub.store, &alice_agent, "w", &["src/**"], unix_now());
 
     let url = format!("{NOTICES}?wait=20");
     let started = Instant::now();
@@ -804,60 +438,22 @@ async fn long_poll_delivers_a_notice_and_overlap_is_not_a_denial() {
         })
     };
     tokio::time::sleep(Duration::from_millis(300)).await;
-    let (status, body) = hub
-        .call(
-            post,
-            INTENTS,
-            Some(&bob),
-            Some(&announce_body(2, &["src/a.rs"])),
-        )
-        .await;
-    assert_eq!(status, 200);
-    let overlap = &body["overlaps"][0];
-    assert_eq!(overlap["intent"]["id"], json!(id(1)));
-    assert_eq!(overlap["intent"]["agent"]["name"], "billing-agent");
-    assert_eq!(overlap["intent"]["owner"]["login"], "user1");
-    assert_eq!(overlap["their_paths"], json!(["src/**"]));
-    assert_eq!(overlap["your_paths"], json!(["src/a.rs"]));
-    assert_eq!(body["intent"]["agent"]["name"], "docs-agent");
+    let touched = touch(&*hub.store, &bob_agent, "b", &["src/a.rs"], unix_now());
+    // A folder hold is advisory: the edit is not refused, and the overlap names the Work.
+    assert!(touched.denied.is_empty());
+    assert_eq!(touched.overlaps[0].intent.id, work.id);
+    assert_eq!(touched.overlaps[0].their_paths, ["src/**"]);
 
     let reply = waiting.await.unwrap();
     assert!(
-        // Half the 20 s wait: the announce woke the poll rather than its deadline ending it.
         started.elapsed() < Duration::from_secs(10),
         "{:?}",
         started.elapsed()
     );
     let notices = reply["notices"].as_array().unwrap();
-    assert_eq!(notices.len(), 1);
-    assert_eq!(notices[0]["intent"], json!(id(1)));
+    assert_eq!(notices.len(), 1, "{reply}");
+    assert_eq!(notices[0]["intent"], json!(work.id));
     assert_eq!(notices[0]["notice"]["agent"], "docs-agent");
-    assert_eq!(notices[0]["notice"]["about"], json!(id(2)));
-    assert_eq!(reply["cursor"], notices[0]["seq"]);
-
-    // Nothing newer: an immediate poll is empty and keeps the cursor.
-    let after = reply["cursor"].as_i64().unwrap();
-    let (status, empty) = hub
-        .call(
-            reqwest::Method::GET,
-            &format!("{NOTICES}?after={after}"),
-            Some(&alice),
-            None,
-        )
-        .await;
-    assert_eq!(status, 200);
-    assert_eq!(empty, json!({"notices": [], "cursor": after}));
-    // A wait with nothing to deliver ends at its deadline.
-    let started = Instant::now();
-    let url = format!("{NOTICES}?after={after}&wait=1");
-    let (status, empty) = hub
-        .call(reqwest::Method::GET, &url, Some(&alice), None)
-        .await;
-    assert_eq!(
-        (status, empty["notices"].as_array().unwrap().len()),
-        (200, 0)
-    );
-    assert!(started.elapsed() >= Duration::from_millis(900));
     // The other holder has no notices.
     let (_, none) = hub
         .call(reqwest::Method::GET, NOTICES, Some(&bob), None)
@@ -866,30 +462,18 @@ async fn long_poll_delivers_a_notice_and_overlap_is_not_a_denial() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn requests_are_authenticated_scoped_and_validated() {
+async fn notices_are_authenticated_scoped_and_validated() {
     let hub = Hub::start().await;
     let alice = hub.secret(1, "a");
-    let (get, post, delete) = (
-        reqwest::Method::GET,
-        reqwest::Method::POST,
-        reqwest::Method::DELETE,
-    );
-    let valid = announce_body(1, &["a/b.rs"]);
-    let (status, body) = hub.call(post.clone(), INTENTS, None, Some(&valid)).await;
-    crate::assert_hub_error!((status, body), (401, json!({"error": "unauthorized"})));
+    let get = reqwest::Method::GET;
     assert_eq!(hub.call(get.clone(), NOTICES, None, None).await.0, 401);
     assert_eq!(
-        hub.call(get.clone(), INTENTS, Some("bogus"), None).await.0,
+        hub.call(get.clone(), NOTICES, Some("bogus"), None).await.0,
         401
     );
-
-    // Other repositories, and anything that is not one encoded segment, are 404.
     for path in [
-        "/v1/hub/repos/acme%2Fother/intents",
         "/v1/hub/repos/acme%2Fother/notices",
-        "/v1/hub/repos/acme/intents",
-        "/v1/hub/repos/acme/widgets/intents",
-        "/v1/hub/repos/acme%2F..%2Fwidgets/intents",
+        "/v1/hub/repos/acme/widgets/notices",
     ] {
         let (status, body) = hub.call(get.clone(), path, Some(&alice), None).await;
         crate::assert_hub_error!(
@@ -898,36 +482,6 @@ async fn requests_are_authenticated_scoped_and_validated() {
             "{path}"
         );
     }
-    let other = "/v1/hub/repos/acme%2Fother/intents";
-    assert_eq!(
-        hub.call(post.clone(), other, Some(&alice), Some(&valid))
-            .await
-            .0,
-        404
-    );
-
-    let bad_bodies = [
-        json!({"intent_id": id(1), "task": "t", "paths": ["a"], "ttl_s": 60, "extra": 1}),
-        json!({"intent_id": id(1), "task": "t", "paths": ["a/**/b"], "ttl_s": 60}),
-        json!({"intent_id": id(1), "task": "t", "paths": [], "ttl_s": 60}),
-        json!({"intent_id": id(1), "task": "t", "paths": ["a"], "ttl_s": 0}),
-        json!({"intent_id": "nope", "task": "t", "paths": ["a"], "ttl_s": 60}),
-        json!({"task": "t", "paths": ["a"], "ttl_s": 60}),
-    ];
-    for body in bad_bodies {
-        let (status, reply) = hub
-            .call(post.clone(), INTENTS, Some(&alice), Some(&body.to_string()))
-            .await;
-        crate::assert_hub_error!(
-            (status, reply),
-            (400, json!({"error": "invalid_request"})),
-            "{body}"
-        );
-    }
-    let (status, _) = hub
-        .call(post.clone(), INTENTS, Some(&alice), Some("not json"))
-        .await;
-    assert_eq!(status, 400);
     for query in ["wait=abc", "wait=26", "after=-1", "after=x", "foo=1"] {
         let url = format!("{NOTICES}?{query}");
         let (status, reply) = hub.call(get.clone(), &url, Some(&alice), None).await;
@@ -937,53 +491,8 @@ async fn requests_are_authenticated_scoped_and_validated() {
             "{query}"
         );
     }
-    assert!(
-        hub.store
-            .live_intents(&crate::repository_scope::github(REPO, None), unix_now(), 10)
-            .unwrap()
-            .is_empty()
-    );
-
-    let (status, body) = hub
-        .call(post.clone(), INTENTS, Some(&alice), Some(&valid))
-        .await;
-    assert_eq!(status, 200);
-    assert_eq!(body["overlaps"], json!([]));
-    let (_, listed) = hub.call(get.clone(), INTENTS, Some(&alice), None).await;
-    assert_eq!(listed["truncated"], false);
-    assert_eq!(listed["intents"][0]["paths"], json!(["a/b.rs"]));
-
-    let renew = format!("{INTENTS}/{}/renew", id(1));
-    let (status, body) = hub
-        .call(post.clone(), &renew, Some(&alice), Some(r#"{"ttl_s":900}"#))
-        .await;
-    assert_eq!(status, 200);
-    assert!(body["intent"]["expires_at"].as_i64().unwrap() >= unix_now() + 890);
-    let unknown = format!("{INTENTS}/{}/renew", id(9));
-    let (status, _) = hub
-        .call(
-            post.clone(),
-            &unknown,
-            Some(&alice),
-            Some(r#"{"ttl_s":900}"#),
-        )
-        .await;
-    assert_eq!(status, 404);
-    let (status, _) = hub
-        .call(post.clone(), &renew, Some(&alice), Some(r#"{"ttl_s":0}"#))
-        .await;
-    assert_eq!(status, 400);
-
-    let release = format!("{INTENTS}/{}", id(1));
-    let (status, body) = hub.call(delete.clone(), &release, Some(&alice), None).await;
-    assert_eq!((status, body), (200, json!({"released": true})));
-    let (status, body) = hub.call(delete.clone(), &release, Some(&alice), None).await;
-    assert_eq!((status, body), (200, json!({"released": false})));
-    let gone = format!("{INTENTS}/{}", id(9));
-    let (_, body) = hub.call(delete, &gone, Some(&alice), None).await;
-    assert_eq!(body, json!({"released": false}));
-    let (_, listed) = hub.call(get, INTENTS, Some(&alice), None).await;
-    assert_eq!(listed["intents"], json!([]));
+    let (status, empty) = hub.call(get, NOTICES, Some(&alice), None).await;
+    assert_eq!((status, empty), (200, json!({"notices": [], "cursor": 0})));
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -1165,91 +674,5 @@ async fn activity_hand_off_events_carry_session_keys_and_no_session_ids() {
     assert_eq!(
         find("handoff_grant")["data"]["from"]["session"],
         json!({"key": key(&bob_token, "raw-requester-id"), "kind": "Claude Code"})
-    );
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_refused_announce_names_directory_paths_in_the_form_they_were_sent() {
-    use agentscm::hub::work::{WorkRole, WorkStart};
-    use agentscm::hub::work_transition::{
-        WorkTransitionActor, WorkTransitionKind, WorkTransitionRequest,
-    };
-    let hub = Hub::start().await;
-    let identity = ForgeIdentity {
-        provider: "github".into(),
-        host: "github.com".into(),
-        user_id: 1,
-    };
-    let user = hub.store.upsert_user(&identity, "user1").unwrap();
-    let (token, secret) = mint_agent_token(&*hub.store, &user.id, "a", REPO, TTL).unwrap();
-    let started = hub
-        .store
-        .work_start(
-            &token,
-            &WorkStart {
-                issue_choice: None,
-                work_id: None,
-                source: None,
-                request_key: Some("w".into()),
-                title: "Synthetic work".into(),
-                description: None,
-                session: "w".into(),
-                role: WorkRole::Lead,
-                scope: vec!["src/**".into()],
-                branch: None,
-                worktree: None,
-                next_action: None,
-                depends_on: vec![],
-                related_work: vec![],
-                takeover_generation: None,
-                preflight: None,
-            },
-            unix_now(),
-        )
-        .unwrap()
-        .item;
-    hub.store
-        .work_transition(
-            &WorkTransitionActor::Agent { token: &token },
-            &WorkTransitionRequest {
-                work_id: started.id.clone(),
-                operation_id: "rel".into(),
-                generation: started.generation,
-                expected_updated_seq: started.updated_seq,
-                session: Some("w".into()),
-                transition: WorkTransitionKind::Release,
-                reason: "synthetic reason".into(),
-                superseded_by: None,
-                participants: Vec::new(),
-                paths: Vec::new(),
-            },
-            unix_now(),
-        )
-        .unwrap();
-    let body = announce_body(1, &["src/b.rs", "lib/ok.rs", "src/sub/**", "src/a.rs"]);
-    let (status, reply) = hub
-        .call(
-            reqwest::Method::POST,
-            INTENTS,
-            Some(secret.expose()),
-            Some(&body),
-        )
-        .await;
-    assert_eq!(status, 400);
-    let mut keys: Vec<&str> = reply
-        .as_object()
-        .unwrap()
-        .keys()
-        .map(String::as_str)
-        .collect();
-    keys.sort_unstable();
-    for key in ["error", "message", "refused_paths", "retryable", "recovery"] {
-        assert!(keys.contains(&key), "{key}: {keys:?}");
-    }
-    assert_eq!(reply["error"], "invalid_request");
-    assert!(reply["message"].as_str().unwrap().contains(&started.id));
-    assert_eq!(
-        reply["refused_paths"],
-        json!(["src/a.rs", "src/b.rs", "src/sub/**"])
     );
 }

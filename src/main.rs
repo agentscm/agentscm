@@ -334,11 +334,8 @@ enum Command {
     /// Create a local branded Codex plugin marketplace for this installed executable.
     #[cfg(unix)]
     ClientPlugin(client_plugin::PluginArgs),
-    /// Announce and check work intents on a hub (advisory).
-    Intent {
-        #[command(subcommand)]
-        command: intent_cli::IntentCommand,
-    },
+    /// Retired (#353): says what replaced plain work intents. As an installed hook it exits 0.
+    Intent(intent_cli::IntentArgs),
     /// Run a trusted-local, pinned skill intent review operation from JSON stdin.
     #[cfg(unix)]
     IntentReview(intent_review_cli::IntentReviewArgs),
@@ -1088,7 +1085,7 @@ async fn run(cli: Cli) -> Result<RunExit> {
         Command::Client { command } => client_cli::run(command).await?,
         #[cfg(unix)]
         Command::ClientPlugin(args) => client_plugin::run(args)?,
-        Command::Intent { command } => intent_cli::run(command).await?,
+        Command::Intent(args) => intent_cli::run(args).await?,
         #[cfg(unix)]
         Command::IntentReview(args) => print_json(&intent_review_cli::run(args)?),
         Command::Deployed(args) => deployed_cli::run(args).await?,
@@ -1540,9 +1537,7 @@ fn telemetry_feature(command: &Command) -> Option<telemetry::Feature> {
         #[cfg(unix)]
         Command::Collisions(_) => Some(Feature::Collisions),
         Command::Autopsy(_) => Some(Feature::Autopsy),
-        Command::Intent { command } if intent_cli::telemetry_action(command) => {
-            Some(Feature::Intent)
-        }
+        Command::Intent(args) if intent_cli::telemetry_action(args) => Some(Feature::Intent),
         Command::Work { command } if work_cli::telemetry_action(command) => Some(Feature::Work),
         Command::Hub { command } if hub_cli::telemetry_action(command) => Some(Feature::Hub),
         Command::Team { command } if team_cli::telemetry_action(command) => Some(Feature::Team),

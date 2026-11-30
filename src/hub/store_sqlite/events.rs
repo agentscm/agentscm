@@ -25,7 +25,8 @@ impl SqliteStore {
         let mut statement = conn.prepare(
             "SELECT seq, id, at, kind, subject, data FROM hub_events
              WHERE seq > ?2 AND kind IN ('intent_notice', 'pr_notice')
-               AND subject IN (SELECT id FROM hub_intents WHERE token = ?1)
+               AND (subject IN (SELECT id FROM hub_intents WHERE token = ?1)
+                    OR subject IN (SELECT id FROM hub_work_items WHERE lead_token = ?1))
              ORDER BY seq LIMIT ?3",
         )?;
         let events = statement

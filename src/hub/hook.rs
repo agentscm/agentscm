@@ -1882,7 +1882,8 @@ impl Call {
                 *delivered = Some((principal.clone(), session, page));
                 let own = advice.touched.intent.as_ref().map(|i| i.id.as_str());
                 // The touch is committed; a failed listing must not report the whole call as unknown.
-                let listing = others_for(state, &principal, own)
+                // The start's Work summary already names each Work, so only sessions are listed.
+                let listing = others_for(state, &principal, own, true)
                     .await
                     .unwrap_or_else(|_| unknown("other agents could not be listed"));
                 let status = Outcome::advice(advice.text.clone(), advice.stop).status;

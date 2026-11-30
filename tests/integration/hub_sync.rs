@@ -333,14 +333,66 @@ impl Env {
         secret.expose().to_owned()
     }
 
+    /// A hold on `paths`, as the Hub keeps them since plain intents were retired (#353): Work
+    /// when it names a branch or a folder, else a session with no Work that edited the files.
+    /// Returns `{"id"}`, the hold's Work or intent id.
     async fn announce(&self, token: &str, n: u128, paths: &[&str], branch: Option<&str>) -> Value {
-        let body = json!({"intent_id": format!("int_{n:032x}"), "task": "rework billing",
-            "branch": branch, "paths": paths, "ttl_s": 3600});
-        let (status, reply) = self
-            .post("/v1/hub/repos/acme%2Fwidgets/intents", Some(token), body)
-            .await;
+        if branch.is_some() || paths.iter().any(|path| path.ends_with("/**")) {
+            let body = json!({"request_key": format!("hold-{n}"), "title": "rework billing",
+                "session": format!("s{n}"), "scope": paths, "branch": branch});
+            let (status, reply) = self.post("/v1/hub/standup/start", Some(token), body).await;
+            assert_eq!(status, 200, "{reply}");
+            assert!(reply["conflict"].is_null(), "{reply}");
+            return json!({"id": reply["item"]["id"]});
+        }
+        let store = self.store.clone();
+        let (token, paths) = (
+            token.to_owned(),
+            paths.iter().map(|p| (*p).to_owned()).collect(),
+        );
+        tokio::task::block_in_place(move || {
+            let digest = agentscm::hub::store::agent_token_digest(&token).unwrap();
+            let principal = store.authenticate(&digest, unix_now()).unwrap().unwrap();
+            let touched = store
+                .touch_session(
+                    &principal.token_id,
+                    &agentscm::hub::session::SessionCall {
+                        session: Some(format!("s{n}")),
+                        via: "hook:claude".into(),
+                        task: Some("rework billing".into()),
+                        paths,
+                        deny: false,
+                        report: false,
+                    },
+                    unix_now(),
+                )
+                .unwrap();
+            json!({"id": touched.intent.unwrap().id})
+        })
+    }
+
+    /// Ends the session `s{n}` of an `announce` hold with no Work, which lets go of its files.
+    fn release(&self, token: &str, n: u128) {
+        let store = self.store.clone();
+        let token = token.to_owned();
+        tokio::task::block_in_place(move || {
+            let digest = agentscm::hub::store::agent_token_digest(&token).unwrap();
+            let principal = store.authenticate(&digest, unix_now()).unwrap().unwrap();
+            assert!(
+                store
+                    .end_session(&principal.token_id, Some(&format!("s{n}")), unix_now())
+                    .unwrap()
+            );
+        });
+    }
+
+    /// What a generic hook's check of `paths` tells session `s{n}`, as its text.
+    async fn check(&self, token: &str, n: u128, paths: &[&str]) -> String {
+        let call = json!({"agent": "test-agent", "session": format!("s{n}"), "event": "check",
+            "paths": paths});
+        let (status, reply) = self.post("/v1/hub/hook/generic", Some(token), call).await;
         assert_eq!(status, 200, "{reply}");
-        reply
+        reply.to_string()
     }
 
     async fn work(&self, token: &str) -> Value {
@@ -2098,7 +2150,6 @@ async fn overlapping_pulls_notice_the_intent_and_outbound_is_opt_in() {
     env.refresh(&connection).await;
     let agent = env.agent(1, "alice", "billing-agent");
     let reply = env.announce(&agent, 1, &["src/billing.rs"], None).await;
-    assert_eq!(reply["pull_requests"], json!([]));
     add_pull(&env, 5, &["src/billing.rs", "README.md"]);
     add_pull(&env, 7, &["docs/unrelated.md"]);
     env.poll().await;
@@ -2108,7 +2159,7 @@ async fn overlapping_pulls_notice_the_intent_and_outbound_is_opt_in() {
     let list = first["notices"].as_array().unwrap();
     assert_eq!(list.len(), 1);
     assert_eq!(list[0]["kind"], "pr_notice");
-    assert_eq!(list[0]["intent"], format!("int_{:032x}", 1));
+    assert_eq!(list[0]["intent"], reply["id"]);
     let notice = &list[0]["notice"];
     assert_eq!(notice["about"], "pull_request");
     assert_eq!(
@@ -2133,16 +2184,11 @@ async fn overlapping_pulls_notice_the_intent_and_outbound_is_opt_in() {
             .len(),
         1
     );
-    // The announce reply lists the observed pull request that overlaps.
-    let again = env.announce(&agent, 2, &["README.md"], None).await;
-    assert_eq!(again["pull_requests"][0]["number"], 5);
-    assert_eq!(
-        again["pull_requests"][0]["their_paths"],
-        json!(["README.md"])
-    );
-    assert_eq!(
-        again["pull_requests"][0]["your_paths"],
-        json!(["README.md"])
+    // A check of a file names the observed pull request that changes it too.
+    let again = env.check(&agent, 2, &["README.md"]).await;
+    assert!(
+        again.contains("PR #5") && again.contains("README.md"),
+        "{again}"
     );
 
     // Outbound is off by default: nothing was written to GitHub.
@@ -2227,17 +2273,9 @@ async fn overlapping_pulls_notice_the_intent_and_outbound_is_opt_in() {
         1
     );
 
-    // Releasing every overlapping intent edits the comment to say so.
+    // Releasing every overlapping hold edits the comment to say so.
     for n in [1, 2] {
-        let (status, _) = env
-            .call(
-                Method::DELETE,
-                &format!("/v1/hub/repos/acme%2Fwidgets/intents/int_{n:032x}"),
-                Some(&agent),
-                None,
-            )
-            .await;
-        assert_eq!(status, 200);
+        env.release(&agent, n);
     }
     // Comments and statuses follow on the next poll, never from the request itself.
     assert!(
@@ -2547,21 +2585,21 @@ async fn branch_names_that_could_leave_the_url_are_refused_or_encoded() {
     env.install_widgets();
     env.refresh(&connection).await;
     let agent = env.agent(1, "alice", "agent");
-    let announce = |n: u128, branch: Option<&str>, base: Option<&str>| {
-        let body = json!({"intent_id": format!("int_{n:032x}"), "task": "t", "branch": branch,
-            "base": base, "paths": ["src/a.rs"], "ttl_s": 600});
-        env.post("/v1/hub/repos/acme%2Fwidgets/intents", Some(&agent), body)
+    // A hold's branch is its Work's, and Work takes only Git ref names.
+    let announce = |n: u128, branch: &str| {
+        let body = json!({"request_key": format!("hold-{n}"), "title": "t",
+            "session": format!("s{n}"), "scope": [format!("src/{n}.rs")], "branch": branch});
+        env.post("/v1/hub/standup/start", Some(&agent), body)
     };
     for bad in [
         "../../x", "a/../b", "a..b", "/abs", "a//b", "x y", "a:b", "a\\b", "a@{1}", "a.lock",
     ] {
-        assert_eq!(announce(1, Some(bad), None).await.0, 400, "branch {bad}");
-        assert_eq!(announce(2, None, Some(bad)).await.0, 400, "base {bad}");
+        assert_eq!(announce(1, bad).await.0, 400, "branch {bad}");
     }
-    assert_eq!(announce(3, Some("feat/ok"), Some("main")).await.0, 200);
+    assert_eq!(announce(3, "feat/ok").await.0, 200);
     // Odd but legal names are encoded, so they stay inside the branches path.
-    assert_eq!(announce(4, Some("%2e%2e/x"), None).await.0, 200);
-    assert_eq!(announce(5, Some("a%2Fb"), None).await.0, 200);
+    assert_eq!(announce(4, "%2e%2e/x").await.0, 200);
+    assert_eq!(announce(5, "a%2Fb").await.0, 200);
     env.poll().await;
     let paths: Vec<String> = env.fake.with(|s| {
         s.requests
@@ -2612,8 +2650,8 @@ async fn file_names_with_control_characters_never_reach_notices_or_comments() {
         body.contains("docs/ok.md") && !body.contains("org/team"),
         "{body}"
     );
-    let again = env.announce(&agent, 2, &["docs/**"], None).await;
-    assert!(!again.to_string().contains("org/team"));
+    let again = env.check(&agent, 2, &["docs/ok.md"]).await;
+    assert!(!again.contains("org/team"), "{again}");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -2741,17 +2779,6 @@ async fn work_follows_the_repository_id_across_a_rename_and_a_name_taken_over() 
     // A token with no repository id can only go by name, and gets the repository named so now.
     let unbound = env.agent(2, "bob", "unbound");
     assert_eq!(numbers(&env.work(&unbound).await), [9]);
-    let reply = env.announce(&bound, 1, &["src/a.rs"], None).await;
-    assert_eq!(reply["pull_requests"][0]["number"], 5);
-
-    // Recording the rename moved the token's released Work to the new name, so it no longer
-    // guards the old name, which another repository now holds.
-    let body = json!({"intent_id": format!("int_{:032x}", 2), "task": "rework billing",
-        "branch": null, "paths": ["lib/b.rs"], "ttl_s": 3600});
-    let (status, accepted) = env
-        .post("/v1/hub/repos/acme%2Fwidgets/intents", Some(&bound), body)
-        .await;
-    assert_eq!(status, 200, "{accepted}");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -2989,26 +3016,8 @@ async fn other_hosts_and_repositories_get_no_notice_and_a_vanished_pull_is_forgo
     };
     let elsewhere = mint("ghe.example.com", REPO, 2);
     let other = mint(&env.host(), "acme/other", 3);
-    let body = |n: u128| {
-        json!({"intent_id": format!("int_{n:032x}"), "task": "t",
-        "paths": ["src/billing.rs"], "ttl_s": 600})
-    };
-    assert_eq!(
-        env.post(
-            "/v1/hub/repos/acme%2Fwidgets/intents",
-            Some(&elsewhere),
-            body(2)
-        )
-        .await
-        .0,
-        200
-    );
-    assert_eq!(
-        env.post("/v1/hub/repos/acme%2Fother/intents", Some(&other), body(3))
-            .await
-            .0,
-        200
-    );
+    env.announce(&elsewhere, 2, &["src/billing.rs"], None).await;
+    env.announce(&other, 3, &["src/billing.rs"], None).await;
     add_pull(&env, 5, &["src/billing.rs"]);
     env.poll().await;
     // (The other host's announce does notice `here` as an intent overlap; that is not a PR notice.)

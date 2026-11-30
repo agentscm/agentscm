@@ -1606,17 +1606,19 @@ fn postgres_finish_and_live_heartbeat_share_one_lock_order() {
             now,
         )
         .unwrap();
+    // The session holds its file through the Work, so its hold is the Work.
     let intent_id = initial_touch.intent.unwrap().id;
+    assert_eq!(intent_id, started.id);
     drop(setup);
 
-    // Hold the intent row so the heartbeat is observably inside its transaction with the
+    // Hold the session row so the heartbeat is observably inside its transaction with the
     // repository lock. The finish must wait behind it before appending its event.
     let mut blocker_client = postgres::Client::connect(&database, NoTls).unwrap();
     let mut blocker = blocker_client.transaction().unwrap();
     blocker
         .query_one(
-            "SELECT id FROM hub_intents WHERE id = $1 FOR UPDATE",
-            &[&intent_id],
+            "SELECT session FROM hub_sessions WHERE session = $1 FOR UPDATE",
+            &[&"finish-race-session"],
         )
         .unwrap();
 
@@ -2138,6 +2140,8 @@ fn assert_managed_touch_transitions_are_atomic(database: &str) {
             )
             .unwrap()
             .iter()
+            // The taken-over Work is the hold now; no session intent kept the file.
+            .filter(|hold| hold.id.starts_with("int_"))
             .all(|intent| !intent.paths.contains(&"src/managed-takeover.rs".to_owned()))
     );
     let resumed_takeover = setup
@@ -2250,6 +2254,8 @@ fn assert_managed_touch_transitions_are_atomic(database: &str) {
             )
             .unwrap()
             .iter()
+            // The taken-over Work is the hold now; no session intent kept the file.
+            .filter(|hold| hold.id.starts_with("int_"))
             .all(|intent| !intent.paths.contains(&"src/managed-takeover.rs".to_owned()))
     );
     let fenced = after_takeover.touch_session(

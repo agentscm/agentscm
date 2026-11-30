@@ -1594,8 +1594,8 @@ fn only_the_owner_or_an_admin_prunes_and_nothing_is_partly_pruned(db: &Db) {
     let applied = apply(&as_agent(&alice), &request).unwrap();
     assert!(!applied.receipt.as_ref().unwrap().replayed);
     assert_eq!(applied.item.participants.len(), 3);
-    // The pruned session's file intent on this Work is released with it.
-    assert_eq!(live, "1");
+    // The pruned session held its files through this Work, so it had no intent to release.
+    assert_eq!(live, "0");
     assert_eq!(db.scalar(intents), "0");
     // An exact retry replays; a different list under the same operation id is refused.
     let replay = apply(&as_agent(&alice), &request).unwrap();

@@ -11,7 +11,6 @@ use agentscm::hub::connection::{
 use agentscm::hub::external_runs::{
     ExternalKind, ExternalObserved, ExternalOutcome, ExternalRun, ExternalSource,
 };
-use agentscm::hub::intent::NewIntent;
 use agentscm::hub::skills::{EvidenceRow, SkillAdoption};
 use agentscm::hub::store::{
     self, ForgeIdentity, LocalCiDevice, LocalCiDeviceWrite, LocalCiRefusal, LocalCiRequest,
@@ -1969,16 +1968,9 @@ fn deliveries_outbound_and_notices(db: &Db) {
 
     let alice = store.upsert_user(&identity(7), "alice").unwrap();
     let (token, _) = mint_agent_token(&*store, &alice.id, "agent", REPO, TTL).unwrap();
-    let intent = NewIntent {
-        id: format!("int_{:032x}", 1),
-        task: "t".into(),
-        branch: None,
-        base: None,
-        machine: None,
-        paths: vec!["src/a.rs".into()],
-        ttl_seconds: 600,
-    };
-    store.announce_intent(&token, &intent, unix_now()).unwrap();
+    let intent = hold(&*store, &token, "s", "src/a.rs", unix_now())
+        .intent
+        .unwrap();
     store.append_notices("pr_notice", &[]).unwrap();
     store
         .append_notices(
@@ -3900,16 +3892,7 @@ fn repository_scope_backfill(db: &Db) {
         .unwrap();
     let now = unix_now();
     for (n, token) in [&bound, &connected, &unconnected].into_iter().enumerate() {
-        let intent = NewIntent {
-            id: format!("int_{n:032x}"),
-            task: "t".into(),
-            branch: None,
-            base: None,
-            machine: None,
-            paths: vec![format!("src/{n}.rs")],
-            ttl_seconds: 600,
-        };
-        store.announce_intent(token, &intent, now).unwrap();
+        hold(&*store, token, "s", &format!("src/{n}.rs"), now);
     }
     let manifest: Manifest = serde_json::from_value(json!({
         "revision": "a".repeat(64), "event_seq": 3, "commit": "b".repeat(40),
@@ -4351,29 +4334,18 @@ fn same_name_repositories_stay_apart(db: &Db) {
     ];
     assert!(scopes[0] != scopes[1] && scopes[1] != scopes[2] && scopes[0] != scopes[2]);
     let now = unix_now();
-    let intent = |n: u32| NewIntent {
-        id: format!("int_{n:032x}"),
-        task: "t".into(),
-        branch: None,
-        base: None,
-        machine: None,
-        paths: vec!["src/a.rs".into()],
-        ttl_seconds: 600,
-    };
-    // The same file in each repository: no announce sees another repository's.
+    // The same file in each repository: no session sees another repository's.
+    let mut held = Vec::new();
     for (n, token) in (1..).zip(&tokens) {
-        let announced = store.announce_intent(token, &intent(n), now).unwrap();
-        assert!(
-            announced.overlaps.is_empty(),
-            "{n}: {:?}",
-            announced.overlaps
-        );
+        let touched = hold(&*store, token, "s", "src/a.rs", now);
+        assert!(touched.overlaps.is_empty(), "{n}: {:?}", touched.overlaps);
+        held.push(touched.intent.unwrap().id);
     }
-    for (n, scope) in (1..).zip(&scopes) {
+    for (id, scope) in held.iter().zip(&scopes) {
         let live = store.live_intents(scope, now, 10).unwrap();
         assert_eq!(
-            live.iter().map(|i| i.id.clone()).collect::<Vec<_>>(),
-            [intent(n).id]
+            live.iter().map(|i| i.id.as_str()).collect::<Vec<_>>(),
+            [id.as_str()]
         );
     }
 
@@ -4499,16 +4471,14 @@ fn same_name_repositories_stay_apart(db: &Db) {
         store::principal_scope(&*store, &principal).unwrap(),
         scopes[2]
     );
-    let shared = store
-        .announce_intent(&principal.token_id, &intent(4), now)
-        .unwrap();
+    let shared = hold(&*store, &principal.token_id, "s4", "src/a.rs", now);
     assert_eq!(
         shared
             .overlaps
             .iter()
             .map(|o| o.intent.id.clone())
             .collect::<Vec<_>>(),
-        [intent(3).id]
+        [held[2].clone()]
     );
 }
 
@@ -5471,4 +5441,28 @@ fn provider_context_events_are_digest_summaries_of_retained_bytes(db: &Db) {
     assert_eq!(removed_summary.get("head_sha"), Some(&Value::Null));
     assert_eq!(removed_summary["categories"], json!({}));
     assert!(!removed.data.contains("private-event-marker"));
+}
+
+/// A session with no Work holding `path`, as an edit hook would make it.
+fn hold(
+    store: &dyn Store,
+    token: &str,
+    session: &str,
+    path: &str,
+    now: i64,
+) -> agentscm::hub::session::Touched {
+    store
+        .touch_session(
+            token,
+            &agentscm::hub::session::SessionCall {
+                session: Some(session.into()),
+                via: "hook:claude".into(),
+                task: Some("t".into()),
+                paths: vec![path.into()],
+                deny: false,
+                report: false,
+            },
+            now,
+        )
+        .unwrap()
 }

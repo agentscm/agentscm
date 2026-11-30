@@ -2648,7 +2648,6 @@ conformance!(
     finish_frees_scope_for_a_new_start_and_pause_keeps_blocking,
     finished_work_refuses_checkpoints_but_replays_the_finish_receipt,
     stale_finished_work_cannot_be_taken_over,
-    announce_intent_refuses_fenced_sessions_but_not_finished_or_unlinked_ones,
     helper_join_on_finished_work_acquires_nothing,
     unreserved_work_needs_fresh_admission_to_be_taken_over,
     transition_matrix_covers_every_actor_and_kind,
@@ -2664,20 +2663,11 @@ conformance!(
     release_succeeds_at_payload_quota_and_retain_refuses,
     compaction_runs_after_transition_events_exist,
     abandoned_work_is_not_a_reported_completion,
-    plain_announce_follows_the_token_sessions_after_release_abandon_and_takeover,
-    plain_announce_allows_paths_covered_by_eligible_work,
-    plain_announce_refuses_a_directory_that_overlaps_fenced_work_either_way,
-    plain_announce_fails_closed_beyond_the_token_work_bound,
     cleanup_succeeds_for_a_token_with_more_work_than_the_announce_bound,
     a_helper_with_many_work_cannot_block_the_owners_release,
-    plain_announce_ignores_empty_scope_work_in_its_bound,
-    release_frees_session_and_sessionless_intents_of_the_scope,
     finish_checkpoint_cleans_up_like_a_terminal_transition,
-    ending_work_spares_a_tokens_live_intents_elsewhere,
     finish_at_payload_quota_succeeds_in_its_cleanup,
     an_exact_finish_replay_repeats_no_release,
-    ending_work_spares_a_session_that_is_eligible_on_other_work,
-    ending_work_that_held_nothing_leaves_sessionless_intents,
     released_work_resumes_in_any_state_and_refuses_reports_until_then,
     resuming_released_work_conflicts_on_overlap_without_mutation,
     reopen_by_another_session_retargets_open_requests,
@@ -3890,83 +3880,6 @@ fn stale_finished_work_cannot_be_taken_over(db: &Db) {
     );
 }
 
-fn announce_intent_refuses_fenced_sessions_but_not_finished_or_unlinked_ones(db: &Db) {
-    use agentscm::hub::intent::NewIntent;
-    let store = db.open();
-    let alice = agent(&*store, 1);
-    let bob = agent(&*store, 2);
-    let carol = agent(&*store, 3);
-    let dave = agent(&*store, 4);
-    let now = unix_now();
-    let intent = |n: u128, path: &str| NewIntent {
-        id: format!("int_{n:032x}"),
-        task: "edit".into(),
-        branch: None,
-        base: None,
-        machine: None,
-        paths: vec![path.into()],
-        ttl_seconds: 600,
-    };
-    // The announce route names no session, so it resolves to the default session.
-    let started = store
-        .work_start(&alice.token, &native_start("a", "a", "default"), now)
-        .unwrap()
-        .item;
-    store
-        .announce_intent(&alice.token, &intent(1, "src/a.rs"), now + 1)
-        .unwrap();
-
-    // Bob takes over after alice's lease lapsed; alice's session is now fenced.
-    let later = now + LEASE + 10;
-    tick(&*store, now, later);
-    assert!(
-        store
-            .work_start(
-                &bob.token,
-                &takeover(&started.id, "default", Some(1)),
-                later
-            )
-            .unwrap()
-            .took_over
-    );
-    assert!(matches!(
-        store.announce_intent(&alice.token, &intent(2, "src/b.rs"), later + 1),
-        Err(HubError::Invalid(_))
-    ));
-    store
-        .announce_intent(&bob.token, &intent(3, "src/c.rs"), later + 1)
-        .unwrap();
-
-    // A token linked only to finished Work may post advisory intents: the plain route carries no
-    // session, an intent reserves nothing, and finishing acquired no reservation to lose.
-    let mut lib_start = native_start("d", "d", "default");
-    lib_start.scope = vec!["lib/**".into()];
-    let lib = store
-        .work_start(&dave.token, &lib_start, later)
-        .unwrap()
-        .item;
-    store
-        .announce_intent(&dave.token, &intent(4, "lib/a.rs"), later + 1)
-        .unwrap();
-    lead_checkpoint(
-        &*store,
-        &dave,
-        &lib,
-        "finish-lib",
-        "default",
-        CheckpointKind::Finish,
-        later + 2,
-    );
-    store
-        .announce_intent(&dave.token, &intent(5, "lib/b.rs"), later + 3)
-        .unwrap();
-
-    // A session never linked to Work keeps the legacy advisory behavior.
-    store
-        .announce_intent(&carol.token, &intent(6, "src/a.rs"), later + 4)
-        .unwrap();
-}
-
 fn helper_join_on_finished_work_acquires_nothing(db: &Db) {
     let store = db.open();
     let alice = agent(&*store, 1);
@@ -4517,7 +4430,7 @@ fn owner_and_admin_act_after_the_lead_token_is_revoked(db: &Db) {
     assert_eq!(released.item.state, WorkState::Paused);
     assert_eq!(released.item.current, item.current);
     assert_eq!(released.item.blocker, item.blocker);
-    // The lead's and the helper's claims are both gone.
+    // The lead's and the helper's claims on it are both gone; only the other Work holds.
     let live = store
         .live_intents(
             &crate::repository_scope::github(REPO, Some(REPOSITORY_ID)),
@@ -4526,7 +4439,7 @@ fn owner_and_admin_act_after_the_lead_token_is_revoked(db: &Db) {
         )
         .unwrap();
     assert!(
-        live.is_empty(),
+        live.iter().all(|hold| hold.id == second.id),
         "{:?}",
         live.iter()
             .map(|i| (i.agent.clone(), i.session.clone()))
@@ -4667,22 +4580,6 @@ fn old_session_after_release_is_fenced_and_not_reacquired(db: &Db) {
         .unwrap();
     assert!(!again.took_over);
     assert_eq!(db.reservation(&item.id), (None, None));
-    assert!(matches!(
-        store.announce_intent(
-            &alice.token,
-            &agentscm::hub::intent::NewIntent {
-                id: format!("int_{:032x}", 5),
-                task: "edit".into(),
-                branch: None,
-                base: None,
-                machine: None,
-                paths: vec!["src/a.rs".into()],
-                ttl_seconds: 600
-            },
-            now + 4
-        ),
-        Err(HubError::Invalid(_))
-    ));
     // An explicit resume at the new generation is a fresh admission.
     let resumed = store
         .work_start(
@@ -5371,207 +5268,6 @@ fn abandoned_work_is_not_a_reported_completion(db: &Db) {
 
 // Corrections: plain announces, session-less intents, resume, finish cleanup, reopen retarget.
 
-fn plain_intent(n: u128, path: &str) -> agentscm::hub::intent::NewIntent {
-    agentscm::hub::intent::NewIntent {
-        id: format!("int_{n:032x}"),
-        task: "edit".into(),
-        branch: None,
-        base: None,
-        machine: None,
-        paths: vec![path.into()],
-        ttl_seconds: 600,
-    }
-}
-
-fn live_intents(db: &Db) -> usize {
-    db.rows("SELECT id FROM hub_intents WHERE released_at IS NULL")
-        .len()
-}
-
-fn plain_intent_of(id: u128, paths: &[&str]) -> agentscm::hub::intent::NewIntent {
-    let mut intent = plain_intent(id, paths[0]);
-    intent.paths = paths.iter().map(|path| (*path).to_owned()).collect();
-    intent
-}
-
-fn plain_announce_follows_the_token_sessions_after_release_abandon_and_takeover(db: &Db) {
-    use WorkTransitionKind::{Abandon, Release};
-    let store = db.open();
-    let now = unix_now();
-    let alice = agent(&*store, 1);
-    let bob = agent(&*store, 2);
-    let carol = agent(&*store, 3);
-    let dave = agent(&*store, 4);
-    let erin = agent(&*store, 5);
-    let owner = user_of(&*store, &alice);
-    let announce_plain = |who: &Agent, id: u128, paths: &[&str], at: i64| {
-        store.announce_intent(&who.token, &plain_intent_of(id, paths), at)
-    };
-
-    // One id, the paths accumulated, as the `agentscm intent` hook posts them. A path outside
-    // every linked scope is advisory and never refused.
-    let item = start_in(&*store, &alice, "a", "abc", "src/**", now);
-    announce_plain(&alice, 1, &["src/a.rs", "lib/x.rs"], now + 1).unwrap();
-
-    // After a release the path inside the Work's scope is refused and names the Work; the path
-    // outside it passes in the same token.
-    let released = store
-        .work_transition(
-            &by_agent(&alice),
-            &transition_request(&item, "rel", Release, Some("abc")),
-            now + 2,
-        )
-        .unwrap()
-        .item;
-    let refused = announce_plain(&alice, 2, &["lib/x.rs", "src/b.rs"], now + 3);
-    match refused {
-        Err(HubError::Invalid(message)) => {
-            assert!(message.contains(&item.id), "{message}");
-            assert!(message.contains("Resume"), "{message}");
-        }
-        other => panic!("expected a refusal naming the Work, got {other:?}"),
-    }
-    announce_plain(&alice, 2, &["lib/x.rs"], now + 3).unwrap();
-    // An explicit resume is a fresh admission and the refused path works again.
-    let resumed = store
-        .work_start(
-            &alice.token,
-            &takeover(&item.id, "abc", Some(released.generation)),
-            now + 4,
-        )
-        .unwrap();
-    assert!(resumed.took_over);
-    announce_plain(&alice, 2, &["lib/x.rs", "src/b.rs"], now + 5).unwrap();
-
-    // Abandoned Work is finished: its token may post advisory intents, but a released id stays
-    // released, so the client mints a new one.
-    let current = current_item(&*store, &alice, &item.id, now + 6);
-    store
-        .work_transition(
-            &person(&owner, false),
-            &transition_request(&current, "ab", Abandon, None),
-            now + 6,
-        )
-        .unwrap();
-    assert!(matches!(
-        announce_plain(&alice, 2, &["src/c.rs"], now + 7),
-        Err(HubError::Invalid(message)) if message == "intent was released"
-    ));
-    announce_plain(&alice, 3, &["src/c.rs"], now + 7).unwrap();
-
-    // A takeover after the lease lapsed fences the previous holder's named session.
-    let other = start_in(&*store, &bob, "b", "abc", "lib/**", now + 8);
-    announce_plain(&bob, 6, &["lib/a.rs"], now + 9).unwrap();
-    let later = now + 8 + LEASE + 10;
-    tick(&*store, now, later);
-    assert!(
-        store
-            .work_start(&carol.token, &takeover(&other.id, "abc", Some(1)), later)
-            .unwrap()
-            .took_over
-    );
-    assert!(matches!(
-        announce_plain(&bob, 6, &["lib/a.rs", "lib/b.rs"], later + 1),
-        Err(HubError::Invalid(_))
-    ));
-    announce_plain(&carol, 8, &["lib/c.rs"], later + 1).unwrap();
-
-    // A token never linked to Work keeps the legacy advice.
-    announce_plain(&dave, 9, &["lib/c.rs"], later + 2).unwrap();
-
-    // Work with an empty scope refuses nothing.
-    let mut empty = native_start("e", "e", "s-e");
-    empty.scope = vec![];
-    store.work_start(&erin.token, &empty, later + 3).unwrap();
-    announce_plain(&erin, 10, &["src/z.rs"], later + 4).unwrap();
-}
-
-/// A path covered by Work on which a session is eligible passes even when other, fenced Work of
-/// the same token also covers it.
-fn plain_announce_allows_paths_covered_by_eligible_work(db: &Db) {
-    use WorkTransitionKind::Release;
-    let store = db.open();
-    let now = unix_now();
-    let alice = agent(&*store, 1);
-    let first = start_in(&*store, &alice, "a", "s-a", "src/**", now);
-    store
-        .work_transition(
-            &by_agent(&alice),
-            &transition_request(&first, "rel", Release, Some("s-a")),
-            now + 1,
-        )
-        .unwrap();
-    // The released Work holds nothing, so the second may take a part of its scope.
-    let second = start_in(&*store, &alice, "b", "s-b", "src/sub/**", now + 2);
-    // `src/sub/` is still held by the second Work; the rest of `src/` is fenced.
-    store
-        .announce_intent(&alice.token, &plain_intent(1, "src/sub/a.rs"), now + 3)
-        .unwrap();
-    assert!(matches!(
-        store.announce_intent(&alice.token, &plain_intent(2, "src/a.rs"), now + 3),
-        Err(HubError::Invalid(_))
-    ));
-    assert_eq!(second.state, WorkState::Active);
-}
-
-/// A broader directory key against a narrower fenced scope, and the reverse, is refused; an
-/// unrelated directory is not.
-fn plain_announce_refuses_a_directory_that_overlaps_fenced_work_either_way(db: &Db) {
-    use WorkTransitionKind::Release;
-    let store = db.open();
-    let now = unix_now();
-    let alice = agent(&*store, 1);
-    let narrow = start_in(&*store, &alice, "a", "s-a", "src/sub/**", now);
-    store
-        .work_transition(
-            &by_agent(&alice),
-            &transition_request(&narrow, "rel", Release, Some("s-a")),
-            now + 1,
-        )
-        .unwrap();
-    match store.announce_intent(&alice.token, &plain_intent(1, "src/**"), now + 2) {
-        Err(HubError::Invalid(message)) => assert!(message.contains(&narrow.id), "{message}"),
-        other => panic!("expected a refusal naming the Work, got {other:?}"),
-    }
-    store
-        .announce_intent(&alice.token, &plain_intent(2, "lib/**"), now + 2)
-        .unwrap();
-
-    let bob = agent(&*store, 2);
-    let broad = start_in(&*store, &bob, "b", "s-b", "docs/**", now + 3);
-    store
-        .work_transition(
-            &by_agent(&bob),
-            &transition_request(&broad, "rel-b", Release, Some("s-b")),
-            now + 4,
-        )
-        .unwrap();
-    match store.announce_intent(&bob.token, &plain_intent(3, "docs/deep/**"), now + 5) {
-        Err(HubError::Invalid(message)) => assert!(message.contains(&broad.id), "{message}"),
-        other => panic!("expected a refusal naming the Work, got {other:?}"),
-    }
-}
-
-/// More unfinished Work for one token than the guard reads fails closed instead of letting a
-/// partial read allow the announce; at the bound it still decides normally.
-fn plain_announce_fails_closed_beyond_the_token_work_bound(db: &Db) {
-    let store = db.open();
-    let now = unix_now();
-    let alice = agent(&*store, 1);
-    for index in 0..100 {
-        let key = format!("k{index}");
-        start_in(&*store, &alice, &key, &key, &format!("d{index}/**"), now);
-    }
-    store
-        .announce_intent(&alice.token, &plain_intent(1, "d1/a.rs"), now + 1)
-        .unwrap();
-    start_in(&*store, &alice, "k100", "k100", "d100/**", now);
-    assert!(matches!(
-        store.announce_intent(&alice.token, &plain_intent(2, "d1/a.rs"), now + 2),
-        Err(HubError::WorkOverlapIncomplete)
-    ));
-}
-
 /// Cleanup is not bounded by the announce guard: a token with more empty-scope Work than the
 /// guard reads can still release, abandon and finish its Work.
 fn cleanup_succeeds_for_a_token_with_more_work_than_the_announce_bound(db: &Db) {
@@ -5641,32 +5337,11 @@ fn a_helper_with_many_work_cannot_block_the_owners_release(db: &Db) {
         .unwrap();
 }
 
-/// Empty-scope Work cannot affect an announce, so it does not count toward the guard's bound.
-fn plain_announce_ignores_empty_scope_work_in_its_bound(db: &Db) {
-    let store = db.open();
-    let now = unix_now();
-    let alice = agent(&*store, 1);
-    for index in 0..101 {
-        let key = format!("k{index}");
-        let mut start = native_start(&key, &key, &key);
-        start.scope = vec![];
-        store.work_start(&alice.token, &start, now).unwrap();
-    }
-    store
-        .announce_intent(&alice.token, &plain_intent(1, "d1/a.rs"), now + 1)
-        .unwrap();
-}
-
 /// A lead, a helper with a session intent, a session-less intent of each of them and of an
 /// unrelated token, all inside `src/**`.
-fn hold_scope_with_three_kinds_of_intent(
-    db: &Db,
-    store: &dyn Store,
-    now: i64,
-) -> (Agent, agentscm::hub::work::WorkItem) {
+fn hold_scope_with_a_helper(store: &dyn Store, now: i64) -> (Agent, agentscm::hub::work::WorkItem) {
     let alice = agent(store, 1);
     let bob = agent(store, 2);
-    let carol = agent(store, 3);
     let item = start_in(store, &alice, "a", "s-a", "src/**", now);
     store
         .work_start(
@@ -5677,128 +5352,14 @@ fn hold_scope_with_three_kinds_of_intent(
         .unwrap();
     announce(store, &alice, "s-a", "src/q.rs", now + 2);
     announce(store, &bob, "s-h", "src/h.rs", now + 2);
-    store
-        .announce_intent(&alice.token, &plain_intent(1, "src/p.rs"), now + 3)
-        .unwrap();
-    store
-        .announce_intent(&bob.token, &plain_intent(2, "src/p2.rs"), now + 3)
-        .unwrap();
-    // An unrelated token is not tied to the Work and is left alone.
-    store
-        .announce_intent(&carol.token, &plain_intent(3, "src/c.rs"), now + 3)
-        .unwrap();
-    assert_eq!(live_intents(db), 5);
     let item = current_item(store, &alice, &item.id, now + 4);
     (alice, item)
-}
-
-fn release_frees_session_and_sessionless_intents_of_the_scope(db: &Db) {
-    use WorkTransitionKind::Release;
-    let store = db.open();
-    let now = unix_now();
-    let (alice, item) = hold_scope_with_three_kinds_of_intent(db, &*store, now);
-    store
-        .work_transition(
-            &by_agent(&alice),
-            &transition_request(&item, "rel", Release, Some("s-a")),
-            now + 5,
-        )
-        .unwrap();
-    // Only the unrelated token's intent is left.
-    assert_eq!(live_intents(db), 1);
-}
-
-fn live_keys(db: &Db) -> Vec<String> {
-    db.rows("SELECT key FROM hub_intent_paths ORDER BY key")
-        .into_iter()
-        .map(|row| row[0].clone())
-        .collect()
-}
-
-fn ending_work_spares_a_tokens_live_intents_elsewhere(db: &Db) {
-    use WorkTransitionKind::Abandon;
-    let store = db.open();
-    let now = unix_now();
-    let alice = agent(&*store, 1);
-    let bob = agent(&*store, 2);
-    let owner = user_of(&*store, &alice);
-    // Bob helped on A and leads B now. Ending A takes only what belongs to A.
-    let a = start_in(&*store, &alice, "a", "s-a", "src/**", now);
-    store
-        .work_start(&bob.token, &join(&a.id, "s-h", WorkRole::Helper), now + 1)
-        .unwrap();
-    start_in(&*store, &bob, "b", "s-b", "lib/**", now + 2);
-    announce(&*store, &bob, "s-h", "src/h.rs", now + 3);
-    announce(&*store, &bob, "s-b", "lib/b.rs", now + 3);
-    for (id, path) in [(1, "lib/p.rs"), (2, "doc/q.rs"), (3, "src/p.rs")] {
-        store
-            .announce_intent(&bob.token, &plain_intent(id, path), now + 4)
-            .unwrap();
-    }
-    let a = current_item(&*store, &alice, &a.id, now + 5);
-    store
-        .work_transition(
-            &person(&owner, false),
-            &transition_request(&a, "ab", Abandon, None),
-            now + 5,
-        )
-        .unwrap();
-    // A's helper session intent and the session-less intent inside A's scope are freed; B's
-    // intent and the non-overlapping session-less intents stay.
-    assert_eq!(live_keys(db), ["doc/q.rs", "lib/b.rs", "lib/p.rs"]);
-}
-
-fn ending_work_spares_a_session_that_is_eligible_on_other_work(db: &Db) {
-    use WorkTransitionKind::Abandon;
-    let store = db.open();
-    let now = unix_now();
-    let alice = agent(&*store, 1);
-    let bob = agent(&*store, 2);
-    let owner = user_of(&*store, &alice);
-    let a = start_in(&*store, &alice, "a", "s-a", "src/**", now);
-    store
-        .work_start(&bob.token, &join(&a.id, "s-h", WorkRole::Helper), now + 1)
-        .unwrap();
-    announce(&*store, &bob, "s-h", "src/h.rs", now + 2);
-    // The same session now leads other Work, so it is not ended with A.
-    start_in(&*store, &bob, "b", "s-h", "lib/**", now + 3);
-    let a = current_item(&*store, &alice, &a.id, now + 4);
-    store
-        .work_transition(
-            &person(&owner, false),
-            &transition_request(&a, "ab", Abandon, None),
-            now + 4,
-        )
-        .unwrap();
-    assert_eq!(live_keys(db), ["src/h.rs"]);
-}
-
-fn ending_work_that_held_nothing_leaves_sessionless_intents(db: &Db) {
-    use WorkTransitionKind::Abandon;
-    let store = db.open();
-    let now = unix_now();
-    let alice = agent(&*store, 1);
-    let owner = user_of(&*store, &alice);
-    let a = start_in(&*store, &alice, "a", "s-a", "src/**", now);
-    store
-        .announce_intent(&alice.token, &plain_intent(1, "src/x.rs"), now + 1)
-        .unwrap();
-    db.sql("UPDATE hub_work_items SET reservation_basis = NULL");
-    let a = current_item(&*store, &alice, &a.id, now + 2);
-    store
-        .work_transition(
-            &person(&owner, false),
-            &transition_request(&a, "ab", Abandon, None),
-            now + 2,
-        )
-        .unwrap();
-    assert_eq!(live_keys(db), ["src/x.rs"]);
 }
 
 fn finish_checkpoint_cleans_up_like_a_terminal_transition(db: &Db) {
     let store = db.open();
     let now = unix_now();
-    let (alice, item) = hold_scope_with_three_kinds_of_intent(db, &*store, now);
+    let (alice, item) = hold_scope_with_a_helper(&*store, now);
     let dave = agent(&*store, 4);
     let erin = agent(&*store, 5);
     // One request stays pending; one is answered. Neither may change status.
@@ -5854,8 +5415,6 @@ fn finish_checkpoint_cleans_up_like_a_terminal_transition(db: &Db) {
     );
     assert_eq!(finished.item.state, WorkState::Finished);
     assert_eq!(db.reservation(&item.id).1, None);
-    // The lead's, the helper's and both session-less intents are gone; the stranger's stays.
-    assert_eq!(live_intents(db), 1);
     let statuses = db.rows(&format!(
         "SELECT id, status FROM hub_coordination_requests WHERE id IN ('{}', '{}') ORDER BY id",
         pending.id, answered.id
@@ -5991,10 +5550,6 @@ fn an_exact_finish_replay_repeats_no_release(db: &Db) {
             .count()
     };
     assert_eq!(released(&*store), 1);
-    // An advisory intent posted after the finish is not taken by a replay of the finish.
-    store
-        .announce_intent(&alice.token, &plain_intent(1, "src/z.rs"), now + 4)
-        .unwrap();
     let seq = store.latest_event_seq().unwrap();
     let replay = store
         .work_checkpoint(&alice.token, &request, now + 5)
@@ -6003,7 +5558,6 @@ fn an_exact_finish_replay_repeats_no_release(db: &Db) {
     assert_eq!(replay.receipt.event_seq, first.receipt.event_seq);
     assert_eq!(released(&*store), 1);
     assert_eq!(store.latest_event_seq().unwrap(), seq);
-    assert_eq!(live_keys(db), ["src/z.rs"]);
 }
 
 fn released_work_resumes_in_any_state_and_refuses_reports_until_then(db: &Db) {
@@ -7243,13 +6797,6 @@ fn release_one_of_three(db: &Db) {
     )
     .item;
     announce(&*store, &alice, "s-a", "src/a.rs", now + 1);
-    store
-        .announce_intent(
-            &alice.token,
-            &plain_intent_of(1, &["src/a.rs", "src/b.rs"]),
-            now + 1,
-        )
-        .unwrap();
     let wants_a = start_scope(&*store, &bob, "b", "s-b", &["src/a.rs"], now + 2);
     assert_scope_overlap(&wants_a);
     let wants_b = start_scope(&*store, &carol, "c", "s-c", &["src/b.rs"], now + 2);
@@ -7282,8 +6829,6 @@ fn release_one_of_three(db: &Db) {
         lease,
         "a partial release keeps the lease"
     );
-    // Only the released path left the intents; the rest stay.
-    assert_eq!(live_keys(db), ["src/b.rs"]);
     let events = store.events_after(seq, 1000).unwrap();
     let transition: Vec<serde_json::Value> = events
         .iter()

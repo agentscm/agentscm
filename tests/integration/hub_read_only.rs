@@ -50,7 +50,8 @@ fn routes() -> Vec<(Method, String, String, Want)> {
     // The routes a read-only token may call, and those that need no token.
     row(&get, "/v1/hub/health".into(), "".into(), Allowed);
     row(&get, "/v1/hub/whoami".into(), "".into(), Allowed);
-    row(&get, format!("{REPO}/intents"), "".into(), Allowed);
+    // Plain intents were retired (#353): every caller gets 410.
+    row(&get, format!("{REPO}/intents"), "".into(), Status(410));
     row(&get, format!("{REPO}/work"), "".into(), Allowed);
     row(&get, format!("{REPO}/pr-context?number=1"), "".into(), Allowed);
     row(&get, format!("{REPO}/retention"), "".into(), Allowed);
@@ -115,9 +116,9 @@ fn routes() -> Vec<(Method, String, String, Want)> {
     row(&post, "/mcp".into(), r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"agentscm_work_insights","arguments":{}}}"#.into(), Allowed);
     row(&post, "/mcp".into(), r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"agentscm_work_usage_reports","arguments":{"work_id":"wrk_00000000000000000000000000000001"}}}"#.into(), Allowed);
     // Agent-token routes.
-    row(&post, format!("{REPO}/intents"), announce.to_string(), AgentOnly);
-    row(&post, format!("{REPO}/intents/{intent}/renew"), r#"{"ttl_s":60}"#.into(), AgentOnly);
-    row(&delete, format!("{REPO}/intents/{intent}"), "".into(), AgentOnly);
+    row(&post, format!("{REPO}/intents"), announce.to_string(), Status(410));
+    row(&post, format!("{REPO}/intents/{intent}/renew"), r#"{"ttl_s":60}"#.into(), Status(410));
+    row(&delete, format!("{REPO}/intents/{intent}"), "".into(), Status(410));
     // Notices are per token and long-poll: agent-only.
     row(&get, format!("{REPO}/notices"), "".into(), AgentOnly);
     row(&post, format!("{REPO}/publications"), "{}".into(), AgentOnly);
@@ -368,11 +369,14 @@ async fn a_read_only_token_reaches_only_the_read_routes_and_writes_nothing() {
     }
 
     // The same writes work for an ordinary agent token, so the refusals above are the kind's.
-    let announce = routes()
-        .into_iter()
-        .find(|r| matches!(r.3, AgentOnly) && r.0 == Method::POST && r.1.ends_with("/intents"))
-        .unwrap();
-    assert_eq!(hub.send(&announce, Some(&agent)).await.0, 200);
+    let start = (
+        Method::POST,
+        "/v1/hub/standup/start".to_owned(),
+        json!({"request_key": "w", "title": "Synthetic", "session": "w", "scope": ["b.rs"]})
+            .to_string(),
+        AgentOnly,
+    );
+    assert_eq!(hub.send(&start, Some(&agent)).await.0, 200);
 
     // An existing Work reads as 200 for the read-only token, and the read changes no event count.
     let start: agentscm::hub::work::WorkStart = serde_json::from_value(

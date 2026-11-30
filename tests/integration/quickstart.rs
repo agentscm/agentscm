@@ -331,7 +331,7 @@ fn hook_json(session: &str, cwd: &Path, file: &str) -> String {
 
 /// An Edit hook call from `cwd`, through the checkout's client connection.
 fn edit(machine: &Machine, cwd: &Path, session: &str, file: &str) -> Output {
-    let mut check = machine.command(cwd, &["intent", "check", "--hook", "claude"]);
+    let mut check = machine.command(cwd, &["hook", "claude", "--client-connection"]);
     check.stdin(Stdio::piped());
     let mut child = check.spawn().unwrap();
     let input = hook_json(session, cwd, file);

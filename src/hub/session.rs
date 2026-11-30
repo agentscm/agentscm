@@ -136,6 +136,9 @@ pub(super) struct Row {
     pub deny_times: String,
     /// JSON array of held paths that no refusing pre-edit check has seen yet.
     pub unchecked: String,
+    /// JSON array of the display specs a session with Work has touched; `[]` without Work,
+    /// whose files are in its intent instead.
+    pub touched: String,
 }
 
 /// The session's current intent when it is live: its id, index keys and creation time.
@@ -271,6 +274,16 @@ pub(super) fn held(
         keys: paths.iter().map(|spec| key_of(spec).to_owned()).collect(),
         created_at,
     }))
+}
+
+/// The hold of a session with Work: the Work's id and the files the session has touched under it.
+pub(super) fn work_held(item: &WorkItem, row: Option<&Row>) -> Result<Held> {
+    let touched: Vec<String> = row.map_or(Ok(Vec::new()), |row| list(&row.touched))?;
+    Ok(Held {
+        id: item.id.clone(),
+        keys: touched.iter().map(|spec| key_of(spec).to_owned()).collect(),
+        created_at: item.created_at,
+    })
 }
 
 /// Why an unreleased intent of the session is no longer live: `cap` when it reached its hold
@@ -930,18 +943,23 @@ pub(super) fn coordination() -> Value {
         "hook_p95_ms": p95.map_or(0, |index| times[index])})
 }
 
-/// Who else is active (live intents in the token's repository, excluding `own_intent`), rendered.
+/// Who else is active (live holds in the token's repository, excluding `own_intent`), rendered.
+/// `sessions_only` leaves out Work holds, for a reply that lists the Work already.
 pub async fn others_for(
     state: &HubState,
     principal: &Principal,
     own_intent: Option<&str>,
+    sessions_only: bool,
 ) -> Result<String> {
     let store = state.store.clone();
     let scope = super::store::scope_of(state, principal).await?;
-    let (intents, truncated) = blocking(state, move || {
+    let (mut intents, truncated) = blocking(state, move || {
         live_intents_capped(&*store, &scope, unix_now())
     })
     .await?;
+    if sessions_only {
+        intents.retain(|hold| !super::intent::is_work_hold(&hold.id));
+    }
     let mut text = advice::others(&intents, own_intent, &principal.repository, unix_now());
     if truncated {
         text.push('\n');
@@ -1017,7 +1035,7 @@ pub async fn status_native(
         parts.push(advice.text.clone());
     }
     // The touch is committed; a failed listing must not turn the status into an error.
-    parts.push(match others_for(state, principal, own).await {
+    parts.push(match others_for(state, principal, own, false).await {
         Ok(others) => others,
         Err(error) => {
             crate::hub::error_envelope::log_internal(&error);
@@ -1282,6 +1300,7 @@ mod tests {
             denied: "[]".into(),
             deny_times: "[]".into(),
             unchecked: "[]".into(),
+            touched: "[]".into(),
         };
         let step = plan(Some(&row), None, &check(&call("mcp", &[])).unwrap(), 0).unwrap();
         assert_eq!(

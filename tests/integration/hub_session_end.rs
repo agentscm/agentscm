@@ -252,6 +252,7 @@ fn work(store: &dyn Store, who: &Agent, id: &str, now: i64) -> WorkItem {
     store.work_get(&who.token, id, now).unwrap().unwrap()
 }
 
+/// The live session intents. A session with Work holds its files through the Work and has none.
 fn live(store: &dyn Store, now: i64) -> Vec<String> {
     store
         .live_intents(
@@ -262,6 +263,7 @@ fn live(store: &dyn Store, now: i64) -> Vec<String> {
         .unwrap()
         .into_iter()
         .map(|intent| intent.id)
+        .filter(|id| id.starts_with("int_"))
         .collect()
 }
 
@@ -274,14 +276,14 @@ fn events(store: &dyn Store) -> Vec<String> {
         .collect()
 }
 
-fn ending_pauses_the_work_and_releases_the_intent_together(db: &Db) {
+fn ending_pauses_the_work_and_ends_the_session_together(db: &Db) {
     let store = db.open();
     let alice = agent(&*store, 1);
     let now = unix_now();
     let item = leading(&*store, &alice, "s-a", "src", now);
     let seen = events(&*store).len();
-    let held = live(&*store, now + 2);
-    assert_eq!(held.len(), 1);
+    // The session holds its files through the Work, so it has no intent to release.
+    assert!(live(&*store, now + 2).is_empty());
 
     let end = store
         .end_session_pausing(&alice.token, Some("s-a"), "mcp", now + 10)
@@ -301,7 +303,7 @@ fn ending_pauses_the_work_and_releases_the_intent_together(db: &Db) {
     assert_eq!(db.sessions(), "0");
     assert_eq!(
         events(&*store)[seen..],
-        ["work_checkpoint", "intent_released", "session_ended"]
+        ["work_checkpoint", "session_ended"]
     );
 }
 
@@ -347,7 +349,7 @@ fn a_failed_end_writes_nothing_and_a_retry_completes_it(db: &Db) {
     assert!(live(&*store, now + 11).is_empty());
     assert_eq!(
         events(&*store)[seen..],
-        ["work_checkpoint", "intent_released", "session_ended"]
+        ["work_checkpoint", "session_ended"]
     );
 
     // A replay changes nothing.
@@ -357,7 +359,7 @@ fn a_failed_end_writes_nothing_and_a_retry_completes_it(db: &Db) {
         .unwrap();
     assert!(!replay.ended && !replay.paused && replay.work.is_none());
     assert_eq!(work(&*store, &alice, &item.id, now + 12), paused);
-    assert_eq!(events(&*store).len(), seen + 3);
+    assert_eq!(events(&*store).len(), seen + 2);
 }
 
 fn an_end_after_the_old_two_step_crash_finishes_the_pause(db: &Db) {
@@ -387,7 +389,7 @@ fn an_end_after_the_old_two_step_crash_finishes_the_pause(db: &Db) {
     );
 }
 
-fn blocked_work_stays_blocked_and_the_intent_is_released(db: &Db) {
+fn blocked_work_stays_blocked_and_the_session_ends(db: &Db) {
     let store = db.open();
     let alice = agent(&*store, 1);
     let now = unix_now();
@@ -438,7 +440,7 @@ fn an_edit_after_the_row_is_removed_takes_the_title_of_the_led_work(db: &Db) {
     assert_eq!(other.intent.unwrap().task, "task unknown");
 }
 
-fn settled_work_is_left_as_it_is_and_the_intent_is_released(db: &Db) {
+fn settled_work_is_left_as_it_is_and_the_session_ends(db: &Db) {
     let store = db.open();
     let alice = agent(&*store, 1);
     let now = unix_now();
@@ -728,7 +730,7 @@ fn observed_exit_failure_rolls_back_work_intent_and_terminal_fence(db: &Db) {
         LifecycleState::Live
     );
     assert_eq!(db.sessions(), "1");
-    assert_eq!(live(&*store, now + 11).len(), 1);
+    assert!(live(&*store, now + 11).is_empty());
     db.heal("hub_events");
     assert!(
         store
@@ -1941,12 +1943,12 @@ conformance!(
     legacy_end_sentinel_refuses_a_lifecycle_registered_after_entry,
     native_end_includes_more_than_five_old_paused_work_items,
     batch_and_overlap_consent_keep_the_native_fence,
-    ending_pauses_the_work_and_releases_the_intent_together,
+    ending_pauses_the_work_and_ends_the_session_together,
     a_failed_end_writes_nothing_and_a_retry_completes_it,
     an_end_after_the_old_two_step_crash_finishes_the_pause,
-    blocked_work_stays_blocked_and_the_intent_is_released,
+    blocked_work_stays_blocked_and_the_session_ends,
     an_edit_after_the_row_is_removed_takes_the_title_of_the_led_work,
-    settled_work_is_left_as_it_is_and_the_intent_is_released,
+    settled_work_is_left_as_it_is_and_the_session_ends,
     a_session_with_no_work_still_releases_its_intent,
     a_retained_reservation_stays_retained,
     an_unnamed_end_resolves_the_session_like_end_session,

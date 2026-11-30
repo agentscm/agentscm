@@ -6,7 +6,7 @@ use std::sync::{Arc, Barrier};
 
 use agentscm::hub::HubError;
 use agentscm::hub::handoff::{Answered, Asked, HandoffView, SessionRef, Via};
-use agentscm::hub::intent::{Intent, NewIntent};
+use agentscm::hub::intent::Intent;
 use agentscm::hub::session::{
     HOLD_CAP_SECONDS, SESSION_REQUIRED, SessionCall, Touched, asked_holder,
 };
@@ -690,15 +690,8 @@ fn a_request_whose_requester_ended_lapses(db: &Db) {
 fn the_lapse_migration_marks_old_lapsed_asks_told(db: &Db) {
     let store = db.open();
     let (alice, bob) = refused(&*store, &[A]);
-    let intent = live(&*store, T0 + 1)
-        .into_iter()
-        .find(|intent| intent.token == alice.token)
-        .unwrap();
-    assert!(
-        store
-            .release_intent(&alice.token, &intent.id, T0 + 2)
-            .unwrap()
-    );
+    // The holder lets go of its files by ending its session.
+    assert!(store.end_session(&alice.token, Some("ha"), T0 + 2).unwrap());
     assert!(!touch(&*store, &bob, "hb", &[], T0 + 3).handoffs.is_empty());
     drop(store);
     // The pre-migration boundary: a lapsed row nobody was told about and no migration marker.
@@ -724,15 +717,8 @@ fn a_request_for_released_files_is_told_as_lapsed_once(db: &Db) {
         Asked::Requested { .. }
     ));
     // A whole release, then the holder ending its session, both leave the asks unanswered.
-    let intent = live(&*store, T0 + 3)
-        .into_iter()
-        .find(|intent| intent.token == alice.token)
-        .unwrap();
-    assert!(
-        store
-            .release_intent(&alice.token, &intent.id, T0 + 3)
-            .unwrap()
-    );
+    // The holder lets go of its files by ending its session.
+    assert!(store.end_session(&alice.token, Some("ha"), T0 + 3).unwrap());
     store.end_session(&carol.token, Some("hc"), T0 + 3).unwrap();
     let told = touch(&*store, &bob, "hb", &[], T0 + 4);
     assert!(!told.handoffs.is_empty());
@@ -771,15 +757,8 @@ fn a_lapsed_ask_says_when_another_session_holds_the_file_now(db: &Db) {
     let store = db.open();
     let (alice, bob) = refused(&*store, &[A]);
     let carol = agent(&*store, 3);
-    let intent = live(&*store, T0 + 1)
-        .into_iter()
-        .find(|intent| intent.token == alice.token)
-        .unwrap();
-    assert!(
-        store
-            .release_intent(&alice.token, &intent.id, T0 + 2)
-            .unwrap()
-    );
+    // The holder lets go of its files by ending its session.
+    assert!(store.end_session(&alice.token, Some("ha"), T0 + 2).unwrap());
     touch(&*store, &carol, "hc", &[A], T0 + 3);
     let told = touch(&*store, &bob, "hb", &[], T0 + 4);
     assert_eq!(told.handoffs.len(), 1);
@@ -797,27 +776,14 @@ fn a_lapsed_ask_says_held_when_a_directory_is_held_now(db: &Db) {
     let store = db.open();
     let (alice, bob) = refused(&*store, &[A]);
     let carol = agent(&*store, 3);
-    let intent = live(&*store, T0 + 1)
-        .into_iter()
-        .find(|intent| intent.token == alice.token)
-        .unwrap();
-    assert!(
-        store
-            .release_intent(&alice.token, &intent.id, T0 + 2)
-            .unwrap()
-    );
-    let directory = NewIntent {
-        id: format!("int_{:032x}", 9),
-        task: "refactor".into(),
-        branch: None,
-        base: None,
-        machine: None,
-        paths: vec!["src/**".into()],
-        ttl_seconds: 600,
-    };
-    store
-        .announce_intent(&carol.token, &directory, T0 + 3)
-        .unwrap();
+    // The holder lets go of its files by ending its session.
+    assert!(store.end_session(&alice.token, Some("ha"), T0 + 2).unwrap());
+    // A folder is held by Work: a session holds files only.
+    let directory: agentscm::hub::work::WorkStart = serde_json::from_value(serde_json::json!({
+        "request_key": "folder", "title": "refactor", "session": "hc", "scope": ["src/**"]
+    }))
+    .unwrap();
+    store.work_start(&carol.token, &directory, T0 + 3).unwrap();
     let told = touch(&*store, &bob, "hb", &[], T0 + 4);
     assert_eq!(told.handoffs.len(), 1);
     assert_eq!(told.handoffs[0].kind, "lapse_held");
@@ -827,12 +793,8 @@ fn a_lapsed_ask_says_held_when_a_directory_is_held_now(db: &Db) {
 fn a_release_after_the_cap_does_not_lapse_an_expired_ask(db: &Db) {
     let store = db.open();
     let (alice, bob) = refused(&*store, &[A]);
-    let intent = live(&*store, T0 + 1)
-        .into_iter()
-        .find(|intent| intent.token == alice.token)
-        .unwrap();
     let at = T0 + 1 + HOLD_CAP_SECONDS;
-    store.release_intent(&alice.token, &intent.id, at).unwrap();
+    store.end_session(&alice.token, Some("ha"), at).unwrap();
     assert!(touch(&*store, &bob, "hb", &[], at).handoffs.is_empty());
 }
 

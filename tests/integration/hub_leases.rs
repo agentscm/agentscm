@@ -605,20 +605,6 @@ fn helpers_reviewers_and_plain_intents_cannot_bypass_the_fence(db: &Db) {
             "{session}"
         );
     }
-    // A plain announce without a session cannot take the fenced scope either.
-    let intent = agentscm::hub::intent::NewIntent {
-        id: format!("int_{:032x}", 7),
-        task: "edit".into(),
-        branch: None,
-        base: None,
-        machine: None,
-        paths: vec!["src/lib.rs".into()],
-        ttl_seconds: 600,
-    };
-    assert!(matches!(
-        store.announce_intent(&helper.token, &intent, after + 2),
-        Err(HubError::Invalid(_))
-    ));
 }
 
 fn a_running_shell_call_stays_live_up_to_the_cap(db: &Db) {

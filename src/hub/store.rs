@@ -32,7 +32,7 @@ use super::insights::{
     InsightPage, InsightQuery, UsageReceipt, UsageRecord, UsageReportPage, UsageReportQuery,
     WorkInsight,
 };
-use super::intent::{Announced, Intent, NewIntent};
+use super::intent::Intent;
 use super::notices::{
     DependencyNoticeAck, DependencyRefresh, NewOwnerNotice, NoticeAcknowledgement, NoticeOffer,
     NoticeOfferRequest, NoticeReceipt, NoticeRefreshPage, NoticeTransportReport, OwnerNotice,
@@ -498,21 +498,9 @@ pub trait Store: Send + Sync {
     ) -> Result<Option<(User, i64)>>;
     /// True if the web-page sign-in existed.
     fn delete_browser_session(&self, digest: &TokenDigest) -> Result<bool>;
-    /// Upsert intent `intent.id` for the active token `token`; returns it and every live overlapping intent.
-    fn announce_intent(&self, token: &str, intent: &NewIntent, now: i64) -> Result<Announced>;
-    /// None if unknown, not the caller's, released or expired.
-    fn renew_intent(
-        &self,
-        token: &str,
-        intent: &str,
-        ttl_seconds: i64,
-        now: i64,
-    ) -> Result<Option<Intent>>;
-    /// True if it was the caller's and not already released.
-    fn release_intent(&self, token: &str, intent: &str, now: i64) -> Result<bool>;
-    /// Upsert the session, add `call.paths` to its intent (creating a fresh intent when it has none,
-    /// or it was released), renew the intent to now + `SESSION_TTL_SECONDS`, and collect new
-    /// overlaps and notices.
+    /// Upsert the session and add `call.paths` to what it holds: the Work it holds its files
+    /// through, or else its intent (creating a fresh one when it has none, or it was released,
+    /// renewed to now + `SESSION_TTL_SECONDS`). Collects new overlaps and notices.
     fn touch_session(&self, token: &str, call: &SessionCall, now: i64) -> Result<Touched> {
         self.touch_session_named(token, call, call.session.is_some(), now)
     }

@@ -70,7 +70,6 @@ An agent acts on a Hub message only after the Hub verifies it. The delivered not
 
 **Implemented.** Outside the Hub renderers, other cleaners exist with different rules, each for its own purpose:
 
-- `src/intent_cli.rs` has its own `sanitize` and `quoted`, sharing the Hub's `invisible` list; it does not rewrite the frame words.
 - `src/hub/permission_answer.rs` (`sanitize_display`) keeps line breaks for a prompt shown to a person, drops control and invisible characters and counts what it dropped. Offer choices, question headers and option descriptions go through `offer_text`, built on it: one line, at most 500 characters, quotes kept, no frame rewrite. The summary and folder labels (200 characters) are built as `ThirdPartyText::new` and the names of unshown parts (64) as `ThirdPartyText::name`. The Hub's `typed` drops control characters but line breaks, and invisible characters, from an answer a person types.
 - `src/hook_cli/permission.rs` (`typed`) is a second pass on that answer in the hook: it drops control characters but line breaks.
 - `src/hub/error_envelope.rs` (`sanitize`) strips terminal escape sequences, turns control characters into spaces, redacts credentials and path-like words and bounds the text at 16,384 characters.

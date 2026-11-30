@@ -533,24 +533,6 @@ impl Store for SqliteStore {
         SqliteStore::delete_browser_session(self, digest)
     }
 
-    fn announce_intent(&self, token: &str, intent: &NewIntent, now: i64) -> Result<Announced> {
-        SqliteStore::announce_intent(self, token, intent, now)
-    }
-
-    fn renew_intent(
-        &self,
-        token: &str,
-        intent: &str,
-        ttl_seconds: i64,
-        now: i64,
-    ) -> Result<Option<Intent>> {
-        SqliteStore::renew_intent(self, token, intent, ttl_seconds, now)
-    }
-
-    fn release_intent(&self, token: &str, intent: &str, now: i64) -> Result<bool> {
-        SqliteStore::release_intent(self, token, intent, now)
-    }
-
     fn touch_session_named_with_transport(
         &self,
         token: &str,

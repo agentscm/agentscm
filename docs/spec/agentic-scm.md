@@ -75,7 +75,7 @@ first, and native authority is an optional later level (section 6).
 
 Status: normative intent. Principles 2–4 and 6 are **Implemented**. 1, 5, 7
 and 8 are **Partial**: cutover (section 7) is Proposed; intents exist on the hub
-and are announced by `agentscm intent` and a Claude Code hook; see 7 and 8.
+and are declared with `agentscm_start` (Work) or reported by agents' edit hooks; see 7 and 8.
 
 1. **Git stays.** A team keeps its Git repository, its forge and its CI, and
    both remain fully supported. The forge remains authoritative unless a team
@@ -178,7 +178,7 @@ the old epoch. Landing consumes the approval exactly once.
 Status: **Implemented** natively for the steps from checkpoint to event (CLI
 `checkpoint`, `start`, `context`, `approve`, `integrate`, `events`; a guided
 form is `agentscm workflow`). Announcing intent is
-**Implemented** on the hub's HTTP API and through `agentscm intent` (section 4.3).
+**Implemented** through the hub's Work start and its agents' edit hooks and MCP endpoint (section 4.3).
 Checks are **Implemented** for the built-in source-path check and isolated
 container checks (section 4.4); installed policy assessment
 exists as a library that the authority does not yet use as an admission gate
@@ -322,8 +322,8 @@ Comparing every pair of lines of work grows quadratically; a tool SHOULD run
 `merge-tree` only on pairs that already overlap by path.
 
 Status: Git collision scans are **Implemented** for local Git repositories.
-Declared intents and notices are **Implemented** as the hub's HTTP API and
-the `agentscm intent` command with a Claude Code hook (multi-user, alpha).
+Declared intents and notices are **Implemented** as the hub's Work holds and the session holds
+its agents' edit hooks and MCP endpoint report (multi-user, alpha).
 **Proposed:** comparing intents with Git branches and worktrees (today intents
 are compared only with other intents, and collision scans only with Git); push
 delivery. Related

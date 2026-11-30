@@ -183,32 +183,23 @@ In the same transaction, in both stores:
 
 The legacy fallback is closed in the same change. The managed-touch guard (named-session routes: touch,
 check, hooks and MCP) refuses sessions linked to Work that is finished, fenced by generation or has no
-reservation, and `announce_intent` runs a guard in its transaction too. The plain announce route has
-no session field and an intent there is advisory, not a reservation, so its guard is narrower. It
-refuses a path only when the path lies in the declared scope of unfinished Work on which the token
-is a participant or lead but none of its sessions is currently eligible (reservation not held,
-`paused` or `handover`, or fenced by generation), and no Work on which one of the token's sessions
-is eligible covers the path. The refusal names the Work and says to resume it. Every other path keeps
-the legacy advice: a token never linked to Work, a token whose only link is finished Work, Work with an
-empty scope, and paths outside every linked scope. A token whose Work is finished can therefore post
-advisory intents; it acquires no reservation and passes no admission. A token that invents a new
-session name is not linked and keeps the legacy advice. These are documented limits. The guard looks
-the token up by its stored repository id and does not refuse a token whose repository was renamed, as
-the announce never did.
+reservation.
 
-Release and terminal transitions and the finish checkpoint release the live intent of each
-participant session and the lead, and, when the Work held a reservation, the session-less intents of
-the participants' tokens that overlap the scope. A session that is currently eligible on other Work
-keeps its intent, and a session-less intent whose paths other Work with an eligible session of the
-token covers is kept. A takeover releases only the previous lead's session intent; the previous
-lead's session-less intents remain until they expire.
+Since #353 a session holds its files one way at a time. While it is eligible on Work, the Work's
+reservation is its hold: it writes no intent, and the files it has touched are kept on its session row
+only so each is checked against other holders and pull requests once. A session with no Work holds the
+files its hooks report in a session intent. Other sessions read both kinds as holds: a file a Work
+names is refused once like a file an intent holds, and a file a Work covers only by a folder is a
+note. A handoff granted by a Work's lead releases the file through `release_paths`, or the whole
+reservation when the file was all it held. Releasing or ending Work therefore frees its files with its
+reservation; there is no intent to release. The plain intent routes were retired and answer `410 gone`.
 
 Resuming released Work (no reservation) needs a start with the current `takeover_generation`. Any
 token of the owner may do it in any state, and the claim need not be stale; the admission check then
 runs. While no reservation is held, progress, decision and blocker checkpoints are refused with a
 request to resume first, so a re-reading lead cannot flip the state to active with nothing held.
 
-The `agentscm_done` and hook session end release the intent and pause the Work in one transaction,
+The `agentscm_done` and hook session end release any session intent and pause the Work in one transaction,
 on both stores, except that a hook's end leaves Work whose hold is live as it is (see the next
 paragraph). The Work is the active Work the session leads, read inside that transaction, and the
 pause is the checkpoint a lead would write: the reservation keeps its basis, so a `retained` hold

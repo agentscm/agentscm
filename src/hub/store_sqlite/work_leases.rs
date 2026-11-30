@@ -425,8 +425,7 @@ pub(super) fn lapse_reservations(
         let mut item: WorkItem = json_value(&snapshot)?;
         let seen: Option<String> = tx
             .query_row(
-                "SELECT i.paths FROM hub_sessions s JOIN hub_intents i ON i.id = s.intent
-                 WHERE s.token = ?1 AND s.session = ?2",
+                "SELECT touched FROM hub_sessions WHERE token = ?1 AND session = ?2",
                 params![item.lead_token, item.lead_session],
                 |row| row.get(0),
             )
@@ -457,13 +456,7 @@ pub(super) fn lapse_reservations(
         item.updated_seq = seq;
         let snapshot = save_work_version(tx, &item, seq)?;
         set_work_reservation(tx, &item.id, None, None, now)?;
-        let released = release_work_holds(
-            tx,
-            &item,
-            &work_transition::ReleaseCause::lapse(),
-            true,
-            now,
-        )?;
+        let released = release_work_holds(tx, &item, &work_transition::ReleaseCause::lapse(), now)?;
         let delta = work_transition_payload_bytes(&snapshot, &event)?
             .checked_sub(previous_item_bytes)
             .and_then(|bytes| bytes.checked_add(released))

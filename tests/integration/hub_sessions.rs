@@ -5,7 +5,6 @@ use crate::hub_pg;
 use std::sync::Arc;
 
 use agentscm::backend::LocalBackend;
-use agentscm::hub::intent::NewIntent;
 use agentscm::hub::session::{
     DEFAULT_SESSION, HOLD_CAP_SECONDS, SESSION_REQUIRED, SESSION_TTL_SECONDS, SessionCall, Touched,
     announce_for, done_for, others_for, status_for,
@@ -14,6 +13,7 @@ use agentscm::hub::store::{
     self, ForgeIdentity, Principal, Store, agent_token_digest, mint_agent_token,
     mint_bound_agent_token, unix_now,
 };
+use agentscm::hub::work::{WorkItem, WorkStart};
 use agentscm::hub::{HubError, HubState};
 use hub_pg::PgSchema;
 use tempfile::TempDir;
@@ -116,6 +116,15 @@ fn touch(store: &dyn Store, who: &Agent, paths: &[&str], now: i64) -> Touched {
     store
         .touch_session(&who.token, &call("mcp", None, paths), now)
         .unwrap()
+}
+
+/// Work started straight in the store: its lead session has made no call yet.
+fn work(store: &dyn Store, who: &Agent, session: &str, scope: &[&str], now: i64) -> WorkItem {
+    let start: WorkStart = serde_json::from_value(serde_json::json!({
+        "request_key": session, "title": session, "session": session, "scope": scope
+    }))
+    .unwrap();
+    store.work_start(&who.token, &start, now).unwrap().item
 }
 
 fn intent_id(touched: &Touched) -> String {
@@ -270,51 +279,26 @@ fn heartbeat_renews_the_expiry(db: &Db) {
 fn expired_intent_is_not_revived(db: &Db) {
     let store = db.open();
     let alice = agent(&*store, 1, "a");
-    let bob = agent(&*store, 2, "b");
-    let held = NewIntent {
-        id: format!("int_{:032x}", 1),
-        task: "other".into(),
-        branch: None,
-        base: None,
-        machine: None,
-        paths: vec!["old.rs".into()],
-        ttl_seconds: 3600,
-    };
-    store.announce_intent(&bob.token, &held, T0).unwrap();
-    let first = touch(&*store, &alice, &["old.rs"], T0);
-    assert_eq!(first.overlaps.len(), 1);
-    let late = T0 + SESSION_TTL_SECONDS + 5;
-    assert!(
+    let live = |at: i64| {
         store
-            .live_intents(&crate::repository_scope::github(REPO, None), late, 10)
+            .live_intents(&crate::repository_scope::github(REPO, None), at, 10)
             .unwrap()
             .len()
-            == 1
-    );
-    // The old paths are not carried over: the call starts a fresh intent and is warned again.
+    };
+    let first = touch(&*store, &alice, &["old.rs"], T0);
+    let late = T0 + SESSION_TTL_SECONDS + 5;
+    assert_eq!(live(late), 0);
+    // The old paths are not carried over: the call starts a fresh intent.
     let fresh = touch(&*store, &alice, &["old.rs", "new.rs"], late);
     assert_ne!(intent_id(&first), intent_id(&fresh));
     assert_eq!(fresh.intent.as_ref().unwrap().paths, ["new.rs", "old.rs"]);
     assert_eq!(fresh.added, ["new.rs", "old.rs"]);
-    assert_eq!(fresh.overlaps.len(), 1);
-    assert_eq!(
-        store
-            .live_intents(&crate::repository_scope::github(REPO, None), late, 10)
-            .unwrap()
-            .len(),
-        2
-    );
+    assert_eq!(live(late), 1);
     // A heartbeat on an expired session creates nothing.
     let much_later = late + SESSION_TTL_SECONDS + 5;
     let beat = touch(&*store, &alice, &[], much_later);
     assert!(beat.intent.is_none() && beat.added.is_empty());
-    assert_eq!(
-        store
-            .live_intents(&crate::repository_scope::github(REPO, None), much_later, 10)
-            .unwrap()
-            .len(),
-        1
-    );
+    assert_eq!(live(much_later), 0);
 }
 
 fn done_releases_and_a_later_touch_starts_afresh(db: &Db) {
@@ -336,13 +320,6 @@ fn done_releases_and_a_later_touch_starts_afresh(db: &Db) {
         kinds(&*store, "session_"),
         ["session_started", "session_ended", "session_started"]
     );
-    // An intent released through the intent API also restarts the session.
-    store
-        .release_intent(&alice.token, &intent_id(&second), T0 + 4)
-        .unwrap();
-    let third = touch(&*store, &alice, &["b.rs"], T0 + 5);
-    assert_ne!(intent_id(&second), intent_id(&third));
-    assert_eq!(third.intent.unwrap().paths, ["b.rs"]);
 }
 
 fn the_default_session_joins_a_recent_hook_session(db: &Db) {
@@ -467,16 +444,8 @@ fn via_accumulates_and_is_listed(db: &Db) {
     let store = db.open();
     let alice = agent(&*store, 1, "a");
     let bob = agent(&*store, 2, "b");
-    let rest = NewIntent {
-        id: format!("int_{:032x}", 9),
-        task: "rest".into(),
-        branch: None,
-        base: None,
-        machine: None,
-        paths: vec!["z.rs".into()],
-        ttl_seconds: 600,
-    };
-    store.announce_intent(&bob.token, &rest, T0).unwrap();
+    // A Work hold whose lead session has not called reads as `work`.
+    let rest = work(&*store, &bob, "rest", &["z.rs"], T0);
     let hook = call("hook:codex", Some("s"), &["a.rs"]);
     store.touch_session(&alice.token, &hook, T0).unwrap();
     let both = store
@@ -488,7 +457,7 @@ fn via_accumulates_and_is_listed(db: &Db) {
         .unwrap();
     let via = |id: &str| live.iter().find(|i| i.id == id).unwrap().via.clone();
     assert_eq!(via(&intent_id(&both)), ["hook:codex", "mcp"]);
-    assert!(via(&rest.id).is_empty());
+    assert_eq!(via(&rest.id), ["work"]);
     assert_eq!(
         kinds(&*store, "session_"),
         ["session_started", "session_connected"]
@@ -689,22 +658,15 @@ fn every_touch_keeps_last_active_fresh(db: &Db) {
     assert_eq!(live[0].updated_at, T0 + 1500);
 }
 
-fn only_session_intents_refuse(db: &Db) {
+/// A Work hold refuses a file it names even before its lead session has called.
+fn work_holds_refuse_like_session_holds(db: &Db) {
     let store = db.open();
     let alice = agent(&*store, 1, "a");
     let bob = agent(&*store, 2, "b");
-    let rest = NewIntent {
-        id: format!("int_{:032x}", 4),
-        task: "rest".into(),
-        branch: None,
-        base: None,
-        machine: None,
-        paths: vec!["a.rs".into()],
-        ttl_seconds: 600,
-    };
-    store.announce_intent(&alice.token, &rest, T0).unwrap();
+    let held = work(&*store, &alice, "rest", &["a.rs"], T0);
     let edit = hook_touch(&*store, &bob, "s", &["a.rs"], T0 + 1);
-    assert!(edit.denied.is_empty() && edit.overlaps.len() == 1);
+    assert_eq!(edit.denied.len(), 1);
+    assert_eq!(edit.denied[0].intent.id, held.id);
 }
 
 fn no_notice_to_ones_own_other_connection(db: &Db) {
@@ -734,17 +696,7 @@ fn directories_and_other_sessions_files_are_never_refused(db: &Db) {
     let store = db.open();
     let alice = agent(&*store, 1, "a");
     let bob = agent(&*store, 2, "b");
-    let rest = NewIntent {
-        id: format!("int_{:032x}", 3),
-        task: "wide".into(),
-        branch: None,
-        base: None,
-        machine: None,
-        paths: vec!["src/**".into(), "lib/b.rs".into()],
-        ttl_seconds: 600,
-    };
-    store.announce_intent(&alice.token, &rest, T0).unwrap();
-    touch(&*store, &alice, &["lib/b.rs"], T0);
+    work(&*store, &alice, "wide", &["src/**", "lib/b.rs"], T0);
     // A directory spec overlapping the file is advice, never a refusal; the exact file is.
     let edit = hook_touch(&*store, &bob, "s", &["src/a.rs"], T0 + 1);
     assert!(edit.denied.is_empty() && edit.overlaps.len() == 1);
@@ -1188,7 +1140,7 @@ conformance!(
     a_refused_file_stays_acknowledged_after_its_hold_lapses,
     a_repeat_passes_only_while_the_same_hold_keeps_the_file,
     every_touch_keeps_last_active_fresh,
-    only_session_intents_refuse,
+    work_holds_refuse_like_session_holds,
     no_notice_to_ones_own_other_connection,
     directories_and_other_sessions_files_are_never_refused,
     refusals_are_rate_limited,
@@ -1256,18 +1208,13 @@ async fn advice_flow(state: &HubState, [alice, bob, carol]: [Principal; 3]) {
     // Sessions hold files; a directory spec (from the intent API) is only ever an overlap.
     let dir_spec = announce_for(state, &carol, call("mcp", None, &["src/**"])).await;
     assert!(matches!(dir_spec, Err(HubError::Invalid(_))));
-    let wide = NewIntent {
-        id: format!("int_{:032x}", 7),
-        task: "wide".into(),
-        branch: None,
-        base: None,
-        machine: None,
-        paths: vec!["src/**".into()],
-        ttl_seconds: 3600,
-    };
+    let wide: WorkStart = serde_json::from_value(serde_json::json!({
+        "request_key": "wide", "title": "wide", "session": "wide", "scope": ["src/**"]
+    }))
+    .unwrap();
     // The blocking Postgres client must not run on the async runtime.
     let (store, token) = (state.store.clone(), carol.token_id.clone());
-    tokio::task::spawn_blocking(move || store.announce_intent(&token, &wide, unix_now()))
+    tokio::task::spawn_blocking(move || store.work_start(&token, &wide, unix_now()))
         .await
         .unwrap()
         .unwrap();
@@ -1308,7 +1255,7 @@ async fn advice_flow(state: &HubState, [alice, bob, carol]: [Principal; 3]) {
 
     // Status: others and pull requests, without bob's own intent.
     let own = bob_intent(state, &bob).await;
-    let others = others_for(state, &bob, Some(&own)).await.unwrap();
+    let others = others_for(state, &bob, Some(&own), false).await.unwrap();
     assert!(
         others.starts_with("AgentSCM: 2 other agents working in acme/widgets"),
         "{others}"
@@ -1323,12 +1270,12 @@ async fn advice_flow(state: &HubState, [alice, bob, carol]: [Principal; 3]) {
     // Done releases; a second done finds nothing.
     assert!(done_for(state, &alice, Some("s".into())).await.unwrap());
     assert!(!done_for(state, &alice, Some("s".into())).await.unwrap());
-    let after = others_for(state, &bob, Some(&own)).await.unwrap();
+    let after = others_for(state, &bob, Some(&own), false).await.unwrap();
     assert!(
         after.starts_with("AgentSCM: 1 other agent working"),
         "{after}"
     );
-    let empty = others_for(state, &alice, None).await.unwrap();
+    let empty = others_for(state, &alice, None, false).await.unwrap();
     assert!(empty.starts_with("AgentSCM: 2 other agents"), "{empty}");
 }
 

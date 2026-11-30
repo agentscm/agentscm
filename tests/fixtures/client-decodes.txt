@@ -64,8 +64,7 @@ src/hub_cli.rs serde_json::from_slice(&bytes).map_err(|_| invalid("request file 
 src/hub_cli.rs serde_json::from_str(text).map_err(|_| invalid("bad session file"))?;
 src/hub_cli.rs serde_json::from_str(text).map_err(|_| invalid("bad session file"))?;
 
-# src/intent_cli.rs: the agent's hook input as untyped JSON, hub.json, the local intent state file
-src/intent_cli.rs let state: State = serde_json::from_str(&std::fs::read_to_string(path).ok()?).ok()?;
+# src/intent_cli.rs: the agent's hook input as untyped JSON, hub.json
 src/intent_cli.rs serde_json::from_str(&text).unwrap_or(Value::Null)
 src/intent_cli.rs serde_json::from_str(text)
 

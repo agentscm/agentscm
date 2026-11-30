@@ -61,8 +61,8 @@ use super::external_runs::{
 };
 use super::handoff::{
     Answered, Asked, HandoffNote, HandoffParty, HandoffView, MAX_OPEN, PER_TOUCH, Request,
-    SessionRef, Verdict, Via, answer_kind, clean_note, cutoff, file_key, grant_call, judge,
-    remaining, still_holds, view_state,
+    SessionRef, Verdict, Via, answer_kind, clean_note, cutoff, file_key, grant_call, grant_release,
+    judge, remaining, still_holds, view_state,
 };
 use super::insights::{
     CostGroup, HistoryPoint, InsightCursor, InsightInput, InsightPage, InsightQuery, MAX_HISTORY,
@@ -71,8 +71,8 @@ use super::insights::{
     WorkInsight,
 };
 use super::intent::{
-    Announced, Existing, INTENT_SELECT, Intent, NewIntent, Overlap, Plan, Who, announced,
-    display_all, finish, notice_events, plan, probe_set, validate_ttl,
+    Announced, Existing, HoldsIn, INTENT_SELECT, Intent, NewIntent, Overlap, Plan, Who, announced,
+    display_all, finish, is_work_hold, notice_events, plan, probe_set,
 };
 use super::lead_credential::{KIND, LeadAccess, apply_carry, carry_notice, lead_access};
 use super::notices::{
@@ -96,9 +96,9 @@ use super::publish::{
     SEARCH_SCAN_ROWS, Update,
 };
 use super::session::{
-    Checked, DEFAULT_SESSION, NOTICES_PER_TOUCH, Row, SESSION_TTL_SECONDS, STALE_SESSION_SECONDS,
-    SessionCall, SessionEnd, Touched, check, check_name, expiry_cause, guard, held,
-    plan as plan_touch,
+    Checked, DEFAULT_SESSION, Held, NOTICES_PER_TOUCH, Row, SESSION_TTL_SECONDS,
+    STALE_SESSION_SECONDS, SessionCall, SessionEnd, Touched, check, check_name, expiry_cause,
+    guard, held, plan as plan_touch, work_held,
 };
 use super::session_lifecycle::{
     LifecycleEnd, LifecycleEndResult, LifecycleRegister, LifecycleView,
@@ -143,8 +143,8 @@ use super::work_recovery::{
     MAX_RECOVERY_LISTED, ParticipantMark, RecoveryFacts, RecoveryRead, RecoveryRow, RecoveryViewer,
 };
 use super::work_transition::{
-    self, MAX_TOKEN_WORK_SCOPES, OperationalOverviewV1, OperationalSelect, WorkLifecycleReader,
-    WorkTransitionActor, WorkTransitionRequest, WorkTransitionResult,
+    self, OperationalOverviewV1, OperationalSelect, WorkLifecycleReader, WorkTransitionActor,
+    WorkTransitionRequest, WorkTransitionResult,
 };
 use super::{HubError, Result, store_sql};
 use crate::local_ci::DeviceAuthorization;
@@ -164,10 +164,7 @@ use self::events::append;
 use self::metrics::{contested_in, contested_settle, duplicate_start_in, settled_work_sql};
 use self::pickups::pickup_in;
 use self::publications::publication_by_id;
-use self::session_intents::{
-    end_session_in, other_eligible_scopes, release_in, release_session_intent,
-    session_eligible_elsewhere, session_name, trim_intent, trim_session_intents,
-};
+use self::session_intents::{end_session_in, session_name};
 use self::work_leases::{
     lapse_notice, lapse_reservations, lapsed_at, lapsed_hold_refusal, lapsed_overlapping,
     lease_lapsed, renew_leases, session_tool_call, set_work_basis, set_work_reservation,

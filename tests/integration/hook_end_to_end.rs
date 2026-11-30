@@ -361,12 +361,13 @@ mod conflict {
         // It took, extended and weakened nothing: the holder's Work is as it was, and no session
         // holds a file.
         let unchanged = store.work_get(&token_id(&*store, &holder), &held.id, unix_now());
-        assert_eq!(unchanged.unwrap(), Some(held));
+        assert_eq!(unchanged.unwrap().as_ref(), Some(&held));
         assert!(
             store
                 .live_intents(&crate::repository_scope::github(REPO, None), unix_now(), 10)
                 .unwrap()
-                .is_empty()
+                .iter()
+                .all(|hold| hold.id.starts_with("wrk_"))
         );
 
         // A held file with no conflict is refused as ever in the same merge, alone or in one

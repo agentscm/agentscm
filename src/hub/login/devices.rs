@@ -1756,7 +1756,6 @@ mod tests {
     fn pr_overlap_version_tracks_semantics_across_real_store_polls() {
         use crate::hub::{
             connection::NewConnection,
-            intent::NewIntent,
             store::{self, ForgeIdentity, agent_token_digest, mint_bound_agent_token},
             work_http::actionable_status,
         };
@@ -1809,16 +1808,15 @@ mod tests {
             .upsert_repository(&con.id, "github.com", 101, "acme/widgets", None, None)
             .unwrap();
         store
-            .announce_intent(
+            .touch_session(
                 &who.token_id,
-                &NewIntent {
-                    id: format!("int_{}", "b".repeat(32)),
-                    task: "Synthetic overlap".into(),
-                    branch: None,
-                    base: None,
-                    machine: None,
+                &crate::hub::session::SessionCall {
+                    session: Some("session-b".into()),
+                    via: "hook:claude".into(),
+                    task: Some("Synthetic overlap".into()),
                     paths: vec!["src/a.rs".into()],
-                    ttl_seconds: 3600,
+                    deny: false,
+                    report: false,
                 },
                 now,
             )
@@ -1910,16 +1908,15 @@ mod tests {
         )
         .unwrap();
         store
-            .announce_intent(
+            .touch_session(
                 &token,
-                &NewIntent {
-                    id: format!("int_{}", "c".repeat(32)),
-                    task: "Synthetic second recipient".into(),
-                    branch: None,
-                    base: None,
-                    machine: None,
+                &crate::hub::session::SessionCall {
+                    session: Some("session-c".into()),
+                    via: "hook:claude".into(),
+                    task: Some("Synthetic second recipient".into()),
                     paths: vec!["src/a.rs".into()],
-                    ttl_seconds: 3600,
+                    deny: false,
+                    report: false,
                 },
                 now,
             )

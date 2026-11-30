@@ -1017,7 +1017,8 @@ fn explicit_preflight_overlap_coordinates_without_claiming(fixture: &StoreFixtur
                 100
             )
             .unwrap()
-            .is_empty()
+            .iter()
+            .all(|hold| hold.id == incumbent_work.id)
     );
 
     // This reaches the defensive postcondition: the overlap preflight selects the coordination

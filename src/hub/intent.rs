@@ -14,12 +14,11 @@ use tokio::sync::{Notify, Semaphore};
 use tokio::time::Instant;
 
 use super::github::valid_ref_name;
-use super::http::{ApiError, Authenticated, JsonBody, Reader, blocking};
+use super::http::{ApiError, Authenticated, Reader, blocking};
 use super::session::{SESSION_TTL_SECONDS, same_agent};
 use super::store::{
     Event, HubEvent, Principal, SessionView, Store, User, new_id, unix_now, validate_repository,
 };
-use super::sync::overlapping_pulls;
 use super::viewer::masked_label;
 use super::{HubError, HubState, Result};
 
@@ -515,6 +514,57 @@ pub(super) fn announced(own: &str, keys: &[String], intents: Vec<Intent>) -> Res
     })
 }
 
+/// Which repository's Work holds a live-hold read lists.
+pub(super) enum HoldsIn<'a> {
+    /// Rows stored under this repository scope: `host/owner/name` or `host/@repo-id:N`.
+    Scope(&'a str),
+    /// A token's repository as the forge knows it.
+    Repository(&'a Principal),
+}
+
+/// Whether a hold id names a Work rather than a session intent.
+pub(super) fn is_work_hold(id: &str) -> bool {
+    id.starts_with("wrk_")
+}
+
+/// A Work's held reservation as the hold refusals, asks and notices read (#353): its id, lead
+/// token and session, title as the task and `scope` (index keys) as its paths. `session` is the
+/// lead session's stored modes (JSON) and first-seen time; a lead with no live session reads as
+/// `work`, so the hold still refuses.
+pub(super) fn work_hold_intent(
+    item: &super::work::WorkItem,
+    scope: &[String],
+    expires_at: Option<i64>,
+    owner: User,
+    session: Option<(String, i64)>,
+) -> Result<Intent> {
+    let (via, started_at) = match session {
+        Some((via, at)) => (
+            serde_json::from_str(&via).map_err(|error| HubError::Unavailable(error.to_string()))?,
+            Some(at),
+        ),
+        None => (vec!["work".to_owned()], None),
+    };
+    Ok(Intent {
+        id: item.id.clone(),
+        repository: item.repository.clone(),
+        task: item.title.clone(),
+        branch: item.branch.clone(),
+        base: None,
+        machine: None,
+        paths: display_all(scope),
+        expires_at: expires_at.unwrap_or(item.updated_at),
+        created_at: item.created_at,
+        updated_at: item.updated_at,
+        token: item.lead_token.clone(),
+        agent: item.lead_agent.clone(),
+        owner,
+        via,
+        session: Some(item.lead_session.clone()),
+        started_at,
+    })
+}
+
 impl Intent {
     /// `{key, name, kind, started_at}` naming the holding session, never its id; null for REST.
     fn session_json(&self) -> Value {
@@ -548,14 +598,22 @@ impl Intent {
 
 pub fn routes() -> Router<HubState> {
     Router::new()
-        .route("/v1/hub/repos/{repo}/intents", post(announce).get(list))
-        .route("/v1/hub/repos/{repo}/intents/{id}/renew", post(renew))
-        .route("/v1/hub/repos/{repo}/intents/{id}", delete(release))
+        .route("/v1/hub/repos/{repo}/intents", post(retired).get(retired))
+        .route("/v1/hub/repos/{repo}/intents/{id}/renew", post(retired))
+        .route("/v1/hub/repos/{repo}/intents/{id}", delete(retired))
         .route("/v1/hub/repos/{repo}/notices", get(notices))
         .route("/v1/hub/repos/{repo}/activity", get(activity))
 }
 
 type ApiResult = std::result::Result<Json<Value>, ApiError>;
+
+/// Plain intents were retired (#353): a session holds its files through its Work, or through the
+/// hold the Hub keeps for a session with no Work, and `agentscm_start` declares them.
+const RETIRED: &str = "Announcing intents over HTTP was retired. Declare the files with agentscm_start (or `agentscm work start`); edit hooks hold the files you edit.";
+
+async fn retired() -> ApiResult {
+    Err(ApiError::gone().with_message(RETIRED))
+}
 
 /// A token only sees its own repository; any other is a 404, so others are not revealed.
 pub(super) fn scope(principal: &Principal, repo: &str) -> std::result::Result<(), ApiError> {
@@ -563,24 +621,6 @@ pub(super) fn scope(principal: &Principal, repo: &str) -> std::result::Result<()
         return Err(ApiError::not_found());
     }
     Ok(())
-}
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct AnnounceRequest {
-    intent_id: String,
-    task: String,
-    branch: Option<String>,
-    base: Option<String>,
-    machine: Option<String>,
-    paths: Vec<String>,
-    ttl_s: i64,
-}
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct RenewRequest {
-    ttl_s: i64,
 }
 
 #[derive(Deserialize)]
@@ -597,75 +637,6 @@ struct ActivityQuery {
     before: Option<i64>,
 }
 
-async fn announce(
-    State(state): State<HubState>,
-    Authenticated(principal): Authenticated,
-    Path(repo): Path<String>,
-    JsonBody(request): JsonBody<AnnounceRequest>,
-) -> ApiResult {
-    scope(&principal, &repo)?;
-    let intent = NewIntent {
-        id: request.intent_id,
-        task: request.task,
-        branch: request.branch,
-        base: request.base,
-        machine: request.machine,
-        paths: request.paths,
-        ttl_seconds: request.ttl_s,
-    };
-    let store = state.store.clone();
-    let announced = blocking(&state, move || {
-        store.announce_intent(&principal.token_id, &intent, unix_now())
-    })
-    .await
-    .map_err(|error| match error {
-        // Only the two refusals that tell the client what to do carry their text; every other
-        // validation failure keeps the fixed body.
-        HubError::Invalid(message)
-            if message == "intent was released"
-                || message.starts_with("These files are in the scope of Work ") =>
-        {
-            let (text, refused) = super::work_transition::split_refusal(&message);
-            let error = ApiError::invalid().with_message(text);
-            if refused.is_empty() {
-                error
-            } else {
-                error.with_field("refused_paths", json!(refused))
-            }
-        }
-        other => ApiError::from(other),
-    })?;
-    NOTICES.notify_waiters();
-    let host = principal.owner.identity.host.clone();
-    // The announce is committed; a failed look at pull requests must not fail it.
-    let pull_requests = overlapping_pulls(
-        &state,
-        &host,
-        &principal.repository,
-        principal.repository_id,
-        &announced.intent.paths,
-    )
-    .await
-    .unwrap_or_else(|error| {
-        crate::hub::error_envelope::log_internal(&error);
-        Vec::new()
-    });
-    let overlaps: Vec<Value> = announced
-        .overlaps
-        .iter()
-        .map(|o| {
-            let mut value=json!({"intent": o.intent.json_for(&principal.owner.id), "their_paths": o.their_paths,
-                "your_paths": o.your_paths});
-            if !o.agreed_paths.is_empty() {value["agreed_paths"]=json!(o.agreed_paths);}
-            value
-        })
-        .collect();
-    Ok(Json(
-        json!({"intent": announced.intent.json_for(&principal.owner.id), "overlaps": overlaps,
-            "pull_requests": pull_requests}),
-    ))
-}
-
 /// At most `MAX_LIVE_INTENTS` live intents of the repository with `scope` (see
 /// [`super::store::repository_scope`]), and whether more exist (then any overlap check over them
 /// is incomplete).
@@ -678,25 +649,6 @@ pub(super) fn live_intents_capped(
     let truncated = intents.len() > MAX_LIVE_INTENTS;
     intents.truncate(MAX_LIVE_INTENTS);
     Ok((intents, truncated))
-}
-
-async fn list(
-    State(state): State<HubState>,
-    Reader(principal): Reader,
-    Path(repo): Path<String>,
-) -> ApiResult {
-    scope(&principal, &repo)?;
-    let rows = super::store::scope_of(&state, &principal).await?;
-    let store = state.store.clone();
-    let (intents, truncated) = blocking(&state, move || {
-        live_intents_capped(&*store, &rows, unix_now())
-    })
-    .await?;
-    let intents: Vec<Value> = intents
-        .iter()
-        .map(|intent| intent.json_for(&principal.owner.id))
-        .collect();
-    Ok(Json(json!({"intents": intents, "truncated": truncated})))
 }
 
 /// Live sessions and recent events of the repository, for the status page.
@@ -831,38 +783,6 @@ async fn activity(
         "next_before": next_before.flatten(), "waiting_complete": waiting_complete,
         "limits": if waiting_complete { vec![] } else { vec!["session_waiting_unavailable"] }}),
     ))
-}
-
-async fn renew(
-    State(state): State<HubState>,
-    Authenticated(principal): Authenticated,
-    Path((repo, id)): Path<(String, String)>,
-    JsonBody(request): JsonBody<RenewRequest>,
-) -> ApiResult {
-    scope(&principal, &repo)?;
-    let store = state.store.clone();
-    let intent = blocking(&state, move || {
-        store.renew_intent(&principal.token_id, &id, request.ttl_s, unix_now())
-    })
-    .await?
-    .ok_or_else(ApiError::not_found)?;
-    Ok(Json(
-        json!({"intent": intent.json_for(&principal.owner.id)}),
-    ))
-}
-
-async fn release(
-    State(state): State<HubState>,
-    Authenticated(principal): Authenticated,
-    Path((repo, id)): Path<(String, String)>,
-) -> ApiResult {
-    scope(&principal, &repo)?;
-    let store = state.store.clone();
-    let released = blocking(&state, move || {
-        store.release_intent(&principal.token_id, &id, unix_now())
-    })
-    .await?;
-    Ok(Json(json!({"released": released})))
 }
 
 async fn notices(

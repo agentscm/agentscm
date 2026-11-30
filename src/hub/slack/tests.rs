@@ -2583,20 +2583,9 @@ async fn shared_status_drops_resolved_repeated_edits_and_keeps_new_live_contenti
                     .unwrap();
             }
             "release" => {
-                let held = f
-                    .store()
-                    .live_intents(
-                        &store::repository_scope("github.com", REPO, Some(101)),
-                        unix_now(),
-                        100,
-                    )
-                    .unwrap();
+                // The holder lets go of the file by ending its session.
                 f.store()
-                    .release_intent(
-                        &f.alice,
-                        &held.iter().find(|i| i.token == f.alice).unwrap().id,
-                        unix_now(),
-                    )
+                    .end_session(&f.alice, Some("a"), unix_now())
                     .unwrap();
             }
             _ => {

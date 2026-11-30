@@ -4868,7 +4868,7 @@ async fn a_start_holds_a_folder_as_dir_glob_and_refuses_other_folder_forms() {
         held["structuredContent"]["work"]["item"]["scope"],
         json!(["app/README.md", "app/src/"])
     );
-    // The session intent holds only the file; the folder is held by the Work scope.
+    // The session holds through the Work: its scope, folder and file, is the one hold.
     let live = hub
         .store
         .live_intents(
@@ -4877,11 +4877,8 @@ async fn a_start_holds_a_folder_as_dir_glob_and_refuses_other_folder_forms() {
             100,
         )
         .unwrap();
-    assert!(
-        live.iter()
-            .all(|intent| intent.paths == ["app/README.md".to_owned()]),
-        "{live:?}"
-    );
+    assert_eq!(live.len(), 1, "{live:?}");
+    assert_eq!(live[0].paths, ["app/README.md", "app/src/**"]);
     // A file at any depth under the folder is covered for its holder.
     let (text, refused) = hub
         .tool(
@@ -4963,14 +4960,17 @@ async fn a_start_of_folders_only_claims_both_with_no_session_file() {
     let text = held["content"][0]["text"].as_str().unwrap();
     assert!(!text.contains("Scope is undeclared"), "{text}");
     // No session file intent: the folders are held by the Work scope alone.
-    let live = hub
+    let live: Vec<_> = hub
         .store
         .live_intents(
             &crate::repository_scope::github(REPO, None),
             unix_now(),
             100,
         )
-        .unwrap();
+        .unwrap()
+        .into_iter()
+        .filter(|hold| hold.id.starts_with("int_"))
+        .collect();
     assert!(
         live.iter()
             .all(|intent| intent.paths.iter().all(|path| !path.starts_with("app/"))),

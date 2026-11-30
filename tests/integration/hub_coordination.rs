@@ -2141,18 +2141,19 @@ fn ask_reports_reservation_of_helped_work(db: &Db) {
         };
         store.touch_session(who, &call, now + 2).unwrap();
     }
-    // A helper eligible on the Work may edit under it, and so is not reserved against it.
+    // A helper eligible on the Work holds the file through it, so there is no one to ask.
     assert!(matches!(
         store
             .ask_handoff(&a, Some("a-session"), "src/a.rs", None, now + 3)
             .unwrap(),
-        Asked::NotHeld
+        Asked::Yours
     ));
+    // The lead holds it the same way.
     assert!(matches!(
         store
             .ask_handoff(&b, Some("b-session"), "src/a.rs", None, now + 4)
             .unwrap(),
-        Asked::NotHeld
+        Asked::Yours
     ));
     // A stale participant (the Work moved to a later generation) is an outsider again.
     let handed = scope_item(&*store, &b, "b-session").unwrap();
@@ -2185,9 +2186,10 @@ fn ask_reports_reservation_of_helped_work(db: &Db) {
         .ask_handoff(&a, Some("a-session"), "src/a.rs", None, now + 61)
         .unwrap()
     {
-        Asked::Reserved { work_id, lead } => {
-            assert_eq!(work_id, target.id);
-            assert_eq!(lead.session, "c-session");
+        // The Work names the file, so its new lead is asked to hand it over.
+        Asked::Requested { holder } => {
+            assert_eq!(holder.id, target.id);
+            assert_eq!(holder.session.as_deref(), Some("c-session"));
         }
         other => panic!("{other:?}"),
     }
@@ -3303,11 +3305,10 @@ fn agreed_overlap_admits_and_checks_only_named_files(db: &Db) {
         )
         .unwrap();
     touch(&helper, "helper", &["src/a.rs"], false, now + 9).unwrap();
-    let third_holder = touch(&b, "second", &["src/a.rs"], true, now + 9).unwrap();
-    assert!(
-        !third_holder.denied.is_empty(),
-        "a helper cannot borrow its lead's agreement"
-    );
+    // The helper edits under the target Work, which holds the file: it adds no hold of its own,
+    // so the agreed edit stays agreed.
+    let under_target = touch(&b, "second", &["src/a.rs"], true, now + 9).unwrap();
+    assert!(under_target.denied.is_empty(), "{:?}", under_target.denied);
     // Invalidated acceptance cannot use an old receipt to restore an agreement.
     store
         .work_checkpoint(

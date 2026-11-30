@@ -229,7 +229,7 @@ async fn scenario(hub: Hub) {
     let held = hub
         .call(
             Method::GET,
-            "/v1/hub/repos/acme%2Fother/intents",
+            "/v1/hub/repos/acme%2Fother/work",
             &alice_other,
             None,
         )

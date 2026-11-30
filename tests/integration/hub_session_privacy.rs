@@ -192,7 +192,6 @@ async fn scenario(hub: Hub) {
         format!("/v1/hub/standup/inbox?session={BOB_OVERLAP_SESSION}"),
         "/v1/hub/standup/status".to_owned(),
         "/v1/hub/standup/work".to_owned(),
-        format!("/v1/hub/repos/{encoded}/intents"),
         format!("/v1/hub/repos/{encoded}/activity"),
         format!("/v1/hub/repos/{encoded}/work"),
     ] {

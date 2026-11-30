@@ -466,7 +466,6 @@ pub(super) fn start_overlap_in(
         set_work_reservation(tx, &item.id, None, Some("admitted"), now)?;
         let mut reclaimed: Vec<ReclaimedHold> = own_reclaimed.into_iter().collect();
         reclaimed.extend(lapse_reservations(tx, who, &lapsed, &item.id, now)?);
-        release_session_intent(tx, &previous_lead_token, &previous_lead_session, now)?;
         // Requests follow a new lead; the same lead resuming keeps them as they are.
         if previous_lead_token != who.token || previous_lead_session != start.session {
             retarget_coordination_requests(
@@ -883,7 +882,6 @@ pub(super) fn work_transition_in(
         lead_session: item.lead_session.clone(),
     };
     let previous_item_bytes = stored_work_item_bytes(tx, &item.id)?;
-    let previous_scope = item.scope.clone();
     let columns = work_transition::apply(&mut item, request, &acting, &prior, now)?;
     let event = work_transition::event(&item, request, &acting, &prior, &columns)?;
     let seq = append(tx, &event)?;
@@ -915,11 +913,6 @@ pub(super) fn work_transition_in(
             "DELETE FROM hub_work_participants WHERE work = $1 AND token = $2 AND session = $3",
             &[&item.id, &removed.token, &removed.session],
         )?;
-        // The intent a pruned session holds for this Work goes with it, unless the
-        // session is still eligible on other Work.
-        if !session_eligible_elsewhere(tx, &item.id, &removed.token, &removed.session)? {
-            release_session_intent(tx, &removed.token, &removed.session, now)?;
-        }
     }
     if request.transition == work_transition::WorkTransitionKind::Reopen {
         tx.execute(
@@ -970,22 +963,15 @@ pub(super) fn work_transition_in(
     if work_transition::releases_claims(request.transition) {
         let cause = work_transition::ReleaseCause::transition(request, &acting);
         delta = delta
-            .checked_add(release_work_holds(
-                tx,
-                &item,
-                &cause,
-                prior.basis.is_some(),
-                now,
-            )?)
+            .checked_add(release_work_holds(tx, &item, &cause, now)?)
             .ok_or_else(|| HubError::Invalid("work payload size is too large".into()))?;
         record_work_payload_delta(tx, &who, delta, now)?;
     } else if request.transition == work_transition::WorkTransitionKind::ReleasePaths {
         let cause = work_transition::ReleaseCause::transition(request, &acting);
         delta = delta
-            .checked_add(release_path_holds(
+            .checked_add(note_released_requests(
                 tx,
                 &item,
-                &previous_scope,
                 &request.released_keys()?,
                 &cause,
                 now,
@@ -1012,38 +998,22 @@ pub(super) fn work_transition_in(
     })
 }
 
-/// Frees only the released paths of a partial release: from every participant session's intent
-/// and from the participants' tokens' session-less intents, then records the
-/// `coordination_target_released` event of each open request that targets the Work and asks for
-/// a released path. Returns the payload bytes the request events add.
-fn release_path_holds(
+/// Lapses the pending asks to the Work `work` for the files it let go of (`released`, or all of
+/// them when it let go of its reservation), so a requester is told at its next call.
+fn lapse_work_asks(
     tx: &mut postgres::Transaction<'_>,
-    item: &WorkItem,
-    previous: &[String],
-    released: &[String],
-    cause: &work_transition::ReleaseCause,
+    work: &str,
+    released: Option<&[String]>,
     now: i64,
-) -> Result<i64> {
-    trim_session_intents(tx, item, previous, now)?;
-    let mut tokens: Vec<String> = work_transition::claim_sessions(item)
-        .into_iter()
-        .map(|(token, _)| token)
-        .collect();
-    tokens.dedup();
-    for token in tokens {
-        let intents = tx.query(
-            "SELECT i.id FROM hub_intents i
-             WHERE i.token = $1 AND i.released_at IS NULL AND i.expires_at > $2
-               AND NOT EXISTS (SELECT 1 FROM hub_sessions s WHERE s.intent = i.id)
-             ORDER BY i.id",
-            &[&token, &now],
-        )?;
-        for row in intents {
-            let intent: String = row.get(0);
-            trim_intent(tx, item, &token, &intent, previous, now)?;
-        }
-    }
-    note_released_requests(tx, item, released, cause, now)
+) -> Result<()> {
+    let released = released.map(<[String]>::to_vec);
+    tx.execute(
+        "UPDATE hub_handoffs SET state = 'lapsed', decided_at = $2
+         WHERE holder_intent = $1 AND state = 'pending'
+           AND ($3::text[] IS NULL OR path = ANY($3::text[]))",
+        &[&work, &now, &released],
+    )?;
+    Ok(())
 }
 
 /// Records the `coordination_target_released` event of each open request that targets the Work
@@ -1055,6 +1025,7 @@ fn note_released_requests(
     cause: &work_transition::ReleaseCause,
     now: i64,
 ) -> Result<i64> {
+    lapse_work_asks(tx, &item.id, Some(released), now)?;
     let open = tx.query(
         "SELECT r.id, r.status, r.proposed_work, r.proposed_scope
          FROM hub_coordination_requests r
@@ -1090,71 +1061,17 @@ fn note_released_requests(
     Ok(delta)
 }
 
-/// Releases the token's live intents that no session holds and that cover part of `scope`.
-/// A plain intent announce has no session, so only the path overlap ties it to the Work.
-fn release_sessionless_intents(
-    tx: &mut postgres::Transaction<'_>,
-    work: &str,
-    token: &str,
-    scope: &[String],
-    now: i64,
-) -> Result<()> {
-    // Paths another Work of the token covers while one of its sessions is eligible there are not
-    // this Work's to free.
-    let elsewhere = other_eligible_scopes(tx, work, token)?;
-    let intents = tx.query(
-        "SELECT i.id FROM hub_intents i
-         WHERE i.token = $1 AND i.released_at IS NULL AND i.expires_at > $2
-           AND NOT EXISTS (SELECT 1 FROM hub_sessions s WHERE s.intent = i.id)
-         ORDER BY i.id",
-        &[&token, &now],
-    )?;
-    for row in intents {
-        let intent: String = row.get(0);
-        let keys = tx
-            .query(
-                "SELECT key FROM hub_intent_paths WHERE intent = $1 ORDER BY key",
-                &[&intent],
-            )?
-            .iter()
-            .map(|row| row.get::<_, String>(0))
-            .collect::<Vec<_>>();
-        let ours = elsewhere.iter().fold(keys, |keys, other| {
-            crate::hub::work::uncovered_scope(other, &keys)
-        });
-        if !scope_overlap_reasons(scope, &ours).is_empty() {
-            release_in(tx, token, &intent, now)?;
-        }
-    }
-    Ok(())
-}
-
-/// Frees what Work that was released or ended held: the live intent of every participant
-/// session, the session-less intents of those tokens that cover its scope, and the targeting of
-/// open coordination requests, which keep their status. Works with revoked tokens. Returns the
-/// payload bytes the request events add; the caller records them without a quota check.
+/// Frees what Work that was released or ended held: the targeting of open coordination requests,
+/// which keep their status. Its files were held by its reservation alone. Works with revoked
+/// tokens. Returns the payload bytes the request events add; the caller records them without a
+/// quota check.
 pub(super) fn release_work_holds(
     tx: &mut postgres::Transaction<'_>,
     item: &WorkItem,
     cause: &work_transition::ReleaseCause,
-    held: bool,
     now: i64,
 ) -> Result<i64> {
-    let sessions = work_transition::claim_sessions(item);
-    for (token, session) in &sessions {
-        // A session that is currently eligible on other Work keeps the intent it holds there.
-        if !session_eligible_elsewhere(tx, &item.id, token, session)? {
-            release_session_intent(tx, token, session, now)?;
-        }
-    }
-    if held {
-        let mut tokens: Vec<&str> = sessions.iter().map(|(token, _)| token.as_str()).collect();
-        tokens.sort_unstable();
-        tokens.dedup();
-        for token in tokens {
-            release_sessionless_intents(tx, &item.id, token, &item.scope, now)?;
-        }
-    }
+    lapse_work_asks(tx, &item.id, None, now)?;
     // Requests that target the Work or propose it stay open: a response stays a response and
     // nothing resolves.
     let open = tx.query(
@@ -1517,7 +1434,6 @@ pub(super) fn checkpoint_overlap_in(
         && checkpoint.kind != crate::hub::work::CheckpointKind::Finish
         && item.scope != previous_scope
     {
-        trim_session_intents(tx, &item, &previous_scope, now)?;
         // A requester is told which of the files it asked for the narrowing dropped.
         let dropped: Vec<String> = previous_scope
             .iter()
@@ -1534,7 +1450,7 @@ pub(super) fn checkpoint_overlap_in(
         // The same cleanup as a terminal transition. It follows the quota check above and
         // records its own size without one, so a finish is never refused for the cleanup.
         let cause = work_transition::ReleaseCause::finish_checkpoint(&who.owner.id);
-        let cleanup = release_work_holds(tx, &item, &cause, held, now)?;
+        let cleanup = release_work_holds(tx, &item, &cause, now)?;
         record_work_payload_delta(tx, &who, cleanup, now)?;
     }
     Ok(WorkCheckpointResult {

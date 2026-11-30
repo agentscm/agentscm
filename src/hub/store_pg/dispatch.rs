@@ -526,24 +526,6 @@ impl Store for PgStore {
         PgStore::delete_browser_session(self, digest)
     }
 
-    fn announce_intent(&self, token: &str, intent: &NewIntent, now: i64) -> Result<Announced> {
-        PgStore::announce_intent(self, token, intent, now)
-    }
-
-    fn renew_intent(
-        &self,
-        token: &str,
-        intent: &str,
-        ttl_seconds: i64,
-        now: i64,
-    ) -> Result<Option<Intent>> {
-        PgStore::renew_intent(self, token, intent, ttl_seconds, now)
-    }
-
-    fn release_intent(&self, token: &str, intent: &str, now: i64) -> Result<bool> {
-        PgStore::release_intent(self, token, intent, now)
-    }
-
     fn touch_session_named_with_transport(
         &self,
         token: &str,

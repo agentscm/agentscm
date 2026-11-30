@@ -8,7 +8,6 @@ use std::sync::{Arc, Mutex};
 use agentscm::backend::LocalBackend;
 use agentscm::hub::access::{Access, Grant, Level};
 use agentscm::hub::handoff::Via;
-use agentscm::hub::intent::NewIntent;
 use agentscm::hub::login::{Login, LoginConfig};
 use agentscm::hub::promise::{
     PromiseCreateV1, PromiseForgeAdmissionV1, PromiseRepositoryAdmissionV1, admissions_digest,
@@ -3639,18 +3638,19 @@ async fn a_web_sign_in_lists_the_repositories_it_can_read_now_with_counts_only()
     let (session, device, _) = env.sign_in(ALICE, "laptop").await;
     let (status, minted) = env.mint(&device).await;
     assert_eq!(status, 201, "{minted}");
-    let intent = json!({"intent_id": format!("int_{}", "a".repeat(32)), "task": "t",
-        "branch": null, "base": null, "machine": null, "paths": ["src/lib.rs"], "ttl_s": 600});
-    let (status, announced) = env
+    // An edit hook's session with no Work holds the file.
+    let edit = json!({"agent": "test-agent", "session": "t", "event": "check", "task": "t",
+        "paths": ["src/lib.rs"]});
+    let (status, held) = env
         .call(
             &env.hub,
             Method::POST,
-            &format!("/v1/hub/repos/{}/intents", REPO.replace('/', "%2F")),
+            "/v1/hub/hook/generic",
             minted["token"].as_str(),
-            Some(intent),
+            Some(edit),
         )
         .await;
-    assert_eq!(status, 200, "{announced}");
+    assert_eq!(status, 200, "{held}");
 
     // Same-named repositories on another host or provider must not disclose intent text.
     for (provider, host, marker) in [
@@ -3679,16 +3679,15 @@ async fn a_web_sign_in_lists_the_repositories_it_can_read_now_with_counts_only()
         )
         .unwrap();
         env.store
-            .announce_intent(
+            .touch_session(
                 &foreign_id,
-                &NewIntent {
-                    id: format!("int_{}", marker.repeat(32)),
-                    task: format!("private {provider} task"),
-                    branch: None,
-                    base: None,
-                    machine: None,
+                &agentscm::hub::session::SessionCall {
+                    session: Some(format!("session-{marker}")),
+                    via: "hook:claude".into(),
+                    task: Some(format!("private {provider} task")),
                     paths: vec![format!("{marker}.rs")],
-                    ttl_seconds: 600,
+                    deny: false,
+                    report: false,
                 },
                 unix_now(),
             )
@@ -5971,7 +5970,8 @@ async fn a_connected_app_reads_mints_read_only_and_answers_only_as_its_person() 
     // A file handoff answered through the app is recorded as answered from Slack.
     let (holder, _) = agent_for(&env, &alice.id, "claude-code", false);
     let (wanter, _) = agent_for(&env, &bob.id, "codex", false);
-    let file = "src/tax.rs";
+    // A file outside the billing Work, which still holds src/tax.rs: the session is its holder.
+    let file = "src/fees.rs";
     env.store
         .touch_session(&holder, &hook_call("ha", &[file]), now)
         .unwrap();

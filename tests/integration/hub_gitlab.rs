@@ -351,14 +351,42 @@ impl Env {
         secret.expose().to_owned()
     }
 
+    /// A hold on `paths`, as the Hub keeps them since plain intents were retired (#353): Work
+    /// when it names a branch or a folder, else a session with no Work that edited the files.
+    /// Returns `{"id"}`, the hold's Work or intent id.
     async fn announce(&self, token: &str, n: u128, paths: &[&str], branch: Option<&str>) -> Value {
-        let body = json!({"intent_id": format!("int_{n:032x}"), "task": "rework billing",
-            "branch": branch, "paths": paths, "ttl_s": 3600});
-        let (status, reply) = self
-            .post("/v1/hub/repos/acme%2Fwidgets/intents", Some(token), body)
-            .await;
-        assert_eq!(status, 200, "{reply}");
-        reply
+        if branch.is_some() || paths.iter().any(|path| path.ends_with("/**")) {
+            let body = json!({"request_key": format!("hold-{n}"), "title": "rework billing",
+                "session": format!("s{n}"), "scope": paths, "branch": branch});
+            let (status, reply) = self.post("/v1/hub/standup/start", Some(token), body).await;
+            assert_eq!(status, 200, "{reply}");
+            assert!(reply["conflict"].is_null(), "{reply}");
+            return json!({"id": reply["item"]["id"]});
+        }
+        let store = self.store.clone();
+        let (token, paths) = (
+            token.to_owned(),
+            paths.iter().map(|p| (*p).to_owned()).collect(),
+        );
+        tokio::task::block_in_place(move || {
+            let digest = agentscm::hub::store::agent_token_digest(&token).unwrap();
+            let principal = store.authenticate(&digest, unix_now()).unwrap().unwrap();
+            let touched = store
+                .touch_session(
+                    &principal.token_id,
+                    &agentscm::hub::session::SessionCall {
+                        session: Some(format!("s{n}")),
+                        via: "hook:claude".into(),
+                        task: Some("rework billing".into()),
+                        paths,
+                        deny: false,
+                        report: false,
+                    },
+                    unix_now(),
+                )
+                .unwrap();
+            json!({"id": touched.intent.unwrap().id})
+        })
     }
 
     async fn notices(&self, agent: &str) -> Value {
@@ -1231,16 +1259,18 @@ async fn overlapping_merge_requests_notice_the_intent_and_outbound_is_opt_in() {
     let recorded = env.store.outbound(&env.repo().id, 6).unwrap().unwrap();
     assert_eq!(recorded.comment_id, Some(env.notes(6)[0].id));
 
-    // Releasing the intent edits the note to say so.
-    let (status, _) = env
-        .call(
-            Method::DELETE,
-            &format!("/v1/hub/repos/acme%2Fwidgets/intents/int_{:032x}", 1),
-            Some(&agent),
-            None,
-        )
-        .await;
-    assert_eq!(status, 200);
+    // Releasing the hold edits the note to say so.
+    let store = env.store.clone();
+    let token = agent.clone();
+    tokio::task::block_in_place(move || {
+        let digest = store::agent_token_digest(&token).unwrap();
+        let principal = store.authenticate(&digest, unix_now()).unwrap().unwrap();
+        assert!(
+            store
+                .end_session(&principal.token_id, Some("s1"), unix_now())
+                .unwrap()
+        );
+    });
     env.poll().await;
     assert!(env.notes(5)[0].body.contains("No live declared intent"));
     // MR 7 never overlapped anything: no note, no status.
@@ -1320,10 +1350,11 @@ async fn outbound_off_makes_no_note_or_status_calls_at_all() {
 async fn branch_names_that_could_leave_the_url_are_refused_or_encoded() {
     let env = Env::start().await;
     let agent = env.agent(1, "alice", "agent");
+    // A hold's branch is its Work's, and Work takes only Git ref names.
     let announce = |n: u128, branch: Option<&str>| {
-        let body = json!({"intent_id": format!("int_{n:032x}"), "task": "t", "branch": branch,
-            "paths": ["src/a.rs"], "ttl_s": 600});
-        env.post("/v1/hub/repos/acme%2Fwidgets/intents", Some(&agent), body)
+        let body = json!({"request_key": format!("hold-{n}"), "title": "t",
+            "session": format!("s{n}"), "scope": [format!("src/{n}.rs")], "branch": branch});
+        env.post("/v1/hub/standup/start", Some(&agent), body)
     };
     for bad in [
         "../../x", "a/../b", "a..b", "/abs", "a//b", "x y", "a:b", "a\\b", "a@{1}", "a.lock",
