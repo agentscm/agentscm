@@ -31,7 +31,7 @@ jobs:
       statuses: write
     # v0.2.1. Bump the SHA and release-version together; tools/attest-pr.sh reads release-version
     # so the local producer runs the same binary. See docs/releasing.md before bumping.
-    uses: agentscm/agentscm/.github/workflows/local-validation-reconcile.yml@5cd629e46a895655a404ccb5baa33e30859dfdb8
+    uses: agentscm/agentscm/.github/workflows/local-validation-reconcile.yml@31e753059afe9d0c9964dd6ac6771d2465b8dce1
     with:
       release-version: 0.2.1
       config-dir: .github/local-validation
