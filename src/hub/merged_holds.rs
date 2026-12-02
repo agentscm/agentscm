@@ -55,12 +55,26 @@ pub struct IssueClosure {
     /// before it was read has none, and never settles a Work: it is read again instead.
     #[serde(default)]
     pub closer_repository_id: Option<i64>,
+    /// When the issue closed, in Unix seconds. An observation stored before this was read has
+    /// none, and then no Work is known to have begun before the close.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub closed_at: Option<i64>,
 }
 
 impl IssueClosure {
     /// Strict decode of a stored observation; `None` when it does not fit the model.
     pub fn decode(data: &str) -> Option<Self> {
         serde_json::from_str(data).ok()
+    }
+
+    /// A close by a pull request, with every field recorded, which the poll need not read again.
+    /// An observation stored before a field was read lacks it, so it is read again instead.
+    pub fn recorded_pull_close(&self) -> bool {
+        self.state == IssueState::Closed
+            && self.reason == CloseReason::Completed
+            && self.closer_pull.is_some()
+            && self.closer_repository_id.is_some()
+            && self.closed_at.is_some()
     }
 
     /// Decode a GitHub GraphQL reply for the one-issue query. Anything unexpected is an
@@ -79,6 +93,7 @@ impl IssueClosure {
                 reason: CloseReason::Other,
                 closer_pull: None,
                 closer_repository_id: None,
+                closed_at: None,
             });
         }
         let reason = match issue["stateReason"].as_str() {
@@ -111,6 +126,9 @@ impl IssueClosure {
             reason,
             closer_pull,
             closer_repository_id,
+            closed_at: issue["closedAt"]
+                .as_str()
+                .and_then(super::github::parse_rfc3339),
         })
     }
 }
@@ -172,6 +190,9 @@ pub struct MergedFacts {
     /// Work merged: no limit on the read, no declared pull request not known merged, and no other
     /// open pull request on its branch.
     pub all_merged: bool,
+    /// The Work names no branch and its read found no pull request of it open or unknown. It may
+    /// still declare pull requests, all of them merged.
+    pub no_pull: bool,
 }
 
 /// The Work's source issue number in `repository_id`/`full_name`, from its forge source or its
@@ -246,7 +267,33 @@ pub fn facts(
         hold,
         unreserved: false,
         all_merged: merged_pull.is_some() && !unsettled,
+        no_pull: !unsettled
+            && item.branch.is_none()
+            && stage.is_some_and(|s| s.stage == WorkStage::Working),
     }
+}
+
+/// The issue whose close says this Work is done, and when it closed: closed as completed, by
+/// anyone, after the Work began, while every pull request of the Work merged or it never had one.
+/// The Work must also be active or paused. Whether a session still holds it is the caller's to
+/// check, and a stored closure can be older than the issue's present state.
+pub fn closed_issue(item: &WorkItem, facts: &MergedFacts) -> Option<(u64, i64)> {
+    if !matches!(item.state, WorkState::Active | WorkState::Paused)
+        || !(facts.all_merged || facts.no_pull)
+    {
+        return None;
+    }
+    let (issue, closure) = (facts.issue?, facts.closure?);
+    let at = closure.closed_at.filter(|at| *at > item.created_at)?;
+    (closure.state == IssueState::Closed && closure.reason == CloseReason::Completed)
+        .then_some((issue, at))
+}
+
+/// Whether the poll reads the source issue of this Work: its pull request merged, or it has none
+/// and nobody is on it.
+pub fn reads_closure(item: &WorkItem, facts: &MergedFacts) -> bool {
+    facts.merged_pull.is_some()
+        || (facts.no_pull && item.claim_status == super::work::ClaimStatus::Stale)
 }
 
 /// Whether the stored closure of `item`'s source issue says it is closed as completed by a pull
@@ -1032,7 +1079,8 @@ pub enum FindingsReader<'a> {
 /// Adds what the Work stage read establishes to the findings of the first
 /// `MAX_RECOVERY_PAGE` Work (by id) that carry one it can use: names the merged pull request on
 /// a `hidden_hold`, and appends `no_pr_link` to a `lapsed_hold` or `abandoned_session` Work whose
-/// link is known absent. A Work that cannot be read, a repository that is not connected, a limit
+/// link is known absent, and `issue_completed` to one whose issue's close says it is done
+/// (`closed_issue`). A Work that cannot be read, a repository that is not connected, a limit
 /// on the read or an unreadable link adds nothing, so absence is never claimed without a read.
 /// This is a later read than the recovery transaction, not part of its snapshot.
 pub fn annotate_findings(
@@ -1061,10 +1109,10 @@ pub fn annotate_findings(
     if ids.is_empty() {
         return;
     }
-    let (principal, lifecycle);
+    let (principal, lifecycle, repo);
     match reader {
         FindingsReader::Agent(caller) => {
-            let Ok(Some(_)) = super::sync::find_repository(
+            let Ok(Some(found)) = super::sync::find_repository(
                 store,
                 &caller.owner.identity.host,
                 &caller.repository,
@@ -1072,6 +1120,7 @@ pub fn annotate_findings(
             ) else {
                 return;
             };
+            repo = found;
             principal = (*caller).clone();
             lifecycle = WorkLifecycleReader::Token(&principal.token_id);
         }
@@ -1079,6 +1128,7 @@ pub fn annotate_findings(
             let Ok(Some(connection)) = store.connection(&repository.connection) else {
                 return;
             };
+            repo = (*repository).clone();
             principal = repository_principal(&connection.provider, repository);
             lifecycle = WorkLifecycleReader::Person {
                 owner: user,
@@ -1127,6 +1177,41 @@ pub fn annotate_findings(
         {
             work.findings.push(FindingV1::no_pr_link());
         }
+        if retained
+            && let Some(item) = items.iter().find(|item| item.id == work.work_id)
+            && let Ok(Some(declared)) =
+                store.work_declared_links_scoped(&lifecycle, &work.work_id, now)
+        {
+            let facts = facts(
+                store,
+                &repo.id,
+                item,
+                Some(stage),
+                unsettled.contains(&item.id),
+                &principal.owner.identity.provider,
+                (&repo.full_name, repo.repository_id),
+            );
+            // A Work the Hub completes on its merge needs no second reason.
+            if completes_on_merge(&facts).is_none()
+                && let Some((issue, at)) = closed_issue(item, &facts)
+            {
+                let permitted = work
+                    .remedies
+                    .iter()
+                    .any(|r| r.remedy == super::work_recovery::RemedyKind::Complete && r.permitted);
+                // A lapse that may not mean the session stopped leaves this unsure too.
+                let complete = work
+                    .findings
+                    .iter()
+                    .all(|f| f.kind != FindingKind::LapsedHold || f.complete);
+                work.findings.push(FindingV1::issue_completed(
+                    (issue, at),
+                    facts.merged_pull,
+                    !declared.is_empty(),
+                    (complete, permitted),
+                ));
+            }
+        }
     }
 }
 
@@ -1147,6 +1232,7 @@ mod tests {
                 Some(_) => Some(REPO),
                 None => None,
             },
+            closed_at: None,
         }
     }
 
@@ -1185,6 +1271,7 @@ mod tests {
             reason: CloseReason::Other,
             closer_pull: None,
             closer_repository_id: None,
+            closed_at: None,
         };
         assert_eq!(
             classify(Some(7), Some(3), Some(&open), REPO),
@@ -1249,6 +1336,7 @@ mod tests {
             hold,
             unreserved: false,
             all_merged,
+            no_pull: false,
         }
     }
 
@@ -1280,6 +1368,34 @@ mod tests {
             IssueClosure::from_graphql(&body).unwrap(),
             closed(CloseReason::Completed, Some(12))
         );
+    }
+
+    #[test]
+    fn decodes_when_the_issue_closed_and_reads_older_observations() {
+        let mut body = reply("CLOSED", json!("COMPLETED"), json!([]));
+        body["data"]["repository"]["issue"]["closedAt"] = json!("2026-11-30T03:29:58Z");
+        let closure = IssueClosure::from_graphql(&body).unwrap();
+        assert_eq!(
+            closure.closed_at,
+            crate::hub::github::parse_rfc3339("2026-11-30T03:29:58Z")
+        );
+        assert!(closure.closed_at.is_some());
+        let stored = serde_json::to_string(&closure).unwrap();
+        assert_eq!(IssueClosure::decode(&stored), Some(closure));
+        let older =
+            r#"{"state":"closed","reason":"completed","closer_pull":12,"closer_repository_id":42}"#;
+        let older = IssueClosure::decode(older).unwrap();
+        assert_eq!(older.closed_at, None);
+        // It is read again: only a close with every field recorded is stable, and only by a pull.
+        assert!(!older.recorded_pull_close());
+        assert!(
+            IssueClosure {
+                closed_at: Some(1),
+                ..older
+            }
+            .recorded_pull_close()
+        );
+        assert!(!closure.recorded_pull_close());
     }
 
     #[test]

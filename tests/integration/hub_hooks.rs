@@ -2745,6 +2745,7 @@ mod merged_prompts {
             reason: CloseReason::Completed,
             closer_pull: Some(41),
             closer_repository_id: Some(ID),
+            closed_at: None,
         }
     }
 
@@ -2843,6 +2844,7 @@ mod merged_prompts {
             reason: CloseReason::Other,
             closer_pull: None,
             closer_repository_id: None,
+            closed_at: None,
         });
         assert_eq!(lines(&w.prompt(LEAD), "merged and"), 0);
         assert_eq!(lines(&w.start(OTHER), "merged and"), 0);
@@ -2943,6 +2945,7 @@ mod merged_prompts {
             reason: CloseReason::Other,
             closer_pull: None,
             closer_repository_id: None,
+            closed_at: None,
         });
         w.prompt(LEAD);
         w.turn_end(LEAD, json!({"asked_nothing": true}));

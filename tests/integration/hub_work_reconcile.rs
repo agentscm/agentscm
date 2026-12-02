@@ -901,6 +901,7 @@ fn merged_issue_facts(fixture: &StoreFixture) {
             reason: CloseReason::Other,
             closer_pull: None,
             closer_repository_id: None,
+            closed_at: None,
         },
     );
     assert_eq!(
@@ -915,6 +916,7 @@ fn merged_issue_facts(fixture: &StoreFixture) {
             reason: CloseReason::Completed,
             closer_pull: Some(99),
             closer_repository_id: Some(REPOSITORY_ID),
+            closed_at: None,
         },
     );
     assert_eq!(
@@ -929,6 +931,7 @@ fn merged_issue_facts(fixture: &StoreFixture) {
             reason: CloseReason::Completed,
             closer_pull: Some(41),
             closer_repository_id: Some(REPOSITORY_ID),
+            closed_at: None,
         },
     );
     assert_eq!(
@@ -1115,12 +1118,14 @@ fn work_reconcile_merged_hold_refusal() {
         reason: CloseReason::Completed,
         closer_pull: Some(41),
         closer_repository_id: Some(REPOSITORY_ID),
+        closed_at: None,
     };
     let open = || IssueClosure {
         state: IssueState::Open,
         reason: CloseReason::Other,
         closer_pull: None,
         closer_repository_id: None,
+        closed_at: None,
     };
     let fixtures = std::iter::once(StoreFixture::sqlite()).chain(StoreFixture::postgres());
     for fixture in fixtures {

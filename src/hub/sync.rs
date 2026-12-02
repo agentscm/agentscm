@@ -1521,10 +1521,11 @@ fn closure_poll_order(issues: BTreeSet<u64>, cursor: u64) -> Vec<u64> {
         .collect()
 }
 
-/// Store how the source issue of each merged unfinished Work stands, so a hold that outlived
-/// its work can be named. A closure already stored as closed by the Work's own pull request is
-/// stable and is not read again. A failed read keeps the previous observation and never fails
-/// the poll; a rate limit or credential failure ends this poll's reads.
+/// Store how the source issue of each unfinished Work stands that merged, or that has no pull
+/// request and nobody on it, so a hold or Work that outlived its work can be named. A fully
+/// recorded close by a pull request is stable and is not read again. A failed read keeps the
+/// previous observation and never fails the poll; a rate limit or credential failure ends this
+/// poll's reads.
 /// Returns the issue numbers it read and stored this poll: only those closures are fresh enough
 /// for the release step.
 // ponytail: this polls; an `issues` webhook could refresh a closure sooner than the next poll.
@@ -1534,7 +1535,7 @@ async fn poll_issue_closures(
     repo: &ConnectedRepository,
     token: &str,
 ) -> BTreeSet<u64> {
-    use super::merged_holds::{CloseReason, IssueState, OBSERVATION_KIND, observation_key};
+    use super::merged_holds::{OBSERVATION_KIND, observation_key};
     // GitLab closure facts stay unknown, so a GitLab Work is never settled.
     let mut read = BTreeSet::new();
     if conn.provider != "github" {
@@ -1593,13 +1594,10 @@ async fn poll_issue_closures(
         // issue reopened after it closed is seen before the hold is released. One that holds
         // nothing, or whose one release is spent, has nothing left to release.
         let stable = (!releasing || facts.unreserved || claimed.contains(&item.id))
-            && facts.closure.is_some_and(|c| {
-                c.state == IssueState::Closed
-                    && c.reason == CloseReason::Completed
-                    && c.closer_pull.is_some()
-                    && c.closer_repository_id.is_some()
-            });
-        if let (Some(_), Some(issue), false) = (facts.merged_pull, facts.issue, stable) {
+            && facts.closure.is_some_and(|c| c.recorded_pull_close());
+        if let (Some(issue), false) = (facts.issue, stable)
+            && super::merged_holds::reads_closure(item, facts)
+        {
             issues.insert(issue);
         }
     }

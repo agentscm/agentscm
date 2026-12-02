@@ -306,7 +306,8 @@ pub struct PartyV1 {
 }
 
 /// What an inventory notices about a Work item. Each is a reading of recorded facts, never a
-/// decision: nothing here proposes `complete`, because age and silence do not show that work is done.
+/// decision. Age and silence do not show that work is done, so only `issue_completed`, which rests on
+/// the issue's close, proposes `complete`.
 #[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum FindingKind {
@@ -325,6 +326,9 @@ pub enum FindingKind {
     /// Retained Work (a lapsed hold or an abandoned session) with no pull request linked to it.
     /// Report only; the Hub adds it after the read, only when the link is known to be absent.
     NoPrLink,
+    /// Retained Work whose source issue was closed as completed after the Work began, and whose
+    /// pull requests, if it has any, all merged. The Hub adds it after the read and changes nothing.
+    IssueCompleted,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
@@ -353,6 +357,30 @@ impl FindingV1 {
             .evidence
             .replace(UNNAMED_PULL, &format!("pull request #{number} merged"));
         self.pull_request = Some(number);
+    }
+
+    /// The finding for retained Work that a completed issue says is done.
+    pub(super) fn issue_completed(
+        (issue, at): (u64, i64),
+        merged_pull: Option<u64>,
+        declares_pulls: bool,
+        (complete, permitted): (bool, bool),
+    ) -> Self {
+        Self {
+            kind: FindingKind::IssueCompleted,
+            evidence: format!(
+                "When last read, issue #{issue} was closed as completed at Unix {at}, after this Work began, and {}.",
+                match merged_pull {
+                    Some(pull) => format!("pull request #{pull} merged"),
+                    None if declares_pulls =>
+                        "every pull request the Work declares merged".to_owned(),
+                    None => "the Work has no pull request".to_owned(),
+                }
+            ),
+            complete,
+            proposed: permitted.then_some(RemedyKind::Complete),
+            pull_request: merged_pull.and_then(|pull| i64::try_from(pull).ok()),
+        }
     }
 
     /// The report-only finding for retained Work whose pull request link is known to be absent.
@@ -1873,9 +1901,13 @@ fn repair_item(
         });
     };
     if remedy == RemedyKind::Complete {
-        return Err(
-            "complete is never planned: age and silence do not show that work is done".to_owned(),
-        );
+        return Err(match finding.kind {
+            FindingKind::IssueCompleted => {
+                "complete is never planned: a person or the lead completes it".to_owned()
+            }
+            _ => "complete is never planned: age and silence do not show that work is done"
+                .to_owned(),
+        });
     }
     let Some(transition) = remedy.transition() else {
         return Err(match remedy {

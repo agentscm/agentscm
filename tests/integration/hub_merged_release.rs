@@ -99,6 +99,7 @@ fn closure(state: IssueState, reason: CloseReason, closer: Option<u64>) -> Issue
         reason,
         closer_pull: closer,
         closer_repository_id: closer.map(|_| REPO_ID),
+        closed_at: None,
     }
 }
 
@@ -1466,6 +1467,235 @@ fn no_pr_link_is_reported_only_for_retained_work_known_to_have_no_link(db: &Db) 
             assert!(finding.complete);
         }
     }
+}
+
+fn a_completed_issue_lists_quiet_work_without_closing_it(db: &Db) {
+    use agentscm::hub::merged_holds::{FindingsReader, annotate_findings, reads_closure};
+    use agentscm::hub::work_recovery::{
+        FindingKind, RecoveryCaller, RecoveryQuery, RemedyKind, inspect, repair_plan,
+    };
+    let w = world(db, None);
+    let plain = start_unlinked(db, &w, "plain");
+    db.store
+        .work_issue_link_set(
+            &w.token,
+            &WorkIssueLinkUpdate {
+                work_id: plain.id.clone(),
+                operation_id: "link-plain".into(),
+                generation: plain.generation,
+                session: "plain-session".into(),
+                expected_updated_seq: plain.updated_seq,
+                link: Some(IssueIdentity {
+                    provider: "github".into(),
+                    host: "github.com".into(),
+                    repository_id: REPO_ID,
+                    number: 7,
+                }),
+            },
+            unix_now(),
+        )
+        .unwrap();
+    let unlinked = start_unlinked(db, &w, "unlinked");
+    let declared = start_unlinked(db, &w, "declared");
+    let linked = db
+        .store
+        .work_issue_link_set(
+            &w.token,
+            &WorkIssueLinkUpdate {
+                work_id: declared.id.clone(),
+                operation_id: "link-declared".into(),
+                generation: declared.generation,
+                session: "declared-session".into(),
+                expected_updated_seq: declared.updated_seq,
+                link: Some(IssueIdentity {
+                    provider: "github".into(),
+                    host: "github.com".into(),
+                    repository_id: REPO_ID,
+                    number: 7,
+                }),
+            },
+            unix_now(),
+        )
+        .unwrap();
+    db.store
+        .work_declarations_set(
+            &w.token,
+            &WorkDeclarationsUpdate {
+                work_id: declared.id.clone(),
+                operation_id: "declare-88".into(),
+                generation: declared.generation,
+                session: "declared-session".into(),
+                expected_updated_seq: linked.item.updated_seq,
+                declarations: WorkDeclarations {
+                    links: vec![DeclaredPrLink {
+                        id: "second".into(),
+                        target: WorkPrLinkTarget {
+                            repository_id: REPO_ID,
+                            number: 88,
+                            head_sha: "d".repeat(40),
+                        },
+                    }],
+                    prerequisites: vec![],
+                },
+            },
+            unix_now(),
+        )
+        .unwrap();
+    let at = lapsed();
+    let principal = db
+        .store
+        .authenticate(&agent_token_digest(&w.secret).unwrap(), unix_now())
+        .unwrap()
+        .unwrap();
+    let stamp = std::cell::Cell::new(2_000);
+    // The recovery read with issue 7 as `stored`, at `now`.
+    let read = |stored: IssueClosure, now: i64| {
+        stamp.set(stamp.get() + 1);
+        db.store
+            .observe(
+                &w.repo.id,
+                OBSERVATION_KIND,
+                &observation_key(7),
+                &serde_json::to_string(&stored).unwrap(),
+                stamp.get(),
+            )
+            .unwrap();
+        let mut recovery = inspect(
+            &*db.store,
+            &RecoveryCaller::Agent {
+                token: &w.token,
+                session: Some(SESSION),
+            },
+            &RecoveryQuery::default(),
+            now,
+        )
+        .unwrap();
+        annotate_findings(
+            &*db.store,
+            &FindingsReader::Agent(&principal),
+            &mut recovery,
+            now,
+        );
+        recovery
+    };
+    let listed = |stored: IssueClosure, now: i64| -> Vec<String> {
+        read(stored, now)
+            .work
+            .into_iter()
+            .filter(|work| {
+                work.findings
+                    .iter()
+                    .any(|f| f.kind == FindingKind::IssueCompleted)
+            })
+            .map(|work| work.work_id)
+            .collect()
+    };
+    let closed_at = |closer, closed_at| IssueClosure {
+        closed_at,
+        ..closure(IssueState::Closed, CloseReason::Completed, closer)
+    };
+    let after = unix_now() + 60;
+    // A person closed it: the Work whose pull request merged and the one that never had one.
+    let by_person = closed_at(None, Some(after));
+    // A declared pull request not known merged keeps its Work off the list.
+    let mut expected = vec![w.work.clone(), plain.id.clone()];
+    expected.sort();
+    assert_eq!(listed(by_person, at), expected);
+    db.store
+        .record_catchup_merge(
+            &scope(),
+            &merge_row(88, "feature/declared", true),
+            unix_now() + 7,
+        )
+        .unwrap();
+    expected.push(declared.id.clone());
+    expected.sort();
+    assert_eq!(listed(by_person, at), expected);
+    let recovery = read(by_person, at);
+    let finding = |id: &str| {
+        recovery
+            .work
+            .iter()
+            .find(|work| work.work_id == id)
+            .unwrap()
+            .findings
+            .iter()
+            .find(|f| f.kind == FindingKind::IssueCompleted)
+            .unwrap()
+    };
+    assert_eq!(finding(&w.work).pull_request, Some(41));
+    assert_eq!(finding(&plain.id).pull_request, None);
+    assert!(finding(&plain.id).evidence.contains("no pull request"));
+    assert!(
+        finding(&declared.id)
+            .evidence
+            .contains("every pull request the Work declares merged")
+    );
+    for id in &expected {
+        assert_eq!(finding(id).proposed, Some(RemedyKind::Complete));
+        assert!(finding(id).evidence.contains("issue #7"));
+    }
+    // It is a list, not an action: nothing is planned or closed.
+    let plan = repair_plan(&recovery);
+    assert!(
+        plan.planned
+            .iter()
+            .all(|i| i.finding != FindingKind::IssueCompleted)
+    );
+    assert!(plan.skipped.iter().any(|skip| {
+        skip.finding == FindingKind::IssueCompleted
+            && skip.reason.starts_with("complete is never planned")
+    }));
+    for id in expected.iter().chain([&unlinked.id]) {
+        let item = db.store.work_get(&w.token, id, at).unwrap().unwrap();
+        assert_ne!(item.state, WorkState::Finished);
+    }
+    // The close of the Work's own pull request completes it, so only the others are listed.
+    let others: Vec<String> = expected
+        .iter()
+        .filter(|id| **id != w.work)
+        .cloned()
+        .collect();
+    assert_eq!(listed(closed_at(Some(PULL), Some(after)), at), others);
+    // A live session is not quiet Work.
+    assert!(listed(by_person, unix_now()).is_empty());
+    for other in [
+        // No recorded time, or a close before the Work began.
+        closed_at(None, None),
+        closed_at(None, Some(plain.created_at - 60)),
+        IssueClosure {
+            closed_at: Some(after),
+            ..closure(IssueState::Closed, CloseReason::NotPlanned, None)
+        },
+        closure(IssueState::Open, CloseReason::Other, None),
+    ] {
+        assert!(listed(other, at).is_empty(), "{other:?}");
+    }
+    // The poll reads the issue of merged Work, and of Work with no pull request once it is quiet.
+    let reads = |now: i64| -> Vec<String> {
+        agentscm::hub::merged_holds::repository_facts(&*db.store, "github", &w.repo, now)
+            .unwrap()
+            .work
+            .iter()
+            .filter(|(item, facts)| facts.issue.is_some() && reads_closure(item, facts))
+            .map(|(item, _)| item.id.clone())
+            .collect()
+    };
+    assert_eq!(reads(at), expected);
+    assert_eq!(reads(unix_now()), vec![w.work.clone()]);
+}
+
+#[test]
+fn sqlite_a_completed_issue_lists_quiet_work_without_closing_it() {
+    a_completed_issue_lists_quiet_work_without_closing_it(&Db::sqlite());
+}
+
+#[test]
+fn postgres_a_completed_issue_lists_quiet_work_without_closing_it() {
+    let Some(db) = Db::postgres() else {
+        return;
+    };
+    a_completed_issue_lists_quiet_work_without_closing_it(&db);
 }
 
 #[test]
