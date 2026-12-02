@@ -234,6 +234,10 @@ fn message_mode(
     Ok(mode)
 }
 
+fn holds_live(tx: &mut postgres::Transaction<'_>, work: &str, now: i64) -> Result<bool> {
+    Ok(tx.query_one("SELECT reservation_basis IS NOT NULL AND COALESCE(reservation_expires_at>$2,false) FROM hub_work_items WHERE id=$1",&[&work,&now])?.get(0))
+}
+
 fn current(
     tx: &mut postgres::Transaction<'_>,
     who: &WorkWho,
@@ -277,11 +281,10 @@ fn current(
         }));
     }
     if receipt.source.kind == SourceKind::Coordination {
-        if let Some(id) = &receipt.recipient.work_id {
-            let held:bool=tx.query_one("SELECT reservation_basis IS NOT NULL AND COALESCE(reservation_expires_at>$2,false) FROM hub_work_items WHERE id=$1",&[id,&now])?.get(0);
-            if !held {
-                return Ok(false);
-            }
+        if let Some(id) = &receipt.recipient.work_id
+            && !holds_live(tx, id, now)?
+        {
+            return Ok(false);
         }
         let Some(request) = coordination_request_at(tx, who, &receipt.source.id, i64::MAX, now)?
         else {
@@ -310,6 +313,10 @@ fn current(
     if receipt.source.kind == SourceKind::Operational
         && let Some(incarnation) = receipt.source.version.strip_prefix("ended:")
     {
+        // A session that ended holding nothing keeps no one off its files, so its owner owes nothing.
+        if !holds_live(tx, &receipt.source.id, now)? {
+            return Ok(false);
+        }
         let view = session_lifecycle::current_for_domain(
             tx,
             &receipt.recipient.token,

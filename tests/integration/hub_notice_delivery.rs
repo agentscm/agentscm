@@ -1041,7 +1041,9 @@ fn seed_receipt_history(
 fn ledger_history_and_terminal_contract(database: &str) {
     use agentscm::hub::session_lifecycle::{EndReason, LifecycleEnd, LifecycleState};
     use agentscm::hub::work::WorkState;
-    use agentscm::hub::work_transition::WorkLifecycleReader;
+    use agentscm::hub::work_transition::{
+        WorkLifecycleReader, WorkTransitionActor, WorkTransitionKind, WorkTransitionRequest,
+    };
     let Fixture {
         store,
         owner,
@@ -1118,6 +1120,26 @@ fn ledger_history_and_terminal_contract(database: &str) {
         "pending overflow is explicit, never a truncated empty result"
     );
     assert!(store.notice_owner_pending(&reader, now).is_err());
+    // A hold its lead deliberately kept outlives its session; any other ends with it.
+    let item = store.work_get(&token, &dependent.id, now).unwrap().unwrap();
+    store
+        .work_transition(
+            &WorkTransitionActor::Agent { token: &token },
+            &WorkTransitionRequest {
+                work_id: item.id.clone(),
+                operation_id: "keep".into(),
+                generation: item.generation,
+                expected_updated_seq: item.updated_seq,
+                session: Some("dependent".into()),
+                transition: WorkTransitionKind::Retain,
+                reason: "keep the scope while away".into(),
+                superseded_by: None,
+                participants: Vec::new(),
+                paths: Vec::new(),
+            },
+            now,
+        )
+        .unwrap();
     let end = LifecycleEnd {
         session: "dependent".into(),
         incarnation: incarnation.clone(),
@@ -1174,6 +1196,73 @@ fn ledger_history_and_terminal_contract(database: &str) {
                 && receipt.source.id == dependent.id
                 && receipt.terminal_at.is_some()),
         "terminal recovery receipt remains durable despite lifetime history and pending overflow"
+    );
+    let raised = |work: &str, at: i64| {
+        store
+            .notice_owner_pending(&reader, at)
+            .unwrap()
+            .iter()
+            .any(|receipt| receipt.source.id == work)
+    };
+    assert!(
+        !raised(
+            &dependent.id,
+            now + agentscm::hub::work_lifecycle::RETAIN_CAP_SECONDS + 60
+        ),
+        "a kept hold that lapsed asks nothing of its owner"
+    );
+    assert!(raised(&dependent.id, now + 3));
+    let item = store
+        .work_get(&token, &dependent.id, now + 3)
+        .unwrap()
+        .unwrap();
+    store
+        .work_transition(
+            &WorkTransitionActor::Person {
+                user: &owner,
+                repository: REPO,
+                repository_id: REPO_ID,
+                is_admin: false,
+            },
+            &WorkTransitionRequest {
+                work_id: item.id.clone(),
+                operation_id: "finish".into(),
+                generation: item.generation,
+                expected_updated_seq: item.updated_seq,
+                session: None,
+                transition: WorkTransitionKind::Complete,
+                reason: "done".into(),
+                superseded_by: None,
+                participants: Vec::new(),
+                paths: Vec::new(),
+            },
+            now + 3,
+        )
+        .unwrap();
+    assert!(
+        !raised(&dependent.id, now + 3),
+        "completing the Work clears its notice"
+    );
+    let unkept = start(&*store, &token, "unkept");
+    let unkept_incarnation = register(&*store, &token, "unkept");
+    let ended_at = unix_now();
+    store
+        .lifecycle_end(
+            &token,
+            &LifecycleEnd {
+                session: "unkept".into(),
+                incarnation: unkept_incarnation,
+                operation_id: "unkept-end".into(),
+                observed_at: ended_at,
+                reason: EndReason::ExplicitEnd,
+                work: store.lifecycle_fences(&token, "unkept", ended_at).unwrap(),
+            },
+            ended_at,
+        )
+        .unwrap();
+    assert!(
+        !raised(&unkept.id, ended_at + 1),
+        "a session that ended holding nothing raises no needs-you"
     );
     assert_eq!(store.lifecycle_end(&token, &end, now + 3).unwrap(), ended);
 }
