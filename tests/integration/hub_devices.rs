@@ -1834,6 +1834,156 @@ async fn a_session_in_a_worktree_with_its_own_connection_declares_work_as_that_a
     assert_eq!(main_work(&remaining), main_work(&current));
 }
 
+/// #581: a holder paused for review sees who it blocks without polling its inbox, and
+/// narrowing its scope lets the blocked session retry at once. Idle wake never runs here.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_paused_holder_sees_the_blocked_writer_and_a_narrowing_frees_it() {
+    let env = Env::start("github").await;
+    env.fake.lock().unwrap().approve = ALICE;
+    let machine = Machine::new(REPO);
+    let main = machine.root();
+    let git = |args: &[&str]| {
+        let status = std::process::Command::new("git")
+            .args(["-c", "user.name=t", "-c", "user.email=t@t"])
+            .args(args)
+            .current_dir(&main)
+            .status()
+            .unwrap();
+        assert!(status.success(), "git {args:?}");
+    };
+    git(&["commit", "-q", "--allow-empty", "-m", "base"]);
+    let linked = machine.home.path().join("linked");
+    git(&["worktree", "add", "-q", linked.to_str().unwrap()]);
+    let linked = linked.canonicalize().unwrap();
+    for (root, own) in [(&main, false), (&linked, true)] {
+        let mut args = vec!["--no-telemetry", "client", "connect"];
+        if own {
+            args.push("--own-connection");
+        }
+        args.extend(["--hub", &env.hub, "--provider", "github", "--root"]);
+        args.push(root.to_str().unwrap());
+        let (ok, _, stderr) = machine.run(&args);
+        assert!(ok, "{stderr}");
+    }
+    machine.session_start_in(&main, "holder");
+    machine.session_start_in(&linked, "writer");
+    let (mut a, mut b) = (machine.mcp_at(&main, &[]), machine.mcp_at(&linked, &[]));
+    let notices = |reply: &Value| reply["_meta"]["agentscm"]["coordination_notifications"].clone();
+
+    let started = a.call(
+        "agentscm_start",
+        json!({"task": "Hold", "request_key": "hold", "session": "holder",
+            "paths": ["src/held/**", "src/keep.rs"]}),
+    );
+    assert_ne!(started["isError"], true, "{started}");
+    let item = started["structuredContent"]["work"]["item"].clone();
+    let mut seq = item["updated_seq"].clone();
+    let checkpoint = |a: &mut Mcp, op: &str, seq: &Value, extra: Value| {
+        let mut args = json!({"work_id": item["id"], "operation_id": op,
+            "generation": item["generation"], "expected_updated_seq": seq,
+            "session": "holder", "kind": "pause", "summary": "Waiting on review."});
+        args.as_object_mut()
+            .unwrap()
+            .extend(extra.as_object().unwrap().clone());
+        let reply = a.call("agentscm_work_checkpoint", args);
+        assert_ne!(reply["isError"], true, "{reply}");
+        reply
+    };
+
+    // An uncontended pause carries no coordination prompt.
+    let quiet = checkpoint(&mut a, "quiet", &seq, json!({}));
+    assert!(notices(&quiet).is_null(), "{quiet}");
+    seq = quiet["structuredContent"]["item"]["updated_seq"].clone();
+
+    // The writer asks for a file under the held directory after the pause.
+    let ask = json!({"task": "Write", "request_key": "write", "session": "writer",
+        "paths": ["src/held/x.rs"]});
+    let refused = b.call("agentscm_start", ask.clone());
+    assert_eq!(refused["isError"], true, "{refused}");
+    let request = refused["structuredContent"]["work"]["coordination_request"].clone();
+    let request_id = request["id"].clone();
+    assert!(request_id.is_string(), "{refused}");
+    let expect = |reply: &Value| {
+        let notice = notices(reply)["notices"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|notice| notice["request_id"] == request_id)
+            .cloned()
+            .unwrap_or_else(|| panic!("no notice for {request_id}: {reply}"));
+        let writer = &notice["requested_by"]["agent"];
+        assert!(
+            writer.is_string() && *writer != item["lead_agent"],
+            "{notice}"
+        );
+        assert_eq!(notice["requested_by"]["session"], "writer", "{notice}");
+        assert_eq!(
+            notice["overlap"],
+            json!([{"requested": "src/held/x.rs", "held": "src/held/**"}]),
+            "{notice}"
+        );
+        assert!(notice.get("overlap_complete").is_none(), "{notice}");
+        assert!(texts(reply).contains("src/held/x.rs"), "{reply}");
+    };
+    // The holder's next ordinary call shows it, without reading the inbox.
+    expect(&a.call("agentscm_status", json!({"session": "holder"})));
+    // A request made before a pause shows in that pause's own reply.
+    let paused = checkpoint(&mut a, "review", &seq, json!({}));
+    expect(&paused);
+    seq = paused["structuredContent"]["item"]["updated_seq"].clone();
+
+    // Acknowledging alone keeps the hold.
+    let inbox = a.call("agentscm_coordination_inbox", json!({"session": "holder"}));
+    let open = &inbox["structuredContent"]["requests"][0];
+    let acked = a.call(
+        "agentscm_coordination_ack",
+        json!({"request_id": request_id, "target_work_id": item["id"], "session": "holder",
+            "expected_updated_seq": open["updated_seq"]}),
+    );
+    assert_ne!(acked["isError"], true, "{acked}");
+    let still = b.call("agentscm_start", ask.clone());
+    assert_eq!(still["isError"], true, "{still}");
+    assert_eq!(
+        still["structuredContent"]["work"]["coordination_request"]["id"],
+        request_id
+    );
+
+    // Narrowing to the file it still needs frees the directory; the writer's retry is admitted.
+    let narrowed = checkpoint(&mut a, "narrow", &seq, json!({"scope": ["src/keep.rs"]}));
+    assert_eq!(
+        narrowed["structuredContent"]["item"]["scope"],
+        json!(["src/keep.rs"])
+    );
+    let admitted = b.call("agentscm_start", ask);
+    assert_ne!(admitted["isError"], true, "{admitted}");
+    let edit = |path: &str| {
+        machine.hook_in(
+            &linked,
+            "writer",
+            json!({"hook_event_name": "PreToolUse", "tool_name": "Edit",
+                "tool_input": {"file_path": linked.join(path)}}),
+        )
+    };
+    let freed = edit("src/held/x.rs");
+    assert_ne!(
+        freed["hookSpecificOutput"]["permissionDecision"], "deny",
+        "{freed}"
+    );
+    let kept = edit("src/keep.rs");
+    assert_eq!(
+        kept["hookSpecificOutput"]["permissionDecision"], "deny",
+        "{kept}"
+    );
+    let requests = b.call("agentscm_coordination_inbox", json!({"session": "writer"}));
+    let ids = requests["structuredContent"]["requests"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|request| request["id"].clone())
+        .collect::<Vec<_>>();
+    assert_eq!(ids, vec![request_id], "no duplicate request: {requests}");
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn auto_connect_is_refused_without_the_role_and_skips_unconnected_repositories() {
     let env = Env::start("github").await;

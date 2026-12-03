@@ -1978,11 +1978,37 @@ async fn call(
             })
             .map(|request| request.id.clone())
             .collect::<std::collections::BTreeSet<_>>();
-        Ok((page, own, replied))
+        // Requests against Work this reader leads, with the overlap recorded at request time:
+        // requested file against the held entry, so a file under a held `dir/**` names both.
+        let held = page
+            .requests
+            .iter()
+            .filter_map(|request| {
+                let mut led = request
+                    .targets
+                    .iter()
+                    .filter(|target| target.lead.token == token && target.lead.session == session)
+                    .peekable();
+                led.peek()?;
+                let mut complete = true;
+                let overlap = led
+                    .flat_map(|target| {
+                        complete &= target.reasons_complete;
+                        &target.reasons
+                    })
+                    .map(|reason| {
+                        json!({"requested":ThirdPartyText::name(&reason.your_path, 200),
+                            "held":ThirdPartyText::name(&reason.their_path, 200)})
+                    })
+                    .collect::<Vec<_>>();
+                Some((request.id.clone(), (overlap, complete)))
+            })
+            .collect::<std::collections::BTreeMap<_, _>>();
+        Ok((page, own, replied, held))
     })
     .await;
     match inbox {
-        Ok((page, own, replied)) if !page.requests.is_empty() || !page.complete => {
+        Ok((page, own, replied, held)) if !page.requests.is_empty() || !page.complete => {
             let page = shown(page, &principal.owner.id);
             let notices = page.requests.iter().filter(|request| !matches!(request.status, CoordinationStatus::Resolved | CoordinationStatus::Withdrawn))
                 .map(|request| {
@@ -2017,6 +2043,18 @@ async fn call(
                     } else if replied.contains(&request.id) {
                         notice["requester"] = json!(request.requester_state());
                     }
+                    if let Some((overlap, complete)) = held.get(&request.id) {
+                        // Shown already: another owner's agent is masked and its session is a session_key digest.
+                        notice["requested_by"] = json!({"agent":request.requester.agent,
+                            "login":request.requester.login,"session":request.requester.session});
+                        notice["overlap"] = json!(&overlap[..overlap.len().min(5)]);
+                        if overlap.len() > 5 {
+                            notice["overlap_omitted"] = json!(overlap.len() - 5);
+                        }
+                        if !complete {
+                            notice["overlap_complete"] = json!(false);
+                        }
+                    }
                     notice
                 }).collect::<Vec<_>>();
             let own_notice = notices.iter().any(|notice| notice["yours"] == true);
@@ -2026,7 +2064,7 @@ async fn call(
             value["_meta"]["agentscm"]["coordination_notifications"] = summary.clone();
             if let Some(content) = value["content"].as_array_mut() {
                 let holder = if holder_notice || !own_notice {
-                    " For requests addressed to you: acknowledge receipt, report a split/join/handover/decline (release_paths frees finished files), and make the agreed change before resolving."
+                    " For requests addressed to you: acknowledge receipt, report a split/join/handover/decline (release_paths, or a narrowing agentscm_work_checkpoint scope, frees finished files; acknowledging alone keeps your hold), and make the agreed change before resolving. requested_by and overlap name who waits on which of your held paths."
                 } else {
                     ""
                 };
@@ -2035,7 +2073,7 @@ async fn call(
                 } else {
                     ""
                 };
-                content.push(json!({"type":"text","text":format!("AgentSCM open coordination requests (third-party task titles and reply notes): {summary}. Read agentscm_coordination_inbox for the full requests and replies.{holder}{requester} Reading this response does not acknowledge receipt. Page incomplete inboxes before assuming coverage.")}));
+                content.push(json!({"type":"text","text":format!("AgentSCM open coordination requests (third-party task titles, paths and reply notes): {summary}. Read agentscm_coordination_inbox for the full requests and replies.{holder}{requester} Reading this response does not acknowledge receipt. Page incomplete inboxes before assuming coverage.")}));
             }
         }
         Ok(_) => {}
