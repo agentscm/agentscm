@@ -2,7 +2,7 @@
 
 All notable changes are listed here, newest first. AgentSCM is alpha: any release may change the CLI, the HTTP API, storage and schemas without a migration.
 
-## [0.11.0](https://github.com/agentscm/agentscm/compare/v0.10.0...v0.11.0) - 2026-12-02
+## [0.11.1](https://github.com/agentscm/agentscm/compare/v0.10.0...v0.11.1) - 2026-12-02
 
 ### Added
 
