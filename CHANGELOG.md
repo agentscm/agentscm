@@ -2,6 +2,35 @@
 
 All notable changes are listed here, newest first. AgentSCM is alpha: any release may change the CLI, the HTTP API, storage and schemas without a migration.
 
+## [0.11.0](https://github.com/agentscm/agentscm/compare/v0.10.0...v0.11.0) - 2026-12-02
+
+### Added
+
+- List quiet Work that a completed issue says is done
+
+### Fixed
+
+- Ask owners only about ended sessions that still hold files
+- Bound oversized edit recovery and qualify hook context
+
+### Other
+
+- Prepare releases after the crate split
+- Separate the client, Hub, native engine and labs crates
+- *(hub)* Hold files through Work and retire plain intents
+- remove the unused issue workflow journal
+- Name the hosted UI checks in place of the retired UI suites
+- split remaining Hub store implementations by domain
+- Extract forge sync and publication storage
+- Extract session intent and handoff storage
+- Extract coordination request storage by backend
+- Extract change record storage by backend
+- Extract promise storage by backend
+- Extract Hub catch-up storage by backend
+- Extract native question coverage from both stores
+- Extract Hub settings on both store backends
+- Drop the shared-file merge rule and the Hub's merge_held row
+
 ## [0.10.0](https://github.com/agentscm/agentscm/compare/v0.9.0...v0.10.0) - 2026-11-26
 
 ### Added
