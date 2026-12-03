@@ -631,7 +631,122 @@ fn a_limited_neighbour_does_not_block_a_clean_work(db: &Db) {
 }
 
 fn complete(db: &Db, w: &World, at: i64) -> Vec<String> {
-    complete_merged(&*db.store, "github", &w.repo, at).unwrap()
+    complete_merged(&*db.store, "github", &w.repo, &BTreeSet::new(), at).unwrap()
+}
+
+/// `complete` after a poll that read issue 7.
+fn complete_read(db: &Db, w: &World, at: i64) -> Vec<String> {
+    complete_merged(&*db.store, "github", &w.repo, &BTreeSet::from([7]), at).unwrap()
+}
+
+/// Issue 7 closed with `reason` by a person (no closing pull request) at `at`.
+fn closed_by_hand(reason: CloseReason, at: i64) -> IssueClosure {
+    IssueClosure {
+        closed_at: Some(at),
+        ..closure(IssueState::Closed, reason, None)
+    }
+}
+
+fn an_issue_closed_as_completed_completes_its_merged_work(db_with: impl Fn() -> Db) {
+    // Well after the Work begins, even when a second boundary falls in between.
+    let later = unix_now() + 60;
+    let stays_open = [
+        (
+            "closed before the Work began",
+            closed_by_hand(CloseReason::Completed, 1),
+            true,
+        ),
+        (
+            "closed as not planned",
+            closed_by_hand(CloseReason::NotPlanned, later),
+            true,
+        ),
+        (
+            "not read this poll",
+            closed_by_hand(CloseReason::Completed, later),
+            false,
+        ),
+    ];
+    for (name, stored, read) in stays_open {
+        let db = db_with();
+        let w = world(&db, Some(stored));
+        let done = if read {
+            complete_read(&db, &w, lapsed())
+        } else {
+            complete(&db, &w, lapsed())
+        };
+        assert!(done.is_empty(), "{name}");
+        assert!(held(&db, &w).0, "{name}: the Work stays open");
+    }
+
+    let db = db_with();
+    let w = world(&db, Some(closed_by_hand(CloseReason::Completed, later)));
+    assert!(
+        complete_read(&db, &w, unix_now() + 10).is_empty(),
+        "a live hold is left to its lead"
+    );
+    let at = lapsed();
+    assert_eq!(complete_read(&db, &w, at), vec![w.work.clone()]);
+    let owner = db.store.user_by_id(&w.owner).unwrap().unwrap();
+    let reader = WorkLifecycleReader::Person {
+        owner: &owner,
+        repository: REPO,
+        repository_id: REPO_ID,
+    };
+    let overview = db
+        .store
+        .work_operational(&reader, &OperationalSelect::One(&w.work), at)
+        .unwrap();
+    assert_eq!(overview.work[0].outcome.value, OutcomeValue::Completed);
+    assert_eq!(
+        overview.work[0].outcome.provenance,
+        OutcomeProvenance::HubObservedIssueClose
+    );
+    let last = db
+        .store
+        .events_after(0, 1000)
+        .unwrap()
+        .into_iter()
+        .filter(|e| e.kind == "work_transition" && e.subject == w.work)
+        .map(|e| serde_json::from_str::<Value>(&e.data).unwrap())
+        .next_back()
+        .unwrap();
+    assert!(
+        last["reason"]
+            .as_str()
+            .unwrap()
+            .starts_with("Completed by the Hub: issue #7 was closed as completed"),
+        "{last}"
+    );
+    // Once ever: a Work its lead reopened stays open on a later poll.
+    reopen(&db, &w, at);
+    let later = at + LEASE_SECONDS + 300;
+    let before = db.store.latest_event_seq().unwrap();
+    assert!(complete_read(&db, &w, later).is_empty());
+    assert_eq!(db.store.latest_event_seq().unwrap(), before);
+
+    // A pull request of the Work that has not merged keeps it open.
+    let db = db_with();
+    let w = world(
+        &db,
+        Some(closed_by_hand(CloseReason::Completed, unix_now() + 60)),
+    );
+    declare_77(&db, &w);
+    assert!(complete_read(&db, &w, lapsed()).is_empty());
+    assert!(held(&db, &w).0);
+
+    // A close by a pull request stored by an earlier poll is not trusted: the issue may have
+    // reopened since.
+    let db = db_with();
+    let w = world(
+        &db,
+        Some(IssueClosure {
+            closed_at: Some(unix_now() + 60),
+            ..completed_by(42)
+        }),
+    );
+    assert!(complete(&db, &w, lapsed()).is_empty());
+    assert_eq!(complete_read(&db, &w, lapsed()), vec![w.work.clone()]);
 }
 
 /// A moment after the lead's lease has lapsed.
@@ -690,13 +805,8 @@ fn the_hub_completes_merged_work_once_its_lease_lapses(db: &Db) {
     assert_eq!(db.store.latest_event_seq().unwrap(), before);
 }
 
-fn a_reopened_or_resumed_work_is_not_completed_again(db_with: impl Fn() -> Db) {
-    let first = db_with();
-    let db = &first;
-    let w = world(db, Some(completed_by(41)));
-    let at = lapsed();
-    assert_eq!(complete(db, &w, at), vec![w.work.clone()]);
-    // Its lead reopens it to do more, then goes quiet past its lease.
+/// Its lead reopens the finished Work at `at`.
+fn reopen(db: &Db, w: &World, at: i64) {
     let item = db.store.work_get(&w.token, &w.work, at).unwrap().unwrap();
     db.store
         .work_transition(
@@ -716,6 +826,16 @@ fn a_reopened_or_resumed_work_is_not_completed_again(db_with: impl Fn() -> Db) {
             at,
         )
         .unwrap();
+}
+
+fn a_reopened_or_resumed_work_is_not_completed_again(db_with: impl Fn() -> Db) {
+    let first = db_with();
+    let db = &first;
+    let w = world(db, Some(completed_by(41)));
+    let at = lapsed();
+    assert_eq!(complete(db, &w, at), vec![w.work.clone()]);
+    // Its lead reopens it to do more, then goes quiet past its lease.
+    reopen(db, &w, at);
     let later = at + LEASE_SECONDS + 300;
     let before = db.store.latest_event_seq().unwrap();
     assert!(complete(db, &w, later).is_empty());
@@ -776,7 +896,7 @@ fn a_gitlab_merge_completes_its_work(db: &Db) {
     let w = world_on(db, "gitlab", "gitlab.example.com", None);
     unlink(db, &w);
     assert_eq!(
-        complete_merged(&*db.store, "gitlab", &w.repo, lapsed()).unwrap(),
+        complete_merged(&*db.store, "gitlab", &w.repo, &BTreeSet::new(), lapsed()).unwrap(),
         vec![w.work.clone()]
     );
 }
@@ -804,8 +924,8 @@ fn unlink(db: &Db, w: &World) {
         .unwrap();
 }
 
-fn every_pull_request_must_merge_before_completion(db: &Db) {
-    let w = world(db, Some(completed_by(41)));
+/// Declares a second pull request, 77, on the Work; it is not merged.
+fn declare_77(db: &Db, w: &World) {
     let item = db
         .store
         .work_get(&w.token, &w.work, unix_now())
@@ -835,6 +955,11 @@ fn every_pull_request_must_merge_before_completion(db: &Db) {
             unix_now(),
         )
         .unwrap();
+}
+
+fn every_pull_request_must_merge_before_completion(db: &Db) {
+    let w = world(db, Some(completed_by(41)));
+    declare_77(db, &w);
     assert!(complete(db, &w, lapsed()).is_empty());
     db.store
         .record_catchup_merge(
@@ -1026,6 +1151,19 @@ fn postgres_an_open_or_unsettled_issue_keeps_the_work_open() {
         return;
     }
     an_open_or_unsettled_issue_keeps_the_work_open(|| Db::postgres().unwrap());
+}
+
+#[test]
+fn sqlite_an_issue_closed_as_completed_completes_its_merged_work() {
+    an_issue_closed_as_completed_completes_its_merged_work(Db::sqlite);
+}
+
+#[test]
+fn postgres_an_issue_closed_as_completed_completes_its_merged_work() {
+    if Db::postgres().is_none() {
+        return;
+    }
+    an_issue_closed_as_completed_completes_its_merged_work(|| Db::postgres().unwrap());
 }
 
 #[test]
@@ -1683,6 +1821,19 @@ fn a_completed_issue_lists_quiet_work_without_closing_it(db: &Db) {
     };
     assert_eq!(reads(at), expected);
     assert_eq!(reads(unix_now()), vec![w.work.clone()]);
+    // The poll that reads the close completes what the list showed, Work with no pull request
+    // included, and nothing else.
+    read(by_person, at);
+    let mut done =
+        complete_merged(&*db.store, "github", &w.repo, &BTreeSet::from([7]), at).unwrap();
+    done.sort();
+    assert_eq!(done, expected);
+    let item = db
+        .store
+        .work_get(&w.token, &unlinked.id, at)
+        .unwrap()
+        .unwrap();
+    assert_ne!(item.state, WorkState::Finished);
 }
 
 #[test]

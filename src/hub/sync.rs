@@ -1483,21 +1483,27 @@ async fn read_repo(
         super::skills::sync_adoption(state, api, repo, token).await;
     }
     let read = poll_issue_closures(state, conn, repo, token).await;
-    release_settled_holds(state, conn, repo, read).await;
-    complete_merged_work(state, conn, repo).await;
+    release_settled_holds(state, conn, repo, read.clone()).await;
+    complete_merged_work(state, conn, repo, read).await;
     Ok(report)
 }
 
-/// Completes Work whose pull request this Hub observed merge and that no live session holds.
-/// A failure never fails the poll.
-async fn complete_merged_work(state: &HubState, conn: &Connection, repo: &ConnectedRepository) {
+/// Completes Work whose pull request this Hub observed merge, or whose issue closed as completed
+/// (`read`: the closures read this poll), and that no live session holds. A failure never fails
+/// the poll.
+async fn complete_merged_work(
+    state: &HubState,
+    conn: &Connection,
+    repo: &ConnectedRepository,
+    read: BTreeSet<u64>,
+) {
     let (provider, repo, now) = (
         conn.provider.clone(),
         repo.clone(),
         super::store::unix_now(),
     );
     let done = db(state, move |store| {
-        super::merged_holds::complete_merged(store, &provider, &repo, now)
+        super::merged_holds::complete_merged(store, &provider, &repo, &read, now)
     })
     .await;
     if let Err(error) = done {
@@ -1593,8 +1599,11 @@ async fn poll_issue_closures(
         // With automatic release on, a Work that still holds is read again each poll, so an
         // issue reopened after it closed is seen before the hold is released. One that holds
         // nothing, or whose one release is spent, has nothing left to release.
+        // A close that would complete the Work is read again first, since it completes only on a
+        // closure read this poll.
         let stable = (!releasing || facts.unreserved || claimed.contains(&item.id))
-            && facts.closure.is_some_and(|c| c.recorded_pull_close());
+            && facts.closure.is_some_and(|c| c.recorded_pull_close())
+            && super::merged_holds::closed_issue(item, facts).is_none();
         if let (Some(issue), false) = (facts.issue, stable)
             && super::merged_holds::reads_closure(item, facts)
         {

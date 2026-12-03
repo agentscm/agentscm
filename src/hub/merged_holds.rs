@@ -664,6 +664,8 @@ fn completes_on_merge(facts: &MergedFacts) -> Option<u64> {
 
 /// Completes each unfinished Work of `repo` whose pull request the Hub observed merge, so Work
 /// whose agent ended its turn before the merge queue merged does not stay open holding files.
+/// It also completes Work that `closed_issue` says its issue's close finished, when that closure
+/// was read in this poll (`fresh`), so an issue reopened since an older read is not trusted.
 /// Returns the ids completed.
 ///
 /// A Work is completed when `completes_on_merge` accepts its facts, it is active or paused (a
@@ -677,11 +679,13 @@ fn completes_on_merge(facts: &MergedFacts) -> Option<u64> {
 /// The completion is a `complete` transition by the policy actor for the Work's owner, fenced
 /// by the Work's generation and sequence, with an operation id naming both, so a lead finishing
 /// at the same moment changes nothing twice and a retry replays. The outcome reads
-/// `hub_observed_merge`. A failure on one Work is logged and does not stop the others.
+/// `hub_observed_merge`, or `hub_observed_issue_close` for a completion by the issue's close. A
+/// failure on one Work is logged and does not stop the others.
 pub fn complete_merged(
     store: &dyn Store,
     provider: &str,
     repo: &ConnectedRepository,
+    fresh: &BTreeSet<u64>,
     now: i64,
 ) -> super::Result<Vec<String>> {
     let found = repository_facts_where(store, provider, repo, now, |item| {
@@ -689,10 +693,14 @@ pub fn complete_merged(
     })?;
     let mut completed = Vec::new();
     for (item, facts) in &found.work {
-        let Some(pull) = completes_on_merge(facts) else {
-            continue;
+        let cause = match completes_on_merge(facts) {
+            Some(pull) => Completion::Merge(pull),
+            None => match closed_issue(item, facts) {
+                Some((issue, _)) if fresh.contains(&issue) => Completion::IssueClose(issue),
+                _ => continue,
+            },
         };
-        if complete_one(store, repo, item, pull, true, None, now) {
+        if complete_one(store, repo, item, cause, true, None, now) {
             completed.push(item.id.clone());
         }
     }
@@ -769,19 +777,39 @@ fn complete_led_merged_for(
         .filter(|item| {
             work_facts_in(store, principal, &repo, item, now)
                 .and_then(|facts| completes_on_merge(&facts))
-                .is_some_and(|pull| complete_one(store, &repo, item, pull, false, guard, now))
+                .is_some_and(|pull| {
+                    complete_one(
+                        store,
+                        &repo,
+                        item,
+                        Completion::Merge(pull),
+                        false,
+                        guard,
+                        now,
+                    )
+                })
         })
         .map(|item| item.id)
         .collect()
 }
 
-/// Completes one Work whose pull request `pull` merged, once ever, as the policy actor for its
-/// owner. With `quiet_only` a Work whose lease is live is left to its lead. True when it completed.
+/// Why the Hub completes a Work: its pull request merged, or its issue closed as completed.
+#[derive(Clone, Copy)]
+enum Completion {
+    Merge(u64),
+    IssueClose(u64),
+}
+
+/// The operation id prefix of a completion by an issue's close; the outcome's provenance reads it.
+pub(super) const ISSUE_CLOSE_OPERATION: &str = "hub-observed-issue-close:";
+
+/// Completes one Work for `cause`, once ever, as the policy actor for its owner. With
+/// `quiet_only` a Work whose lease is live is left to its lead. True when it completed.
 fn complete_one(
     store: &dyn Store,
     repo: &ConnectedRepository,
     item: &WorkItem,
-    pull: u64,
+    cause: Completion,
     quiet_only: bool,
     guard: Option<(&str, Option<&str>, Option<&str>)>,
     now: i64,
@@ -814,17 +842,29 @@ fn complete_one(
         {
             return Ok(false);
         }
+        let (prefix, reason) = match cause {
+            Completion::Merge(pull) => (
+                "hub-observed-merge:",
+                format!("Completed by the Hub: it observed pull request #{pull} merge."),
+            ),
+            Completion::IssueClose(issue) => (
+                ISSUE_CLOSE_OPERATION,
+                format!(
+                    "Completed by the Hub: issue #{issue} was closed as completed after this Work began."
+                ),
+            ),
+        };
         let request = WorkTransitionRequest {
             work_id: item.id.clone(),
             operation_id: format!(
-                "hub-observed-merge:{}:{}:{}",
+                "{prefix}{}:{}:{}",
                 item.id, current.generation, current.updated_seq
             ),
             generation: current.generation,
             expected_updated_seq: current.updated_seq,
             session: None,
             transition: WorkTransitionKind::Complete,
-            reason: format!("Completed by the Hub: it observed pull request #{pull} merge."),
+            reason,
             superseded_by: None,
             participants: Vec::new(),
             paths: Vec::new(),

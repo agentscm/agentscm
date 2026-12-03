@@ -1372,7 +1372,8 @@ sync poll release the hold of Work whose merged pull request closed its source i
 and only a Hub admin or a repository admin can switch it on with `PUT`.
 
 Without any setting, the sync poll also completes Work whose pull request it observed merge once no
-live session holds it, with the outcome provenance `hub_observed_merge`
+live session holds it, with the outcome provenance `hub_observed_merge`, and Work whose GitHub
+issue was closed as completed after it began, with `hub_observed_issue_close`
 ([completion of merged Work](standup.md#completion-of-merged-work)).
 
 **Delivery.** With the [Slack adapter](slack.md#weekly-digest) configured, the Hub sends the

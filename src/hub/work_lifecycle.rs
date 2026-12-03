@@ -445,6 +445,8 @@ pub enum OutcomeProvenance {
     Admin,
     /// The Hub completed the Work after it observed the Work's pull request merge.
     HubObservedMerge,
+    /// The Hub completed the Work after it observed the Work's issue close as completed.
+    HubObservedIssueClose,
     Unknown,
 }
 
@@ -1120,6 +1122,10 @@ mod tests {
         assert_eq!(
             json(&OutcomeProvenance::HubObservedMerge),
             "\"hub_observed_merge\""
+        );
+        assert_eq!(
+            json(&OutcomeProvenance::HubObservedIssueClose),
+            "\"hub_observed_issue_close\""
         );
         assert_eq!(json(&OutcomeValue::Unstated), "\"unstated\"");
         assert!(serde_json::from_str::<ReservationBasis>("\"legacy_implicit\"").is_err());

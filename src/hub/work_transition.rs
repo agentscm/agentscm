@@ -754,7 +754,14 @@ pub(super) fn provenance_from_event(kind: &str, data: &str) -> OutcomeProvenance
                 (Some("agent"), _) => OutcomeProvenance::AgentReport,
                 (Some("person"), Some("admin")) => OutcomeProvenance::Admin,
                 (Some("person"), _) => OutcomeProvenance::Person,
-                // The policy actor states an outcome only for a merge it observed.
+                // The policy actor states an outcome only for a merge or an issue close it observed.
+                (Some("policy"), _)
+                    if value["operation_id"].as_str().is_some_and(|id| {
+                        id.starts_with(super::merged_holds::ISSUE_CLOSE_OPERATION)
+                    }) =>
+                {
+                    OutcomeProvenance::HubObservedIssueClose
+                }
                 (Some("policy"), _) => OutcomeProvenance::HubObservedMerge,
                 _ => OutcomeProvenance::Unknown,
             }
