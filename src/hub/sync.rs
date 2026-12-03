@@ -1490,7 +1490,8 @@ async fn read_repo(
 
 /// Completes Work whose pull request this Hub observed merge, or whose issue closed as completed
 /// (`read`: the closures read this poll), then abandons Work quiet for a week, when no live
-/// session holds it. A failure never fails the poll.
+/// session holds it, then asks an idle session of its owner about quiet Work that shipped. A
+/// failure never fails the poll.
 async fn complete_merged_work(
     state: &HubState,
     conn: &Connection,
@@ -1502,9 +1503,26 @@ async fn complete_merged_work(
         repo.clone(),
         super::store::unix_now(),
     );
+    let onboarding = state.onboarding.clone();
     let done = db(state, move |store| {
         super::merged_holds::complete_merged(store, &provider, &repo, &read, now)?;
-        super::merged_holds::lapse_quiet(store, &provider, &repo, &read, now)
+        super::merged_holds::lapse_quiet(store, &provider, &repo, &read, now)?;
+        // The owner's top-level sessions in this repository whose turn finished asking nothing.
+        let idle = |owner: &super::store::User| {
+            onboarding.waiting().finished(
+                &super::store::Principal {
+                    token_id: String::new(),
+                    name: String::new(),
+                    repository: repo.full_name.clone(),
+                    repository_id: Some(repo.repository_id),
+                    expires_at: i64::MAX,
+                    read_only: true,
+                    owner: owner.clone(),
+                },
+                now,
+            )
+        };
+        super::merged_holds::settle_shipped(store, &provider, &repo, idle, now)
     })
     .await;
     if let Err(error) = done {

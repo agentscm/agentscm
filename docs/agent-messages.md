@@ -24,6 +24,8 @@ Modes can be set globally or for one repository. Acceptance rechecks current mod
 
 Human messages retain their existing bounded settings storage, at most 50 per person and repository. The delivery ledger stores source references and transport facts, not another copy of the note or task authority. Agent, forge and repository text remains untrusted.
 
+The Hub writes messages of its own from `agentscm:hub`, which no forge login can be: today only to ask an idle session to settle the owner's shipped quiet Work ([standup](standup.md#settling-shipped-quiet-work)). They go only to the owner's own sessions, follow the same modes and acceptance, say they come from the Hub rather than the person, and are capped at 3 per person in any 24 hours. The Hub page leaves them out of the person's own messages, so one never reads as sent by them or needs them when not picked up.
+
 ## Coordination and declared dependencies
 
 Coordination pointers name an existing request or directed response. Read `agentscm_coordination_inbox`, acknowledge the current sequence with `agentscm_coordination_ack`, and reply through the existing split/join/handover/decline operations. Acknowledging a pointer grants no edit consent and does not release a hold.

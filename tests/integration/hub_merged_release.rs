@@ -2365,3 +2365,120 @@ fn postgres_quiet_work_for_a_week_is_listed_for_abandoning() {
     };
     quiet_work_for_a_week_is_listed_for_abandoning(&db);
 }
+
+fn the_hub_asks_an_idle_session_to_settle_shipped_work(db: &Db) {
+    use agentscm::hub::agent_messages::HUB_SENDER;
+    use agentscm::hub::merged_holds::{QUIET_WEEK_SECONDS, settle_shipped};
+    use std::cell::Cell;
+    let w = world(db, None);
+    // Shipped as #309 was: its issue closed as completed by another pull request.
+    let shipped = start_on_branch(db, &w, "shipped", 8);
+    let other = start_on_branch(db, &w, "other", 9);
+    let unshipped = start_unlinked(db, &w, "unshipped");
+    let close = |issue: u64, at: i64| {
+        db.store
+            .observe(
+                &w.repo.id,
+                OBSERVATION_KIND,
+                &observation_key(issue),
+                &serde_json::to_string(&IssueClosure {
+                    closed_at: Some(at),
+                    ..completed_by(99)
+                })
+                .unwrap(),
+                2_000,
+            )
+            .unwrap();
+    };
+    close(8, 100);
+    close(9, 100);
+    // The Hub ended the merged Work of `world` once already: it is never asked about.
+    assert!(
+        db.store
+            .claim_merge_prompt(&w.work, "hub_complete", 1)
+            .unwrap()
+    );
+    let idle_now = Cell::new(true);
+    let settle = |at: i64| {
+        let mut ids = settle_shipped(
+            &*db.store,
+            "github",
+            &w.repo,
+            |owner| {
+                assert_eq!(owner.id, w.owner, "only the Work's own owner");
+                if idle_now.get() {
+                    vec![(w.token.clone(), "idle-session".into())]
+                } else {
+                    Vec::new()
+                }
+            },
+            at,
+        )
+        .unwrap();
+        ids.sort();
+        ids
+    };
+    let messages = || -> Vec<Value> {
+        db.store
+            .get_setting(&format!("agent_messages:{}:{REPO_ID}", w.owner))
+            .unwrap()
+            .map(|raw| serde_json::from_str(&raw).unwrap())
+            .unwrap_or_default()
+    };
+    let week = unix_now() + QUIET_WEEK_SECONDS + 60;
+    // Live, or a day short of a week: nothing.
+    assert!(settle(unix_now() + 10).is_empty());
+    assert!(settle(week - 86_400).is_empty());
+    // No idle session, or `ignore`: nothing sent and nothing claimed, so a later poll asks.
+    idle_now.set(false);
+    assert!(settle(week).is_empty());
+    idle_now.set(true);
+    let mode = format!("agent_message_mode:{}:{REPO_ID}", w.owner);
+    db.store.set_setting(&mode, "\"ignore\"", "test").unwrap();
+    assert!(settle(week).is_empty());
+    assert!(messages().is_empty());
+    db.store.set_setting(&mode, "\"manual\"", "test").unwrap();
+    let mut both = vec![shipped.id.clone(), other.id.clone()];
+    both.sort();
+    assert_eq!(settle(week), both);
+    let sent = messages();
+    assert_eq!(sent.len(), 2);
+    for m in &sent {
+        assert_eq!(m["from"], HUB_SENDER);
+        assert_eq!(m["session"], "idle-session");
+        let note = m["note"].as_str().unwrap();
+        assert!(note.contains("closed as completed"), "{note}");
+        assert!(note.contains("agentscm_work_recovery"), "{note}");
+    }
+    assert!(!sent.iter().any(|m| m["work_id"] == unshipped.id.as_str()));
+    // Once per evidence: the same facts ask nothing more; a new close asks again.
+    assert!(settle(week).is_empty());
+    close(8, 200);
+    assert_eq!(settle(week), vec![shipped.id.clone()]);
+    // Three a day: a fourth waits for the window, then goes.
+    close(9, 200);
+    assert!(settle(week + 10).is_empty());
+    assert_eq!(messages().len(), 3);
+    assert_eq!(settle(week + 86_401), vec![other.id.clone()]);
+    for id in [&shipped.id, &other.id, &unshipped.id] {
+        let item = db
+            .store
+            .work_get(&w.token, id, unix_now())
+            .unwrap()
+            .unwrap();
+        assert_ne!(item.state, WorkState::Finished, "the Hub only asks: {id}");
+    }
+}
+
+#[test]
+fn sqlite_the_hub_asks_an_idle_session_to_settle_shipped_work() {
+    the_hub_asks_an_idle_session_to_settle_shipped_work(&Db::sqlite());
+}
+
+#[test]
+fn postgres_the_hub_asks_an_idle_session_to_settle_shipped_work() {
+    let Some(db) = Db::postgres() else {
+        return;
+    };
+    the_hub_asks_an_idle_session_to_settle_shipped_work(&db);
+}

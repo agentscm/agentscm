@@ -1362,6 +1362,37 @@ impl Waiting {
         (row.current(now) && dialog).then(|| (row.since, row.asker.clone(), row.reason))
     }
 
+    /// The top-level sessions of `viewer`'s person in its repository whose last turn finished
+    /// and asked the person nothing, as (agent token, session), the most recently finished first:
+    /// those the Hub may ask something without burying a question to the person.
+    pub(super) fn finished(&self, viewer: &Principal, now: i64) -> Vec<(String, String)> {
+        let Ok(rows) = self.0.lock() else {
+            return Vec::new();
+        };
+        let mut out: Vec<_> = rows
+            .values()
+            .filter(|row| {
+                row.reason == WaitReason::Finished
+                    && row.current(now)
+                    && !row.uncertain
+                    && row.asker.is_none()
+                    && row.principal.owner.id == viewer.owner.id
+                    && same_repository(&row.principal, viewer)
+            })
+            .map(|row| {
+                (
+                    row.since,
+                    row.principal.token_id.clone(),
+                    row.session.clone(),
+                )
+            })
+            .collect();
+        out.sort_by(|a, b| b.cmp(a));
+        out.into_iter()
+            .map(|(_, token, session)| (token, session))
+            .collect()
+    }
+
     /// The waits of `viewer`'s own sessions in the repository `viewer` reads that have lasted at
     /// least [`GRACE_SECONDS`], oldest first. Missing native question coverage keeps known
     /// waits visible and marks the result incomplete; uncertain restored rows are not asks.
@@ -3494,6 +3525,16 @@ mod tests {
         let (before, after) = (
             stopping.owned(&*store, &mine, STOP + 100).waits,
             started.owned(&*store, &mine, STOP + 100).waits,
+        );
+        // Only a finished turn that asked nothing may be asked something by the Hub.
+        assert_eq!(
+            stopping.finished(&mine, STOP + 100),
+            vec![("tok_a".to_owned(), "done".to_owned())]
+        );
+        assert!(
+            stopping
+                .finished(&principal("tok_b", "usr_other", "acme/widgets"), STOP + 100)
+                .is_empty()
         );
         assert_eq!(after.len(), 2);
         for (was, is) in before.iter().zip(&after) {

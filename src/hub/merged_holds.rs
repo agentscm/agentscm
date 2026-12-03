@@ -355,11 +355,16 @@ pub fn quiet_week(
     {
         return None;
     }
-    let last = [item.current.as_ref().map(|c| c.at), renewed_at]
+    let last = quiet_since(item, renewed_at);
+    (last <= now - QUIET_WEEK_SECONDS).then_some(last)
+}
+
+/// When Work was last heard from: its last check-in, checkpoint or lease renewal (`renewed_at`).
+fn quiet_since(item: &WorkItem, renewed_at: Option<i64>) -> i64 {
+    [item.current.as_ref().map(|c| c.at), renewed_at]
         .into_iter()
         .flatten()
-        .fold(item.last_checkin_at, i64::max);
-    (last <= now - QUIET_WEEK_SECONDS).then_some(last)
+        .fold(item.last_checkin_at, i64::max)
 }
 
 /// Whether the poll reads the source issue of this Work: its pull request merged, it has none
@@ -849,6 +854,114 @@ pub fn lapse_quiet(
         }
     }
     Ok(lapsed)
+}
+
+/// Asks an idle session of its owner to settle each unfinished Work of `repo` that has been quiet
+/// for a week and shipped, but that the Hub could not end itself: its pull request merged, or its
+/// source issue is stored as closed as completed. Run after `lapse_quiet`. `idle` gives the
+/// owner's idle sessions in `repo` as (agent token, session), best first; the first one gets the
+/// message, through [`send_from_hub`], so the owner's `ignore` mode and the daily cap hold. The
+/// agent completes or abandons the Work, or leaves it open with a next step. Returns the ids asked
+/// about.
+///
+/// The Hub asks once per change in evidence (the `settle:<digest>` marker over the merged pull
+/// request, the issue's close and when the Work went quiet), never about Work it already ended
+/// once, never about Work a live session or a lease renewed within the week holds, and only the
+/// Work's own owner. With no idle session, or a message not sent, nothing is claimed, so a later
+/// poll asks again.
+pub fn settle_shipped(
+    store: &dyn Store,
+    provider: &str,
+    repo: &ConnectedRepository,
+    idle: impl Fn(&User) -> Vec<(String, String)>,
+    now: i64,
+) -> super::Result<Vec<String>> {
+    use super::work_lifecycle::ActivityStatus;
+    use sha2::{Digest, Sha256};
+    let found = repository_facts_where(store, provider, repo, now, |item| {
+        matches!(item.state, WorkState::Active | WorkState::Paused)
+            && item.last_checkin_at <= now - QUIET_WEEK_SECONDS
+            && [HUB_COMPLETE, HUB_LAPSE]
+                .iter()
+                .all(|m| !store.merge_prompt_claimed(&item.id, m).unwrap_or(true))
+    })?;
+    let mut asked = Vec::new();
+    for (item, facts) in &found.work {
+        let closed = facts
+            .closure
+            .filter(|c| c.state == IssueState::Closed && c.reason == CloseReason::Completed);
+        let shipped = match (facts.merged_pull, facts.issue.filter(|_| closed.is_some())) {
+            (Some(pull), Some(issue)) => {
+                format!("pull request #{pull} merged and issue #{issue} closed as completed")
+            }
+            (Some(pull), None) => format!("pull request #{pull} merged"),
+            (None, Some(issue)) => format!("issue #{issue} closed as completed"),
+            (None, None) => continue,
+        };
+        let Some(owner) = store.user_by_id(&item.owner)?.filter(|u| !u.disabled) else {
+            continue;
+        };
+        let reader = WorkLifecycleReader::Person {
+            owner: &owner,
+            repository: &repo.full_name,
+            repository_id: repo.repository_id,
+        };
+        let overview = store.work_operational(&reader, &OperationalSelect::One(&item.id), now)?;
+        let Some(current) = overview.work.first().filter(|w| {
+            matches!(w.state, WorkState::Active | WorkState::Paused)
+                && w.activity.status != ActivityStatus::Live
+        }) else {
+            continue;
+        };
+        let since = quiet_since(item, current.activity.lease_renewed_at);
+        if since > now - QUIET_WEEK_SECONDS {
+            continue;
+        }
+        let evidence = serde_json::to_vec(&(facts.merged_pull, facts.issue, closed, since))
+            .unwrap_or_default();
+        let digest = Sha256::digest(&evidence);
+        let marker = format!(
+            "settle:{}",
+            digest
+                .iter()
+                .take(8)
+                .map(|b| format!("{b:02x}"))
+                .collect::<String>()
+        );
+        // Before the session scan, which every poll would otherwise repeat.
+        if store.merge_prompt_claimed(&item.id, &marker)? {
+            continue;
+        }
+        let Some((token, session)) = idle(&owner).into_iter().next() else {
+            continue;
+        };
+        let note = format!(
+            "Work {id} has been quiet since Unix {since}, and {shipped}, but nothing ended it. Read it with agentscm_work_recovery (work_id {id}). If it is done, complete it with agentscm_work_transition; if it was dropped, abandon it; cite this message and the evidence in the reason. If work remains, leave it open and checkpoint the next step.",
+            id = item.id,
+        );
+        if !store.claim_merge_prompt(&item.id, &marker, now)? {
+            continue;
+        }
+        match super::agent_messages::send_from_hub(
+            store,
+            &owner.id,
+            repo.repository_id,
+            (&token, &session),
+            &item.id,
+            note,
+            now,
+        ) {
+            Ok(Some(_)) => asked.push(item.id.clone()),
+            Ok(None) => {
+                let _ = store.unclaim_merge_prompt(&item.id, &marker);
+            }
+            Err(error) => {
+                let _ = store.unclaim_merge_prompt(&item.id, &marker);
+                return Err(error);
+            }
+        }
+    }
+    Ok(asked)
 }
 
 /// Completes the Work that `session` of `principal` leads whose pull request merged, as

@@ -1267,7 +1267,7 @@ fn tool_list(read_only: bool, all: bool, skills: bool) -> Value {
         promise_propose,
         promise_report,
         {"name": "agentscm_hub_message",
-         "description": "Checks and answers an \"AgentSCM Hub message\" from your own person. Call it with status accepted before acting: it succeeds only for a real message to this session, and its reply carries the note and the mode to act on. Answer declined if your person says no in Manual mode, and done when finished.",
+         "description": "Checks and answers an \"AgentSCM Hub message\" from your own person or the AgentSCM Hub. Call it with status accepted before acting: it succeeds only for a real message to this session, and its reply carries the note and the mode to act on. Answer declined if your person says no in Manual mode, and done when finished.",
          "inputSchema": schema(json!({
              "id": {"type": "string", "description": "The message id (msg_...)."},
              "status": {"type": "string", "enum": ["accepted", "declined", "done"]},
