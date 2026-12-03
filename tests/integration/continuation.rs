@@ -34,6 +34,7 @@ fn plan(root: &std::path::Path) -> TransferPlan {
         scope: vec!["src".into()],
         branch: Some("task".into()),
         branches: Vec::new(),
+        checkout_id: None,
         worktree: None,
         next_action: Some("Return 42".into()),
         current: None,
@@ -423,16 +424,21 @@ impl ContinuationFixture {
     }
 
     fn hub(&self, method: reqwest::Method, path: &str, body: Option<Value>) -> Value {
+        if let Some(body) = body {
+            assert_eq!(method, reqwest::Method::POST);
+            let command = path.strip_prefix("/v1/hub/standup/").unwrap();
+            return crate::connected_writer::request(
+                &self.root,
+                &self.url,
+                &self.token_file,
+                command,
+                &body,
+            );
+        }
         self._runtime.block_on(async {
-            let client = reqwest::Client::new();
-            let mut request = client
+            let request = reqwest::Client::new()
                 .request(method, format!("{}{path}", self.url))
                 .bearer_auth(fs::read_to_string(&self.token_file).unwrap());
-            if let Some(body) = body {
-                request = request
-                    .header(reqwest::header::CONTENT_TYPE, "application/json")
-                    .body(serde_json::to_vec(&body).unwrap());
-            }
             let response = request.send().await.unwrap();
             let status = response.status();
             let value: Value = serde_json::from_slice(&response.bytes().await.unwrap()).unwrap();
@@ -945,6 +951,7 @@ fn cli_checks_record_actual_success_and_failure_and_recover_lost_receipt_without
                     branch: None,
                     branches: None,
                     worktree: None,
+                    checkout_id: None,
                     resolve_blocker: false,
                     source_refs: vec![],
                     depends_on: current.depends_on.clone(),
@@ -1169,6 +1176,7 @@ fn explicit_resolution_after_a_lost_reply_uses_the_current_boundary_without_repl
                     branch: None,
                     branches: None,
                     worktree: None,
+                    checkout_id: None,
                     resolve_blocker: false,
                     source_refs: vec![],
                     depends_on: current.depends_on.clone(),
@@ -1253,6 +1261,7 @@ fn resolution_observes_the_current_handover_and_rejects_changed_scope_branch_or_
                     branch: (changed == "branch").then(|| "changed-branch".into()),
                     branches: None,
                     worktree: (changed == "worktree").then(|| "changed-worktree".into()),
+                    checkout_id: None,
                     resolve_blocker: false,
                     source_refs: vec![],
                     depends_on: current.depends_on.clone(),
@@ -1486,6 +1495,7 @@ fn checkpoint_replay_cannot_adopt_narrowed_scope_or_a_later_external_executor() 
                         branch: None,
                         branches: None,
                         worktree: None,
+                        checkout_id: None,
                         resolve_blocker: false,
                         source_refs: vec![],
                         depends_on: vec![],
@@ -1512,6 +1522,7 @@ fn checkpoint_replay_cannot_adopt_narrowed_scope_or_a_later_external_executor() 
                         scope: current.scope.clone(),
                         branch: current.branch.clone(),
                         worktree: current.worktree.clone(),
+                        checkout_id: None,
                         next_action: current.next_action.clone(),
                         depends_on: vec![],
                         related_work: vec![],

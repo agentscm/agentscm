@@ -1812,11 +1812,12 @@ pub trait Store: Send + Sync {
         now: i64,
     ) -> Result<WorkOverview>;
     /// Check whether one lead session's durable claim covers requested paths. Never writes.
-    fn work_scope_check(
+    fn work_scope_check_in_checkout(
         &self,
         token: &str,
         session: &str,
         scope: &[String],
+        checkout_id: Option<&str>,
         now: i64,
     ) -> Result<WorkScopeCheck>;
     fn coordination_inbox(

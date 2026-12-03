@@ -53,6 +53,14 @@ Elsewhere the Hub adds a note instead. AgentSCM wires Cursor's hook to run after
 Cursor gets the note just after it. An agent with only MCP gets advice. See [Agent
 sessions](hub.md#agent-sessions-mcp-and-hook-endpoints) for the routes and per-agent behaviour.
 
+## Independent writers in one Git checkout
+
+The local AgentSCM client identifies the physical Git checkout when a session requests write scope. A second independent writer targeting an occupied checkout receives a conflict even for disjoint paths. Worktrees share repository-wide file coordination, so two active claims for the same file still need coordination after the writers move apart.
+
+On a checkout conflict, the local client prepares a dedicated linked Git worktree and reports its absolute path and branch. Direct edit tools and shell commands to that directory, repeat the refused request there, and wait for admission. A retry in the original checkout reuses the prepared assignment. For MCP calls, pass the destination as `root`. For CLI calls, run the command from the destination. Set `stay_in_checkout` (CLI `--stay-in-checkout`) when the user requires the original checkout, the task needs uncommitted files, or the client cannot target the destination. Use `worktree_base` (CLI `--worktree-base`) for a task with a known committed dependency.
+
+The Hub receives an opaque checkout ID from supporting clients. A lead with pre-existing Work can bind it by checkpointing its current scope from the intended checkout. Older clients and direct integrations that omit checkout identity have limited coverage. A supported pre-edit hook can refuse a write in the wrong checkout. Post-edit hooks and shell observations can only report changes already made. Check shell write paths with `agentscm_check` from the intended checkout before running the command.
+
 ## Handing a file over
 
 The refused agent, or the Hub on its behalf, asks the holder with `agentscm_ask`. The holder

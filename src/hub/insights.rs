@@ -1032,6 +1032,7 @@ mod tests {
             scope: vec![],
             branch: None,
             branches: Vec::new(),
+            checkout_id: None,
             worktree: None,
             next_action: None,
             current: None,

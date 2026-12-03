@@ -1168,6 +1168,7 @@ mod tests {
             scope: vec!["src/a".to_owned()],
             branch: None,
             branches: Vec::new(),
+            checkout_id: None,
             worktree: None,
             next_action: None,
             current: Some(Checkpoint {

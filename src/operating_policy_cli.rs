@@ -456,6 +456,7 @@ pub async fn run(data: &Path, command: OperatingPolicyCommand) -> Result<Value> 
                         scope: vec![],
                         branch: None,
                         worktree: None,
+                        checkout_id: None,
                         next_action: Some("Run the reviewed local artifact workflow".into()),
                         depends_on: vec![],
                         related_work: vec![],
@@ -541,6 +542,7 @@ pub async fn run(data: &Path, command: OperatingPolicyCommand) -> Result<Value> 
                     branch: None,
                     branches: None,
                     worktree: None,
+                    checkout_id: None,
                     resolve_blocker: false,
                     source_refs: vec![SourceRef::Commit {
                         oid: retained.dispatch.event.accepted_commit,
@@ -835,7 +837,7 @@ pub async fn run(data: &Path, command: OperatingPolicyCommand) -> Result<Value> 
                 generation: current.generation, session: current.lead_session.clone(), expected_updated_seq: Some(current.updated_seq),
                 kind: if completed { CheckpointKind::Finish } else { CheckpointKind::Progress },
                 summary: if completed { "Reconciled retained successful workflow" } else { "Explicitly resumed retained workflow; uncertain actions remain non-replayable" }.into(),
-                next_action: Some("Inspect retained workflow artifacts and attempts".into()), scope: None, branch: None, worktree: None,
+                next_action: Some("Inspect retained workflow artifacts and attempts".into()), scope: None, branch: None, worktree: None, checkout_id: None,
                 resolve_blocker: true,
                 source_refs: if completed { vec![SourceRef::Commit {
                     oid: retained.dispatch.event.accepted_commit.clone(), path: None,

@@ -502,6 +502,7 @@ fn start_with(
         scope: vec!["src/**".into()],
         branch: Some("feature/work".into()),
         worktree: Some("worktree-a".into()),
+        checkout_id: None,
         next_action: Some("continue".into()),
         depends_on: vec![],
         related_work: vec![],
@@ -568,6 +569,7 @@ fn checkpoint(
         branch: None,
         branches: None,
         worktree: None,
+        checkout_id: None,
         resolve_blocker: false,
         source_refs: vec![],
         depends_on: vec![],
@@ -652,6 +654,226 @@ fn concurrent_forge_start_has_one_work_and_one_lead(db: &Db) {
         1
     );
     assert_eq!(work_event_count(&*db.open(), "work_started"), 1);
+}
+
+fn checkout_id(byte: char) -> String {
+    format!("checkout_{}", byte.to_string().repeat(64))
+}
+
+fn checkout_occupied(error: &agentscm::hub::HubError) {
+    assert_eq!(
+        agentscm::hub::error_envelope::from_hub_error(error).code,
+        "work_checkout_occupied"
+    );
+}
+
+fn legacy_work_binds_checkout_at_explicit_scope_checkpoint(db: &Db) {
+    let store = db.open();
+    let lead = agent(&*store, 1);
+    let now = unix_now();
+    let mut request = native_start("legacy", "legacy", "legacy");
+    let item = store.work_start(&lead.token, &request, now).unwrap().item;
+    assert!(item.checkout_id.is_none());
+    request.checkout_id = Some(checkout_id('c'));
+    let retry = store
+        .work_start(&lead.token, &request, now + 1)
+        .unwrap_err();
+    assert!(retry.to_string().contains("checkpoint its current scope"));
+    let mut bind = checkpoint(
+        &item.id,
+        "bind",
+        item.generation,
+        "legacy",
+        CheckpointKind::Decision,
+        "bind legacy checkout",
+    );
+    bind.next_action.clone_from(&item.next_action);
+    // Requests use the declared folder glob. The stored key normalizes it to a trailing slash.
+    bind.scope = Some(request.scope.clone());
+    bind.expected_updated_seq = Some(item.updated_seq);
+    bind.checkout_id.clone_from(&request.checkout_id);
+    let bound = store
+        .work_checkpoint(&lead.token, &bind, now + 2)
+        .unwrap()
+        .item;
+    assert!(
+        store
+            .work_checkpoint(&lead.token, &bind, now + 3)
+            .unwrap()
+            .receipt
+            .replayed
+    );
+    let mut wrong_root = bind.clone();
+    wrong_root.checkout_id = Some(checkout_id('e'));
+    assert!(
+        store
+            .work_checkpoint(&lead.token, &wrong_root, now + 3)
+            .is_err()
+    );
+    assert_eq!(bound.checkout_id, request.checkout_id);
+    assert!(
+        store
+            .work_start(&lead.token, &request, now + 3)
+            .unwrap()
+            .conflict
+            .is_none()
+    );
+    for wrong in [None, Some(checkout_id('d'))] {
+        request.checkout_id = wrong;
+        let error = store
+            .work_start(&lead.token, &request, now + 4)
+            .unwrap_err();
+        assert!(error.to_string().contains("assigned Git checkout"));
+    }
+}
+
+fn concurrent_disjoint_writers_reserve_one_checkout(db: &Db) {
+    let setup = db.open();
+    let first = agent(&*setup, 1);
+    let second = agent(&*setup, 2);
+    let barrier = Arc::new(Barrier::new(2));
+    let now = unix_now();
+    let mut handles = vec![];
+    for (agent, path) in [(first, "first.rs"), (second, "second.rs")] {
+        let store = db.open();
+        let mut request = native_start(path, path, path);
+        request.checkout_id = Some(checkout_id('a'));
+        request.scope = vec![path.into()];
+        let barrier = barrier.clone();
+        handles.push(thread::spawn(move || {
+            barrier.wait();
+            let result = store.work_start(&agent.token, &request, now);
+            (agent, request, result)
+        }));
+    }
+    let mut writers = handles
+        .into_iter()
+        .map(|h| h.join().unwrap())
+        .collect::<Vec<_>>();
+    writers.sort_by_key(|(_, _, result)| result.is_err());
+    let (waiting, mut next, refused) = writers.pop().unwrap();
+    checkout_occupied(&refused.unwrap_err());
+    let (holder, initial, admitted) = writers.pop().unwrap();
+    let admitted = admitted.unwrap();
+    assert!(admitted.created);
+    assert_eq!(admitted.item.checkout_id, initial.checkout_id);
+    checkout_occupied(
+        &setup
+            .work_scope_check_in_checkout(
+                &waiting.token,
+                &next.session,
+                &next.scope,
+                next.checkout_id.as_deref(),
+                now,
+            )
+            .unwrap_err(),
+    );
+    assert!(
+        setup
+            .work_start(&holder.token, &initial, now + 1)
+            .unwrap()
+            .conflict
+            .is_none()
+    );
+    next.checkout_id = Some(checkout_id('b'));
+    next.scope.clone_from(&initial.scope);
+    assert_scope_overlap(&setup.work_start(&waiting.token, &next, now + 1).unwrap());
+    next.scope = vec![next.title.clone()];
+    let assigned = setup.work_start(&waiting.token, &next, now + 2).unwrap();
+    assert!(assigned.created);
+    assert_eq!(assigned.item.checkout_id, next.checkout_id);
+    let mut helper = join(&admitted.item.id, "same-checkout-helper", WorkRole::Helper);
+    helper.scope = initial.scope;
+    helper.checkout_id = initial.checkout_id;
+    assert!(
+        setup
+            .work_start(&holder.token, &helper, now + 3)
+            .unwrap()
+            .joined
+    );
+}
+
+fn checkout_reservation_follows_write_scope_and_lease(db: &Db) {
+    let store = db.open();
+    let a = agent(&*store, 1);
+    let b = agent(&*store, 2);
+    let now = unix_now();
+    let mut original = native_start("original", "original", "one");
+    original.checkout_id = Some(checkout_id('c'));
+    original.scope = vec!["original.rs".into()];
+    let first = store.work_start(&a.token, &original, now).unwrap().item;
+    let mut planned = native_start("planned", "planned", "two");
+    planned.checkout_id.clone_from(&original.checkout_id);
+    planned.scope.clear();
+    let second = store.work_start(&b.token, &planned, now + 1).unwrap().item;
+    let mut expand = checkpoint(
+        &second.id,
+        "expand",
+        second.generation,
+        "two",
+        CheckpointKind::Decision,
+        "begin writing",
+    );
+    expand.expected_updated_seq = Some(second.updated_seq);
+    expand.scope = Some(vec!["different.rs".into()]);
+    expand.checkout_id.clone_from(&original.checkout_id);
+    checkout_occupied(
+        &store
+            .work_checkpoint(&b.token, &expand, now + 2)
+            .unwrap_err(),
+    );
+    tick(&*store, now, now + LEASE / 2);
+    let refreshed = lead_checkpoint(
+        &*store,
+        &b,
+        &second,
+        "keep",
+        "two",
+        CheckpointKind::Progress,
+        now + LEASE / 2,
+    );
+    expand.expected_updated_seq = Some(refreshed.item.updated_seq);
+    tick(&*store, now + LEASE / 2, now + LEASE + 1);
+    let expanded = store
+        .work_checkpoint(&b.token, &expand, now + LEASE + 2)
+        .unwrap();
+    assert_eq!(
+        expanded
+            .reclaimed
+            .iter()
+            .map(|r| &r.work_id)
+            .collect::<Vec<_>>(),
+        vec![&first.id]
+    );
+    // A successful fresh start after an intervening lapse cannot revive the old writer.
+    checkout_occupied(
+        &store
+            .work_scope_check_in_checkout(
+                &a.token,
+                "one",
+                &original.scope,
+                original.checkout_id.as_deref(),
+                now + LEASE + 3,
+            )
+            .unwrap_err(),
+    );
+    lead_checkpoint(
+        &*store,
+        &b,
+        &expanded.item,
+        "release",
+        "two",
+        CheckpointKind::Finish,
+        now + LEASE + 4,
+    );
+    let mut third = native_start("new", "new", "three");
+    third.checkout_id = original.checkout_id;
+    assert!(
+        store
+            .work_start(&a.token, &third, now + LEASE + 5)
+            .unwrap()
+            .created
+    );
 }
 
 fn native_and_automatic_starts_have_explicit_retry_rules(db: &Db) {
@@ -2616,6 +2838,9 @@ macro_rules! conformance {
 }
 
 conformance!(
+    legacy_work_binds_checkout_at_explicit_scope_checkpoint,
+    concurrent_disjoint_writers_reserve_one_checkout,
+    checkout_reservation_follows_write_scope_and_lease,
     pr_links_are_explicit_durable_and_snapshot_compared,
     pr_links_require_trusted_repository_and_current_lead,
     pr_links_fence_stale_updates_and_idempotency_collisions,

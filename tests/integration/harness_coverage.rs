@@ -246,19 +246,20 @@ impl Bench {
             scope: vec![LED.into()],
             branch: None,
             worktree: None,
+            checkout_id: None,
             next_action: None,
             depends_on: Vec::new(),
             related_work: Vec::new(),
             takeover_generation: None,
             preflight: None,
         };
-        self.store
-            .work_start(
-                &token_id(&self.own),
-                &start("hold-widget", SESSION),
-                unix_now(),
-            )
-            .unwrap();
+        crate::connected_writer::request(
+            &self.root,
+            &self.hub,
+            &self.home.path().join("client.token"),
+            "start",
+            &serde_json::to_value(start("hold-widget", SESSION)).unwrap(),
+        );
         self.store
             .work_start(
                 &token_id(&self.other),

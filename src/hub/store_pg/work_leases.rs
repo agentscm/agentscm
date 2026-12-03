@@ -113,7 +113,7 @@ pub(super) fn work_scope_overlaps(
 
 /// Whether the Hub observed its own clock within the last lease. After a longer gap (a restart, or
 /// the clock jumping forward) nothing lapses until `observe_lease_clock` has granted grace.
-fn lease_clock_fresh(tx: &mut postgres::Transaction<'_>, now: i64) -> Result<bool> {
+pub(super) fn lease_clock_fresh(tx: &mut postgres::Transaction<'_>, now: i64) -> Result<bool> {
     let observed: i64 = tx
         .query_one("SELECT observed_at FROM hub_lease_clock WHERE id = 1", &[])?
         .get(0);
@@ -388,6 +388,33 @@ pub(super) fn lease_lapsed(tx: &mut postgres::Transaction<'_>, id: &str, now: i6
     Ok(lapsed && lease_clock_fresh(tx, now)?)
 }
 
+/// Indexed lookup shared by atomic writer admission and the pre-edit check for an
+/// unadmitted session still targeting an occupied checkout.
+pub(super) fn check_checkout_available(
+    tx: &mut postgres::Transaction<'_>,
+    who: &WorkWho,
+    checkout: &str,
+    exclude: Option<&str>,
+    now: i64,
+    fresh: bool,
+) -> Result<()> {
+    let occupied: bool = tx.query_one(
+            "SELECT EXISTS(SELECT 1 FROM hub_work_items
+             WHERE provider=$1 AND host=$2 AND repository=$3 AND repository_id IS NOT DISTINCT FROM $4
+               AND reservation_basis IS NOT NULL AND ($5::text IS NULL OR id <> $5)
+               AND (reservation_expires_at > $6 OR NOT $7) AND scope <> '[]'
+               AND checkout_id = $8)",
+            &[&who.owner.identity.provider, &who.owner.identity.host, &who.repository,
+                &who.repository_id, &exclude, &now, &fresh, &checkout],
+        )?.get(0);
+    if occupied {
+        return Err(HubError::reviewed(
+            crate::hub::error_envelope::ErrorCode::WorkCheckoutOccupied,
+        ));
+    }
+    Ok(())
+}
+
 /// The lapsed reservations whose scope overlaps `scope`, locked so no late renewal lands between
 /// this check and the admission. An admission that succeeds clears them with
 /// `lapse_reservations` in its own transaction; callers already hold the repository's Work lock.
@@ -396,9 +423,17 @@ pub(super) fn lapsed_overlapping(
     who: &WorkWho,
     scope: &[String],
     exclude: Option<&str>,
+    checkout_id: Option<&str>,
     now: i64,
 ) -> Result<Vec<String>> {
-    if scope.is_empty() || !lease_clock_fresh(tx, now)? {
+    if scope.is_empty() {
+        return Ok(Vec::new());
+    }
+    let fresh = lease_clock_fresh(tx, now)?;
+    if let Some(checkout) = checkout_id {
+        check_checkout_available(tx, who, checkout, exclude, now, fresh)?;
+    }
+    if !fresh {
         return Ok(Vec::new());
     }
     // Every lapsed row is read, page by page in id order, so none that overlaps is left unfenced.
@@ -406,7 +441,7 @@ pub(super) fn lapsed_overlapping(
     let mut after = String::new();
     loop {
         let rows = tx.query(
-            "SELECT id, scope FROM hub_work_items
+            "SELECT id, scope, checkout_id FROM hub_work_items
              WHERE provider = $1 AND host = $2 AND repository = $3
                AND repository_id IS NOT DISTINCT FROM $4 AND reservation_basis IS NOT NULL
                AND ($5::text IS NULL OR id <> $5) AND reservation_expires_at <= $6 AND id > $7
@@ -425,7 +460,13 @@ pub(super) fn lapsed_overlapping(
         for row in rows {
             let id: String = row.get(0);
             let their_scope: String = row.get(1);
-            if !scope_overlap_reasons(scope, &json_value::<Vec<String>>(&their_scope)?).is_empty() {
+            let their_checkout: Option<String> = row.get(2);
+            if (checkout_id.is_some()
+                && their_checkout.as_deref() == checkout_id
+                && their_scope != "[]")
+                || !scope_overlap_reasons(scope, &json_value::<Vec<String>>(&their_scope)?)
+                    .is_empty()
+            {
                 lapsed.push(id.clone());
             }
             after = id;

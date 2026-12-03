@@ -361,12 +361,30 @@ async fn overlap_preflight(
     Ok(Json(result))
 }
 
+struct WriterCheckout(super::Principal, Option<String>);
+
+impl axum::extract::FromRequestParts<HubState> for WriterCheckout {
+    type Rejection = ApiError;
+
+    async fn from_request_parts(
+        parts: &mut axum::http::request::Parts,
+        state: &HubState,
+    ) -> Result<Self, ApiError> {
+        let Authenticated(principal) = Authenticated::from_request_parts(parts, state).await?;
+        Ok(Self(
+            principal,
+            super::work::checkout_header(&parts.headers)?,
+        ))
+    }
+}
+
 async fn overlap_start(
     State(state): State<HubState>,
-    Authenticated(principal): Authenticated,
+    WriterCheckout(principal, checkout_id): WriterCheckout,
     intent: std::result::Result<Query<IntentFlag>, QueryRejection>,
-    JsonBody(request): JsonBody<super::work_overlap::WorkOverlapStart>,
+    JsonBody(mut request): JsonBody<super::work_overlap::WorkOverlapStart>,
 ) -> Result<Json<super::work::WorkStartResult>, Response> {
+    request.start.checkout_id = checkout_id;
     let intent = intent
         .map_err(|_| ApiError::invalid())
         .and_then(|f| f.0.requested())
@@ -405,10 +423,11 @@ async fn overlap_start(
 
 async fn overlap_checkpoint(
     State(state): State<HubState>,
-    Authenticated(principal): Authenticated,
+    WriterCheckout(principal, checkout_id): WriterCheckout,
     intent: std::result::Result<Query<IntentFlag>, QueryRejection>,
-    JsonBody(request): JsonBody<super::work_overlap::WorkOverlapCheckpoint>,
+    JsonBody(mut request): JsonBody<super::work_overlap::WorkOverlapCheckpoint>,
 ) -> Result<Json<WorkCheckpointResult>, Response> {
+    request.checkpoint.checkout_id = checkout_id;
     let intent = intent
         .map_err(|_| ApiError::invalid())
         .and_then(|f| f.0.requested())
@@ -1036,13 +1055,14 @@ async fn work(
 
 async fn start(
     State(state): State<HubState>,
-    Authenticated(principal): Authenticated,
+    WriterCheckout(principal, checkout_id): WriterCheckout,
     flag: std::result::Result<Query<OperationalFlag>, QueryRejection>,
     reclaimed: std::result::Result<Query<ReclaimedFlag>, QueryRejection>,
     dependencies: std::result::Result<Query<DependenciesFlag>, QueryRejection>,
     intent: std::result::Result<Query<IntentFlag>, QueryRejection>,
-    JsonBody(request): JsonBody<WorkStart>,
+    JsonBody(mut request): JsonBody<WorkStart>,
 ) -> Response {
+    request.checkout_id = checkout_id;
     let intent = match intent
         .map_err(|_| ApiError::invalid())
         .and_then(|f| f.0.requested())
@@ -1120,12 +1140,13 @@ async fn start(
 
 async fn checkpoint(
     State(state): State<HubState>,
-    Authenticated(principal): Authenticated,
+    WriterCheckout(principal, checkout_id): WriterCheckout,
     headers: HeaderMap,
     reclaimed: std::result::Result<Query<ReclaimedFlag>, QueryRejection>,
     intent: std::result::Result<Query<IntentFlag>, QueryRejection>,
-    JsonBody(request): JsonBody<WorkCheckpoint>,
+    JsonBody(mut request): JsonBody<WorkCheckpoint>,
 ) -> Result<Json<WorkCheckpointResult>, Response> {
+    request.checkout_id = checkout_id;
     let intent = intent
         .map_err(|_| ApiError::invalid())
         .and_then(|f| f.0.requested())

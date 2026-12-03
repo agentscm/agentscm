@@ -65,6 +65,9 @@ pub struct WorkStart {
     pub scope: Vec<String>,
     pub branch: Option<String>,
     pub worktree: Option<String>,
+    /// Local transport metadata, supplied independently of the caller's request document.
+    #[serde(skip)]
+    pub checkout_id: Option<String>,
     pub next_action: Option<String>,
     #[serde(default)]
     pub depends_on: Vec<String>,
@@ -130,6 +133,9 @@ pub struct WorkCheckpoint {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub branches: Option<Vec<String>>,
     pub worktree: Option<String>,
+    /// Local transport metadata, supplied independently of the caller's request document.
+    #[serde(skip)]
+    pub checkout_id: Option<String>,
     #[serde(default)]
     pub resolve_blocker: bool,
     #[serde(default)]
@@ -261,6 +267,10 @@ pub struct WorkItem {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub branches: Vec<String>,
     pub worktree: Option<String>,
+    /// Opaque physical Git checkout supplied by a coordinating client. Older and non-Git
+    /// Work may have no binding. File reservations remain scoped to the repository.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub checkout_id: Option<String>,
     pub next_action: Option<String>,
     pub current: Option<Checkpoint>,
     pub blocker: Option<Checkpoint>,
@@ -820,6 +830,7 @@ impl WorkStart {
         label("session", &self.session)?;
         option_text("next_action", &self.next_action, MAX_TEXT_BYTES)?;
         option_label("worktree", &self.worktree)?;
+        validate_checkout_id(self.checkout_id.as_deref())?;
         if let Some(branch) = &self.branch {
             branch_name(branch)?;
         }
@@ -865,6 +876,21 @@ impl ForgeWorkRef {
 }
 
 impl WorkItem {
+    /// A writing participant must target this Work's checkout once it has a binding.
+    pub(super) fn check_writing_checkout(&self, actual: Option<&str>) -> Result<()> {
+        if self.checkout_id.is_some() && self.checkout_id.as_deref() != actual {
+            return Err(HubError::invalid_or_changed(
+                "Target this Work's assigned Git checkout and retry from its verified root.".into(),
+            ));
+        }
+        if self.checkout_id.is_none() && actual.is_some() {
+            return Err(HubError::invalid_or_changed(
+                "This Work has no verified Git checkout yet. Its lead must checkpoint its current scope from the intended checkout before writing. Supply folder scopes as dir/**.".into(),
+            ));
+        }
+        Ok(())
+    }
+
     /// `branches` when non-empty, else `branch`; primary first.
     pub fn branch_list(&self) -> Vec<&str> {
         if self.branches.is_empty() {
@@ -905,6 +931,7 @@ impl WorkCheckpoint {
             branch: None,
             branches: None,
             worktree: None,
+            checkout_id: None,
             resolve_blocker: false,
             source_refs: Vec::new(),
             depends_on: item.depends_on.clone(),
@@ -953,6 +980,7 @@ impl WorkCheckpoint {
             }
         }
         option_label("worktree", &self.worktree)?;
+        validate_checkout_id(self.checkout_id.as_deref())?;
         if self.source_refs.len() > MAX_REFS {
             return Err(invalid("source_refs has more than 100 entries"));
         }
@@ -1284,6 +1312,34 @@ fn branch_name(branch: &str) -> Result<()> {
     Ok(())
 }
 
+/// Hook-only marker for a client that found Git but could not verify this checkout.
+pub const UNKNOWN_CHECKOUT: &str = "unverified";
+pub const CHECKOUT_HEADER: &str = "x-agentscm-checkout-id";
+
+pub(super) fn checkout_header(headers: &axum::http::HeaderMap) -> Result<Option<String>> {
+    let id = headers
+        .get(CHECKOUT_HEADER)
+        .map(|header| {
+            header
+                .to_str()
+                .map_err(|_| invalid("invalid Git checkout identity"))
+        })
+        .transpose()?;
+    validate_checkout_id(id)?;
+    Ok(id.map(str::to_owned))
+}
+
+pub fn validate_checkout_id(value: Option<&str>) -> Result<()> {
+    if let Some(id) = value
+        && !id.strip_prefix("checkout_").is_some_and(|hex| {
+            hex.len() == 64 && hex.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+        })
+    {
+        return Err(invalid("invalid Git checkout identity"));
+    }
+    Ok(())
+}
+
 fn option_label(name: &str, value: &Option<String>) -> Result<()> {
     value
         .as_deref()
@@ -1491,6 +1547,7 @@ mod tests {
                 finished_paths: Vec::new(),
                 branch: branch.map(str::to_owned),
                 branches: Vec::new(),
+                checkout_id: None,
                 worktree: None,
                 next_action: None,
                 current: None,

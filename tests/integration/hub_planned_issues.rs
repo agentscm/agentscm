@@ -86,6 +86,7 @@ fn start(key: &str) -> WorkStart {
         scope: vec![],
         branch: None,
         worktree: None,
+        checkout_id: None,
         next_action: None,
         depends_on: vec![],
         related_work: vec![],

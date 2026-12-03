@@ -1863,14 +1863,16 @@ impl PgStore {
         self.overview_for(&reader, query, now)
     }
 
-    pub(super) fn work_scope_check(
+    pub(super) fn work_scope_check_in_checkout(
         &self,
         token: &str,
         session: &str,
         scope: &[String],
+        checkout_id: Option<&str>,
         now: i64,
     ) -> Result<WorkScopeCheck> {
         crate::hub::intent::text("session", session, 255)?;
+        crate::hub::work::validate_checkout_id(checkout_id)?;
         let requested_scope = normalized_scope(scope)?;
         self.run(true, |client| {
             let mut tx = client.transaction()?;
@@ -1934,6 +1936,16 @@ impl PgStore {
                 .transpose()?;
             if let Some(item) = &mut item {
                 project_claim(&mut tx, item, now)?;
+            }
+            if let Some(checkout) = checkout_id {
+                let exclude = item
+                    .as_ref()
+                    .filter(|_| eligible)
+                    .map(|work| work.id.as_str());
+                let fresh = super::work_leases::lease_clock_fresh(&mut tx, now)?;
+                super::work_leases::check_checkout_available(
+                    &mut tx, &who, checkout, exclude, now, fresh,
+                )?;
             }
             let uncovered_scope = if eligible {
                 item.as_ref().map_or_else(

@@ -67,11 +67,15 @@ pub enum WorkCommand {
     },
     /// Accept consent IDs and atomically admit the requesting Work.
     OverlapStart {
+        #[command(flatten)]
+        policy: crate::checkout_policy::CheckoutPolicy,
         #[arg(long, default_value = "-")]
         request: PathBuf,
     },
     /// Accept consent IDs and atomically update the requesting Work scope.
     OverlapCheckpoint {
+        #[command(flatten)]
+        policy: crate::checkout_policy::CheckoutPolicy,
         #[arg(long, default_value = "-")]
         request: PathBuf,
     },
@@ -225,6 +229,8 @@ pub enum WorkCommand {
     },
     /// Resolve or create durable work and claim the requested role.
     Start {
+        #[command(flatten)]
+        policy: crate::checkout_policy::CheckoutPolicy,
         /// Strict WorkStart JSON file, or - for standard input.
         #[arg(long, default_value = "-")]
         request: PathBuf,
@@ -292,6 +298,8 @@ pub enum WorkCommand {
     },
     /// Record work and print its committed-operation receipt plus the current item.
     Checkpoint {
+        #[command(flatten)]
+        policy: crate::checkout_policy::CheckoutPolicy,
         /// Strict WorkCheckpoint JSON; new operations require expected_updated_seq. Use - for stdin.
         #[arg(long, default_value = "-")]
         request: PathBuf,
@@ -578,28 +586,29 @@ pub async fn run(command: WorkCommand) -> Result<()> {
                 false,
             )
         }
-        WorkCommand::OverlapStart { request } => {
+        WorkCommand::OverlapStart { request, policy } => {
             let request: agentscm::hub::work_overlap::WorkOverlapStart = read_request(&request)?;
-            let reply = hub
-                .call(
-                    Method::POST,
+            let reply = policy
+                .request(
+                    &hub,
                     "/v1/hub/standup/overlap/start?intent=1",
-                    Some(json!(request)),
+                    json!(request),
                 )
                 .await?;
             let conflict = reply.get("conflict").is_some_and(|v| !v.is_null());
             (reply, conflict)
         }
-        WorkCommand::OverlapCheckpoint { request } => {
+        WorkCommand::OverlapCheckpoint { request, policy } => {
             let request: agentscm::hub::work_overlap::WorkOverlapCheckpoint =
                 read_request(&request)?;
             (
-                hub.call(
-                    Method::POST,
-                    "/v1/hub/standup/overlap/checkpoint?intent=1",
-                    Some(json!(request)),
-                )
-                .await?,
+                policy
+                    .request(
+                        &hub,
+                        "/v1/hub/standup/overlap/checkpoint?intent=1",
+                        json!(request),
+                    )
+                    .await?,
                 false,
             )
         }
@@ -942,13 +951,13 @@ pub async fn run(command: WorkCommand) -> Result<()> {
                 .to_owned();
             (hub.call(Method::GET, &path, None).await?, false)
         }
-        WorkCommand::Start { request } => {
+        WorkCommand::Start { request, policy } => {
             let request: WorkStart = read_request(&request)?;
-            let reply = hub
-                .call(
-                    Method::POST,
+            let reply = policy
+                .request(
+                    &hub,
                     "/v1/hub/standup/start?reclaimed=1&dependencies=1&intent=1",
-                    Some(serde_json::to_value(request)?),
+                    serde_json::to_value(request)?,
                 )
                 .await?;
             reply::check::<WorkStartResult>(&reply)?;
@@ -1057,15 +1066,16 @@ pub async fn run(command: WorkCommand) -> Result<()> {
             }
             return Ok(());
         }
-        WorkCommand::Checkpoint { request } => {
+        WorkCommand::Checkpoint { request, policy } => {
             let request: WorkCheckpoint = read_request(&request)?;
             (
-                hub.call(
-                    Method::POST,
-                    "/v1/hub/standup/checkpoint?reclaimed=1&intent=1",
-                    Some(serde_json::to_value(request)?),
-                )
-                .await?,
+                policy
+                    .request(
+                        &hub,
+                        "/v1/hub/standup/checkpoint?reclaimed=1&intent=1",
+                        serde_json::to_value(request)?,
+                    )
+                    .await?,
                 false,
             )
         }

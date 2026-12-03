@@ -44,7 +44,7 @@ pub(super) fn save_work_version(tx: &Transaction<'_>, item: &WorkItem, seq: i64)
         "UPDATE hub_work_items SET lead_token = ?2, lead_agent = ?3, lead_session = ?4,
              generation = ?5, state = ?6, next_action = ?7, current_checkpoint = ?8,
              snapshot = ?9, updated_at = ?10, updated_seq = ?11, scope = ?12,
-             branch = ?13, worktree = ?14 WHERE id = ?1",
+             branch = ?13, worktree = ?14, checkout_id = ?15 WHERE id = ?1",
         params![
             item.id,
             item.lead_token,
@@ -59,7 +59,8 @@ pub(super) fn save_work_version(tx: &Transaction<'_>, item: &WorkItem, seq: i64)
             seq,
             json_string(&item.scope)?,
             item.branch,
-            item.worktree
+            item.worktree,
+            item.checkout_id
         ],
     )?;
     tx.execute(

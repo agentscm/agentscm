@@ -118,9 +118,22 @@ impl Client {
     }
 
     fn request(&self, operation: &str, request: &str) -> Output {
+        self.request_in(self.config.path(), operation, request, &[])
+    }
+
+    fn request_in(
+        &self,
+        cwd: &std::path::Path,
+        operation: &str,
+        request: &str,
+        options: &[&str],
+    ) -> Output {
         let mut child = Command::new(env!("CARGO_BIN_EXE_agentscm"))
+            .current_dir(cwd)
             .args(["work", operation, "--request", "-"])
+            .args(options)
             .env_clear()
+            .env("PATH", std::env::var_os("PATH").unwrap_or_default())
             .env("HOME", self.config.path())
             .env("XDG_CONFIG_HOME", self.config.path())
             .env("AGENTSCM_HUB_URL", &self.url)
@@ -567,6 +580,70 @@ fn start_accepts_task_alias_and_omitted_optional_fields() {
     assert!(output.status.success(), "{output:?}");
     let result: WorkStartResult = serde_json::from_slice(&output.stdout).unwrap();
     assert_eq!(result.item.title, "implement via task alias");
+}
+
+#[test]
+fn checkout_collision_prepares_one_worktree_and_requires_retry_there() {
+    let hub = Hub::start();
+    let client = hub.client(1, "alice");
+    let scratch = TempDir::new().unwrap();
+    let repo = scratch.path().join("original");
+    std::fs::create_dir(&repo).unwrap();
+    for args in [
+        vec!["init", "-q", "-b", "main"],
+        vec![
+            "-c",
+            "user.email=fixture@example.invalid",
+            "-c",
+            "user.name=fixture",
+            "-c",
+            "commit.gpgsign=false",
+            "commit",
+            "-qm",
+            "base",
+            "--allow-empty",
+        ],
+    ] {
+        assert!(
+            Command::new("git")
+                .args(args)
+                .current_dir(&repo)
+                .status()
+                .unwrap()
+                .success()
+        );
+    }
+    let first = r#"{"title":"first","request_key":"first","session":"one","scope":["a"]}"#;
+    let second = r#"{"title":"second","request_key":"second","session":"two","scope":["b"],"branch":"second"}"#;
+    let claimed = client.request_in(&repo, "start", first, &[]);
+    assert!(claimed.status.success(), "{claimed:?}");
+    let first: WorkStartResult = serde_json::from_slice(&claimed.stdout).unwrap();
+    let refused = client.request_in(&repo, "start", second, &["--stay-in-checkout"]);
+    assert!(!refused.status.success());
+    assert!(
+        String::from_utf8_lossy(&refused.stderr).contains("work_checkout_occupied"),
+        "{refused:?}"
+    );
+    assert_eq!(std::fs::read_dir(scratch.path()).unwrap().count(), 1);
+    for _ in 0..2 {
+        let refused = client.request_in(&repo, "start", second, &[]);
+        assert!(!refused.status.success());
+        assert!(
+            String::from_utf8_lossy(&refused.stderr).contains("dedicated Git worktree is ready"),
+            "{refused:?}"
+        );
+    }
+    let directories = std::fs::read_dir(scratch.path())
+        .unwrap()
+        .map(|e| e.unwrap().path())
+        .filter(|path| *path != repo)
+        .collect::<Vec<_>>();
+    assert_eq!(directories.len(), 1);
+    let admitted = client.request_in(&directories[0], "start", second, &[]);
+    assert!(admitted.status.success(), "{admitted:?}");
+    let second: WorkStartResult = serde_json::from_slice(&admitted.stdout).unwrap();
+    assert!(first.item.checkout_id.is_some() && second.item.checkout_id.is_some());
+    assert_ne!(first.item.checkout_id, second.item.checkout_id);
 }
 
 #[test]

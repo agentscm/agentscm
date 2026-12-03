@@ -35,6 +35,7 @@ fn request() -> HookRequest {
         repo: Some("acme/widgets".into()),
         token: "synthetic-token".into(),
         root: None,
+        checkout_id: None,
         client: None,
         report_completion: false,
         report: None,
@@ -82,6 +83,7 @@ fn forward_is_only_a_hook_post_and_preserves_headers_body_and_token_rotation() {
     let mut hook = request();
     hook.repo = Some("acme/widgets?x=/other".into());
     hook.root = Some("synthetic-root".into());
+    hook.checkout_id = Some("synthetic-checkout".into());
     hook.client = Some("synthetic-binding".into());
     hook.report_completion = true;
     let body_pointer = hook.body.as_ptr();
@@ -95,6 +97,10 @@ fn forward_is_only_a_hook_post_and_preserves_headers_body_and_token_rotation() {
     assert_eq!(
         built.url().query_pairs().collect::<Vec<_>>(),
         vec![("repo".into(), "acme/widgets?x=/other".into())]
+    );
+    assert_eq!(
+        built.headers()[crate::hub::work::CHECKOUT_HEADER],
+        "synthetic-checkout"
     );
     assert_eq!(built.headers()["x-agentscm-root"], "synthetic-root");
     assert_eq!(

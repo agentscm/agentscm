@@ -1481,6 +1481,7 @@ fn explicit_cli_recovery_preserves_work_and_does_not_replay_failed_effect() {
             branch: None,
             branches: None,
             worktree: None,
+            checkout_id: None,
             resolve_blocker: true,
             source_refs: vec![],
             depends_on: vec![],
@@ -2371,6 +2372,7 @@ fn operator_rebinds_a_dispatch_after_reopen_or_release_and_recovery_continues() 
                 scope: released.scope.clone(),
                 branch: None,
                 worktree: None,
+                checkout_id: None,
                 next_action: None,
                 depends_on: vec![],
                 related_work: vec![],
@@ -2529,6 +2531,7 @@ fn recovery_replays_the_exact_checkpoint_after_lost_response_and_can_requeue_unb
         branch: None,
         branches: None,
         worktree: None,
+        checkout_id: None,
         resolve_blocker: true,
         // Recovery requests carry the accepted commit, as the production request does.
         source_refs: vec![agentscm::hub::work::SourceRef::Commit {
@@ -2744,6 +2747,7 @@ fn lead_report(
         branch: None,
         branches: None,
         worktree: None,
+        checkout_id: None,
         resolve_blocker: false,
         source_refs: commit
             .map(|oid| {
@@ -2820,6 +2824,7 @@ fn retain_unresolved_finish(
             branch: None,
             branches: None,
             worktree: None,
+            checkout_id: None,
             resolve_blocker: true,
             source_refs: vec![agentscm::hub::work::SourceRef::Commit {
                 oid: commit.into(),
@@ -3171,6 +3176,7 @@ fn reconciliation_distinguishes_absent_workflow_from_pending_or_incomplete_runti
                     scope: vec![],
                     branch: None,
                     worktree: None,
+                    checkout_id: None,
                     next_action: None,
                     depends_on: vec![],
                     related_work: vec![],
@@ -3229,6 +3235,7 @@ fn reconciliation_distinguishes_absent_workflow_from_pending_or_incomplete_runti
             branch: None,
             branches: None,
             worktree: None,
+            checkout_id: None,
             resolve_blocker: true,
             source_refs: vec![],
             depends_on: vec![],

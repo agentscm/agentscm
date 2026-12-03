@@ -1955,14 +1955,16 @@ impl SqliteStore {
         self.overview_for(&reader, query, now)
     }
 
-    pub(super) fn work_scope_check(
+    pub(super) fn work_scope_check_in_checkout(
         &self,
         token: &str,
         session: &str,
         scope: &[String],
+        checkout_id: Option<&str>,
         now: i64,
     ) -> Result<WorkScopeCheck> {
         crate::hub::intent::text("session", session, 255)?;
+        crate::hub::work::validate_checkout_id(checkout_id)?;
         let requested_scope = normalized_scope(scope)?;
         let mut conn = self.conn();
         let tx = conn.transaction()?;
@@ -2026,6 +2028,14 @@ impl SqliteStore {
             .transpose()?;
         if let Some(item) = &mut item {
             project_claim(&tx, item, now)?;
+        }
+        if let Some(checkout) = checkout_id {
+            let exclude = item
+                .as_ref()
+                .filter(|_| eligible)
+                .map(|work| work.id.as_str());
+            let fresh = super::work_leases::lease_clock_fresh(&tx, now)?;
+            super::work_leases::check_checkout_available(&tx, &who, checkout, exclude, now, fresh)?;
         }
         let uncovered_scope = if eligible {
             item.as_ref().map_or_else(

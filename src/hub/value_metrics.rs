@@ -1935,6 +1935,7 @@ mod tests {
             scope: vec![],
             branch: Some("branch".into()),
             branches: Vec::new(),
+            checkout_id: None,
             worktree: None,
             next_action: None,
             current: Some(Checkpoint {

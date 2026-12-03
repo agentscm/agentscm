@@ -213,6 +213,12 @@ fn request_timeout(body: &[u8]) -> Duration {
     Duration::from_secs(10 + wait.unwrap_or(0))
 }
 
+#[derive(Default)]
+struct CallMetadata<'a> {
+    native: Option<&'a NativeMetadata>,
+    checkout_id: Option<&'a str>,
+}
+
 async fn forward(
     client: &reqwest::Client,
     url: &reqwest::Url,
@@ -220,7 +226,7 @@ async fn forward(
     body: Vec<u8>,
     client_id: &str,
     report_completion: bool,
-    native: Option<&NativeMetadata>,
+    metadata: CallMetadata<'_>,
 ) -> Result<(u16, bool, Value)> {
     let request = client
         .post(url.clone())
@@ -229,7 +235,12 @@ async fn forward(
         .header(agentscm::hub::onboarding::CLIENT_HEADER, client_id)
         .header(CONTENT_TYPE, "application/json")
         .body(body);
-    let request = match native {
+    let request = if let Some(checkout_id) = metadata.checkout_id {
+        request.header(agentscm::hub::work::CHECKOUT_HEADER, checkout_id)
+    } else {
+        request
+    };
+    let request = match metadata.native {
         Some(native) => request
             .header(INCARNATION_HEADER, &native.incarnation)
             .header(SESSION_HEADER, &native.session),
@@ -280,6 +291,9 @@ const CONNECT: &str = "Run `agentscm client connect` in that checkout, then call
 /// name it, so the tool list stays short.
 fn with_root(tools: &mut Value) {
     for tool in tools.as_array_mut().into_iter().flatten() {
+        let checkout_options = tool["name"]
+            .as_str()
+            .is_some_and(crate::checkout_policy::CheckoutPolicy::supports);
         let explained = matches!(
             tool["name"].as_str(),
             Some("agentscm_start" | "agentscm_check")
@@ -293,6 +307,9 @@ fn with_root(tools: &mut Value) {
                 root["description"] = json!(ROOT_HELP);
             }
             properties.insert(ROOT.into(), root);
+            if checkout_options {
+                crate::checkout_policy::CheckoutPolicy::schema(properties);
+            }
         }
     }
 }
@@ -314,6 +331,26 @@ fn same_repository(one: &Connection, other: &Connection) -> bool {
     one.hub == other.hub && one.repo.eq_ignore_ascii_case(&other.repo)
 }
 
+fn checkout_call(tool: &str) -> bool {
+    matches!(
+        tool,
+        "agentscm_start"
+            | "agentscm_check"
+            | "agentscm_work_checkpoint"
+            | "agentscm_work_overlap_start"
+            | "agentscm_work_overlap_checkpoint"
+    )
+}
+
+fn names_absolute_path(arguments: &Map<String, Value>) -> bool {
+    let absolute = |v: &Value| v.as_str().is_some_and(|s| Path::new(s).is_absolute());
+    arguments.get("path").is_some_and(absolute)
+        || arguments
+            .get("paths")
+            .and_then(Value::as_array)
+            .is_some_and(|v| v.iter().any(absolute))
+}
+
 /// The connected checkout a call's arguments name: `root`, else a `worktree` that is a
 /// checkout's absolute path, else absolute `paths`, the way an edit hook routes by the file.
 /// `None` means the default: the checkout the server started in, `start`, which relative paths
@@ -323,6 +360,7 @@ fn route(
     arguments: &mut Map<String, Value>,
     start: &Path,
     default: Option<&Connection>,
+    writer: bool,
 ) -> std::result::Result<Option<(Connection, PathBuf)>, String> {
     let root = match arguments.remove(ROOT) {
         None | Some(Value::Null) => None,
@@ -343,14 +381,7 @@ fn route(
         .filter(|worktree| absolute(worktree))
         .and_then(Value::as_str)
         .map(PathBuf::from);
-    let listed = |arguments: &Map<String, Value>| {
-        arguments.get("path").is_some_and(absolute)
-            || arguments
-                .get("paths")
-                .and_then(Value::as_array)
-                .is_some_and(|paths| paths.iter().any(absolute))
-    };
-    if root.is_none() && worktree.is_none() && !listed(arguments) {
+    if root.is_none() && worktree.is_none() && !names_absolute_path(arguments) {
         return Ok(None);
     }
     let connections =
@@ -382,6 +413,17 @@ fn route(
         },
         (None, None) => None,
     };
+    let cross_checkout = || {
+        format!(
+            "AgentSCM: this call names different Git worktrees. {NOT_SENT} Pass paths from the same checkout."
+        )
+    };
+    if writer
+        && let (Some(_), Some(path), Some((_, checkout))) = (&root, &worktree, &target)
+        && find(path).is_some_and(|(_, other)| &other != checkout)
+    {
+        return Err(cross_checkout());
+    }
     let anchored = target.is_some();
     let mut relative_paths = false;
     let mut place = |value: &mut Value| -> std::result::Result<(), String> {
@@ -397,6 +439,12 @@ fn route(
             && !same_repository(chosen, &connection)
         {
             return Err(two(chosen, &connection));
+        }
+        if writer
+            && let Some((_, chosen)) = &target
+            && *chosen != checkout
+        {
+            return Err(cross_checkout());
         }
         *value = json!(relative(&checkout, &path).ok_or_else(|| unconnected(&path))?);
         if target.is_none() {
@@ -419,6 +467,11 @@ fn route(
         return Ok(None);
     };
     let here = default.is_some_and(|default| same_repository(default, &connection));
+    let routed_checkout =
+        writer && crate::intent_cli::repo_root(start).as_deref() != Some(&checkout);
+    if relative_paths && !anchored && routed_checkout {
+        return Err(cross_checkout());
+    }
     if relative_paths && !anchored && !here {
         return Err(format!(
             "AgentSCM: this call mixes absolute paths in {} with relative paths, which are read against the checkout this session started in ({}). {NOT_SENT} Call once per repository, or pass `root` so relative paths are read against that checkout.",
@@ -429,7 +482,7 @@ fn route(
     // Another connection of the default's own repository, such as a linked worktree's, is still
     // another agent: the call goes through it, as the edit hooks do.
     let same_connection = default.is_some_and(|default| default.root == connection.root);
-    Ok((!(here && same_connection)).then_some((connection, checkout)))
+    Ok((routed_checkout || !(here && same_connection)).then_some((connection, checkout)))
 }
 
 /// The other connection of the default's repository that `session`'s hooks route to, such as a
@@ -712,17 +765,43 @@ impl Client {
             self.session()
         };
         // A call that names a checkout of its own is sent there, whatever the session recorded.
-        let explicit = arguments.get(ROOT).is_some_and(|root| !root.is_null())
+        let writer = checkout_call(&tool);
+        let explicit = (writer && names_absolute_path(&arguments))
+            || arguments.get(ROOT).is_some_and(|root| !root.is_null())
             || arguments
                 .get("worktree")
                 .and_then(Value::as_str)
                 .is_some_and(|worktree| Path::new(worktree).is_absolute());
-        let mut target = route(&mut arguments, &self.start, default)?;
+        let mut target = route(&mut arguments, &self.start, default, writer)?;
         if target.is_none()
             && !explicit
             && let (Some(default), Some(session)) = (default, &session)
         {
             target = session_connection(default, session);
+            // A route record identifies the credential used by a hook. It does not move the
+            // MCP process or establish the working directory for a later relative edit.
+            let declaration = arguments
+                .get("start")
+                .or_else(|| arguments.get("checkpoint"))
+                .and_then(Value::as_object)
+                .unwrap_or(&arguments);
+            let requests_write_scope = ["paths", "scope"].iter().any(|key| {
+                declaration
+                    .get(*key)
+                    .and_then(Value::as_array)
+                    .is_some_and(|paths| !paths.is_empty())
+            }) || declaration
+                .get("takeover_generation")
+                .is_some_and(|value| !value.is_null());
+            if writer
+                && requests_write_scope
+                && let Some((_, checkout)) = &target
+                && *checkout != self.start
+            {
+                return Err(format!(
+                    "AgentSCM: this session has a connection in another Git checkout. Pass the intended checkout as `root` before writing. {NOT_SENT}"
+                ));
+            }
         }
         if !named && let Some(session) = session {
             arguments.insert("session".into(), json!(session));
@@ -751,7 +830,13 @@ impl Client {
                     .and_then(Value::as_object)
                     .cloned()
                     .unwrap_or_default();
-                route(&mut arguments, &self.start, None).map(|target| target.is_some())
+                route(
+                    &mut arguments,
+                    &self.start,
+                    None,
+                    checkout_call(message["params"]["name"].as_str().unwrap_or_default()),
+                )
+                .map(|target| target.is_some())
             }
             _ => Ok(false),
         }
@@ -773,6 +858,18 @@ impl Client {
                 .map(str::to_owned);
         }
         let mut elsewhere = None;
+        let mut checkout_policy = None;
+        if method == "tools/call"
+            && message["params"]["name"]
+                .as_str()
+                .is_some_and(crate::checkout_policy::CheckoutPolicy::supports)
+            && let Some(args) = message.pointer_mut("/params/arguments")
+        {
+            match crate::checkout_policy::CheckoutPolicy::take(args) {
+                Ok(policy) => checkout_policy = Some(policy),
+                Err(message) => return refuse(id.as_ref(), &message, writer),
+            }
+        }
         if method == "tools/call" {
             match self.prepare(&mut message, default.map(|sent| sent.connection)) {
                 Ok(target) => {
@@ -788,6 +885,25 @@ impl Client {
             && message["params"]["name"]
                 .as_str()
                 .is_some_and(|name| self.session_tools.contains(name));
+        let checkout_id = if method == "tools/call"
+            && checkout_call(message["params"]["name"].as_str().unwrap_or_default())
+        {
+            let checkout = elsewhere
+                .as_ref()
+                .map_or(self.start.as_path(), |(_, root)| root.as_path());
+            match crate::client_config::checkout_id(checkout) {
+                Ok(id) => id,
+                Err(error) => {
+                    return refuse(
+                        id.as_ref(),
+                        &format!("AgentSCM: {error}. {NOT_SENT}"),
+                        writer,
+                    );
+                }
+            }
+        } else {
+            None
+        };
         let reply = match (&elsewhere, default) {
             (Some((connection, checkout)), _) => {
                 let token = match open(connection, checkout) {
@@ -799,7 +915,16 @@ impl Client {
                     token: &token,
                 };
                 let native = self.native_metadata(sent.connection, sent.token, session_call);
-                exchange(&self.http, &sent, body, id.clone(), native.as_ref(), writer).await?
+                exchange(
+                    &self.http,
+                    &sent,
+                    body,
+                    id.clone(),
+                    native.as_ref(),
+                    checkout_id.as_deref(),
+                    writer,
+                )
+                .await?
             }
             // A host drops a server whose `initialize` fails and never retries it, so while the
             // Hub cannot answer, the server answers `initialize` and `tools/list` itself and each
@@ -813,6 +938,7 @@ impl Client {
                     body,
                     id.clone(),
                     native.as_ref(),
+                    checkout_id.as_deref(),
                     &mut failed,
                 )
                 .await?
@@ -840,6 +966,7 @@ impl Client {
                     body,
                     id.clone(),
                     native.as_ref(),
+                    checkout_id.as_deref(),
                     writer,
                 )
                 .await?
@@ -849,6 +976,24 @@ impl Client {
         let Some(mut reply) = reply else {
             return Ok(());
         };
+        if let Some(policy) = checkout_policy
+            && reply.pointer("/result/isError") == Some(&Value::Bool(true))
+            && reply
+                .pointer("/result/structuredContent/error/code")
+                .and_then(Value::as_str)
+                == Some("work_checkout_occupied")
+        {
+            let checkout = elsewhere
+                .as_ref()
+                .map_or(self.start.as_path(), |(_, root)| root.as_path());
+            let guidance = policy.guidance(checkout, &message["params"]["arguments"]);
+            if let Some(content) = reply
+                .pointer_mut("/result/content")
+                .and_then(Value::as_array_mut)
+            {
+                content.push(json!({"type":"text", "text":guidance}));
+            }
+        }
         // A reply from another repository's Hub says nothing about this one's.
         let announce = elsewhere.is_none() && std::mem::take(&mut self.answered_locally);
         if method == "tools/list"
@@ -1125,6 +1270,7 @@ async fn exchange(
     body: Vec<u8>,
     id: Option<Value>,
     native: Option<&NativeMetadata>,
+    checkout_id: Option<&str>,
     writer: &mut impl Write,
 ) -> Result<Option<Value>> {
     let &Sent { connection, token } = sent;
@@ -1136,7 +1282,10 @@ async fn exchange(
         body,
         &client_id,
         connection.report_completion,
-        native,
+        CallMetadata {
+            native,
+            checkout_id,
+        },
     )
     .await;
     match (id, forwarded) {
@@ -1376,7 +1525,7 @@ mod tests {
             body,
             "test",
             false,
-            None,
+            CallMetadata::default(),
         )
         .await
         .unwrap();
@@ -1403,7 +1552,7 @@ mod tests {
                 body,
                 "test",
                 false,
-                None,
+                CallMetadata::default(),
             ),
         )
         .await
@@ -1426,7 +1575,15 @@ mod tests {
         assert!(
             tokio::time::timeout(
                 Duration::from_millis(100),
-                forward(&http, &url, "synthetic", body.clone(), "test", false, None)
+                forward(
+                    &http,
+                    &url,
+                    "synthetic",
+                    body.clone(),
+                    "test",
+                    false,
+                    CallMetadata::default()
+                )
             )
             .await
             .is_err()
@@ -1436,7 +1593,15 @@ mod tests {
         assert!(
             tokio::time::timeout(
                 Duration::from_secs(10),
-                forward(&http, &url, "synthetic", body, "test", false, None)
+                forward(
+                    &http,
+                    &url,
+                    "synthetic",
+                    body,
+                    "test",
+                    false,
+                    CallMetadata::default()
+                )
             )
             .await
             .unwrap()
@@ -1849,26 +2014,31 @@ mod tests {
                 call(json!({"task": "t", "session": "native-1"})).unwrap().0,
                 None
             );
-            // The hook's record sends the session's calls through the worktree's connection,
-            // and only that session's.
+            // A session whose hook saw another checkout must name its target before writing.
             let record = |root: &Path, repo: &str| {
                 client_session::record_route(config, "native-1", "https://hub.example", repo, root)
                     .unwrap()
             };
             record(&linked, "acme/widgets");
-            let (target, forwarded) = call(json!({"task": "t", "session": "native-1"})).unwrap();
+            assert!(
+                call(json!({"task": "t", "session": "native-1", "paths": ["a.rs"]}))
+                    .unwrap_err()
+                    .contains("Pass the intended checkout")
+            );
+            let (target, forwarded) =
+                call(json!({"root": linked, "task": "t", "session": "native-1"})).unwrap();
             assert_eq!(target, here);
             assert_eq!(forwarded, json!({"task": "t", "session": "native-1"}));
             assert_eq!(
                 call(json!({"task": "t", "session": "native-2"})).unwrap().0,
                 None
             );
-            // A path in the main checkout is still the session's own agent.
+            // A writer naming a file in the main checkout must attest the main checkout.
             assert_eq!(
                 call(json!({"session": "native-1", "paths": [main.join("a.rs")]}))
                     .unwrap()
                     .0,
-                here
+                None
             );
             // An explicit root or worktree is honoured: the session's record never overrides it.
             record(&linked, "acme/widgets");
@@ -1879,6 +2049,18 @@ mod tests {
                 assert_eq!(target, None, "{key}");
                 assert_eq!(forwarded["session"], "native-1");
             }
+            for arguments in [
+                json!({"root": main, "paths": [linked.join("a.rs")]}),
+                json!({"paths": [linked.join("a.rs"), main.join("b.rs")]}),
+                json!({"root": main, "worktree": linked}),
+                json!({"paths": [linked.join("a.rs"), "b.rs"]}),
+            ] {
+                assert!(
+                    call(arguments)
+                        .unwrap_err()
+                        .contains("different Git worktrees")
+                );
+            }
             // A route recorded for another repository is not this repository's.
             record(&linked, "acme/gadgets");
             record(&main, "acme/widgets");
@@ -1887,9 +2069,10 @@ mod tests {
                 None
             );
             record(&linked, "acme/widgets");
-            assert_eq!(
-                call(json!({"task": "t", "session": "native-1"})).unwrap().0,
-                here
+            assert!(
+                call(json!({"task": "t", "session": "native-1", "paths": ["a.rs"]}))
+                    .unwrap_err()
+                    .contains("Pass the intended checkout")
             );
             // A record naming the default's own root, another repository, or a connection that
             // is not saved is ignored.
@@ -2839,6 +3022,36 @@ mod tests {
         assert_eq!(replies[1]["result"]["tools"], json!([]));
         assert_eq!(replies[2], *TOOLS_CHANGED);
         assert_eq!(requests.iter().take(2).count(), 2);
+    }
+
+    #[tokio::test]
+    async fn checkout_conflict_honors_local_policy_and_preserves_the_hub_refusal() {
+        let refusal = agentscm::hub::error_envelope::ErrorEnvelope::local(
+            agentscm::hub::error_envelope::ErrorCode::WorkCheckoutOccupied,
+        )
+        .mcp();
+        let response = json!({"jsonrpc":"2.0", "id":1, "result":refusal}).to_string();
+        let (hub, requests) = server(200, "application/json", &response);
+        let checkout = tempfile::tempdir().unwrap();
+        let saved = saved(hub, checkout.path().to_str().unwrap(), "acme/widgets");
+        let mut client = client(checkout.path());
+        let args =
+            json!({"task":"Incoming", "session":"writer", "paths":["b"], "stay_in_checkout":true});
+        let msg = json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"agentscm_start","arguments":args}});
+        let answer = proxied_as(&format!("{msg}\n"), &saved, "synthetic-token", &mut client).await;
+        let reply: Value = serde_json::from_str(&answer).unwrap();
+        assert_eq!(reply["result"]["isError"], true);
+        assert_eq!(
+            reply["result"]["structuredContent"],
+            refusal["structuredContent"]
+        );
+        assert!(
+            reply["result"]["content"][1]["text"]
+                .as_str()
+                .unwrap()
+                .contains("staying here")
+        );
+        assert!(!requests.recv().unwrap().contains("stay_in_checkout"));
     }
 
     #[tokio::test]

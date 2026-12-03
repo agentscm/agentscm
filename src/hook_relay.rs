@@ -102,6 +102,8 @@ pub struct HookRequest {
     pub repo: Option<String>,
     pub token: String,
     pub root: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub checkout_id: Option<String>,
     pub client: Option<String>,
     pub report_completion: bool,
     /// The hook client's measure of its earlier calls (`hook_overhead::REPORT_HEADER`).
@@ -138,6 +140,9 @@ impl HookRequest {
             .and_then(|root| root.parse::<reqwest::header::HeaderValue>().ok())
         {
             request = request.header("X-Agentscm-Root", root);
+        }
+        if let Some(id) = &self.checkout_id {
+            request = request.header(crate::hub::work::CHECKOUT_HEADER, id);
         }
         if let Some(client) = &self.client {
             request = request.header(crate::hub::onboarding::CLIENT_HEADER, client);

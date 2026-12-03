@@ -968,6 +968,7 @@ async fn call_hub(
     let plugin_route = client_connection;
     // One line for the agent's context about this computer's connection, when there is news.
     let mut note = None;
+    let mut checkout_id = None;
     let (url, token, repo, root, endpoint_agent, outbound, client_connection, report_completion) =
         if plugin_route {
             let mut routed = match route_client(&agent, &payload) {
@@ -1022,6 +1023,11 @@ async fn call_hub(
                     payload["hook_event_name"].as_str().unwrap_or(""),
                 )
                 .await;
+            }
+            if !routed.edits.is_empty()
+                || matches!(payload["hook_event_name"].as_str(), Some("PostToolUse"))
+            {
+                checkout_id = hook_checkout_id(&routed.checkout);
             }
             let conflicted = unmerged(&routed.checkout, &routed.edits, deadline);
             if !conflicted.is_empty() {
@@ -1096,6 +1102,9 @@ async fn call_hub(
                 file.as_ref(),
             )?;
             let root = flag_root(&agent, &payload, &cwd_of(&payload))?;
+            if let Some(root) = &root {
+                checkout_id = hook_checkout_id(root);
+            }
             let outbound = if agent == "codex" {
                 std::borrow::Cow::Owned(sanitized_codex(&payload, None)?)
             } else {
@@ -1152,6 +1161,7 @@ async fn call_hub(
             .map(|connection| client_config::onboarding_client(&connection.root, &token)),
         token: token.clone(),
         root: root.as_deref().and_then(Path::to_str).map(str::to_owned),
+        checkout_id,
         report_completion,
         report,
         body: outbound_body,
@@ -1695,6 +1705,12 @@ const PATCH_HEADERS: [&str; 4] = [
 struct EditPath {
     header: Option<&'static str>,
     path: String,
+}
+
+/// A failed Git identity lookup is distinguishable from a legacy or non-Git request.
+fn hook_checkout_id(root: &Path) -> Option<String> {
+    client_config::checkout_id(root)
+        .unwrap_or_else(|_| Some(agentscm::hub::work::UNKNOWN_CHECKOUT.into()))
 }
 
 #[derive(Debug)]
@@ -2259,6 +2275,7 @@ pub(crate) async fn forward_questions(
         client: Some(client_config::onboarding_client(&connection.root, &token)),
         token,
         root: None,
+        checkout_id: None,
         report_completion: false,
         report: None,
         body: serde_json::to_vec(&payload).map_err(|_| "invalid native question snapshot")?,
@@ -6000,6 +6017,18 @@ mod tests {
     }
 
     #[test]
+    fn unreadable_checkout_marker_is_reported_to_the_hook() {
+        let dir = tempfile::tempdir().unwrap();
+        let git = dir.path().join(".git");
+        std::fs::create_dir(&git).unwrap();
+        std::fs::write(git.join("agentscm-checkout-id"), b"invalid").unwrap();
+        assert_eq!(
+            hook_checkout_id(dir.path()).as_deref(),
+            Some(agentscm::hub::work::UNKNOWN_CHECKOUT)
+        );
+    }
+
+    #[test]
     fn linked_worktree_sessions_and_edits_use_the_registered_connection() {
         let parent = tempfile::tempdir().unwrap();
         let main = git_repo(parent.path(), "main");
@@ -6088,6 +6117,7 @@ mod tests {
             repo: Some("acme/widgets".into()),
             token: "synthetic-token".into(),
             root: None,
+            checkout_id: None,
             client: None,
             report_completion: false,
             report: None,

@@ -54,7 +54,7 @@ pub(super) fn save_work_version(
         "UPDATE hub_work_items SET lead_token = $2, lead_agent = $3, lead_session = $4,
              generation = $5, state = $6, next_action = $7, current_checkpoint = $8,
              snapshot = $9, updated_at = $10, updated_seq = $11, scope = $12,
-             branch = $13, worktree = $14 WHERE id = $1",
+             branch = $13, worktree = $14, checkout_id = $15 WHERE id = $1",
         &[
             &item.id,
             &item.lead_token,
@@ -70,6 +70,7 @@ pub(super) fn save_work_version(
             &scope,
             &item.branch,
             &item.worktree,
+            &item.checkout_id,
         ],
     )?;
     tx.execute(

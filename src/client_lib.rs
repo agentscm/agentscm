@@ -5,6 +5,7 @@ mod autopsy_cli;
 pub mod change_capture_cli;
 #[cfg(unix)]
 pub mod change_capture_client;
+mod checkout_policy;
 pub mod client_cli;
 pub mod client_config;
 mod client_cooperation;
@@ -56,6 +57,7 @@ mod telemetry_cli;
 mod walkthrough_cli;
 mod why_cli;
 mod work_cli;
+mod writer_worktree;
 
 use agentscm::Result;
 use clap::Subcommand;

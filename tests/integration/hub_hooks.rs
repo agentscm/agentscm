@@ -739,6 +739,7 @@ async fn session_end_leaves_held_work_active_without_claiming_completion() {
                 scope: vec!["src/hub/hook.rs".into()],
                 branch: Some("feat/hooks".into()),
                 worktree: None,
+                checkout_id: None,
                 next_action: Some("resume the hook tests".into()),
                 depends_on: Vec::new(),
                 related_work: Vec::new(),
@@ -807,6 +808,7 @@ async fn a_session_end_naming_no_session_pauses_no_work() {
                 scope: vec!["src/hub/hook.rs".into()],
                 branch: None,
                 worktree: None,
+                checkout_id: None,
                 next_action: None,
                 depends_on: Vec::new(),
                 related_work: Vec::new(),
@@ -866,6 +868,7 @@ async fn session_start_flags_records_omitted_from_a_complete_preview() {
                     scope: vec![format!("src/preview-{index}.rs")],
                     branch: None,
                     worktree: None,
+                    checkout_id: None,
                     next_action: None,
                     depends_on: Vec::new(),
                     related_work: Vec::new(),
@@ -920,6 +923,7 @@ async fn session_start_context_stays_small() {
                     scope: vec![format!("src/preview-{index}.rs")],
                     branch: None,
                     worktree: None,
+                    checkout_id: None,
                     next_action: None,
                     depends_on: Vec::new(),
                     related_work: Vec::new(),
@@ -1469,6 +1473,7 @@ async fn requests_reach_the_prompted_session_and_subagents_get_a_pointer() {
         scope: vec!["src/widget.rs".into()],
         branch: None,
         worktree: None,
+        checkout_id: None,
         next_action: None,
         depends_on: Vec::new(),
         related_work: Vec::new(),
@@ -1630,6 +1635,7 @@ async fn requests_reach_the_prompted_session_and_subagents_get_a_pointer() {
                     branch: None,
                     branches: None,
                     worktree: None,
+                    checkout_id: None,
                     resolve_blocker: false,
                     source_refs: Vec::new(),
                     depends_on: Vec::new(),
@@ -1680,6 +1686,7 @@ async fn a_partial_release_shows_once_per_released_set() {
         scope: files.iter().map(|path| (*path).into()).collect(),
         branch: None,
         worktree: None,
+        checkout_id: None,
         next_action: None,
         depends_on: Vec::new(),
         related_work: Vec::new(),
@@ -1812,6 +1819,7 @@ async fn every_tool_call_renews_only_its_own_sessions_lease() {
                 scope: vec!["src/widget.rs".into()],
                 branch: None,
                 worktree: None,
+                checkout_id: None,
                 next_action: None,
                 depends_on: Vec::new(),
                 related_work: Vec::new(),
@@ -1879,6 +1887,7 @@ async fn a_subagents_tool_calls_renew_its_parent_sessions_lease() {
                 scope: vec!["src/widget.rs".into()],
                 branch: None,
                 worktree: None,
+                checkout_id: None,
                 next_action: None,
                 depends_on: Vec::new(),
                 related_work: Vec::new(),
@@ -2037,6 +2046,7 @@ async fn observed_shell_changes_name_a_holder_and_a_failed_call_still_ends() {
                 scope: vec!["src/widget.rs".into(), "src/gadget.rs".into()],
                 branch: None,
                 worktree: None,
+                checkout_id: None,
                 next_action: None,
                 depends_on: Vec::new(),
                 related_work: Vec::new(),
@@ -2113,6 +2123,7 @@ async fn observed_shell_changes_on_lapsed_work_are_reported_as_applied() {
                 scope: vec!["src/widget.rs".into()],
                 branch: None,
                 worktree: None,
+                checkout_id: None,
                 next_action: None,
                 depends_on: Vec::new(),
                 related_work: Vec::new(),
@@ -2168,6 +2179,7 @@ fn start_work(
                 scope: scope.iter().map(|path| (*path).to_owned()).collect(),
                 branch: None,
                 worktree: None,
+                checkout_id: None,
                 next_action: None,
                 depends_on: Vec::new(),
                 related_work: Vec::new(),
@@ -2186,6 +2198,66 @@ fn edit_of(tool: &str, session: &str, file: &str) -> Value {
     payload["session_id"] = json!(session);
     payload["tool_input"]["file_path"] = json!(format!("/work/acme-widgets/{file}"));
     payload
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn checkout_bound_work_refuses_wrong_root_and_unlinked_writers() {
+    let mut hub = Hub::start().await;
+    let secret = hub.agent();
+    let token = hub
+        .store
+        .authenticate(&agent_token_digest(&secret).unwrap(), unix_now())
+        .unwrap()
+        .unwrap()
+        .token_id;
+    let session = "11111111-2222-3333-4444-555555555555";
+    let owner_checkout = format!("checkout_{}", "a".repeat(64));
+    let other_checkout = format!("checkout_{}", "b".repeat(64));
+    let mut start: WorkStart = serde_json::from_value(json!({
+        "title":"Checkout writer", "request_key":"checkout-writer", "session":session,
+        "scope":["src/widget.rs"]
+    }))
+    .unwrap();
+    start.checkout_id = Some(owner_checkout.clone());
+    hub.store.work_start(&token, &start, unix_now()).unwrap();
+
+    let edit = |session, checkout: Option<&str>, path| {
+        let header = checkout
+            .map(|id| format!("x-agentscm-checkout-id: {id}\r\n"))
+            .unwrap_or_default();
+        let (status, reply) = hub.post_with(
+            "/v1/hub/hook/claude",
+            Some(&secret),
+            &header,
+            edit_of("Edit", session, path).to_string().as_bytes(),
+        );
+        assert_eq!(status, 200);
+        reply
+    };
+    for (writer, checkout, path) in [
+        (session, Some(other_checkout.as_str()), "src/widget.rs"),
+        (session, None, "src/widget.rs"),
+        ("independent", Some(owner_checkout.as_str()), "unrelated.rs"),
+        (
+            "independent",
+            Some(agentscm::hub::work::UNKNOWN_CHECKOUT),
+            "unrelated.rs",
+        ),
+    ] {
+        for _ in 0..2 {
+            let reply = edit(writer, checkout, path);
+            assert_eq!(
+                reply["hookSpecificOutput"]["permissionDecision"], "deny",
+                "{reply}"
+            );
+            assert!(reply.to_string().contains("checkout"), "{reply}");
+        }
+    }
+    let accepted = edit(session, Some(&owner_checkout), "src/widget.rs");
+    assert_ne!(
+        accepted["hookSpecificOutput"]["permissionDecision"], "deny",
+        "{accepted}"
+    );
 }
 
 /// #542 items 5 and 13: during a live hold an edit outside the declared scope is refused

@@ -132,6 +132,8 @@ struct StartArgs {
     role: WorkRole,
     branch: Option<String>,
     worktree: Option<String>,
+    #[serde(skip)]
+    checkout_id: Option<String>,
     next_action: Option<String>,
     #[serde(default)]
     depends_on: Vec<String>,
@@ -1363,6 +1365,7 @@ async fn overlap_call(
     name: &str,
     arguments: Option<&Value>,
     incarnation: Option<String>,
+    checkout_id: Option<&str>,
 ) -> Option<Value> {
     let store = state.store.clone();
     let token = principal.token_id.clone();
@@ -1405,7 +1408,8 @@ async fn overlap_call(
             })).await
         }
         "agentscm_work_overlap_start" | "agentscm_work_overlap_preflight" => {
-            let request = parsed!(super::work_overlap::WorkOverlapStart);
+            let mut request = parsed!(super::work_overlap::WorkOverlapStart);
+            request.start.checkout_id = checkout_id.map(str::to_owned);
             let preflight = name.ends_with("preflight");
             blocking(state, move || {
                 if preflight {
@@ -1460,7 +1464,8 @@ async fn overlap_call(
             .await
         }
         "agentscm_work_overlap_checkpoint" => {
-            let request = parsed!(super::work_overlap::WorkOverlapCheckpoint);
+            let mut request = parsed!(super::work_overlap::WorkOverlapCheckpoint);
+            request.checkpoint.checkout_id = checkout_id.map(str::to_owned);
             blocking(state, move || {
                 store
                     .work_overlap_checkpoint_with_transport(
@@ -2558,7 +2563,19 @@ async fn call_inner(
             }
         }
     }
-    if let Some(value) = overlap_call(state, principal, name, arguments, incarnation.clone()).await
+    let checkout_id = match super::work::checkout_header(headers) {
+        Ok(id) => id,
+        Err(error) => return Ok(work_failure(&error)),
+    };
+    if let Some(value) = overlap_call(
+        state,
+        principal,
+        name,
+        arguments,
+        incarnation.clone(),
+        checkout_id.as_deref(),
+    )
+    .await
     {
         return Ok(value);
     }
@@ -3421,20 +3438,22 @@ async fn call_inner(
         return Ok(work_catchup_ack(state, principal, ack).await);
     }
     if name == "agentscm_work_preflight" {
-        let arguments = match try_args::<StartArgs>(arguments) {
+        let mut arguments = match try_args::<StartArgs>(arguments) {
             Ok(value) => value,
             Err(error) => return Ok(invalid_args(name, &error)),
         };
+        arguments.checkout_id = checkout_id;
         return Ok(match work_preflight(state, principal, arguments).await {
             Ok(value) => structured(&shown(value, &principal.owner.id)),
             Err(error) => work_failure(&error),
         });
     }
     if name == "agentscm_work_checkpoint" {
-        let checkpoint = match try_args::<WorkCheckpoint>(arguments) {
+        let mut checkpoint = match try_args::<WorkCheckpoint>(arguments) {
             Ok(value) => value,
             Err(error) => return Ok(invalid_args(name, &error)),
         };
+        checkpoint.checkout_id = checkout_id;
         return Ok(work_checkpoint(
             state,
             principal,
@@ -3566,10 +3585,11 @@ async fn call_inner(
         return Ok(work_ack(state, principal, ack).await);
     }
     if name == "agentscm_start" {
-        let arguments = match try_args::<StartArgs>(arguments) {
+        let mut arguments = match try_args::<StartArgs>(arguments) {
             Ok(value) => value,
             Err(error) => return Ok(invalid_args(name, &error)),
         };
+        arguments.checkout_id = checkout_id;
         let unlinked = started_by(state, principal, &arguments).await;
         let mut reply = match start(state, principal, arguments, incarnation).await {
             Ok(value) => value,
@@ -3590,6 +3610,7 @@ async fn call_inner(
         arguments,
         completion_reporting,
         incarnation,
+        checkout_id,
     )
     .await
     {
@@ -3866,6 +3887,7 @@ async fn work_preflight(
         role,
         branch,
         worktree,
+        checkout_id,
         next_action,
         depends_on,
         related_work,
@@ -3900,6 +3922,7 @@ async fn work_preflight(
                 scope: paths,
                 branch,
                 worktree,
+                checkout_id,
                 next_action,
                 depends_on,
                 related_work,
@@ -4230,6 +4253,7 @@ async fn run(
     arguments: Option<&Value>,
     completion_reporting: bool,
     incarnation: Option<String>,
+    checkout_id: Option<String>,
 ) -> std::result::Result<Result<String>, String> {
     let token = principal.token_id.clone();
     Ok(match name {
@@ -4243,6 +4267,7 @@ async fn run(
                 principal,
                 session_call(session, None, paths),
                 incarnation,
+                checkout_id,
             )
             .await
         }
@@ -4507,6 +4532,7 @@ async fn start(
         role,
         branch,
         worktree,
+        checkout_id,
         next_action,
         depends_on,
         related_work,
@@ -4660,6 +4686,7 @@ async fn start(
             scope: paths.clone(),
             branch,
             worktree,
+            checkout_id,
             next_action,
             depends_on,
             related_work,
@@ -5419,6 +5446,7 @@ async fn check(
     principal: &Principal,
     call: SessionCall,
     incarnation: Option<String>,
+    checkout_id: Option<String>,
 ) -> Result<String> {
     super::session::check(&call)?;
     let store = state.store.clone();
@@ -5428,9 +5456,12 @@ async fn check(
     blocking(state, move || {
         let now = unix_now();
         let session = store.session_name_for(&token, requested.as_deref(), now)?;
-        let coverage = store.work_scope_check(&token, &session, &paths, now)?;
-        if coverage.item.is_none() {
+        let coverage = store.work_scope_check_in_checkout(&token, &session, &paths, checkout_id.as_deref(), now)?;
+        let Some(item) = &coverage.item else {
             return Err(HubError::Invalid("No unfinished durable work is linked to this session. Call agentscm_start with the intended task and scope before checking files.".into()));
+        };
+        if !item.scope.is_empty() {
+            item.check_writing_checkout(checkout_id.as_deref())?;
         }
         if !coverage.uncovered_scope.is_empty() {
             return Err(HubError::Invalid("These files are outside the declared work scope. Ask the lead to checkpoint the scope with expected_updated_seq, resolve any overlap, then retry agentscm_check.".into()));

@@ -6,6 +6,9 @@
 
 // Shared helpers.
 #[cfg(unix)]
+#[path = "common/connected_writer.rs"]
+mod connected_writer;
+#[cfg(unix)]
 #[path = "common/fake_docker.rs"]
 mod fake_docker;
 #[path = "../support/fake_github.rs"]

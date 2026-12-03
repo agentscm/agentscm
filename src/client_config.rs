@@ -2,7 +2,7 @@
 //! A connection names one canonical Git root, one Hub and one repository token file.
 
 use std::fs::{File, OpenOptions, TryLockError};
-use std::io::Read;
+use std::io::{Read, Write};
 use std::path::{Component, Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::mpsc::RecvTimeoutError;
@@ -695,6 +695,11 @@ pub(crate) fn main_checkout(root: &Path) -> PathBuf {
 /// file names its own directory under the shared `worktrees/`, which Git points back at the
 /// checkout; a copied, forged or submodule pointer fails these checks.
 fn common_dir(root: &Path) -> Option<PathBuf> {
+    git_dirs(root).map(|(_, common)| common)
+}
+
+/// Returns this checkout's Git administration directory and its shared Git directory.
+fn git_dirs(root: &Path) -> Option<(PathBuf, PathBuf)> {
     let dot_git = root.join(".git");
     let kind = std::fs::symlink_metadata(&dot_git).ok()?.file_type();
     // A symlinked `.git` would borrow another checkout's Git directory without being its worktree.
@@ -702,7 +707,8 @@ fn common_dir(root: &Path) -> Option<PathBuf> {
         return None;
     }
     if kind.is_dir() {
-        return dot_git.canonicalize().ok();
+        let own = dot_git.canonicalize().ok()?;
+        return Some((own.clone(), own));
     }
     let read = |path: &Path| std::fs::read_to_string(path).ok();
     let own = root
@@ -718,7 +724,51 @@ fn common_dir(root: &Path) -> Option<PathBuf> {
         .canonicalize()
         .ok()?;
     (back == dot_git.canonicalize().ok()? && own.parent()? == common.join("worktrees"))
-        .then_some(common)
+        .then_some((own, common))
+}
+
+/// Identifies a physical checkout independently of the Hub token and change capture. Git
+/// keeps a separate administration directory for each linked worktree and does not clone
+/// its local metadata. Publish the first random marker atomically so simultaneous starts
+/// cannot see different identities or a partially written marker.
+pub(crate) fn checkout_id(path: &Path) -> Result<Option<String>> {
+    let Some(root) = repo_root(path) else {
+        return Ok(None);
+    };
+    let (own, _) = git_dirs(&root)
+        .ok_or_else(|| invalid("cannot verify the Git checkout for writer coordination"))?;
+    let marker = own.join("agentscm-checkout-id");
+    match std::fs::symlink_metadata(&marker) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            let mut tmp = tempfile::NamedTempFile::new_in(&own)?;
+            tmp.write_all(crate::client_session::nonce()?.as_bytes())?;
+            match tmp.persist_noclobber(&marker) {
+                Ok(_) => {}
+                Err(e) if e.error.kind() == std::io::ErrorKind::AlreadyExists => {}
+                Err(e) => return Err(e.error.into()),
+            }
+        }
+        Err(e) => return Err(e.into()),
+        Ok(_) => {}
+    }
+    let meta = std::fs::symlink_metadata(&marker)?;
+    if !meta.is_file() || meta.len() != 32 {
+        return Err(invalid(
+            "invalid checkout identity in Git administration directory",
+        ));
+    }
+    let mut nonce = Vec::new();
+    File::open(&marker)?.take(33).read_to_end(&mut nonce)?;
+    if nonce.len() != 32 || !nonce.iter().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')) {
+        return Err(invalid(
+            "invalid checkout identity in Git administration directory",
+        ));
+    }
+    let mut digest = Sha256::new();
+    digest.update(b"agentscm-physical-checkout-v1\0");
+    digest.update(nonce);
+    digest.update(own.as_os_str().as_encoded_bytes());
+    Ok(Some(format!("checkout_{:x}", digest.finalize())))
 }
 
 /// A safe repo-relative path under `root`, resolving symlinked existing prefixes.
@@ -1133,6 +1183,78 @@ mod tests {
             origin_identity(&linked).unwrap(),
             ("github.com".into(), "acme/widgets".into())
         );
+    }
+
+    #[test]
+    fn checkout_identity_is_atomic_and_independent_of_capture() {
+        let dir = tempfile::tempdir().unwrap();
+        let main = dir.path().join("checkout");
+        std::fs::create_dir(&main).unwrap();
+        git(&main, &["init", "--quiet"]);
+        git(
+            &main,
+            &[
+                "-c",
+                "user.name=Test",
+                "-c",
+                "user.email=test@example.invalid",
+                "commit",
+                "--allow-empty",
+                "--quiet",
+                "-m",
+                "base",
+            ],
+        );
+
+        let starts = std::sync::Barrier::new(8);
+        let ids = std::thread::scope(|scope| {
+            let workers: Vec<_> = (0..8)
+                .map(|_| {
+                    scope.spawn(|| {
+                        starts.wait();
+                        checkout_id(&main).unwrap().unwrap()
+                    })
+                })
+                .collect();
+            workers
+                .into_iter()
+                .map(|thread| thread.join().unwrap())
+                .collect::<Vec<_>>()
+        });
+        let first = &ids[0];
+        assert!(ids.iter().all(|id| id == first));
+        agentscm::hub::work::validate_checkout_id(Some(first)).unwrap();
+
+        let linked = dir.path().join("linked");
+        git(
+            &main,
+            &[
+                "worktree",
+                "add",
+                "--quiet",
+                "--detach",
+                linked.to_str().unwrap(),
+            ],
+        );
+        let clone = dir.path().join("clone");
+        git(
+            dir.path(),
+            &[
+                "clone",
+                "--quiet",
+                main.to_str().unwrap(),
+                clone.to_str().unwrap(),
+            ],
+        );
+        let own = checkout_id(&linked).unwrap().unwrap();
+        assert_ne!(&own, first);
+        let clone_id = checkout_id(&clone).unwrap().unwrap();
+        assert_ne!(&clone_id, first);
+        assert_ne!(clone_id, own);
+        assert_eq!(checkout_id(dir.path()).unwrap(), None);
+        let nested = main.join("src");
+        std::fs::create_dir(&nested).unwrap();
+        assert_eq!(checkout_id(&nested).unwrap().as_ref(), Some(first));
     }
 
     #[test]

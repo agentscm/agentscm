@@ -1582,6 +1582,7 @@ fn postgres_finish_and_live_heartbeat_share_one_lock_order() {
                 scope: vec!["src/finish-race.rs".into()],
                 branch: Some("feat/postgres-finish-race".into()),
                 worktree: Some("postgres-finish-race".into()),
+                checkout_id: None,
                 next_action: Some("finish after the final heartbeat".into()),
                 depends_on: Vec::new(),
                 related_work: Vec::new(),
@@ -1667,6 +1668,7 @@ fn postgres_finish_and_live_heartbeat_share_one_lock_order() {
                 branch: None,
                 branches: None,
                 worktree: None,
+                checkout_id: None,
                 resolve_blocker: false,
                 source_refs: Vec::new(),
                 depends_on: Vec::new(),
@@ -2069,6 +2071,7 @@ fn assert_managed_touch_transitions_are_atomic(database: &str) {
                 scope: vec!["src/managed-takeover.rs".into()],
                 branch: Some("feat/managed-takeover".into()),
                 worktree: Some("managed-takeover".into()),
+                checkout_id: None,
                 next_action: Some("handover safely".into()),
                 depends_on: Vec::new(),
                 related_work: Vec::new(),
@@ -2080,10 +2083,11 @@ fn assert_managed_touch_transitions_are_atomic(database: &str) {
         .unwrap()
         .item;
     let precheck = setup
-        .work_scope_check(
+        .work_scope_check_in_checkout(
             &original,
             "managed-old-session",
             &["src/managed-takeover.rs".into()],
+            None,
             now,
         )
         .unwrap();
@@ -2104,6 +2108,7 @@ fn assert_managed_touch_transitions_are_atomic(database: &str) {
                 branch: None,
                 branches: None,
                 worktree: None,
+                checkout_id: None,
                 resolve_blocker: false,
                 source_refs: Vec::new(),
                 depends_on: Vec::new(),
@@ -2160,6 +2165,7 @@ fn assert_managed_touch_transitions_are_atomic(database: &str) {
                 branch: None,
                 branches: None,
                 worktree: None,
+                checkout_id: None,
                 resolve_blocker: false,
                 source_refs: Vec::new(),
                 depends_on: Vec::new(),
@@ -2222,6 +2228,7 @@ fn assert_managed_touch_transitions_are_atomic(database: &str) {
                 scope: vec!["src/managed-takeover.rs".into()],
                 branch: Some("feat/managed-takeover".into()),
                 worktree: Some("managed-takeover".into()),
+                checkout_id: None,
                 next_action: Some("handover safely".into()),
                 depends_on: Vec::new(),
                 related_work: Vec::new(),
@@ -2276,10 +2283,11 @@ fn assert_managed_touch_transitions_are_atomic(database: &str) {
             if message.contains("not covered by a current unfinished assignment")
     ));
     let fenced_scope = after_takeover
-        .work_scope_check(
+        .work_scope_check_in_checkout(
             &original,
             "managed-old-session",
             &["src/managed-takeover.rs".into()],
+            None,
             takeover_at + 1,
         )
         .unwrap();
@@ -2304,6 +2312,7 @@ fn assert_managed_touch_transitions_are_atomic(database: &str) {
                 scope: vec!["src/managed-finish.rs".into()],
                 branch: Some("feat/managed-finish".into()),
                 worktree: Some("managed-finish".into()),
+                checkout_id: None,
                 next_action: Some("finish safely".into()),
                 depends_on: Vec::new(),
                 related_work: Vec::new(),
@@ -2315,10 +2324,11 @@ fn assert_managed_touch_transitions_are_atomic(database: &str) {
         .unwrap()
         .item;
     let finish_precheck = after_takeover
-        .work_scope_check(
+        .work_scope_check_in_checkout(
             &original,
             "managed-finish-session",
             &["src/managed-finish.rs".into()],
+            None,
             takeover_at + 2,
         )
         .unwrap();
@@ -2352,6 +2362,7 @@ fn assert_managed_touch_transitions_are_atomic(database: &str) {
                 branch: None,
                 branches: None,
                 worktree: None,
+                checkout_id: None,
                 resolve_blocker: false,
                 source_refs: Vec::new(),
                 depends_on: Vec::new(),
@@ -2406,6 +2417,7 @@ fn assert_managed_touch_transitions_are_atomic(database: &str) {
                 branch: None,
                 branches: None,
                 worktree: None,
+                checkout_id: None,
                 resolve_blocker: false,
                 source_refs: Vec::new(),
                 depends_on: Vec::new(),
@@ -2457,6 +2469,7 @@ fn assert_managed_touch_transitions_are_atomic(database: &str) {
                 branch: None,
                 branches: None,
                 worktree: None,
+                checkout_id: None,
                 resolve_blocker: false,
                 source_refs: Vec::new(),
                 depends_on: Vec::new(),
@@ -2510,10 +2523,11 @@ fn assert_managed_touch_transitions_are_atomic(database: &str) {
             if message.contains("not covered by a current unfinished assignment")
     ));
     let finished_scope = finished_store
-        .work_scope_check(
+        .work_scope_check_in_checkout(
             &original,
             "managed-finish-session",
             &["src/managed-finish.rs".into()],
+            None,
             takeover_at + 7,
         )
         .unwrap();

@@ -183,6 +183,7 @@ fn hub_config(
 }
 
 pub(crate) struct Hub {
+    cwd: PathBuf,
     pub(crate) client: reqwest::Client,
     pub(crate) base: String,
     pub(crate) token: String,
@@ -227,6 +228,7 @@ impl Hub {
             return Err(invalid("the token file is empty"));
         }
         Ok(Self {
+            cwd: cwd.to_owned(),
             client: forge_http::client().map_err(map_hub_error)?,
             base: url,
             token,
@@ -259,6 +261,19 @@ impl Hub {
             .request(method, format!("{}{path}", self.base))
             .bearer_auth(&self.token)
             .timeout(self.limit);
+        // A physical checkout is transport context. Keeping it outside the request document
+        // lets older Hubs continue to accept the same strict start/checkpoint JSON.
+        let route = path.split('?').next().unwrap_or(path);
+        if matches!(
+            route,
+            "/v1/hub/standup/start"
+                | "/v1/hub/standup/checkpoint"
+                | "/v1/hub/standup/overlap/start"
+                | "/v1/hub/standup/overlap/checkpoint"
+        ) && let Some(id) = crate::client_config::checkout_id(&self.cwd)?
+        {
+            request = request.header(agentscm::hub::work::CHECKOUT_HEADER, id);
+        }
         if let Some(body) = body {
             request = request
                 .header(reqwest::header::CONTENT_TYPE, "application/json")

@@ -1404,6 +1404,21 @@ impl Call {
         call
     }
 
+    fn checkout_refusal(&self, applied: bool) -> Outcome {
+        let text = if applied {
+            "The client reported changes in an unverified or occupied checkout. Inspect those files and target the assigned Git worktree before editing again."
+        } else {
+            "This checkout is occupied or differs from the verified checkout for this Work. Target the assigned Git worktree and retry the edit."
+        }.to_owned();
+        Outcome {
+            deny: self.deny.then(|| text.clone()),
+            owner_notices: Vec::new(),
+            memory: None,
+            text,
+            status: if applied { "fyi" } else { "stop" },
+        }
+    }
+
     /// A natively wired client's own hook: its own route, or the generic one under its name.
     fn native_client(&self) -> bool {
         self.agent != Agent::Generic || crate::clients::generic_native(&self.via)
@@ -1651,14 +1666,48 @@ impl Call {
                 let token = principal.token_id.clone();
                 let requested = self.session.clone();
                 let paths = self.paths.clone();
-                let (resolved, coverage) = blocking(state, move || {
+                if headers
+                    .get(super::work::CHECKOUT_HEADER)
+                    .is_some_and(|v| v == super::work::UNKNOWN_CHECKOUT)
+                {
+                    return Ok(self.checkout_refusal(applied));
+                }
+                let checkout_id = super::work::checkout_header(headers).map_err(reason)?;
+                let checked_checkout = checkout_id.clone();
+                let checked = blocking(state, move || {
                     let now = unix_now();
                     let session = store.session_name_for(&token, requested.as_deref(), now)?;
-                    let coverage = store.work_scope_check(&token, &session, &paths, now)?;
+                    let coverage = store.work_scope_check_in_checkout(
+                        &token,
+                        &session,
+                        &paths,
+                        checked_checkout.as_deref(),
+                        now,
+                    )?;
                     Ok((session, coverage))
                 })
-                .await
-                .map_err(reason)?;
+                .await;
+                let (resolved, coverage) = match checked {
+                    Err(HubError::Rejected(rejection))
+                        if rejection.code() == ErrorCode::WorkCheckoutOccupied =>
+                    {
+                        return Ok(self.checkout_refusal(applied));
+                    }
+                    other => other.map_err(reason)?,
+                };
+                if let Some(item) = &coverage.item
+                    && item.checkout_id.as_deref() != checkout_id.as_deref()
+                    && !item.scope.is_empty()
+                {
+                    let mut refusal = self.checkout_refusal(applied);
+                    if item.checkout_id.is_none() {
+                        refusal.text.push_str(" Have the lead checkpoint the current scope from the intended checkout to bind this existing Work.");
+                        if self.deny {
+                            refusal.deny = Some(refusal.text.clone());
+                        }
+                    }
+                    return Ok(refusal);
+                }
                 if let Some(item) = &coverage.item
                     && !coverage.uncovered_scope.is_empty()
                 {
@@ -2893,6 +2942,7 @@ mod tests {
             scope: vec!["src/shared.rs".into()],
             branch: None,
             branches: Vec::new(),
+            checkout_id: None,
             worktree: None,
             next_action: None,
             current: None,

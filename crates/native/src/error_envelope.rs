@@ -112,6 +112,7 @@ error_codes! {
     Busy => ("busy", 503, true, Retry, "The Hub is busy; retry later with the same idempotency key or operation id."),
     Unavailable => ("unavailable", 503, true, Retry, "The Hub is unavailable; retry later with the same idempotency key or operation id."),
     WorkStorageCapacity => ("work_storage_capacity", 503, false, ContactOperator, "Repository work storage capacity was reached; ask the Hub operator to compact retained Work."),
+    WorkCheckoutOccupied => ("work_checkout_occupied", 409, false, InspectWork, "Another active Work is writing in this Git checkout. Use a dedicated linked worktree and retry from its verified root."),
     WorkScopeOverlap => ("work_scope_overlap", 409, false, InspectWork, "Declared scope overlaps an existing assignment; split the scope, join or arrange a handover."),
     WorkCoordinationRequired => ("work_coordination_required", 409, false, InspectWork, "Scope was not changed; inspect the durable coordination request and coordinate with its leads."),
     WorkOverlapIncomplete => ("work_overlap_incomplete", 503, true, Retry, "Overlap coverage is incomplete (more than 100 items to compare); no scope was claimed, so retry the same request before relying on scope coverage."),

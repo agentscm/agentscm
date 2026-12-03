@@ -1800,14 +1800,15 @@ impl Store for SqliteStore {
         SqliteStore::repository_work_overview(self, owner, repository, repository_id, query, now)
     }
 
-    fn work_scope_check(
+    fn work_scope_check_in_checkout(
         &self,
         token: &str,
         session: &str,
         scope: &[String],
+        checkout_id: Option<&str>,
         now: i64,
     ) -> Result<WorkScopeCheck> {
-        SqliteStore::work_scope_check(self, token, session, scope, now)
+        SqliteStore::work_scope_check_in_checkout(self, token, session, scope, checkout_id, now)
     }
 
     fn coordination_inbox(

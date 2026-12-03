@@ -34,6 +34,9 @@ pub(super) fn start_overlap_in(
             ));
         }
         if start.role != WorkRole::Lead {
+            if !scope.is_empty() && start.role == WorkRole::Helper {
+                item.check_writing_checkout(start.checkout_id.as_deref())?;
+            }
             let previous_item_bytes = stored_work_item_bytes(tx, &item.id)?;
             let participant_generation = tx
                 .query_opt(
@@ -158,6 +161,9 @@ pub(super) fn start_overlap_in(
             && item.lead_session == start.session
             && start.takeover_generation.is_none()
         {
+            if !scope.is_empty() {
+                item.check_writing_checkout(start.checkout_id.as_deref())?;
+            }
             // A woken lead whose scope another Work took gets the answer the edit guard gives it.
             if !work_holds_reservation(tx, &item.id)?
                 && let Some(refusal) = lapsed_hold_refusal(tx, who, &start.session, Some(&item.id))?
@@ -219,7 +225,14 @@ pub(super) fn start_overlap_in(
                         Unheld::UnnamedStart,
                     )));
                 }
-                let lapsed = lapsed_overlapping(tx, who, &item.scope, Some(&item.id), now)?;
+                let lapsed = lapsed_overlapping(
+                    tx,
+                    who,
+                    &item.scope,
+                    Some(&item.id),
+                    item.checkout_id.as_deref(),
+                    now,
+                )?;
                 set_work_reservation(tx, &item.id, None, Some("admitted"), now)?;
                 reclaimed = lapse_reservations(tx, who, &lapsed, &item.id, now)?;
             }
@@ -332,9 +345,20 @@ pub(super) fn start_overlap_in(
         } else {
             None
         };
+        if !item.scope.is_empty()
+            && item.checkout_id.is_some()
+            && (start.checkout_id.is_none() || (held && own_lapse.is_none()))
+        {
+            item.check_writing_checkout(start.checkout_id.as_deref())?;
+        }
+        let checkout = start.checkout_id.as_deref().or(item.checkout_id.as_deref());
         let mut lapsed = Vec::new();
-        if !held || own_lapse.is_some() || start.takeover_generation.is_some() {
-            lapsed = lapsed_overlapping(tx, who, &item.scope, Some(&item.id), now)?;
+        if !held
+            || own_lapse.is_some()
+            || start.takeover_generation.is_some()
+            || checkout != item.checkout_id.as_deref()
+        {
+            lapsed = lapsed_overlapping(tx, who, &item.scope, Some(&item.id), checkout, now)?;
             let mut overlaps = work_scope_overlaps(tx, who, &item.scope, Some(&item.id), now)?;
             crate::hub::work_overlap::annotate(&mut overlaps, consents);
             if start.takeover_generation.is_some() {
@@ -390,6 +414,9 @@ pub(super) fn start_overlap_in(
             .filter(|_| item.lead_token != who.token || item.lead_session != start.session)
             .map(|(_, expired)| reclaimed_hold(&item, expired));
         let previous_item_bytes = stored_work_item_bytes(tx, &item.id)?;
+        if start.checkout_id.is_some() {
+            item.checkout_id.clone_from(&start.checkout_id);
+        }
         let previous_lead_token = item.lead_token.clone();
         let previous_lead_session = item.lead_session.clone();
         let previous_lead_owner = item
@@ -517,7 +544,7 @@ pub(super) fn start_overlap_in(
             preflight: None,
         });
     }
-    let lapsed = lapsed_overlapping(tx, who, &scope, None, now)?;
+    let lapsed = lapsed_overlapping(tx, who, &scope, None, start.checkout_id.as_deref(), now)?;
     let mut overlaps = work_scope_overlaps(tx, who, &scope, None, now)?;
     crate::hub::work_overlap::annotate(&mut overlaps, consents);
     if start.takeover_generation.is_some() {
@@ -609,6 +636,7 @@ pub(super) fn start_overlap_in(
         branch: start.branch.clone(),
         branches: Vec::new(),
         worktree: start.worktree.clone(),
+        checkout_id: start.checkout_id.clone(),
         next_action: start.next_action.clone(),
         current: None,
         blocker: None,
@@ -647,10 +675,10 @@ pub(super) fn start_overlap_in(
              lead_session, generation, source_provider, source_host, source_repository,
              source_issue, request_key, title, state, scope, branch, worktree, next_action,
              current_checkpoint, snapshot, created_at, updated_at, created_seq, updated_seq,
-             reservation_basis, reservation_renewed_at, reservation_expires_at)
+             reservation_basis, reservation_renewed_at, reservation_expires_at, checkout_id)
          VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, 1, $10, $11, $12, $13, $14,
                  $15, 'active', $16, $17, $18, $19, NULL, $20, $21, $21, $22, $22, 'admitted',
-                 $21, $21::bigint + $23::bigint)",
+                 $21, $21::bigint + $23::bigint, $24)",
         &[
             &item.id,
             &who.owner.identity.provider,
@@ -675,6 +703,7 @@ pub(super) fn start_overlap_in(
             &now,
             &seq,
             &LEASE_SECONDS,
+            &item.checkout_id,
         ],
     )?;
     tx.execute(
@@ -850,7 +879,14 @@ pub(super) fn work_transition_in(
     let mut lapsed = Vec::new();
     if request.transition == work_transition::WorkTransitionKind::Reopen {
         // Reopening is a fresh admission whatever the client checked beforehand.
-        lapsed = lapsed_overlapping(tx, &who, &item.scope, Some(&item.id), now)?;
+        lapsed = lapsed_overlapping(
+            tx,
+            &who,
+            &item.scope,
+            Some(&item.id),
+            item.checkout_id.as_deref(),
+            now,
+        )?;
         let overlaps = work_scope_overlaps(tx, &who, &item.scope, Some(&item.id), now)?;
         if let Some(first) = overlaps.first() {
             let conflict = WorkStartConflict {
@@ -1169,6 +1205,16 @@ pub(super) fn checkpoint_overlap_in(
                 "checkpoint operation belongs to another lead session".into(),
             ));
         }
+        // The transport binding is outside the idempotency payload. A receipt from the
+        // original root cannot authorize writing in a different checkout.
+        if checkpoint
+            .scope
+            .as_ref()
+            .is_some_and(|scope| !scope.is_empty())
+        {
+            committed.check_writing_checkout(checkpoint.checkout_id.as_deref())?;
+            item.check_writing_checkout(checkpoint.checkout_id.as_deref())?;
+        }
         let event_seq: i64 = row.get(2);
         return Ok(WorkCheckpointResult {
             reclaimed: Vec::new(),
@@ -1281,9 +1327,26 @@ pub(super) fn checkpoint_overlap_in(
     )?;
     let mut lapsed = Vec::new();
     if let Some(scope) = checkpoint.normalized_scope()? {
+        if held && !scope.is_empty() {
+            if item.checkout_id.is_some()
+                && (!item.scope.is_empty() || checkpoint.checkout_id.is_none())
+            {
+                item.check_writing_checkout(checkpoint.checkout_id.as_deref())?;
+            }
+            if checkpoint.checkout_id.is_some() {
+                item.checkout_id.clone_from(&checkpoint.checkout_id);
+            }
+        }
         // Work without a reservation claims nothing, so its scope change has nothing to check.
         let mut overlaps = if held {
-            lapsed = lapsed_overlapping(tx, &who, &scope, Some(&item.id), now)?;
+            lapsed = lapsed_overlapping(
+                tx,
+                &who,
+                &scope,
+                Some(&item.id),
+                item.checkout_id.as_deref(),
+                now,
+            )?;
             work_scope_overlaps(tx, &who, &scope, Some(&item.id), now)?
         } else {
             Vec::new()
@@ -1600,6 +1663,9 @@ impl PgStore {
                 None => paused_for_session(&mut tx, &who, &start.session, now)?,
             };
             if let Some(item) = current {
+                if !planned_scope.is_empty() {
+                    item.check_writing_checkout(start.checkout_id.as_deref())?;
+                }
                 let mut inspected = planned.clone();
                 inspected.work_id = Some(item.id.clone());
                 inspected.request_key = None;

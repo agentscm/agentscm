@@ -268,6 +268,7 @@ mod conflict {
             scope: scope.iter().map(|path| (*path).to_owned()).collect(),
             branch: None,
             worktree: None,
+            checkout_id: None,
             next_action: None,
             depends_on: Vec::new(),
             related_work: Vec::new(),
@@ -311,7 +312,6 @@ mod conflict {
         // Another agent's Work holds both files. The resolver leads Work that covers neither, so
         // its edit of either is refused on every attempt.
         let held = lead_work(&*store, &holder, "holder", &["docs/guide.md", "notes.md"]);
-        lead_work(&*store, &resolver, "resolver", &["src/own.rs"]);
 
         // The resolver's checkout: both sides changed docs/guide.md, so the merge stops on it.
         let root = dir.path().join("repo");
@@ -340,6 +340,13 @@ mod conflict {
             "origin_host": "github.com", "hub": hub, "repo": REPO, "token_file": secret}]});
         let connections = config.join("agentscm/connections.json");
         std::fs::write(connections, saved.to_string()).unwrap();
+        crate::connected_writer::request(
+            &root,
+            &hub,
+            &secret,
+            "start",
+            &json!({"request_key": "resolve-conflicts", "title": "Resolve merge conflicts", "session": "resolver", "scope": ["src/own.rs"]}),
+        );
 
         let edit = |file: &str| client_edit(&config, &root, "Edit", json!({"file_path": file}));
         let reason = |reply: &Value| {

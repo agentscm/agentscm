@@ -115,7 +115,7 @@ pub(super) fn work_scope_overlaps(
 
 /// Whether the Hub observed its own clock within the last lease. After a longer gap (a restart, or
 /// the clock jumping forward) nothing lapses until `observe_lease_clock` has granted grace.
-fn lease_clock_fresh(tx: &Transaction<'_>, now: i64) -> Result<bool> {
+pub(super) fn lease_clock_fresh(tx: &Transaction<'_>, now: i64) -> Result<bool> {
     let observed: i64 = tx.query_row(
         "SELECT observed_at FROM hub_lease_clock WHERE id = 1",
         [],
@@ -353,6 +353,42 @@ pub(super) fn lease_lapsed(tx: &Transaction<'_>, id: &str, now: i64) -> Result<b
     Ok(lapsed && lease_clock_fresh(tx, now)?)
 }
 
+/// Indexed lookup shared by atomic writer admission and the pre-edit check for an
+/// unadmitted session still targeting an occupied checkout.
+pub(super) fn check_checkout_available(
+    tx: &Transaction<'_>,
+    who: &WorkWho,
+    checkout: &str,
+    exclude: Option<&str>,
+    now: i64,
+    fresh: bool,
+) -> Result<()> {
+    let occupied: bool = tx.query_row(
+        "SELECT EXISTS(SELECT 1 FROM hub_work_items
+             WHERE provider=?1 AND host=?2 AND repository=?3 AND repository_id IS ?4
+               AND reservation_basis IS NOT NULL AND (?5 IS NULL OR id <> ?5)
+               AND (reservation_expires_at > ?6 OR NOT ?7) AND scope <> '[]'
+               AND checkout_id = ?8)",
+        params![
+            who.owner.identity.provider,
+            who.owner.identity.host,
+            who.repository,
+            who.repository_id,
+            exclude,
+            now,
+            fresh,
+            checkout
+        ],
+        |row| row.get(0),
+    )?;
+    if occupied {
+        return Err(HubError::reviewed(
+            crate::hub::error_envelope::ErrorCode::WorkCheckoutOccupied,
+        ));
+    }
+    Ok(())
+}
+
 /// The lapsed reservations whose scope overlaps `scope`. An admission that succeeds clears them
 /// with `lapse_reservations` in its own transaction.
 pub(super) fn lapsed_overlapping(
@@ -360,14 +396,22 @@ pub(super) fn lapsed_overlapping(
     who: &WorkWho,
     scope: &[String],
     exclude: Option<&str>,
+    checkout_id: Option<&str>,
     now: i64,
 ) -> Result<Vec<String>> {
-    if scope.is_empty() || !lease_clock_fresh(tx, now)? {
+    if scope.is_empty() {
+        return Ok(Vec::new());
+    }
+    let fresh = lease_clock_fresh(tx, now)?;
+    if let Some(checkout) = checkout_id {
+        check_checkout_available(tx, who, checkout, exclude, now, fresh)?;
+    }
+    if !fresh {
         return Ok(Vec::new());
     }
     // Every lapsed row is read, page by page in id order, so none that overlaps is left unfenced.
     let mut statement = tx.prepare(
-        "SELECT id, scope FROM hub_work_items
+        "SELECT id, scope, checkout_id FROM hub_work_items
          WHERE provider = ?1 AND host = ?2 AND repository = ?3 AND repository_id IS ?4
            AND reservation_basis IS NOT NULL AND (?5 IS NULL OR id <> ?5)
            AND reservation_expires_at <= ?6 AND id > ?7
@@ -387,12 +431,23 @@ pub(super) fn lapsed_overlapping(
                     now,
                     after
                 ],
-                |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)),
+                |row| {
+                    Ok((
+                        row.get::<_, String>(0)?,
+                        row.get::<_, String>(1)?,
+                        row.get::<_, Option<String>>(2)?,
+                    ))
+                },
             )?
             .collect::<std::result::Result<Vec<_>, _>>()?;
         let full = rows.len() == 100;
-        for (id, their_scope) in rows {
-            if !scope_overlap_reasons(scope, &json_value::<Vec<String>>(&their_scope)?).is_empty() {
+        for (id, their_scope, their_checkout) in rows {
+            if (checkout_id.is_some()
+                && their_checkout.as_deref() == checkout_id
+                && their_scope != "[]")
+                || !scope_overlap_reasons(scope, &json_value::<Vec<String>>(&their_scope)?)
+                    .is_empty()
+            {
                 lapsed.push(id.clone());
             }
             after = id;

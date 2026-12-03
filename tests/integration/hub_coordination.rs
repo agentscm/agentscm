@@ -249,6 +249,7 @@ fn start_scope(
         scope: scope.iter().map(|path| (*path).into()).collect(),
         branch: None,
         worktree: None,
+        checkout_id: None,
         next_action: Some("continue".into()),
         depends_on: Vec::new(),
         related_work: Vec::new(),
@@ -278,6 +279,7 @@ fn checkpoint(
         branch: None,
         branches: None,
         worktree: None,
+        checkout_id: None,
         resolve_blocker: false,
         source_refs: Vec::new(),
         depends_on: Vec::new(),
@@ -1926,7 +1928,7 @@ fn scope_item(
     session: &str,
 ) -> Option<agentscm::hub::work::WorkItem> {
     store
-        .work_scope_check(who, session, &["src/a.rs".into()], unix_now() + 60)
+        .work_scope_check_in_checkout(who, session, &["src/a.rs".into()], None, unix_now() + 60)
         .unwrap()
         .item
 }
@@ -2076,7 +2078,7 @@ fn responded_request_does_not_block_checkpoint_once_unheld(db: &Db) {
     let target_now = scope_item(&*store, &b, "b-session").unwrap();
     release_work(&*store, &b, &target_now, "b-session");
     let own_now = store
-        .work_scope_check(&a, "a-session", &["docs/own.md".into()], now + 60)
+        .work_scope_check_in_checkout(&a, "a-session", &["docs/own.md".into()], None, now + 60)
         .unwrap()
         .item
         .unwrap();
