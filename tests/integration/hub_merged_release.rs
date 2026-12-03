@@ -1836,6 +1836,153 @@ fn a_completed_issue_lists_quiet_work_without_closing_it(db: &Db) {
     assert_ne!(item.state, WorkState::Finished);
 }
 
+/// Starts native Work with `title` and the start's `issue_choice`, and no branch.
+fn start_titled(db: &Db, w: &World, key: &str, title: &str, choice: Value) -> WorkItem {
+    db.store
+        .work_start(
+            &w.token,
+            &serde_json::from_value::<WorkStart>(json!({
+                "request_key": key, "title": title, "issue_choice": choice,
+                "session": format!("{key}-session"), "scope": [format!("src/{key}.rs")]
+            }))
+            .unwrap(),
+            unix_now(),
+        )
+        .unwrap()
+        .item
+}
+
+fn quiet_work_completes_on_the_close_of_the_issue_its_title_names(db: &Db) {
+    let w = world(db, None);
+    let not_provided = json!({"kind": "not_provided"});
+    let titled = start_titled(
+        db,
+        &w,
+        "titled",
+        "Verify #7 on dogfood",
+        not_provided.clone(),
+    );
+    // None of these qualify: two issues named, another repository's issue, "none applies",
+    // and (below) a branch.
+    start_titled(db, &w, "two", "Verify #7 and #8", not_provided.clone());
+    start_titled(
+        db,
+        &w,
+        "foreign",
+        "Verify other/repo#7",
+        not_provided.clone(),
+    );
+    start_titled(
+        db,
+        &w,
+        "declined",
+        "Verify #7",
+        json!({"kind": "none_applies", "reason": "a check, not the issue's work"}),
+    );
+    let branched = start_titled(db, &w, "branched", "Verify #7", not_provided);
+    let item = db
+        .store
+        .work_get(&w.token, &branched.id, unix_now())
+        .unwrap()
+        .unwrap();
+    db.store
+        .work_checkpoint(
+            &w.token,
+            &serde_json::from_value::<WorkCheckpoint>(json!({
+                "work_id": branched.id, "operation_id": "branch",
+                "generation": item.generation, "expected_updated_seq": item.updated_seq,
+                "session": "branched-session", "kind": "progress", "summary": "On a branch",
+                "branch": "feature/branched"
+            }))
+            .unwrap(),
+            unix_now(),
+        )
+        .unwrap();
+    db.store
+        .observe(
+            &w.repo.id,
+            OBSERVATION_KIND,
+            &observation_key(7),
+            &serde_json::to_string(&IssueClosure {
+                closed_at: Some(unix_now() + 60),
+                ..closure(IssueState::Closed, CloseReason::Completed, None)
+            })
+            .unwrap(),
+            2_000,
+        )
+        .unwrap();
+    let ours = |done: Vec<String>| -> Vec<String> {
+        done.into_iter().filter(|id| *id != w.work).collect()
+    };
+    let run = |at: i64| {
+        ours(complete_merged(&*db.store, "github", &w.repo, &BTreeSet::from([7]), at).unwrap())
+    };
+    // Quiet, but not for a day yet: the title stands in for nothing.
+    assert!(run(lapsed()).is_empty());
+    let day = unix_now() + 24 * 60 * 60 + 600;
+    assert_eq!(run(day), vec![titled.id.clone()]);
+}
+
+/// A branchless Work its agent linked to a merged pull request completes on that merge, even
+/// when its title names an issue that is still open.
+fn a_linked_pull_request_outranks_the_title(db: &Db) {
+    let w = world(db, None);
+    let linked = start_titled(
+        db,
+        &w,
+        "linked",
+        "Verify #7",
+        json!({"kind": "not_provided"}),
+    );
+    db.store
+        .work_pr_link_set(
+            &w.token,
+            &WorkPrLinkUpdate {
+                work_id: linked.id.clone(),
+                operation_id: "link-linked".into(),
+                generation: linked.generation,
+                session: "linked-session".into(),
+                expected_updated_seq: linked.updated_seq,
+                link: Some(WorkPrLinkTarget {
+                    repository_id: REPO_ID,
+                    number: i64::try_from(PULL).unwrap(),
+                    head_sha: "b".repeat(40),
+                }),
+            },
+            unix_now(),
+        )
+        .unwrap();
+    let day = unix_now() + 24 * 60 * 60 + 600;
+    let done = complete_merged(&*db.store, "github", &w.repo, &BTreeSet::new(), day).unwrap();
+    assert!(done.contains(&linked.id), "{done:?}");
+}
+
+#[test]
+fn sqlite_a_linked_pull_request_outranks_the_title() {
+    a_linked_pull_request_outranks_the_title(&Db::sqlite());
+}
+
+#[test]
+fn postgres_a_linked_pull_request_outranks_the_title() {
+    let Some(db) = Db::postgres() else {
+        return;
+    };
+    a_linked_pull_request_outranks_the_title(&db);
+}
+
+#[test]
+fn sqlite_quiet_work_completes_on_the_close_of_the_issue_its_title_names() {
+    quiet_work_completes_on_the_close_of_the_issue_its_title_names(&Db::sqlite());
+}
+
+#[test]
+fn postgres_quiet_work_completes_on_the_close_of_the_issue_its_title_names() {
+    let Some(db) = Db::postgres() else {
+        return;
+    };
+    quiet_work_completes_on_the_close_of_the_issue_its_title_names(&db);
+}
+
 #[test]
 fn sqlite_a_completed_issue_lists_quiet_work_without_closing_it() {
     a_completed_issue_lists_quiet_work_without_closing_it(&Db::sqlite());

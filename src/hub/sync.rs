@@ -1566,6 +1566,7 @@ async fn poll_issue_closures(
                     &store_repo.full_name,
                     store_repo.repository_id,
                 )
+                .or_else(|| super::merged_holds::title_issue(item, &store_repo.full_name, now))
                 .is_some()
             },
         )?;

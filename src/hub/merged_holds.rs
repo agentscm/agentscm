@@ -224,11 +224,39 @@ pub fn source_issue(
         .flatten()
 }
 
+/// How long Work must be quiet before the issue its title names stands in for a link.
+const TITLE_ISSUE_QUIET_SECONDS: i64 = 24 * 60 * 60;
+
+/// The one issue of `full_name` that `item`'s title names (`#N` or `owner/name#N`), for Work
+/// that names no issue otherwise: native, with no issue link, branch or issue choice by its
+/// agent, and quiet for a day. It stands in for a link only when an issue's close is read and
+/// acted on, and nothing is stored. "Clean up after #491" would match too; the issue must still
+/// close as completed after the Work began, and the Work can be reopened.
+pub fn title_issue(item: &WorkItem, full_name: &str, now: i64) -> Option<u64> {
+    if !matches!(item.source, WorkSource::Native { .. })
+        || item.issue_link.is_some()
+        || item.branch.is_some()
+        || !item.branches.is_empty()
+        || !matches!(
+            item.initial_issue_choice,
+            super::work_issues::WorkIssueChoice::NotProvided {}
+        )
+        || item.last_checkin_at > now - TITLE_ISSUE_QUIET_SECONDS
+    {
+        return None;
+    }
+    let numbers = super::planned_issues::exact_issue_numbers(&item.title, full_name, None);
+    (numbers.len() == 1)
+        .then(|| numbers.first().and_then(|n| u64::try_from(*n).ok()))
+        .flatten()
+}
+
 /// Merged facts for `item`. `stage` is its entry from `work_reconcile::work_stages_detailed`
 /// and `unsettled` whether that read could not establish that every pull request of the Work
 /// merged (a limit on its own read, a declared pull request not known merged, or another open
 /// candidate on its branch); such a Work is never `Settled`. `observation_repo` is the connected repository's observation scope (`rep_…`). An unreadable
-/// or undecodable closure is treated as unknown.
+/// or undecodable closure is treated as unknown. `now` decides whether `title_issue` applies.
+#[allow(clippy::too_many_arguments)]
 pub fn facts(
     store: &dyn Store,
     observation_repo: &str,
@@ -237,12 +265,19 @@ pub fn facts(
     unsettled: bool,
     provider: &str,
     (full_name, repository_id): (&str, i64),
+    now: i64,
 ) -> MergedFacts {
     let merged_pull = stage
         .filter(|s| s.stage == WorkStage::PullRequestMerged)
         .and_then(|s| s.pull_request)
         .and_then(|n| u64::try_from(n).ok());
-    let issue = source_issue(item, provider, full_name, repository_id);
+    // A title stands in only for Work its read shows has no pull request (`Working`): one with a
+    // pull request completes on its merge.
+    let issue = source_issue(item, provider, full_name, repository_id).or_else(|| {
+        stage
+            .filter(|s| s.stage == WorkStage::Working)
+            .and_then(|_| title_issue(item, full_name, now))
+    });
     let closure = issue.and_then(|issue| {
         store
             .observation(observation_repo, OBSERVATION_KIND, &observation_key(issue))
@@ -422,6 +457,7 @@ pub fn repository_facts_where(
                 unsettled.contains(&item.id),
                 provider,
                 (&repo.full_name, repo.repository_id),
+                now,
             );
             facts.unreserved = hidden.iter().any(|h| h.id == item.id);
             ((*item).clone(), facts)
@@ -474,6 +510,7 @@ fn work_facts_in(
         unsettled.contains(&item.id),
         &principal.owner.identity.provider,
         (&repo.full_name, repo.repository_id),
+        now,
     ))
 }
 
@@ -1230,6 +1267,7 @@ pub fn annotate_findings(
                 unsettled.contains(&item.id),
                 &principal.owner.identity.provider,
                 (&repo.full_name, repo.repository_id),
+                now,
             );
             // A Work the Hub completes on its merge needs no second reason.
             if completes_on_merge(&facts).is_none()

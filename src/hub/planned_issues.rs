@@ -450,53 +450,15 @@ impl PlannedIssuesView {
     ) -> IssueCandidateAdvice {
         let mut numbers = BTreeSet::new();
         if start.source.is_none() {
-            for token in start.title.split_whitespace().chain(
-                start
-                    .next_action
-                    .as_deref()
-                    .unwrap_or("")
-                    .split_whitespace(),
-            ) {
-                let token = token.trim_matches(|c: char| {
-                    matches!(
-                        c,
-                        '(' | ')' | '[' | ']' | ',' | '.' | ';' | ':' | '"' | '\'' | '`'
-                    )
-                });
-                let raw = if let Some(n) = token.strip_prefix('#') {
-                    Some(n)
-                } else if let Some((repository, n)) = token.split_once('#') {
-                    repository
-                        .eq_ignore_ascii_case(&who.repository)
-                        .then_some(n)
-                } else if let Ok(url) = reqwest::Url::parse(token) {
-                    let prefix = format!("/{}/issues/", who.repository);
-                    if url.scheme() == "https"
-                        && url.host_str() == Some(who.owner.identity.host.as_str())
-                        && url.username().is_empty()
-                        && url.password().is_none()
-                        && url.port().is_none()
-                        && url.query().is_none()
-                        && url.fragment().is_none()
-                        && let Some(number) = url
-                            .path()
-                            .strip_prefix(&prefix)
-                            .and_then(|n| n.parse::<i64>().ok())
-                            .filter(|n| *n > 0)
-                    {
-                        numbers.insert(number);
-                    }
-                    None
-                } else {
-                    None
-                };
-                if let Some(n) = raw
-                    .filter(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
-                    .and_then(|n| n.parse::<i64>().ok())
-                    .filter(|n| *n > 0)
-                {
-                    numbers.insert(n);
-                }
+            for text in [
+                start.title.as_str(),
+                start.next_action.as_deref().unwrap_or(""),
+            ] {
+                numbers.extend(exact_issue_numbers(
+                    text,
+                    &who.repository,
+                    Some(who.owner.identity.host.as_str()),
+                ));
             }
         }
         let references_complete = numbers.len() <= MAX_CANDIDATES;
@@ -520,6 +482,59 @@ impl PlannedIssuesView {
             }),
         }
     }
+}
+
+/// The issue numbers of `repository` that `text` names exactly: `#N`, `owner/name#N`, or (with
+/// `host`) an `https://host/owner/name/issues/N` URL. Each whitespace token is parsed once so a
+/// foreign URL or qualified reference cannot fall back to its embedded local #number.
+pub(crate) fn exact_issue_numbers(
+    text: &str,
+    repository: &str,
+    host: Option<&str>,
+) -> BTreeSet<i64> {
+    let mut numbers = BTreeSet::new();
+    for token in text.split_whitespace() {
+        let token = token.trim_matches(|c: char| {
+            matches!(
+                c,
+                '(' | ')' | '[' | ']' | ',' | '.' | ';' | ':' | '"' | '\'' | '`'
+            )
+        });
+        let raw = if let Some(n) = token.strip_prefix('#') {
+            Some(n)
+        } else if let Some((named, n)) = token.split_once('#') {
+            named.eq_ignore_ascii_case(repository).then_some(n)
+        } else if let Ok(url) = reqwest::Url::parse(token) {
+            let prefix = format!("/{}/issues/", repository);
+            if url.scheme() == "https"
+                && host.is_some()
+                && url.host_str() == host
+                && url.username().is_empty()
+                && url.password().is_none()
+                && url.port().is_none()
+                && url.query().is_none()
+                && url.fragment().is_none()
+                && let Some(number) = url
+                    .path()
+                    .strip_prefix(&prefix)
+                    .and_then(|n| n.parse::<i64>().ok())
+                    .filter(|n| *n > 0)
+            {
+                numbers.insert(number);
+            }
+            None
+        } else {
+            None
+        };
+        if let Some(n) = raw
+            .filter(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
+            .and_then(|n| n.parse::<i64>().ok())
+            .filter(|n| *n > 0)
+        {
+            numbers.insert(n);
+        }
+    }
+    numbers
 }
 
 fn safe_label(value: &str) -> bool {
@@ -781,6 +796,15 @@ mod tests {
                 disabled: false,
             },
         }
+    }
+
+    #[test]
+    fn exact_numbers_name_only_this_repository() {
+        let text =
+            "Verify #7, Acme/Widgets#8 other/repo#9 https://github.com/acme/widgets/issues/10 #x";
+        let names = |host| exact_issue_numbers(text, "acme/widgets", host);
+        assert_eq!(names(Some("github.com")), BTreeSet::from([7, 8, 10]));
+        assert_eq!(names(None), BTreeSet::from([7, 8]), "no host, no URLs");
     }
 
     #[test]
