@@ -306,7 +306,8 @@ pub(super) fn read(
                 for row in &rows {
                     capture(
                         &mut evidence,
-                        format!("{}:{}:{}", row.key, row.observed_at, row.data).as_bytes(),
+                        // Not `observed_at`: re-observing the same row moves it (#503).
+                        format!("{}:{}", row.key, row.data).as_bytes(),
                     );
                 }
                 let context = json!({"pull_request": {"number": number,

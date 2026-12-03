@@ -936,7 +936,10 @@ fn read_scoped(
         },
         now,
     )?;
-    if requests != requests_after {
+    // Not the page's `through`: the Hub-wide event high-water moves with any event (#503).
+    let current_requests =
+        |page: &CoordinationInbox| (page.requests.clone(), page.complete, page.retention_gap);
+    if current_requests(&requests) != current_requests(&requests_after) {
         limits.insert("requests_changed_during_read".into());
         actions.retain(|a| a.kind != "directed_request");
     }
@@ -1079,7 +1082,7 @@ fn read_scoped(
     hashed.actions = hashed.actions.iter().map(steady).collect();
     result.digest = identity(&[&serde_json::to_string(&(
         hashed,
-        requests,
+        current_requests(&requests),
         complete_action_digest,
         conflict_evidence_digest,
         check_evidence_digest,
@@ -5978,6 +5981,33 @@ mod tests {
             row(&later, 1).action
         );
         assert_eq!(status.digest, later.digest);
+        // A touch and a same-data poll move only times, the session order and the event
+        // high-water (`through`): the digest stays (#503).
+        store
+            .touch_session(
+                &bob.token_id,
+                &SessionCall {
+                    session: Some("session-c".into()),
+                    via: "hook:claude".into(),
+                    task: Some("Bob's refactor".into()),
+                    paths: ["src/a.rs", "src/b.rs", "src/c.rs", "src/d.rs", "src/e.rs"]
+                        .map(String::from)
+                        .to_vec(),
+                    deny: false,
+                    report: false,
+                },
+                now + 300,
+            )
+            .unwrap();
+        let same = store
+            .observation(&repo.id, "pull_request", "1")
+            .unwrap()
+            .expect("pull request 1 was observed");
+        store
+            .observe(&repo.id, "pull_request", "1", &same.data, now + 300)
+            .unwrap();
+        let refreshed = read(store, &bob, now + 300).unwrap();
+        assert_eq!(status.digest, refreshed.digest);
         let file = |status: &ActionableStatus| {
             status
                 .actions

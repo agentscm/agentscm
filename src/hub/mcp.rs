@@ -443,7 +443,10 @@ async fn mcp(
                                     &serde_json::to_string(&status).unwrap_or_default(),
                                     false,
                                 ),
-                                Err(error) => setup_failure(&error),
+                                Err(error) => fixed_failure(
+                                    &error,
+                                    error_envelope::RecoveryAction::StartSession,
+                                ),
                             },
                         ),
                         Err(detail) => Ok(invalid_args("agentscm_setup_status", &detail)),
@@ -1718,13 +1721,13 @@ pub(super) fn hub_failure(error: &HubError) -> Value {
     error_envelope::from_hub_error(error).mcp()
 }
 
-/// A setup-status refusal keeps its reason: every `Invalid` on that path is fixed Hub text
-/// (an unverified native start, a fenced proof, a malformed session ID), never caller input.
-fn setup_failure(error: &HubError) -> Value {
+/// A refusal that keeps its reason, for setup status and briefing submission, where every
+/// `Invalid` is fixed Hub text, never caller input.
+fn fixed_failure(error: &HubError, recovery: error_envelope::RecoveryAction) -> Value {
     let mut envelope = error_envelope::from_hub_error(error);
     if let HubError::Invalid(why) = error {
         envelope.message = error_envelope::server_message(why);
-        envelope.recovery = error_envelope::RecoveryAction::StartSession.recovery();
+        envelope.recovery = recovery.recovery();
     }
     envelope.mcp()
 }
@@ -3399,7 +3402,7 @@ async fn call_inner(
                     "busy",
                     "briefing temporarily busy; retry this same id, digest, lease and output at most twice after a short delay while the lease remains valid; do not regenerate".into(),
                 ),
-                Err(error) => hub_failure(&error),
+                Err(error) => fixed_failure(&error, error_envelope::RecoveryAction::ProvideField),
             },
         );
     }

@@ -314,6 +314,17 @@ async fn changed_facts_reject_old_generation_and_startup_requests_real_synthesis
         "output":{"headline":"A merge was observed.","headline_references":[reference],"facts":[{"text":"The retained merge concerns startup behavior.","references":[reference]}],"implications":[]}
     })).await;
     assert_eq!(submit["isError"], true, "{submit}");
+    // The refusal names the Hub's fixed reason, not the registry's generic field advice.
+    let text = submit["content"][0]["text"].as_str().unwrap();
+    assert!(
+        text.contains("narrative source facts changed; prepare a new job"),
+        "{submit}"
+    );
+    assert!(!text.contains("check the required fields"), "{submit}");
+    assert_eq!(
+        submit["structuredContent"]["error"]["recovery"]["action"],
+        "provide_field"
+    );
     let (_, current) = hub
         .call(
             Method::GET,
@@ -550,12 +561,19 @@ async fn provider_evidence_versions_invalidate_ready_and_inflight_briefings() {
     hub.store
         .record_catchup_source_status(&scope, &observed(now + 2))
         .unwrap();
+    // The poll moves the status evidence, so a briefing that cites it is refused. One that
+    // cites only sources the poll left alone would be kept (#503).
+    let mut citing_status = submission(&inflight["structuredContent"]);
+    let status_source = inflight["structuredContent"]["view"]["sources"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|source| source["id"].as_str().unwrap())
+        .find(|id| id.starts_with("status:"))
+        .expect("the briefing has a status source");
+    citing_status["output"]["facts"][0]["references"] = json!([status_source]);
     let rejected = hub
-        .mcp(
-            &secret,
-            "agentscm_briefing_submit",
-            submission(&inflight["structuredContent"]),
-        )
+        .mcp(&secret, "agentscm_briefing_submit", citing_status)
         .await;
     assert_eq!(rejected["isError"], true, "{rejected}");
     let (code, status) = hub

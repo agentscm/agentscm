@@ -344,8 +344,9 @@ A reader can request task-specific implications through the optional `task` quer
 discover and prepare those pending requests through the same bounded workflow.
 Concurrent snapshot requests for the same owner and repository fail fast while
 one capture is running; other owners use separate capture gates. A claim lasts five minutes. Two expired attempts pause the job for ten minutes,
-then make it eligible again; polling does not extend that cooldown. New source facts supersede the old job, including any
-active lease, so the agent must prepare again rather than submit stale prose.
+then make it eligible again; polling does not extend that cooldown. A submission is refused, and the agent must prepare
+again, when the window or a source the output cites has changed; other changes keep it, and the accepted briefing is
+filed under the current facts. A read that sees new facts still supersedes the old job, including any active lease.
 Frequent coverage changes can therefore cause repeated supersession. Agents retry
 a temporarily busy prepare or unchanged submission at most twice; a busy response
 does not consume their existing lease.

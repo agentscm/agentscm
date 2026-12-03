@@ -1858,9 +1858,9 @@ mod tests {
             .observe(&repo.id, "pull_request", "1", &pull.to_string(), 2000)
             .unwrap();
         let second = read();
-        assert_ne!(
+        assert_eq!(
             first.digest, second.digest,
-            "full source version retains provider read time"
+            "a re-read of the same pull request is no new fact (#503)"
         );
         assert_eq!(revision, version(&second));
         pull["files"] = json!(["src/b.rs", "src/a.rs"]);

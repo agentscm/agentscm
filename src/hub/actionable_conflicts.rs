@@ -217,7 +217,13 @@ pub(super) fn read(
     );
     let mut intents = store.live_intents_scoped(who, now, LIMIT + 1)?;
     for intent in &intents {
-        capture(&mut evidence, intent.to_json().to_string().as_bytes());
+        // Touches and renewals move these without changing what is held (#503).
+        let mut held = intent.to_json();
+        if let Some(fields) = held.as_object_mut() {
+            fields.remove("updated_at");
+            fields.remove("expires_at");
+        }
+        capture(&mut evidence, held.to_string().as_bytes());
     }
     if intents.len() > LIMIT {
         limits.insert("live_intents_truncated".into());
@@ -292,20 +298,19 @@ pub(super) fn read(
     // Historical refusals are current only while the same requester session and a named
     // holder from that refusal remain live. Token validity alone cannot prove contention.
     let sessions = store.live_sessions(who, now, LIMIT + 1)?;
-    for session in &sessions {
-        capture(
-            &mut evidence,
+    // Not `updated_at` nor the store's recency order: every call moves both (#503).
+    let mut held_sessions = sessions
+        .iter()
+        .map(|session| {
             format!(
-                "{}:{}:{}:{:?}:{}:{}",
-                session.key,
-                session.token,
-                session.via,
-                session.intent,
-                session.created_at,
-                session.updated_at
+                "{}:{}:{}:{:?}:{}",
+                session.key, session.token, session.via, session.intent, session.created_at
             )
-            .as_bytes(),
-        );
+        })
+        .collect::<Vec<_>>();
+    held_sessions.sort();
+    for session in &held_sessions {
+        capture(&mut evidence, session.as_bytes());
     }
     if sessions.len() > LIMIT {
         limits.insert("conflict_sessions_truncated".into());
@@ -460,11 +465,8 @@ pub(super) fn read(
         for pull in &pulls {
             capture(
                 &mut evidence,
-                format!(
-                    "{}:{}:{}:{}",
-                    repo.id, pull.key, pull.observed_at, pull.data
-                )
-                .as_bytes(),
+                // Not `observed_at`: a poll that sees the same pull request moves it (#503).
+                format!("{}:{}:{}", repo.id, pull.key, pull.data).as_bytes(),
             );
         }
         if pulls.len() >= 1000 {

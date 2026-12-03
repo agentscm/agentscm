@@ -161,6 +161,7 @@ struct Job {
     context: Value,
     window: NarrativeWindow,
     sources: Vec<NarrativeSource>,
+    source_versions: BTreeMap<String, String>,
     warnings: Vec<String>,
     created: Instant,
     last_access: Instant,
@@ -193,6 +194,8 @@ struct Snapshot {
     context: Value,
     window: NarrativeWindow,
     sources: Vec<NarrativeSource>,
+    /// Each source id's version: a hash of the facts that cite it, as the digest sees them.
+    source_versions: BTreeMap<String, String>,
     warnings: Vec<String>,
     captured_at: i64,
     request: u64,
@@ -534,7 +537,20 @@ impl Narratives {
         }
         job.request = job.request.max(current.request);
         job.last_access = now;
-        if current.digest != job.digest || current.window != job.window {
+        // Only the window and what the output cites must still hold (#503).
+        let output = &submission.output;
+        let cited_changed = output
+            .headline_references
+            .iter()
+            .chain(
+                output
+                    .facts
+                    .iter()
+                    .chain(&output.implications)
+                    .flat_map(|statement| &statement.references),
+            )
+            .any(|id| job.source_versions.get(id) != current.source_versions.get(id));
+        if cited_changed || current.window != job.window {
             job.state = JobState::Failed {
                 reason: "source facts changed before narrative submission".into(),
                 retry_after: now + FAILURE_COOLDOWN,
@@ -544,12 +560,27 @@ impl Narratives {
             ));
         }
         validate_output(&submission.output, &job.sources)?;
+        // Filed under the snapshot it was checked against, so the next read finds it.
+        let key = cache_key(
+            &Identity::new(principal, &job.query.subscriber),
+            &job.query,
+            &current.digest,
+        )?;
+        let old_key = std::mem::replace(&mut job.key, key.clone());
+        job.digest = current.digest;
+        job.context = current.context;
+        job.sources = current.sources;
+        job.source_versions = current.source_versions;
+        job.warnings = current.warnings;
         job.state = JobState::Ready {
             generated_at,
             generated_by: principal.name.clone(),
             output: submission.output,
         };
-        Ok(job.view())
+        let id = job.id.clone();
+        cache.by_key.remove(&old_key);
+        cache.by_key.insert(key, id.clone());
+        Ok(cache.jobs.get(&id).ok_or_else(cache_inconsistent)?.view())
     }
 
     fn lock(&self) -> Result<std::sync::MutexGuard<'_, Cache>> {
@@ -638,6 +669,7 @@ impl Cache {
             context: snapshot.context,
             window: snapshot.window,
             sources: snapshot.sources,
+            source_versions: snapshot.source_versions,
             warnings: snapshot.warnings,
             created: now,
             last_access: now,
@@ -1086,7 +1118,7 @@ fn snapshot(
     let mut omitted_for_size = false;
     let mut omitted_for_count = false;
     loop {
-        let (facts, sources) = facts_value(
+        let (facts, sources, source_versions) = facts_value(
             query,
             (&requested_paths, requested_paths_complete),
             &window,
@@ -1131,6 +1163,7 @@ fn snapshot(
                 context,
                 window,
                 sources,
+                source_versions,
                 warnings,
                 captured_at: snapshot_at,
                 request,
@@ -1183,8 +1216,9 @@ fn facts_value(
     coverage: &[Value],
     retention: &Value,
     warnings: &[String],
-) -> (Value, Vec<NarrativeSource>) {
+) -> (Value, Vec<NarrativeSource>, BTreeMap<String, String>) {
     let mut sources = BTreeMap::new();
+    let mut citing = BTreeMap::<String, Vec<Value>>::new();
     for fact in sections
         .work_events
         .iter()
@@ -1197,13 +1231,28 @@ fn facts_value(
         .chain(sections.status.iter())
         .chain(&sections.planning)
     {
+        let mut value = fact.value.clone();
+        if let Some(value) = value.as_object_mut() {
+            value.remove("evaluated_at_ms");
+        }
         for source in &fact.sources {
             sources
                 .entry(source.id.clone())
                 .or_insert_with(|| source.clone());
+            citing
+                .entry(source.id.clone())
+                .or_default()
+                .push(value.clone());
         }
     }
     let sources = sources.into_values().collect::<Vec<_>>();
+    let source_versions = citing
+        .into_iter()
+        .map(|(id, facts)| {
+            let bytes = serde_json::to_vec(&facts).expect("facts serialize");
+            (id, lower_hex_of(&bytes))
+        })
+        .collect();
     let values = |facts: &[Fact]| {
         facts
             .iter()
@@ -1232,6 +1281,7 @@ fn facts_value(
             "warnings": warnings,
         }),
         sources,
+        source_versions,
     )
 }
 
@@ -1544,6 +1594,7 @@ mod tests {
                 commit: None,
                 pull_number: None,
             }],
+            source_versions: BTreeMap::from([("event:1".into(), digest.into())]),
             warnings: vec!["agent-reported".into()],
             captured_at: 1,
             request,
@@ -1571,6 +1622,7 @@ mod tests {
         snapshot.request = request;
         snapshot.context = json!({"snapshot_at":1,"facts":{"sources":[]}});
         snapshot.sources.clear();
+        snapshot.source_versions.clear();
         snapshot.warnings = vec![
             "No retained source facts were present in this bounded snapshot; this does not establish repository inactivity."
                 .into(),
@@ -1937,6 +1989,46 @@ mod tests {
             &cache.jobs[&claim.view.id].state,
             JobState::Failed { .. }
         ));
+    }
+
+    /// #503: an uncited change keeps the briefing; a changed window or cited source does not.
+    #[test]
+    fn only_the_window_and_cited_sources_must_still_match() {
+        let who = principal("tok_a", false);
+        let now = Instant::now();
+        let submit = |narratives: &Narratives, current: Snapshot| {
+            let claim = narratives
+                .claim(&who, NarrativeQuery::default(), snapshot_for("old"), now)
+                .unwrap();
+            let submission = NarrativeSubmission {
+                id: claim.view.id.clone(),
+                digest: "old".into(),
+                lease: claim.lease.unwrap(),
+                output: output("event:1"),
+            };
+            narratives.submit(&who, submission, current, now, 10)
+        };
+        let mut unrelated = snapshot_for("new");
+        unrelated.source_versions = snapshot_for("old").source_versions;
+        unrelated
+            .source_versions
+            .insert("status:other".into(), "moved".into());
+        let narratives = Narratives::default();
+        let accepted = submit(&narratives, unrelated.clone()).unwrap();
+        assert_eq!(accepted.status, NarrativeStatus::Ready);
+        // Filed under the snapshot it was checked against, so the next read keeps it.
+        let next = narratives
+            .prepare(&who, NarrativeQuery::default(), unrelated, now)
+            .unwrap();
+        assert_eq!(
+            (next.id, next.status),
+            (accepted.id, NarrativeStatus::Ready)
+        );
+        let mut window = snapshot_for("old");
+        window.window.event_through = 2;
+        assert!(submit(&Narratives::default(), window).is_err());
+        let cited = snapshot_for("cited-source-changed");
+        assert!(submit(&Narratives::default(), cited).is_err());
     }
 
     #[test]
