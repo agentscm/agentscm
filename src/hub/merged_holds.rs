@@ -193,6 +193,9 @@ pub struct MergedFacts {
     /// The Work names no branch and its read found no pull request of it open or unknown. It may
     /// still declare pull requests, all of them merged.
     pub no_pull: bool,
+    /// Its read settled at `Working` on one branch or none: no pull request open, merged or
+    /// unknown on its branch. Declared pull requests, all merged if any, are the caller's to check.
+    pub working: bool,
 }
 
 /// The Work's source issue number in `repository_id`/`full_name`, from its forge source or its
@@ -305,6 +308,8 @@ pub fn facts(
         no_pull: !unsettled
             && item.branch.is_none()
             && stage.is_some_and(|s| s.stage == WorkStage::Working),
+        working: !unsettled
+            && stage.is_some_and(|s| s.stage == WorkStage::Working && s.branches.is_empty()),
     }
 }
 
@@ -328,22 +333,25 @@ pub fn closed_issue(item: &WorkItem, facts: &MergedFacts) -> Option<(u64, i64)> 
 pub const QUIET_WEEK_SECONDS: i64 = 7 * 24 * 60 * 60;
 
 /// When active or paused Work was last heard from (check-in, checkpoint or lease renewal at
-/// `renewed_at`), if that was at least a week before `now` and its read `stage` shows no pull
-/// request still open or unknown. Its `next_action` does not keep it. Blocked and handed-over
-/// Work stays; whether a session holds it live is the caller's to check.
+/// `renewed_at`), if that was at least a week before `now` and nothing says it shipped: its read
+/// settled with no pull request open, merged or unknown (`facts.working`), it declares no pull
+/// request (`declared`), and its source issue's stored close is not "completed". Work that
+/// shipped without the Hub seeing it is left to its owner. Its `next_action` does not keep it.
+/// Blocked and handed-over Work stays; whether a session holds it live is the caller's to check.
 pub fn quiet_week(
     item: &WorkItem,
-    stage: &WorkStageV1,
-    unsettled: bool,
+    facts: &MergedFacts,
+    declared: bool,
     renewed_at: Option<i64>,
     now: i64,
 ) -> Option<i64> {
+    let completed = facts
+        .closure
+        .is_some_and(|c| c.state == IssueState::Closed && c.reason == CloseReason::Completed);
     if !matches!(item.state, WorkState::Active | WorkState::Paused)
-        || unsettled
-        || !matches!(
-            stage.stage,
-            WorkStage::Working | WorkStage::PullRequestMerged
-        )
+        || !facts.working
+        || declared
+        || completed
     {
         return None;
     }
@@ -354,11 +362,15 @@ pub fn quiet_week(
     (last <= now - QUIET_WEEK_SECONDS).then_some(last)
 }
 
-/// Whether the poll reads the source issue of this Work: its pull request merged, or it has none
-/// and nobody is on it.
-pub fn reads_closure(item: &WorkItem, facts: &MergedFacts) -> bool {
+/// Whether the poll reads the source issue of this Work: its pull request merged, it has none
+/// and nobody is on it, or it has been quiet for a week (`quiet_week` reads the close).
+pub fn reads_closure(item: &WorkItem, facts: &MergedFacts, now: i64) -> bool {
+    let stale = item.claim_status == super::work::ClaimStatus::Stale;
     facts.merged_pull.is_some()
-        || (facts.no_pull && item.claim_status == super::work::ClaimStatus::Stale)
+        || (facts.no_pull && stale)
+        // ponytail: also re-reads quiet Work that will never lapse (already lapsed once, or
+        // declaring a pull request), inside the poll's 50-read cap; upgrade: skip `hub_lapse`.
+        || (facts.working && stale && item.last_checkin_at <= now - QUIET_WEEK_SECONDS)
 }
 
 /// Whether the stored closure of `item`'s source issue says it is closed as completed by a pull
@@ -581,6 +593,21 @@ const POLICY_RELEASE: &str = "policy_release";
 /// The audience under which the Hub's completion of merged Work is claimed, once per Work ever.
 pub(super) const HUB_COMPLETE: &str = "hub_complete";
 
+/// The audience under which the Hub's abandoning of quiet Work is claimed, once per Work ever.
+pub(super) const HUB_LAPSE: &str = "hub_lapse";
+
+/// The once-ever marker a policy `transition` claims inside its transaction, and what it did.
+pub(crate) fn hub_end_marker(
+    transition: super::work_transition::WorkTransitionKind,
+) -> Option<(&'static str, &'static str)> {
+    use super::work_transition::WorkTransitionKind::{Abandon, Complete};
+    match transition {
+        Complete => Some((HUB_COMPLETE, "completed")),
+        Abandon => Some((HUB_LAPSE, "abandoned")),
+        _ => None,
+    }
+}
+
 /// After a refused policy release: keeps the `policy_release` claim when a re-read shows the
 /// Work's hold is gone (someone else released it), else gives the claim back so a later run can
 /// release. An unreadable Work counts as still holding. Returns whether the claim was kept.
@@ -774,6 +801,56 @@ pub fn complete_merged(
     Ok(completed)
 }
 
+/// Abandons each unfinished Work of `repo` that `quiet_week` says nothing has kept for a week:
+/// no check-in, checkpoint or lease renewal, no pull request open, merged, unknown or declared,
+/// and a source issue, when it has one, read this poll (`fresh`) and not closed as completed.
+/// Run after `complete_merged`, so Work an issue's close finished is completed first. Returns the
+/// ids abandoned.
+///
+/// As with `complete_merged`, the Work must be active or paused with no live session, the
+/// transition is the policy actor's for the Work's owner, fenced by generation and sequence,
+/// and the Hub abandons a Work at most once ever (the `hub_lapse` marker), so a reopened Work
+/// stays open. The outcome reads `hub_lapsed`. Abandoned Work can be reopened.
+pub fn lapse_quiet(
+    store: &dyn Store,
+    provider: &str,
+    repo: &ConnectedRepository,
+    fresh: &BTreeSet<u64>,
+    now: i64,
+) -> super::Result<Vec<String>> {
+    let found = repository_facts_where(store, provider, repo, now, |item| {
+        matches!(item.state, WorkState::Active | WorkState::Paused)
+            && item.last_checkin_at <= now - QUIET_WEEK_SECONDS
+            && !store
+                .merge_prompt_claimed(&item.id, HUB_LAPSE)
+                .unwrap_or(true)
+    })?;
+    let principal = repository_principal(provider, repo);
+    let reader = WorkLifecycleReader::Person {
+        owner: &principal.owner,
+        repository: &repo.full_name,
+        repository_id: repo.repository_id,
+    };
+    let mut lapsed = Vec::new();
+    for (item, facts) in &found.work {
+        // An issue this poll did not read may have closed as completed since the stored read.
+        if facts.issue.is_some_and(|issue| !fresh.contains(&issue)) {
+            continue;
+        }
+        let Ok(Some(declared)) = store.work_declared_links_scoped(&reader, &item.id, now) else {
+            continue;
+        };
+        // The lease renewal is checked against the current read in `complete_one`.
+        let Some(since) = quiet_week(item, facts, !declared.is_empty(), None, now) else {
+            continue;
+        };
+        if complete_one(store, repo, item, Completion::Lapse(since), true, None, now) {
+            lapsed.push(item.id.clone());
+        }
+    }
+    Ok(lapsed)
+}
+
 /// Completes the Work that `session` of `principal` leads whose pull request merged, as
 /// `complete_merged` does but without waiting for the lease: the session is ending its turn
 /// having asked nothing, or ending, so the live lease is its own. Returns the ids completed.
@@ -860,18 +937,23 @@ fn complete_led_merged_for(
         .collect()
 }
 
-/// Why the Hub completes a Work: its pull request merged, or its issue closed as completed.
+/// Why the Hub ends a Work: its pull request merged or its issue closed as completed (it
+/// completes it), or it was quiet for a week since the time given (it abandons it).
 #[derive(Clone, Copy)]
 enum Completion {
     Merge(u64),
     IssueClose(u64),
+    Lapse(i64),
 }
 
 /// The operation id prefix of a completion by an issue's close; the outcome's provenance reads it.
 pub(super) const ISSUE_CLOSE_OPERATION: &str = "hub-observed-issue-close:";
 
-/// Completes one Work for `cause`, once ever, as the policy actor for its owner. With
-/// `quiet_only` a Work whose lease is live is left to its lead. True when it completed.
+/// The operation id prefix of the Hub abandoning quiet Work; the outcome's provenance reads it.
+pub(super) const LAPSE_OPERATION: &str = "hub-lapsed:";
+
+/// Ends one Work for `cause`, once ever, as the policy actor for its owner. With `quiet_only` a
+/// Work whose lease is live is left to its lead. True when it ended.
 fn complete_one(
     store: &dyn Store,
     repo: &ConnectedRepository,
@@ -903,9 +985,20 @@ fn complete_one(
         else {
             return Ok(false);
         };
-        // A Work its lead resumed after the policy released it holds again on purpose.
-        if current.reservation.basis.is_some()
+        let lapse = matches!(cause, Completion::Lapse(_));
+        // A Work its lead resumed after the policy released it holds again on purpose; a week of
+        // quiet since is new evidence. A lease renewed within the week keeps it.
+        if !lapse
+            && current.reservation.basis.is_some()
             && store.merge_prompt_claimed(&item.id, POLICY_RELEASE)?
+        {
+            return Ok(false);
+        }
+        if lapse
+            && current
+                .activity
+                .lease_renewed_at
+                .is_some_and(|at| at > now - QUIET_WEEK_SECONDS)
         {
             return Ok(false);
         }
@@ -920,6 +1013,12 @@ fn complete_one(
                     "Completed by the Hub: issue #{issue} was closed as completed after this Work began."
                 ),
             ),
+            Completion::Lapse(since) => (
+                LAPSE_OPERATION,
+                format!(
+                    "Abandoned by the Hub after 7 quiet days: nothing checked in, checkpointed or renewed a lease on this Work since Unix {since}, and it has no pull request open or merged."
+                ),
+            ),
         };
         let request = WorkTransitionRequest {
             work_id: item.id.clone(),
@@ -930,7 +1029,11 @@ fn complete_one(
             generation: current.generation,
             expected_updated_seq: current.updated_seq,
             session: None,
-            transition: WorkTransitionKind::Complete,
+            transition: if lapse {
+                WorkTransitionKind::Abandon
+            } else {
+                WorkTransitionKind::Complete
+            },
             reason,
             superseded_by: None,
             participants: Vec::new(),
@@ -1323,18 +1426,12 @@ pub fn annotate_findings(
             } else {
                 quiet_week(
                     item,
-                    stage,
-                    unsettled.contains(&item.id),
+                    &facts,
+                    !declared.is_empty(),
                     work.operational.activity.lease_renewed_at,
                     now,
                 )
-                .map(|at| {
-                    FindingV1::quiet_week(
-                        at,
-                        facts.merged_pull,
-                        (complete, permitted(RemedyKind::Abandon)),
-                    )
-                })
+                .map(|at| FindingV1::quiet_week(at, (complete, permitted(RemedyKind::Abandon))))
             };
             work.findings.extend(finding);
         }
@@ -1463,6 +1560,7 @@ mod tests {
             unreserved: false,
             all_merged,
             no_pull: false,
+            working: false,
         }
     }
 

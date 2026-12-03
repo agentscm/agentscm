@@ -1374,7 +1374,10 @@ and only a Hub admin or a repository admin can switch it on with `PUT`.
 Without any setting, the sync poll also completes Work whose pull request it observed merge once no
 live session holds it, with the outcome provenance `hub_observed_merge`, and Work whose GitHub
 issue was closed as completed after it began, with `hub_observed_issue_close`
-([completion of merged Work](standup.md#completion-of-merged-work)).
+([completion of merged Work](standup.md#completion-of-merged-work)). It abandons, once, Work
+quiet for 7 days with no live session, no pull request open or merged and no issue closed as
+completed, with `hub_lapsed`; such Work can be reopened ([lapse of quiet
+Work](standup.md#lapse-of-quiet-work)).
 
 **Delivery.** With the [Slack adapter](slack.md#weekly-digest) configured, the Hub sends the
 digest once a week as a private direct message to each person who has a Slack binding for the

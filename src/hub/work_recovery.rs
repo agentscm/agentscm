@@ -387,23 +387,15 @@ impl FindingV1 {
     }
 
     /// The finding for retained Work last heard from at `at`, a week or more ago.
-    pub(super) fn quiet_week(
-        at: i64,
-        merged_pull: Option<u64>,
-        (complete, permitted): (bool, bool),
-    ) -> Self {
+    pub(super) fn quiet_week(at: i64, (complete, permitted): (bool, bool)) -> Self {
         Self {
             kind: FindingKind::QuietWeek,
             evidence: format!(
-                "Nothing has checked in, checkpointed or renewed a lease on this Work since Unix {at}, at least 7 days ago, and {}.",
-                match merged_pull {
-                    Some(pull) => format!("pull request #{pull} merged"),
-                    None => "it has no pull request open".to_owned(),
-                }
+                "Nothing has checked in, checkpointed or renewed a lease on this Work since Unix {at}, at least 7 days ago, it has no pull request open or merged, and its issue is not closed as completed."
             ),
             complete,
             proposed: permitted.then_some(RemedyKind::Abandon),
-            pull_request: merged_pull.and_then(|pull| i64::try_from(pull).ok()),
+            pull_request: None,
         }
     }
 

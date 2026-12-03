@@ -926,26 +926,31 @@ fn unlink(db: &Db, w: &World) {
 
 /// Declares a second pull request, 77, on the Work; it is not merged.
 fn declare_77(db: &Db, w: &World) {
+    declare_on(db, w, &w.work, SESSION, 77);
+}
+
+/// Declares pull request `number` on Work `work`, led by `session`; it is not merged.
+fn declare_on(db: &Db, w: &World, work: &str, session: &str, number: i64) {
     let item = db
         .store
-        .work_get(&w.token, &w.work, unix_now())
+        .work_get(&w.token, work, unix_now())
         .unwrap()
         .unwrap();
     db.store
         .work_declarations_set(
             &w.token,
             &WorkDeclarationsUpdate {
-                work_id: w.work.clone(),
-                operation_id: "declare-77".into(),
+                work_id: work.to_owned(),
+                operation_id: format!("declare-{number}"),
                 generation: item.generation,
-                session: SESSION.into(),
+                session: session.into(),
                 expected_updated_seq: item.updated_seq,
                 declarations: WorkDeclarations {
                     links: vec![DeclaredPrLink {
                         id: "second".into(),
                         target: WorkPrLinkTarget {
                             repository_id: REPO_ID,
-                            number: 77,
+                            number,
                             head_sha: "c".repeat(40),
                         },
                     }],
@@ -1454,6 +1459,25 @@ fn start_unlinked(db: &Db, w: &World, key: &str) -> WorkItem {
         .item
 }
 
+/// Work for issue `issue` on branch `feature/{key}`, which has no pull request.
+fn start_on_branch(db: &Db, w: &World, key: &str, issue: u64) -> WorkItem {
+    db.store
+        .work_start(
+            &w.token,
+            &serde_json::from_value::<WorkStart>(json!({
+                "title": "Synthetic branch Work",
+                "session": format!("{key}-session"), "scope": [format!("src/{key}.rs")],
+                "branch": format!("feature/{key}"),
+                "source": {"provider": "github", "host": "github.com", "repository": REPO,
+                    "issue": issue.to_string()}
+            }))
+            .unwrap(),
+            unix_now(),
+        )
+        .unwrap()
+        .item
+}
+
 fn the_inventory_names_the_merged_pull_of_a_hidden_hold(db: &Db) {
     use agentscm::hub::work_recovery::FindingKind;
     let w = world(db, None);
@@ -1815,7 +1839,7 @@ fn a_completed_issue_lists_quiet_work_without_closing_it(db: &Db) {
             .unwrap()
             .work
             .iter()
-            .filter(|(item, facts)| facts.issue.is_some() && reads_closure(item, facts))
+            .filter(|(item, facts)| facts.issue.is_some() && reads_closure(item, facts, now))
             .map(|(item, _)| item.id.clone())
             .collect()
     };
@@ -2114,25 +2138,19 @@ fn quiet_work_for_a_week_is_listed_for_abandoning(db: &Db) {
     // A live session, or a day short of a week, is not quiet Work.
     assert!(quiet_of(&read(unix_now())).is_empty());
     assert!(quiet_of(&read(unix_now() + QUIET_WEEK_SECONDS - 86_400)).is_empty());
-    // A week on: the merged Work and the Work with only a next step; the blocked Work stays.
+    // A week on: the Work with only a next step. The blocked Work stays, and so does the merged
+    // Work: it shipped, so it is not abandoned.
     let recovery = read(week);
-    let mut found = quiet_of(&recovery);
-    found.sort_by(|a, b| a.0.cmp(&b.0));
-    let mut expected = vec![w.work.clone(), quiet.id.clone()];
-    expected.sort();
+    let found = quiet_of(&recovery);
     assert_eq!(
         found.iter().map(|(id, _)| id.clone()).collect::<Vec<_>>(),
-        expected
+        vec![quiet.id.clone()]
     );
-    for (id, finding) in &found {
-        assert_eq!(finding.proposed, Some(RemedyKind::Abandon));
-        assert!(finding.evidence.contains("at least 7 days ago"));
-        if *id == w.work {
-            assert_eq!(finding.pull_request, Some(i64::try_from(PULL).unwrap()));
-        } else {
-            assert!(finding.evidence.contains("no pull request open"));
-        }
-    }
+    let (_, finding) = &found[0];
+    assert_eq!(finding.proposed, Some(RemedyKind::Abandon));
+    assert_eq!(finding.pull_request, None);
+    assert!(finding.evidence.contains("at least 7 days ago"));
+    assert!(finding.evidence.contains("no pull request open or merged"));
     // It is a list, not an action: nothing is planned or ended.
     let plan = repair_plan(&recovery);
     assert!(
@@ -2152,28 +2170,187 @@ fn quiet_work_for_a_week_is_listed_for_abandoning(db: &Db) {
             .unwrap();
         assert_ne!(item.state, WorkState::Finished);
     }
-    // Work its closed issue says is done is proposed for completing, not abandoning.
+    // Work on a branch with no pull request, whose issue another pull request closed as
+    // completed, shipped without the Hub seeing it: it is not listed. With its issue still open
+    // it is.
+    let shipped = start_on_branch(db, &w, "shipped", 8);
+    let quiet_ids = |now| {
+        let mut ids: Vec<_> = quiet_of(&read(now)).into_iter().map(|(id, _)| id).collect();
+        ids.sort();
+        ids
+    };
+    let mut both = vec![quiet.id.clone(), shipped.id.clone()];
+    both.sort();
+    assert_eq!(quiet_ids(week), both);
     db.store
         .observe(
             &w.repo.id,
             OBSERVATION_KIND,
-            &observation_key(7),
-            &serde_json::to_string(&closed_by_hand(CloseReason::Completed, unix_now() + 60))
-                .unwrap(),
+            &observation_key(8),
+            &serde_json::to_string(&IssueClosure {
+                closed_at: Some(unix_now() + 60),
+                ..completed_by(99)
+            })
+            .unwrap(),
             2_000,
         )
         .unwrap();
-    let recovery = read(week);
-    assert_eq!(
-        quiet_of(&recovery)
-            .into_iter()
-            .map(|(id, _)| id)
-            .collect::<Vec<_>>(),
-        vec![quiet.id.clone()]
+    assert_eq!(quiet_ids(week), vec![quiet.id.clone()]);
+}
+
+fn the_hub_abandons_quiet_work_once(db: &Db) {
+    use agentscm::hub::merged_holds::{QUIET_WEEK_SECONDS, lapse_quiet};
+    let w = world(db, None);
+    let quiet = start_unlinked(db, &w, "quiet");
+    let blocked = start_unlinked(db, &w, "blocked");
+    let item = db
+        .store
+        .work_get(&w.token, &blocked.id, unix_now())
+        .unwrap()
+        .unwrap();
+    db.store
+        .work_checkpoint(
+            &w.token,
+            &serde_json::from_value::<WorkCheckpoint>(json!({
+                "work_id": blocked.id, "operation_id": "blocked-checkpoint",
+                "generation": item.generation, "expected_updated_seq": item.updated_seq,
+                "session": "blocked-session", "summary": "Synthetic blocker", "kind": "blocker"
+            }))
+            .unwrap(),
+            unix_now(),
+        )
+        .unwrap();
+    let branch = start_on_branch(db, &w, "branch", 8);
+    // Work that declares a pull request never lapses: open, it is still under way; merged, it
+    // shipped.
+    let declared = start_unlinked(db, &w, "declared");
+    declare_on(db, &w, &declared.id, "declared-session", 78);
+    let store_8 = |closure: IssueClosure| {
+        db.store
+            .observe(
+                &w.repo.id,
+                OBSERVATION_KIND,
+                &observation_key(8),
+                &serde_json::to_string(&closure).unwrap(),
+                2_000,
+            )
+            .unwrap();
+    };
+    let lapse = |fresh: &[u64], at: i64| {
+        let mut ids = lapse_quiet(
+            &*db.store,
+            "github",
+            &w.repo,
+            &fresh.iter().copied().collect(),
+            at,
+        )
+        .unwrap();
+        ids.sort();
+        ids
+    };
+    let week = unix_now() + QUIET_WEEK_SECONDS + 60;
+    // A live session, or a day short of a week, keeps everything.
+    assert!(lapse(&[8], unix_now() + 10).is_empty());
+    assert!(lapse(&[8], week - 86_400).is_empty());
+    // A week on, only quiet Work with nothing shipped lapses. The merged Work and the blocked
+    // Work stay; the branch Work waits for a read of its issue, and its issue closed as completed
+    // keeps it.
+    store_8(IssueClosure {
+        closed_at: Some(unix_now() + 60),
+        ..completed_by(99)
+    });
+    assert_eq!(lapse(&[8], week), vec![quiet.id.clone()]);
+    db.store
+        .record_catchup_merge(
+            &scope(),
+            &merge_row(78, "feature/declared", true),
+            unix_now() + 6,
+        )
+        .unwrap();
+    store_8(closure(IssueState::Open, CloseReason::Other, None));
+    assert!(lapse(&[], week).is_empty());
+    assert_eq!(lapse(&[8], week), vec![branch.id.clone()]);
+    for id in [&w.work, &blocked.id, &declared.id] {
+        let item = db
+            .store
+            .work_get(&w.token, id, unix_now())
+            .unwrap()
+            .unwrap();
+        assert_ne!(item.state, WorkState::Finished, "{id}");
+    }
+    let owner = db.store.user_by_id(&w.owner).unwrap().unwrap();
+    let reader = WorkLifecycleReader::Person {
+        owner: &owner,
+        repository: REPO,
+        repository_id: REPO_ID,
+    };
+    let operational = db
+        .store
+        .work_operational(&reader, &OperationalSelect::One(&quiet.id), week)
+        .unwrap()
+        .work
+        .remove(0);
+    assert_eq!(operational.state, WorkState::Finished);
+    assert_eq!(operational.outcome.value, OutcomeValue::Abandoned);
+    assert_eq!(operational.outcome.provenance, OutcomeProvenance::HubLapsed);
+    let last = db
+        .store
+        .events_after(0, 1000)
+        .unwrap()
+        .into_iter()
+        .filter(|e| e.kind == "work_transition" && e.subject == quiet.id)
+        .map(|e| serde_json::from_str::<Value>(&e.data).unwrap())
+        .next_back()
+        .unwrap();
+    assert_eq!(last["actor"]["via"], "policy", "{last}");
+    assert!(
+        last["reason"]
+            .as_str()
+            .unwrap()
+            .starts_with("Abandoned by the Hub after 7 quiet days"),
+        "{last}"
     );
-    // A declared pull request not known merged keeps the Work.
-    declare_77(db, &w);
-    assert!(quiet_of(&read(week)).iter().all(|(id, _)| *id != w.work));
+    // Once ever: reopened Work stays open, however quiet it gets. The agent token would have
+    // expired by `week`, so the lead reopens it now.
+    let item = db
+        .store
+        .work_get(&w.token, &quiet.id, unix_now())
+        .unwrap()
+        .unwrap();
+    db.store
+        .work_transition(
+            &WorkTransitionActor::Agent { token: &w.token },
+            &WorkTransitionRequest {
+                work_id: quiet.id.clone(),
+                operation_id: "reopen-quiet".into(),
+                generation: item.generation,
+                expected_updated_seq: item.updated_seq,
+                session: Some("quiet-session".into()),
+                transition: WorkTransitionKind::Reopen,
+                reason: "more to do".into(),
+                superseded_by: None,
+                participants: Vec::new(),
+                paths: Vec::new(),
+            },
+            unix_now(),
+        )
+        .unwrap();
+    let before = db.store.latest_event_seq().unwrap();
+    assert!(lapse(&[8], week + 2 * QUIET_WEEK_SECONDS).is_empty());
+    assert_eq!(db.store.latest_event_seq().unwrap(), before);
+}
+
+#[test]
+fn sqlite_the_hub_abandons_quiet_work_once() {
+    the_hub_abandons_quiet_work_once(&Db::sqlite());
+}
+
+#[test]
+fn postgres_the_hub_abandons_quiet_work_once() {
+    let Some(db) = Db::postgres() else {
+        return;
+    };
+    the_hub_abandons_quiet_work_once(&db);
 }
 
 #[test]

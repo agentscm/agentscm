@@ -831,13 +831,13 @@ pub(super) fn work_transition_in(
     let acting = work_transition::classify(&item, &who, actor, request.session.as_deref())?
         .ok_or(HubError::Unauthorized)?;
     if matches!(actor, WorkTransitionActor::Policy { .. })
-        && request.transition == work_transition::WorkTransitionKind::Complete
+        && let Some((marker, done)) = crate::hub::merged_holds::hub_end_marker(request.transition)
         && tx.execute(
             "INSERT INTO hub_work_merge_prompts (work, audience, delivered_at) VALUES (?1, ?2, ?3) ON CONFLICT DO NOTHING",
-            params![item.id, crate::hub::merged_holds::HUB_COMPLETE, now],
+            params![item.id, marker, now],
         )? == 0
     {
-        return Err(HubError::invalid_or_changed("The Hub already completed this Work once.".into()));
+        return Err(HubError::invalid_or_changed(format!("The Hub already {done} this Work once.")));
     }
     let (outcome_column, basis_column): (Option<String>, Option<String>) = tx.query_row(
         "SELECT terminal_outcome, reservation_basis FROM hub_work_items WHERE id = ?1",

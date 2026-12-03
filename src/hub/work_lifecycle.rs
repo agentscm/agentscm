@@ -372,7 +372,7 @@ pub(super) fn decide_transition(
         Abandon, Complete, PruneParticipants, Release, ReleasePaths, Reopen, Retain, Supersede,
     };
     let authorized = match kind {
-        _ if via == ActorVia::Policy => matches!(kind, Release | Complete),
+        _ if via == ActorVia::Policy => matches!(kind, Release | Complete | Abandon),
         Release | Abandon | Supersede => true,
         PruneParticipants => actor != Lead,
         Retain | Complete | ReleasePaths => actor != Admin,
@@ -447,6 +447,8 @@ pub enum OutcomeProvenance {
     HubObservedMerge,
     /// The Hub completed the Work after it observed the Work's issue close as completed.
     HubObservedIssueClose,
+    /// The Hub abandoned the Work after a week with no check-in, hold or pull request.
+    HubLapsed,
     Unknown,
 }
 
@@ -1006,11 +1008,13 @@ mod tests {
     }
 
     #[test]
-    fn policy_may_only_release_or_complete() {
+    fn policy_may_only_release_complete_or_abandon() {
         for kind in WorkTransitionKind::ALL {
             let want = if matches!(
                 kind,
-                WorkTransitionKind::Release | WorkTransitionKind::Complete
+                WorkTransitionKind::Release
+                    | WorkTransitionKind::Complete
+                    | WorkTransitionKind::Abandon
             ) {
                 Ok(())
             } else {
@@ -1127,6 +1131,7 @@ mod tests {
             json(&OutcomeProvenance::HubObservedIssueClose),
             "\"hub_observed_issue_close\""
         );
+        assert_eq!(json(&OutcomeProvenance::HubLapsed), "\"hub_lapsed\"");
         assert_eq!(json(&OutcomeValue::Unstated), "\"unstated\"");
         assert!(serde_json::from_str::<ReservationBasis>("\"legacy_implicit\"").is_err());
         assert!(serde_json::from_str::<TerminalOutcome>("\"finished\"").is_err());

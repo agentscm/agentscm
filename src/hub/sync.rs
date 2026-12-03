@@ -1489,8 +1489,8 @@ async fn read_repo(
 }
 
 /// Completes Work whose pull request this Hub observed merge, or whose issue closed as completed
-/// (`read`: the closures read this poll), and that no live session holds. A failure never fails
-/// the poll.
+/// (`read`: the closures read this poll), then abandons Work quiet for a week, when no live
+/// session holds it. A failure never fails the poll.
 async fn complete_merged_work(
     state: &HubState,
     conn: &Connection,
@@ -1503,7 +1503,8 @@ async fn complete_merged_work(
         super::store::unix_now(),
     );
     let done = db(state, move |store| {
-        super::merged_holds::complete_merged(store, &provider, &repo, &read, now)
+        super::merged_holds::complete_merged(store, &provider, &repo, &read, now)?;
+        super::merged_holds::lapse_quiet(store, &provider, &repo, &read, now)
     })
     .await;
     if let Err(error) = done {
@@ -1606,7 +1607,7 @@ async fn poll_issue_closures(
             && facts.closure.is_some_and(|c| c.recorded_pull_close())
             && super::merged_holds::closed_issue(item, facts).is_none();
         if let (Some(issue), false) = (facts.issue, stable)
-            && super::merged_holds::reads_closure(item, facts)
+            && super::merged_holds::reads_closure(item, facts, now)
         {
             issues.insert(issue);
         }
