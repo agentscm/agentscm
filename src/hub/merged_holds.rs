@@ -324,6 +324,36 @@ pub fn closed_issue(item: &WorkItem, facts: &MergedFacts) -> Option<(u64, i64)> 
         .then_some((issue, at))
 }
 
+/// How long Work must be quiet before the Hub proposes abandoning it.
+pub const QUIET_WEEK_SECONDS: i64 = 7 * 24 * 60 * 60;
+
+/// When active or paused Work was last heard from (check-in, checkpoint or lease renewal at
+/// `renewed_at`), if that was at least a week before `now` and its read `stage` shows no pull
+/// request still open or unknown. Its `next_action` does not keep it. Blocked and handed-over
+/// Work stays; whether a session holds it live is the caller's to check.
+pub fn quiet_week(
+    item: &WorkItem,
+    stage: &WorkStageV1,
+    unsettled: bool,
+    renewed_at: Option<i64>,
+    now: i64,
+) -> Option<i64> {
+    if !matches!(item.state, WorkState::Active | WorkState::Paused)
+        || unsettled
+        || !matches!(
+            stage.stage,
+            WorkStage::Working | WorkStage::PullRequestMerged
+        )
+    {
+        return None;
+    }
+    let last = [item.current.as_ref().map(|c| c.at), renewed_at]
+        .into_iter()
+        .flatten()
+        .fold(item.last_checkin_at, i64::max);
+    (last <= now - QUIET_WEEK_SECONDS).then_some(last)
+}
+
 /// Whether the poll reads the source issue of this Work: its pull request merged, or it has none
 /// and nobody is on it.
 pub fn reads_closure(item: &WorkItem, facts: &MergedFacts) -> bool {
@@ -1156,8 +1186,8 @@ pub enum FindingsReader<'a> {
 /// Adds what the Work stage read establishes to the findings of the first
 /// `MAX_RECOVERY_PAGE` Work (by id) that carry one it can use: names the merged pull request on
 /// a `hidden_hold`, and appends `no_pr_link` to a `lapsed_hold` or `abandoned_session` Work whose
-/// link is known absent, and `issue_completed` to one whose issue's close says it is done
-/// (`closed_issue`). A Work that cannot be read, a repository that is not connected, a limit
+/// link is known absent, `issue_completed` to one whose issue's close says it is done
+/// (`closed_issue`), and otherwise `quiet_week` to one nothing has kept for a week (`quiet_week`). A Work that cannot be read, a repository that is not connected, a limit
 /// on the read or an unreadable link adds nothing, so absence is never claimed without a read.
 /// This is a later read than the recovery transaction, not part of its snapshot.
 pub fn annotate_findings(
@@ -1166,7 +1196,7 @@ pub fn annotate_findings(
     recovery: &mut super::work_recovery::WorkRecoveryV1,
     now: i64,
 ) {
-    use super::work_recovery::{FindingKind, FindingV1, MAX_RECOVERY_PAGE};
+    use super::work_recovery::{FindingKind, FindingV1, MAX_RECOVERY_PAGE, RemedyKind};
     let wants = |work: &super::work_recovery::RecoveryWorkV1| {
         work.findings.iter().any(|f| {
             matches!(
@@ -1269,26 +1299,44 @@ pub fn annotate_findings(
                 (&repo.full_name, repo.repository_id),
                 now,
             );
-            // A Work the Hub completes on its merge needs no second reason.
-            if completes_on_merge(&facts).is_none()
-                && let Some((issue, at)) = closed_issue(item, &facts)
-            {
-                let permitted = work
-                    .remedies
+            let permitted = |remedy| {
+                work.remedies
                     .iter()
-                    .any(|r| r.remedy == super::work_recovery::RemedyKind::Complete && r.permitted);
-                // A lapse that may not mean the session stopped leaves this unsure too.
-                let complete = work
-                    .findings
-                    .iter()
-                    .all(|f| f.kind != FindingKind::LapsedHold || f.complete);
-                work.findings.push(FindingV1::issue_completed(
+                    .any(|r| r.remedy == remedy && r.permitted)
+            };
+            // A lapse that may not mean the session stopped leaves these unsure too.
+            let complete = work
+                .findings
+                .iter()
+                .all(|f| f.kind != FindingKind::LapsedHold || f.complete);
+            // A Work the Hub completes on its merge needs no second reason, and Work that is done
+            // is not proposed for abandoning.
+            let finding = if completes_on_merge(&facts).is_some() {
+                None
+            } else if let Some((issue, at)) = closed_issue(item, &facts) {
+                Some(FindingV1::issue_completed(
                     (issue, at),
                     facts.merged_pull,
                     !declared.is_empty(),
-                    (complete, permitted),
-                ));
-            }
+                    (complete, permitted(RemedyKind::Complete)),
+                ))
+            } else {
+                quiet_week(
+                    item,
+                    stage,
+                    unsettled.contains(&item.id),
+                    work.operational.activity.lease_renewed_at,
+                    now,
+                )
+                .map(|at| {
+                    FindingV1::quiet_week(
+                        at,
+                        facts.merged_pull,
+                        (complete, permitted(RemedyKind::Abandon)),
+                    )
+                })
+            };
+            work.findings.extend(finding);
         }
     }
 }

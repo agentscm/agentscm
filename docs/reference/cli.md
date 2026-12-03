@@ -136,7 +136,7 @@ from the findings of `agentscm work recovery`. It reads every page of your owner
 whose proposed remedy is a permitted transition: `release` for a lapsed hold, `prune_participants`
 for a full participant list. A finding it will not apply is listed as skipped with the reason:
 report-only (`hidden_hold`, `no_pr_link` and others), not permitted, incomplete facts, a resume or handover, input only you can supply, or a
-second repair of the same Work. It never plans `complete`. The default is a dry run that changes
+second repair of the same Work. It never plans `complete`, or the `abandon` that `quiet_week` proposes. The default is a dry run that changes
 nothing. `--apply` sends the plan through `work transitions` in chunks of 25, each item with the
 fixed `operation_id` `repair:{work_id}:{generation}:{expected_updated_seq}:{remedy}`. A rerun reads a
 fresh inventory, so items that already applied are no longer planned; an item that never applied is

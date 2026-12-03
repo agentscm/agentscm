@@ -329,6 +329,9 @@ pub enum FindingKind {
     /// Retained Work whose source issue was closed as completed after the Work began, and whose
     /// pull requests, if it has any, all merged. The Hub adds it after the read and changes nothing.
     IssueCompleted,
+    /// Retained Work, active or paused, that nothing has touched for a week and that has no pull
+    /// request open or unknown. The Hub adds it after the read and changes nothing.
+    QuietWeek,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
@@ -379,6 +382,27 @@ impl FindingV1 {
             ),
             complete,
             proposed: permitted.then_some(RemedyKind::Complete),
+            pull_request: merged_pull.and_then(|pull| i64::try_from(pull).ok()),
+        }
+    }
+
+    /// The finding for retained Work last heard from at `at`, a week or more ago.
+    pub(super) fn quiet_week(
+        at: i64,
+        merged_pull: Option<u64>,
+        (complete, permitted): (bool, bool),
+    ) -> Self {
+        Self {
+            kind: FindingKind::QuietWeek,
+            evidence: format!(
+                "Nothing has checked in, checkpointed or renewed a lease on this Work since Unix {at}, at least 7 days ago, and {}.",
+                match merged_pull {
+                    Some(pull) => format!("pull request #{pull} merged"),
+                    None => "it has no pull request open".to_owned(),
+                }
+            ),
+            complete,
+            proposed: permitted.then_some(RemedyKind::Abandon),
             pull_request: merged_pull.and_then(|pull| i64::try_from(pull).ok()),
         }
     }
@@ -1856,8 +1880,8 @@ pub fn require_findings(recovery: &WorkRecoveryV1) -> std::result::Result<(), &'
     }
 }
 
-/// Builds the repairs a caller's own inventory proposes. It never plans `complete`, a resume or
-/// a handover, anything the caller must supply input for, or more than one repair per Work (a
+/// Builds the repairs a caller's own inventory proposes. It never plans `complete`, the `abandon`
+/// a `quiet_week` finding proposes, a resume or a handover, anything the caller must supply input for, or more than one repair per Work (a
 /// second would run against a fence the first moves). Each item's `operation_id` is fixed by
 /// the fences it carries, so replaying a plan replays what applied.
 pub fn repair_plan(recovery: &WorkRecoveryV1) -> RepairPlanV1 {
@@ -1908,6 +1932,11 @@ fn repair_item(
             _ => "complete is never planned: age and silence do not show that work is done"
                 .to_owned(),
         });
+    }
+    if finding.kind == FindingKind::QuietWeek {
+        return Err(
+            "abandon is never planned: a person or the lead abandons quiet Work".to_owned(),
+        );
     }
     let Some(transition) = remedy.transition() else {
         return Err(match remedy {

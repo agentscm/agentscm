@@ -2034,3 +2034,157 @@ fn postgres_no_pr_link_is_reported_only_for_retained_work_known_to_have_no_link(
     };
     no_pr_link_is_reported_only_for_retained_work_known_to_have_no_link(&db);
 }
+
+fn quiet_work_for_a_week_is_listed_for_abandoning(db: &Db) {
+    use agentscm::hub::merged_holds::{FindingsReader, QUIET_WEEK_SECONDS, annotate_findings};
+    use agentscm::hub::work_recovery::{
+        FindingKind, FindingV1, RecoveryCaller, RecoveryQuery, RemedyKind, WorkRecoveryV1, inspect,
+        repair_plan,
+    };
+    let w = world(db, None);
+    let checkpoint = |id: &str, key: &str, fields: Value| {
+        let item = db
+            .store
+            .work_get(&w.token, id, unix_now())
+            .unwrap()
+            .unwrap();
+        let mut body = json!({
+            "work_id": id, "operation_id": format!("{key}-checkpoint"),
+            "generation": item.generation, "expected_updated_seq": item.updated_seq,
+            "session": format!("{key}-session"), "summary": "Synthetic checkpoint"
+        });
+        body.as_object_mut()
+            .unwrap()
+            .extend(fields.as_object().unwrap().clone());
+        db.store
+            .work_checkpoint(
+                &w.token,
+                &serde_json::from_value::<WorkCheckpoint>(body).unwrap(),
+                unix_now(),
+            )
+            .unwrap();
+    };
+    let quiet = start_unlinked(db, &w, "quiet");
+    checkpoint(
+        &quiet.id,
+        "quiet",
+        json!({"kind": "progress", "next_action": "pick it up again"}),
+    );
+    let blocked = start_unlinked(db, &w, "blocked");
+    checkpoint(&blocked.id, "blocked", json!({"kind": "blocker"}));
+    // The owner reads as a person: an agent token would expire before the week is out.
+    let owner = db.store.user_by_id(&w.owner).unwrap().unwrap();
+    let read = |now: i64| -> WorkRecoveryV1 {
+        let mut recovery = inspect(
+            &*db.store,
+            &RecoveryCaller::Person {
+                user: &owner,
+                repository: REPO,
+                repository_id: REPO_ID,
+                is_admin: false,
+            },
+            &RecoveryQuery::default(),
+            now,
+        )
+        .unwrap();
+        annotate_findings(
+            &*db.store,
+            &FindingsReader::Person {
+                user: &owner,
+                repository: &w.repo,
+            },
+            &mut recovery,
+            now,
+        );
+        recovery
+    };
+    let quiet_of = |recovery: &WorkRecoveryV1| -> Vec<(String, FindingV1)> {
+        recovery
+            .work
+            .iter()
+            .flat_map(|work| {
+                work.findings
+                    .iter()
+                    .filter(|f| f.kind == FindingKind::QuietWeek)
+                    .map(|f| (work.work_id.clone(), f.clone()))
+            })
+            .collect()
+    };
+    let week = unix_now() + QUIET_WEEK_SECONDS + 60;
+    // A live session, or a day short of a week, is not quiet Work.
+    assert!(quiet_of(&read(unix_now())).is_empty());
+    assert!(quiet_of(&read(unix_now() + QUIET_WEEK_SECONDS - 86_400)).is_empty());
+    // A week on: the merged Work and the Work with only a next step; the blocked Work stays.
+    let recovery = read(week);
+    let mut found = quiet_of(&recovery);
+    found.sort_by(|a, b| a.0.cmp(&b.0));
+    let mut expected = vec![w.work.clone(), quiet.id.clone()];
+    expected.sort();
+    assert_eq!(
+        found.iter().map(|(id, _)| id.clone()).collect::<Vec<_>>(),
+        expected
+    );
+    for (id, finding) in &found {
+        assert_eq!(finding.proposed, Some(RemedyKind::Abandon));
+        assert!(finding.evidence.contains("at least 7 days ago"));
+        if *id == w.work {
+            assert_eq!(finding.pull_request, Some(i64::try_from(PULL).unwrap()));
+        } else {
+            assert!(finding.evidence.contains("no pull request open"));
+        }
+    }
+    // It is a list, not an action: nothing is planned or ended.
+    let plan = repair_plan(&recovery);
+    assert!(
+        plan.planned
+            .iter()
+            .all(|i| i.finding != FindingKind::QuietWeek)
+    );
+    assert!(plan.skipped.iter().any(|skip| {
+        skip.finding == FindingKind::QuietWeek
+            && skip.reason.starts_with("abandon is never planned")
+    }));
+    for id in [&w.work, &quiet.id, &blocked.id] {
+        let item = db
+            .store
+            .work_get(&w.token, id, unix_now())
+            .unwrap()
+            .unwrap();
+        assert_ne!(item.state, WorkState::Finished);
+    }
+    // Work its closed issue says is done is proposed for completing, not abandoning.
+    db.store
+        .observe(
+            &w.repo.id,
+            OBSERVATION_KIND,
+            &observation_key(7),
+            &serde_json::to_string(&closed_by_hand(CloseReason::Completed, unix_now() + 60))
+                .unwrap(),
+            2_000,
+        )
+        .unwrap();
+    let recovery = read(week);
+    assert_eq!(
+        quiet_of(&recovery)
+            .into_iter()
+            .map(|(id, _)| id)
+            .collect::<Vec<_>>(),
+        vec![quiet.id.clone()]
+    );
+    // A declared pull request not known merged keeps the Work.
+    declare_77(db, &w);
+    assert!(quiet_of(&read(week)).iter().all(|(id, _)| *id != w.work));
+}
+
+#[test]
+fn sqlite_quiet_work_for_a_week_is_listed_for_abandoning() {
+    quiet_work_for_a_week_is_listed_for_abandoning(&Db::sqlite());
+}
+
+#[test]
+fn postgres_quiet_work_for_a_week_is_listed_for_abandoning() {
+    let Some(db) = Db::postgres() else {
+        return;
+    };
+    quiet_work_for_a_week_is_listed_for_abandoning(&db);
+}
