@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# End-to-end test of the hub containers: two agents on two "machines" and one warning.
+# End-to-end test of the hub containers: two agents on two "machines" and one refused edit.
 # Usage: .github/hub-e2e.sh default|postgres|local-release EVIDENCE_DIR
 # local-release qualifies locally built images, not published release artifacts.
 # Needs Docker, curl and Python 3; builds the images, starts a uniquely named compose project and
@@ -193,16 +193,20 @@ client() {
   dc run --rm -T -e AGENTSCM_MACHINE="$1" -e AGENTSCM_HUB_TOKEN_FILE="/tokens/$2.token" "$client" "$3"
 }
 repo='git init -q /work/repo && git -C /work/repo remote add origin git@github.com:acme/widgets.git && cd /work/repo'
-# check_b SESSION: bob's agent edits the file alice's agent announced; prints the hook reply.
-check_b() {
-  printf '{"session_id":"%s","cwd":"/work/repo","hook_event_name":"PreToolUse","tool_name":"Edit","tool_input":{"file_path":"/work/repo/src/billing.rs","old_string":"round(x)","new_string":"round(x, 2)"}}' "$1" |
-    client laptop-b b "$repo && agentscm intent check --hook claude"
+# edit MACHINE TOKEN SESSION: that agent's Claude Code hook sees an edit to src/billing.rs; prints the reply.
+edit() {
+  printf '{"session_id":"%s","cwd":"/work/repo","hook_event_name":"PreToolUse","tool_name":"Edit","tool_input":{"file_path":"/work/repo/src/billing.rs","old_string":"round(x)","new_string":"round(x, 2)"}}' "$3" |
+    client "$1" "$2" "$repo && agentscm hook claude"
 }
-assert_warned() {
-  grep -q "alice's agent (claude-a) on laptop-a is already working on src/billing.rs" <<<"$1"
+# check_b SESSION: bob's agent edits the file alice's agent holds; prints the hook reply.
+check_b() { edit laptop-b b "$1"; }
+denied() { grep -q '"permissionDecision":"deny"' <<<"$1"; }
+allowed() { if denied "$1"; then return 1; fi; }
+assert_refused() {
+  denied "$1"
+  grep -q 'this edit to src/billing.rs was not applied, because another agent is working on' <<<"$1"
+  grep -q "alice's Claude Code session" <<<"$1"
   grep -q 'Fix invoice rounding' <<<"$1"
-  grep -q '"hookEventName":"PreToolUse"' <<<"$1"
-  if grep -q permissionDecision <<<"$1"; then return 1; fi
 }
 
 if [ -z "${AGENTSCM_E2E_OVERRIDE:-}" ]; then
@@ -217,20 +221,25 @@ pass "hub healthy"
 dc run --rm "$seed"
 pass "seeded two users and two tokens"
 
-out=$(client laptop-a a "$repo && AGENTSCM_TASK='Fix invoice rounding' agentscm intent check --session a src/billing.rs")
-[ -z "$out" ]
-pass "agent A announced src/billing.rs with no warning"
+out=$(printf '%s' '{"task":"Fix invoice rounding","request_key":"e2e-invoice-rounding","session":"a","scope":["src/billing.rs"],"issue_choice":{"kind":"not_provided"}}' |
+  client laptop-a a "$repo && agentscm work start")
+grep -q '"claim_status":"active"' <<<"$out"
+out=$(edit laptop-a a a)
+allowed "$out"
+pass "agent A started Work on src/billing.rs and edited it unrefused"
 
 out=$(check_b sb1)
-assert_warned "$out"
-pass "agent B was warned about agent A"
+assert_refused "$out"
+out=$(check_b sb1)
+allowed "$out"
+pass "agent B was refused once about agent A, then let through"
 
 dc restart "${up[@]}"
 refresh_endpoint
 wait_healthy
 out=$(check_b sb2)
-assert_warned "$out"
-pass "warning survived a hub restart"
+assert_refused "$out"
+pass "refusal survived a hub restart"
 
 if [ "$profile" = default ]; then
   # Cold backup: stop the hub so SQLite is quiescent, then copy /data as a tarball.
@@ -243,7 +252,7 @@ if [ "$profile" = default ]; then
   refresh_endpoint
   wait_healthy
   out=$(check_b sb3)
-  assert_warned "$out"
-  pass "backup restored into a fresh volume still serves the intent"
+  assert_refused "$out"
+  pass "backup restored into a fresh volume still serves the hold"
 fi
 echo "PASS [$profile ${SECONDS}s] all steps"
