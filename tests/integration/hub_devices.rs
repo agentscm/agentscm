@@ -2185,7 +2185,7 @@ async fn web_callback(env: &Env, user: i64) -> reqwest::Response {
 async fn web_sign_in(env: &Env, user: i64) -> String {
     let done = web_callback(env, user).await;
     assert_eq!(done.status(), 302);
-    assert_eq!(done.headers()[header::LOCATION], "/auth/complete/#home");
+    assert_eq!(done.headers()[header::LOCATION], "/#home");
     let all: Vec<_> = done
         .headers()
         .get_all(header::SET_COOKIE)
@@ -2989,6 +2989,8 @@ async fn a_web_sign_in_returns_to_the_hub_page_that_asked_and_nowhere_else() {
     assert_eq!(done.status(), 302);
     assert_eq!(done.headers()[header::LOCATION], "/next/#home");
     assert!(set_cookie(&done, "__Host-agentscm_session").is_some());
+    let root = callback_query(&env, BOB, "web=1&return_to=%2F").await;
+    assert_eq!(root.headers()[header::LOCATION], "/#home");
     // Another site, an API route or an odd path is refused before GitHub is asked.
     for bad in [
         "https%3A%2F%2Fevil.example%2F",

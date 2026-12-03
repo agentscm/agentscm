@@ -418,7 +418,7 @@ fn web_return_path(path: &str) -> Option<&str> {
     if apps::return_path(path) {
         return Some(path);
     }
-    let plain = (2..=128).contains(&path.len())
+    let plain = (1..=128).contains(&path.len())
         && path.starts_with('/')
         && path.ends_with('/')
         && !path.starts_with("//")
@@ -888,6 +888,8 @@ async fn browser_start(
     let web = !workspace && params.get("web").is_some_and(|value| value == "1");
     let return_to = match params.get("return_to") {
         Some(path) if web => web_return_path(path).ok_or_else(ApiError::invalid)?,
+        // A Hub UI build from before `/` was a valid return path sends none from the root.
+        None if web => "/",
         _ => super::landing::landing(),
     }
     .to_owned();
@@ -2074,12 +2076,11 @@ mod tests {
 
     #[test]
     fn web_sign_in_returns_only_to_a_same_origin_page() {
-        for ok in ["/next/", "/a/b-c_d.e~f/"] {
+        for ok in ["/", "/next/", "/a/b-c_d.e~f/"] {
             assert_eq!(web_return_path(ok), Some(ok), "{ok}");
         }
         for bad in [
             "",
-            "/",
             "/next",
             "next/",
             "//evil.example/",

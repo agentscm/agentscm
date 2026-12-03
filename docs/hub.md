@@ -188,14 +188,13 @@ sign-in there.
 ### Browser sign-in sessions
 
 `GET /v1/hub/login/{provider}?web=1` signs the browser itself in, with the same allow-list and
-repository checks as any sign-in. On success it redirects to `/auth/complete/`, a static page
-that tells the person to return to their terminal or application, and sets
+repository checks as any sign-in. On success it redirects to `/` and sets
 `__Host-agentscm_session` (`HttpOnly`, `Secure`, `SameSite=Strict`, `Path=/`); a refusal
 redirects to `/auth/complete/?status=refused&reason=<kind>`, where the page states the reason in
 a fixed sentence for a known code and a generic one for anything else, never echoing the link.
 Another page served on the Hub's origin can ask to come back to itself with `&return_to=<path>`:
 a path of plain segments (letters, digits, `-._~`) that starts and ends with `/` and is not under
-`/v1/`, such as `/next/`. A successful sign-in then uses that path instead of `/auth/complete/`,
+`/v1/`, such as `/` or `/next/`. A successful sign-in then uses that path instead of `/`,
 while a refusal still goes to `/auth/complete/`; any other value is
 refused with 400 `invalid_request` before the forge is asked, so the sign-in never redirects off
 the Hub. The Hub serves no web interface of its own.
