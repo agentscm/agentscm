@@ -333,13 +333,20 @@ mod tests {
 
     #[test]
     fn hub_file_validation() {
-        let ok = parse_hub_file(r#"{"url": "http://127.0.0.1:1", "token_file": "/t"}"#).unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let token = dir.path().join("token");
+        let repo_token = dir.path().join("repo-token");
+        let ok = parse_hub_file(
+            &json!({
+                "url": "http://127.0.0.1:1",
+                "token_file": token,
+                "tokens": {"a/b": repo_token},
+            })
+            .to_string(),
+        )
+        .unwrap();
         assert_eq!(vet(&ok.url, ok.token_file).unwrap().0, "http://127.0.0.1:1");
-        let many = r#"{"url": "https://h", "token_file": "/t", "tokens": {"a/b": "/ta"}}"#;
-        assert_eq!(
-            parse_hub_file(many).unwrap().tokens["a/b"],
-            PathBuf::from("/ta")
-        );
+        assert_eq!(ok.tokens["a/b"], repo_token);
         for bad in [
             r#"{"url": "https://h", "token_file": "/t", "token": "secret"}"#,
             r#"{"url": "https://h"}"#,
@@ -350,7 +357,7 @@ mod tests {
             assert!(!message.contains("secret"), "{message}");
         }
         assert!(vet("https://h", PathBuf::from("rel/token")).is_err());
-        assert!(vet("http://example.com", PathBuf::from("/t")).is_err());
+        assert!(vet("http://example.com", token).is_err());
     }
 
     #[cfg(unix)] // fixtures use POSIX absolute paths
