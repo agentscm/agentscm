@@ -4,7 +4,7 @@ title: "Guided setup: `agentscm quickstart`"
 
 # Guided setup: `agentscm quickstart`
 
-> **Alpha: not for production.** The CLI and the files it writes may change without migration.
+> The CLI and the files it writes may change between releases.
 
 `agentscm quickstart` (and `npx agentscm`, which runs it) sets up this computer, once, for all your projects and every coding agent on it. It does not need a Git repository and never writes to one. It asks no question while it sets up agents. `agentscm uninstall` undoes the recorded setup. Hub traffic goes only to the Hub you use. Product usage telemetry is a separate staged capability and is effectively inactive until an HTTPS endpoint and data-handling profile are configured. The full flow is Unix only (macOS and Linux); on [Windows](install.md#windows) it runs without agent setup.
 

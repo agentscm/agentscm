@@ -4,8 +4,7 @@ title: "Install"
 
 # Install
 
-> **Alpha: try it, don't depend on it.** The CLI, APIs and storage may change between releases
-> without migration. See the [changelog](../CHANGELOG.md) for known limits.
+> CLI, APIs and storage may change between releases. See the [changelog](../CHANGELOG.md) for known limits. For a managed Hub with a web UI, see [AgentSCM Hosted](https://agentscm.ai).
 
 One command sets up this computer, once, for all your projects. It runs a coordination Hub for you
 and your agents, signs you in, and connects every coding agent it finds: Claude Code, Codex,
@@ -66,7 +65,7 @@ trust prompts. See the [guided setup](setup-guide.md) for the full flow.
 
 When you run quickstart in a checkout whose GitHub origin belongs to an organization, quickstart asks GitHub to confirm the organization and suggests it as the App owner. A configured App owner takes precedence, and you can change the owner on the setup page. If GitHub cannot confirm the organization, the page uses its configured or personal default.
 
-The managed native Hub serves setup, sign-in and coordination APIs; AgentSCM has no web interface.
+The managed native Hub serves setup, sign-in and coordination APIs; the self-hosted engine serves no bundled web interface (for the hosted web UI, see [AgentSCM Hosted](https://agentscm.ai)).
 
 To join a Hub that already runs, give its URL. The command signs you in through your browser:
 
@@ -135,8 +134,8 @@ The Hub is only as available as your computer.
 
 ### Deploy a Hub for a team
 
-Deploying a Hub on a server is your job, and it is not supported in the alpha. Ask your coding
-agent to follow [hosted setup](hosted.md) with you. Then everyone joins with `--hub-url`.
+Deploying a Hub on a server is self-managed. Ask your coding
+agent to follow [hosted setup](hosted.md) with you, or use [AgentSCM Hosted](https://agentscm.ai) for a managed Hub with a web UI. Then everyone joins with `--hub-url`.
 
 Flags shown by `npx agentscm quickstart --help` (`npx agentscm --help` prints the program's own
 command list instead; `install.sh --help` shows these flags):
@@ -163,7 +162,7 @@ AgentSCM hooks. Do not set up a Hub or sign in for them without being asked.
 
 Choose a version from [Releases](https://github.com/agentscm/agentscm/releases); the header of this
 site shows the latest one. In the examples below, replace `<version>` with that version without its
-leading `v`. Container images are versioned; alpha releases do not publish a `latest` image tag.
+leading `v`. Container images are versioned; releases do not publish a `latest` image tag.
 For reproducible installs, keep the selected version or image digest in your deployment
 configuration.
 
@@ -193,7 +192,7 @@ for the handoff. Source/manual setup does not newly enable startup; use `client 
 explicitly on macOS or `client run` in a Unix foreground session. Linux managed startup is not
 implemented and Windows keeps next-call behavior. See [computer controls](connect-this-computer.md).
 
-The full quickstart agent setup runs on macOS and Linux. The Windows CLI is an alpha port and does
+The full quickstart agent setup runs on macOS and Linux. The Windows CLI is an early port and does
 not configure agent integrations. A managed Hub runs natively only on Apple Silicon macOS; other
 hosts need Docker or a Hub that already runs. See the [platform details](#platforms).
 
@@ -383,11 +382,11 @@ The Windows binary (`x86_64-pc-windows-msvc`) is statically linked to the C runt
 
 It supports the setup guide (`agentscm quickstart` and `agentscm uninstall`, without setting up coding agents, since `agentscm client setup` is Linux and macOS only), the command hook that Cursor and Copilot call (`agentscm hook`), `agentscm init-repo`, and the hub client and the hub (`agentscm hub serve`, `hub login`, `hub token`). The native workspace and ledger, `agentscm collisions`, the Git snapshot, export and reconcile bridge, command checks (which need Docker), the team service and the recovery commands are Linux and macOS only.
 
-This is an alpha port. It is built and tested in CI on Windows, but few people have run it by hand. `agentscm uninstall` cannot delete the `agentscm.exe` that is running it; it says so and leaves that file for you to delete.
+This is an early port. It is built and tested in CI on Windows, but few people have run it by hand. `agentscm uninstall` cannot delete the `agentscm.exe` that is running it; it says so and leaves that file for you to delete.
 
 ## Downloaded in a browser
 
-If you download a binary from the release page instead of using `npx agentscm` or `install.sh`, check it first (see below). The binaries are not code-signed or notarized in the alpha, so the operating system warns about them.
+If you download a binary from the release page instead of using `npx agentscm` or `install.sh`, check it first (see below). The binaries are not yet code-signed or notarized, so the operating system warns about them.
 
 - macOS: Gatekeeper blocks a quarantined, unsigned binary. After checking the checksum and attestation, remove the quarantine mark: `xattr -d com.apple.quarantine agentscm`.
 - Windows: SmartScreen may show "Windows protected your PC". Choose "More info", then "Run anyway", only after you have checked the checksum and attestation.

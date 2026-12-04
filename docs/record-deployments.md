@@ -4,7 +4,7 @@ title: "Record a deployment from a script"
 
 # Record a deployment from a script
 
-> **Alpha: not for production.** APIs, CLI, storage and schemas may change without migration. See the [README](../README.md) for status and the [changelog](../CHANGELOG.md) for known limits.
+> APIs, CLI, storage and schemas may change between releases. See the [README](../README.md) for status and the [changelog](../CHANGELOG.md) for known limits.
 
 The Hub learns that a merged change is live from the forge's own deployments. A GitHub Actions job with an `environment:`, or a deploy service's GitHub app, records one for you. A deploy that runs from a shell script records nothing, so the Hub cannot tell the change went out. `agentscm deployed` tells the Hub: one line at the end of the script.
 

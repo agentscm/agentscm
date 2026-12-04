@@ -4,7 +4,7 @@ title: "Native source-control architecture"
 
 # Native source-control architecture
 
-> **Alpha: not for production.** APIs, CLI, storage and schemas may change without migration. See the [README](../README.md) for status and the [changelog](../CHANGELOG.md) for known limits.
+> APIs, CLI, storage and schemas may change between releases. See the [README](../README.md) for status and the [changelog](../CHANGELOG.md) for known limits.
 
 AgentSCM is a native Rust source-control system for concurrent human and agent work. Git and the forge remain fully supported. Native source operations (checkpoints, reviews, landings, merge sessions) do not invoke Git, but collisions, snapshot capture, reconcile and export run the Git executable on the host. Collisions require Git 2.43 or newer; snapshot capture and reconcile check for 2.45.0 or newer; export has no version check of its own, so use 2.45 or newer throughout. The design targets incremental content-addressed source storage, selective reads, isolated workspaces, local offline work, conditional integration, automated review, audit evidence, privacy and self-hosting.
 
@@ -21,8 +21,8 @@ AgentSCM is a native Rust source-control system for concurrent human and agent w
 keeps its own hardened HTTPS pool. See [Agent sessions](hub.md#agent-sessions-mcp-and-hook-endpoints)
 for transport security, matching rules, deadlines and fail-open limits.
 
-## Alpha status
-The native engine is a local alpha: immutable blobs, persistent manifest trie, incremental revisions, selective reads/diff, a SQLite integration authority, bound local human approvals, durable journal/idempotency, CLI, read-only source HTTP API and container packaging. The local owner is trusted; no multi-tenant or production network-security claim is made. No native source garbage collector runs yet, so source objects persist until the operator removes the store. The current object encoding and API are experimental; a stable interoperable protocol requires conformance and migration work that is not yet done (see the [roadmap](roadmap.md)).
+## Current status
+The native engine is a local, single-operator profile: immutable blobs, persistent manifest trie, incremental revisions, selective reads/diff, a SQLite integration authority, bound local human approvals, durable journal/idempotency, CLI, read-only source HTTP API and container packaging. The local owner is trusted; no multi-tenant or production network-security claim is made. No native source garbage collector runs yet, so source objects persist until the operator removes the store. The current object encoding and API are experimental; a stable interoperable protocol requires conformance and migration work that is not yet done (see the [roadmap](roadmap.md)).
 
 The multi-user [coordination hub](hub.md) has its own database (SQLite or PostgreSQL), forge sign-in, agent tokens, intents and an event log. General Hub events are append-only; [stand-up work events](standup.md#storage-maintenance) support compaction with retained-history boundaries, automatically for history older than seven days and explicitly by an operator for anything newer. The opt-in [Community workspace](advanced/community-workspace.md) adds SQLite membership, settings and a durable execution queue. Operator-owned profiles join permitted Hub repositories to selected native stores and installed workflow requirements. This is a single-server trusted-team pilot, not a general multi-tenant native API.
 
@@ -39,7 +39,7 @@ conversation bodies are uploaded with best-effort redaction, readable by anyone 
 repository, and kept for a bounded retention period; while it is off, they stay in the local spool.
 It does not complete the wider privacy and recovery lifecycle.
 
-AgentSCM has no web interface or detached presentation startup. The existing
+The self-hosted engine serves no bundled web interface or detached presentation startup (the web UI is part of [AgentSCM Hosted](https://agentscm.ai)). The existing
 CLI provides [this computer's setup and controls](connect-this-computer.md). Explicit optional
 Hub hosting retains its API/authentication and data. The [repository explorer](repository-explorer.md) can still serve committed
 Git source, history and diffs alongside available local evidence through its separately configured

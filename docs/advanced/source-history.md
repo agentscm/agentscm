@@ -4,7 +4,7 @@ title: "Versioned source graphs and local inspection"
 
 # Versioned source graphs and local inspection
 
-> **Experimental (alpha).** This part of AgentSCM is not part of the main path, may change without migration, and has had limited testing. See the [advanced index](README.md).
+> **Experimental.** This part of AgentSCM is not part of the main path, may change without migration, and has had limited testing. See the [advanced index](README.md).
 
 Existing `AGSCM-R1\0` revision objects keep version 1, zero or one parent,
 and their exact bytes and SHA-256 IDs. The new `AGSCM-R2\0` encoding carries
@@ -51,7 +51,7 @@ examines that bound separately for each head. Graph state permits at most
 100,000 distinct revisions per head and 16 MiB of cursor bytes. State stores the
 visited set and frontier, so resume does not reread prior revisions; parsing and
 serializing the bounded cursor still costs work proportional to retained state.
-These limits are alpha operation bounds, not measured scale guarantees.
+These limits are default operation bounds, not measured scale guarantees.
 
 Unavailable graph/index objects return `needed_objects` and a continuation.
 First-parent history stops at an unavailable frontier so retrieval can resume

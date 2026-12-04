@@ -4,7 +4,7 @@ title: "Explicit authenticated Git transport"
 
 # Explicit authenticated Git transport
 
-> **Experimental (alpha).** HTTPS uses the standard Git smart-HTTP protocol;
+> **Experimental.** HTTPS uses the standard Git smart-HTTP protocol;
 > SSH uses an explicitly selected OpenSSH-compatible client. Local synthetic
 > qualification does not establish live GitHub/GitLab permissions or deployment.
 

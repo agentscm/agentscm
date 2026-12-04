@@ -4,7 +4,7 @@ title: "Trusted local CI devices"
 
 # Trusted local CI devices
 
-> **Experimental (alpha).** Administrator enrollment and a library check exist; nothing consumes the check in production yet. Tested with synthetic keys, an in-process fake forge and one host only.
+> **Experimental.** Administrator enrollment and a library check exist; nothing consumes the check in production yet. Tested with synthetic keys, an in-process fake forge and one host only.
 
 A trusted local CI device is an Ed25519 key that an administrator has authorized to sign local CI results for one repository on behalf of one person. This page describes the enrollment and authorization state and its limits. It is the device half of [immutable local CI plans](local-ci-plans.md); signing, execution and evidence verification are separate work.
 

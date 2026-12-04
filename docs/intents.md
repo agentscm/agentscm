@@ -4,7 +4,7 @@ title: "Who holds a file: warn agents before they collide"
 
 # Who holds a file: warn agents before they collide
 
-> **Alpha: not for production.** APIs, CLI, storage and schemas may change without migration. See the [README](../README.md) for status and the [changelog](../CHANGELOG.md) for known limits.
+> APIs, CLI, storage and schemas may change between releases. See the [README](../README.md) for status and the [changelog](../CHANGELOG.md) for known limits.
 
 The Hub tells your agent, by name, when another agent is already working on a file it is about
 to edit, and refuses that edit once. Nothing is locked: a repeat of the edit goes through.

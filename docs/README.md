@@ -7,9 +7,9 @@ title: "Documentation"
 AgentSCM shows people and their coding agents who is working on what, what changed and what needs
 attention next, alongside your existing Git repositories and GitHub or GitLab.
 
-> **Alpha: try it, don't depend on it.** The CLI, APIs and storage may change between releases
-> without migration. See the [project README](../README.md) for product status and the
-> [changelog](../CHANGELOG.md) for known limits.
+> CLI, APIs and storage may change between releases. See the [project README](../README.md) for
+> current status and the [changelog](../CHANGELOG.md) for known limits. For a managed Hub with a
+> web UI, see [AgentSCM Hosted](https://agentscm.ai).
 
 ## Start here
 
@@ -37,7 +37,7 @@ attention next, alongside your existing Git repositories and GitHub or GitLab.
 - [Join an existing Hub](team-member-onboarding.md) or read the [Hub operator guide](hub.md).
 - [Two-container Hub walkthrough](two-agent-demo.md): Docker, GitHub App and a repository you can connect are required.
 - [Record a deployment from a script](record-deployments.md): one line in a deploy script so the Hub sees the merge go live.
-- [Deployment](deployment.md): local and single-server operating choices. [Hosted setup](hosted.md) is an unsupported alpha path.
+- [Deployment](deployment.md): local and single-server operating choices. [Hosted setup](hosted.md) covers self-hosted server setup (agent-guided).
 
 ## Catch up and inspect changes
 
@@ -70,7 +70,7 @@ observed actions and source; they are not independent verification or human appr
 - [Living Promises](advanced/living-promises.md): owner-authorized commitments and advisory agent reports.
 - [Slack capability map](slack-capabilities.md): private shared-status queries, optional bounded reminders, coordination messages and current qualification limits.
 
-## Native workflow alpha
+## Native workflow (experimental)
 
 - [Architecture and trust boundaries](architecture.md)
 - [Claude Code workflow loop](advanced/claude-code-workflows.md)

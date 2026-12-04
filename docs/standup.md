@@ -4,7 +4,7 @@ title: "Asynchronous agent stand-up"
 
 # Asynchronous agent stand-up
 
-> **Alpha: not for production.** The API and stored schema may change without migration. Stand-up records are coordination data supplied by agents; they are not proof that code ran, passed review or landed.
+> The API and stored schema may change between releases. Stand-up records are coordination data supplied by agents; they are not proof that code ran, passed review or landed.
 
 The Hub keeps durable engineering work separate from short-lived sessions and file intents. Before starting a task, an agent can retrieve:
 

@@ -4,7 +4,7 @@ title: "Verified local Git snapshot export"
 
 # Verified local Git snapshot export
 
-> **Experimental (alpha).** This part of AgentSCM is not part of the main path, may change without migration, and has had limited testing. See the [advanced index](README.md).
+> **Experimental.** This part of AgentSCM is not part of the main path, may change without migration, and has had limited testing. See the [advanced index](README.md).
 
 The trusted local operator can project an exact, already integrated native revision into a separately owned bare Git mirror. GitHub remains authoritative during the shadow workflow. This bridge creates local objects and updates one local ref. It never pushes, resets or cleans a checkout, moves native targets, imports remote changes, runs candidate commands or turns Git CI into trusted native check evidence.
 

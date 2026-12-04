@@ -4,7 +4,7 @@ title: "Agreed Work overlaps and behavior dependencies"
 
 # Agreed Work overlaps and behavior dependencies
 
-> **Experimental alpha.** Synthetic fixtures cover SQLite and PostgreSQL, public HTTP/MCP/CLI requests and hook edit-check payloads. Installed agent sessions, two-machine delivery, live forges and deployed Hub operation remain unqualified. Git conflicts and review are separate checks.
+> **Experimental.** Synthetic fixtures cover SQLite and PostgreSQL, public HTTP/MCP/CLI requests and hook edit-check payloads. Installed agent sessions, two-machine delivery, live forges and deployed Hub operation remain unqualified. Git conflicts and review are separate checks.
 
 Declare every file the task intends to edit, including a shared store file. A path overlap says where reservations meet; it does not prove conflicting changes or equivalent intent. Two leads can explicitly agree to work on named files while each retains its own reservation and responsibility. A declaration about another Work's behavior is independent of file overlap.
 

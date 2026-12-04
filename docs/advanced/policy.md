@@ -4,7 +4,7 @@ title: "Installed policy assessment"
 
 # Installed policy assessment
 
-> **Experimental (alpha).** This part of AgentSCM is not part of the main path, may change without migration, and has had limited testing. See the [advanced index](README.md).
+> **Experimental.** This part of AgentSCM is not part of the main path, may change without migration, and has had limited testing. See the [advanced index](README.md).
 
 The `policy` library evaluates bounded, operator-installed requirements against
 supplied current records. It returns `satisfied`, `not_satisfied`, or

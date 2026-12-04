@@ -4,7 +4,7 @@ title: "Offline source synchronization"
 
 # Offline source synchronization
 
-> **Experimental (alpha).** This part of AgentSCM is not part of the main path, may change without migration, and has had limited testing. See the [advanced index](README.md).
+> **Experimental.** This part of AgentSCM is not part of the main path, may change without migration, and has had limited testing. See the [advanced index](README.md).
 
 AgentSCM exchanges native source through bounded local files. Run the same sequence in each direction to exchange divergent work:
 

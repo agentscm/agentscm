@@ -4,7 +4,7 @@ title: "Connect a team member to an existing Hub"
 
 # Connect a team member to an existing Hub
 
-> **Alpha: not for production.** APIs, CLI, storage and schemas may change without migration.
+> APIs, CLI, storage and schemas may change between releases.
 
 This guide is for a developer joining a repository that already uses a hosted AgentSCM
 Coordination Hub. It connects the developer's local coding agent. It does not deploy a Hub,
@@ -97,7 +97,7 @@ into the user configuration listed in [install](install.md#coding-agents-in-ever
 | --- | --- | --- |
 | Claude Code | AgentSCM plugin (session, prompt and pre-edit hooks, MCP server and skill), in both scopes. Coordination requests your session must answer appear when you send a prompt; a subagent's edit gets only a note that requests wait for its lead session | Review the plugin, then start a fresh session and confirm `plugin:agentscm:agentscm` with `/mcp`. See Anthropic's [plugin overview](https://claude.com/blog/claude-code-plugins) and [MCP guidance](https://support.claude.com/en/articles/14554922-claude-code-user-faq). |
 | Codex | AgentSCM plugin; AgentSCM block in `.codex/config.toml` | Open **Settings → Hooks**, reload hooks, review and trust AgentSCM, then start a fresh chat. Codex loads project configuration only for trusted projects, and plugin hooks still require review ([OpenAI plugin packaging](https://developers.openai.com/plugins/build/plugins)). |
-| Cursor | `.cursor/hooks.json` session and `postToolUse` hooks; `.cursor/mcp.json`; `.cursor/skills/coordinate-edits` | Trust the workspace, approve the MCP connection and start a fresh agent session. The edit hook warns after a matching edit; it is not a pre-edit refusal. See Cursor's [hooks](https://cursor.com/docs/hooks) and [agent security](https://cursor.com/docs/agent/security). |
+| Cursor | `.cursor/hooks.json` session and `postToolUse` hooks; `.cursor/mcp.json`; `.cursor/skills/coordinate-edits` | Trust the workspace, approve the MCP connection and start a fresh agent session. AgentSCM's current edit hook warns after a matching edit; pre-edit refusal is not wired for Cursor yet. See Cursor's [hooks](https://cursor.com/docs/hooks) and [agent security](https://cursor.com/docs/agent/security). |
 | GitHub Copilot | Version-1 native hooks in `.github/hooks/agentscm-client.json`; `.github/mcp.json` for Copilot CLI; `.vscode/mcp.json` for the VS Code Copilot harness; `.github/skills/coordinate-edits` | Trust the folder. Restart Copilot CLI after hook changes; in VS Code select the Copilot harness, then review and start the MCP server. See GitHub's [hook guidance](https://docs.github.com/en/copilot/how-tos/copilot-cli/customize-copilot/use-hooks), [CLI MCP guidance](https://docs.github.com/en/enterprise-cloud@latest/copilot/how-tos/copilot-cli/customize-copilot/add-mcp-servers) and [VS Code MCP guidance](https://docs.github.com/en/copilot/how-tos/provide-context/use-mcp-in-your-ide/extend-copilot-chat-with-mcp). |
 | Gemini CLI | `SessionStart`, `BeforeTool` and `SessionEnd` hooks plus MCP in `.gemini/settings.json`; `.gemini/skills/coordinate-edits` | Review the settings and restart Gemini CLI before verification. The native `BeforeTool` hook covers `write_file` and `replace`. See Gemini CLI's [configuration](https://github.com/google-gemini/gemini-cli/blob/main/docs/reference/configuration.md) and [hook reference](https://github.com/google-gemini/gemini-cli/blob/main/docs/hooks/reference.md). |
 

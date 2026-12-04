@@ -4,7 +4,7 @@ title: "Deployment"
 
 # Deployment
 
-> **Alpha: not for production.** APIs, CLI, storage and schemas may change without migration. See the [README](../README.md) for status and the [changelog](../CHANGELOG.md) for known limits.
+> APIs, CLI, storage and schemas may change between releases. See the [README](../README.md) for status and the [changelog](../CHANGELOG.md) for known limits.
 
 AgentSCM can run as a native process or an OCI container. The two server commands are different products: `agentscm hub serve` is the authenticated coordination and Community workspace service, while `agentscm serve` is an unauthenticated read-only native source API. Never expose the latter as if it were the Hub. General Hub database, object-store, forge and credential configuration is documented in the [Hub guide](hub.md); this page defines the selected local Community workspace pilot and the boundary of the stock image.
 
@@ -29,7 +29,7 @@ The paths and hostname are synthetic. Keep the database, objects, secrets, works
 
 ### Compatible artifact and configuration pinning
 
-Use the same exact released or reviewed locally built `agentscm` artifact bytes for the Hub process and every `agentscm agent-task` operator/collector invocation in this pilot. Record its version, source revision or release identifier, SHA-256 and absolute supervisor path. The alpha does not promise cross-version compatibility among the Hub facade, task schemas, native authority and collector state.
+Use the same exact released or reviewed locally built `agentscm` artifact bytes for the Hub process and every `agentscm agent-task` operator/collector invocation in this pilot. Record its version, source revision or release identifier, SHA-256 and absolute supervisor path. This pilot does not promise cross-version compatibility among the Hub facade, task schemas, native authority and collector state.
 
 Record the exact reviewed bytes and SHA-256 for `workspace.json`, `execution.json`, each enrollment and collector-profile JSON document, and the supervisor configuration. Also record the operator paths bound by those documents: native data directory, collector state, signing key, token file, Docker executable/socket for a command collector, or Claude Code executable for a review collector. The execution file is strict version 1 and rejects unknown fields. A configured requirement digest, runtime identity or executable digest is part of the selection; changing it is a new reviewed configuration, not an in-place compatibility assumption.
 
@@ -75,13 +75,13 @@ docker run --rm \
   agentscm
 ```
 
-Compose applies the same loopback publication, read-only root filesystem, dropped capabilities, non-root user, durable named volume, and alpha resource limits:
+Compose applies the same loopback publication, read-only root filesystem, dropped capabilities, non-root user, durable named volume, and default resource limits:
 
 ```sh
 docker compose up --build
 ```
 
-The release workflow publishes `ghcr.io/agentscm/agentscm:<version>` for each release tag, with a build-provenance attestation and no `latest` tag during alpha (see [verifying images](../SECURITY.md#verifying-images)); you can also build the image yourself as above. CI builds the image and runs a smoke test (`.github/docker-smoke.sh`) on every change. Before a release, refresh base-image digests in a reviewed pull request, inspect the base image's platform manifests and current security advisories, rebuild, and run the native and container smoke tests. Digest pinning fixes the selected base bytes; it does not by itself prove a reproducible application build.
+The release workflow publishes `ghcr.io/agentscm/agentscm:<version>` for each release tag, with a build-provenance attestation and no `latest` tag (see [verifying images](../SECURITY.md#verifying-images)); you can also build the image yourself as above. CI builds the image and runs a smoke test (`.github/docker-smoke.sh`) on every change. Before a release, refresh base-image digests in a reviewed pull request, inspect the base image's platform manifests and current security advisories, rebuild, and run the native and container smoke tests. Digest pinning fixes the selected base bytes; it does not by itself prove a reproducible application build.
 
 Stop the process and every native, collector, Git/mirror and publication writer before a filesystem copy. The selected Community workspace pilot now has one qualified procedure: a cold same-host restore to the same absolute paths, with every inventoried SQLite database checkpointed and closed, a private path/type/mode/digest manifest, old roots isolated, preflight before constructors run, and post-snapshot revocations reapplied from an independent denial ledger before ingress opens. Follow the exact [operations and recovery checklist](advanced/community-workspace.md#operations-and-recovery). This is synthetic single-host evidence, not online backup, relocation, automatic failover, HA, a live forge or real-runtime qualification. Internal native recovery still refuses retained attachments; Git exports remain source interchange rather than backups of authority, approval or workflow state. Retention leases are not implemented.
 
@@ -95,7 +95,7 @@ cargo build --release --locked
 ./target/release/agentscm --data-dir /srv/agentscm serve --bind 127.0.0.1:7331
 ```
 
-The `serve` command serves a read-only JSON API under `/v1/*` plus `/health`, and has no web interface. The coordination hub (`agentscm hub serve`) has no web interface either.
+The `serve` command serves a read-only JSON API under `/v1/*` plus `/health`, and the self-hosted engine serves no bundled web interface (`agentscm hub serve` serves APIs only; the web UI is part of [AgentSCM Hosted](https://agentscm.ai)).
 
 The loopback default keeps the unauthenticated API local. `serve` refuses a non-loopback `--bind` unless you also pass `--public`, as `hub serve` does. With `--public`, source reads are exposed to that network, so the service needs an operator-managed authenticated proxy and transport security. The CLI remains available while the service runs. SQLite serializes authority writes; run administrative CLI commands against local durable storage.
 

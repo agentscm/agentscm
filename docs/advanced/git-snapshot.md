@@ -4,7 +4,7 @@ title: "Git snapshot capture"
 
 # Git snapshot capture
 
-> **Experimental (alpha).** This part of AgentSCM is not part of the main path, may change without migration, and has had limited testing. See the [advanced index](README.md).
+> **Experimental.** This part of AgentSCM is not part of the main path, may change without migration, and has had limited testing. See the [advanced index](README.md).
 
 `agentscm git-snapshot` turns one explicit, clean Git commit into one native root revision (no parent) and writes a machine-readable receipt. After capture, work continues with native commands only; Git is not needed.
 

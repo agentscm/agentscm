@@ -4,7 +4,7 @@ title: "Advanced and experimental"
 
 # Advanced and experimental
 
-> **Experimental (alpha).** Everything in this section is outside the main path (collision warnings, work intents and the hub), may change without migration, and has had limited testing. See the [README](../../README.md) for status and the [changelog](../../CHANGELOG.md) for known limits.
+> **Experimental.** Everything in this section is outside the main path (collision warnings, work intents and the hub), may change without migration, and has had limited testing. See the [README](../../README.md) for status and the [changelog](../../CHANGELOG.md) for known limits.
 
 AgentSCM also contains an immutable ledger for exact revisions, their review contexts, approvals and protected-branch moves, plus bridges to and from Git. These parts work on a local, single-operator install and are described here for people who want to try them.
 

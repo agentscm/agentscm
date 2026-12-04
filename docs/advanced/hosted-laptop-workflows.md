@@ -4,7 +4,7 @@ title: "Hosted laptop workflows"
 
 # Hosted laptop workflows
 
-> **Experimental (alpha).** This profile connects a laptop workspace to one
+> **Experimental.** This profile connects a laptop workspace to one
 > operator-configured AgentSCM hub. It has been exercised against local synthetic
 > servers. It has not been qualified between two physical machines or against an
 > Internet-facing deployment.

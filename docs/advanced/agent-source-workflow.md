@@ -4,7 +4,7 @@ title: "Agent source selection: start small, expand when needed"
 
 # Agent source selection: start small, expand when needed
 
-> **Experimental, trusted-local alpha.** This is agent-followed guidance over existing CLI
+> **Experimental, trusted-local.** This is agent-followed guidance over existing CLI
 > operations, not a virtual filesystem, automatic dependency resolver or permission boundary.
 
 The agent handles source selection as part of starting and continuing a task. A person should

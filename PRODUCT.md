@@ -35,7 +35,7 @@ The main path works alongside existing Git repositories, coding agents and GitHu
 - Scope conflicts can create durable directed requests for the affected leads. Leads receive, acknowledge and reply through authenticated MCP or HTTP flows. Reading the queue does not acknowledge or answer a request.
 - Request status distinguishes pending receipt, pending replies, responses, resolution and withdrawal. Detection remains separate because an overlap does not itself prove a request was delivered.
 - Checkpoints do not prove execution, review, acceptance or landing.
-- The current implementation is alpha; real-client and production deployment qualification are separate.
+- Real-client and production deployment qualification remain separate from the current implementation.
 
 ## Brand Commitments
 

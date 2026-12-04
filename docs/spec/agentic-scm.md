@@ -17,7 +17,7 @@ against the code in this repository:
 The [roadmap](../roadmap.md) additionally marks some Implemented rows
 **Experimental** (isolated command checks, forge observation and GitHub
 publication, which are exercised only against fakes or a narrow environment).
-AgentSCM is alpha software, not for production.
+AgentSCM is under active development; CLI, APIs and storage may change between releases.
 
 Version 0.2 adds the coordination hub, declared intents with notices, isolated
 container checks and an optional path to cutover (section 7). Like 0.1, it is a
@@ -323,7 +323,7 @@ Comparing every pair of lines of work grows quadratically; a tool SHOULD run
 
 Status: Git collision scans are **Implemented** for local Git repositories.
 Declared intents and notices are **Implemented** as the hub's Work holds and the session holds
-its agents' edit hooks and MCP endpoint report (multi-user, alpha).
+its agents' edit hooks and MCP endpoint report (multi-user).
 **Proposed:** comparing intents with Git branches and worktrees (today intents
 are compared only with other intents, and collision scans only with Git); push
 delivery. Related

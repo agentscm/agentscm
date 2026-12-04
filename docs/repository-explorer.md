@@ -6,9 +6,9 @@ title: "Repository explorer"
 
 The repository explorer connects committed Git source with its history and locally retained
 agent evidence through a read-only HTTP API served by `agentscm serve` (see [Read API](#read-api)).
-AgentSCM has no web interface for it.
+There is no web interface for the local repository explorer ([AgentSCM Hosted](https://agentscm.ai) provides browser views for shared Hub coordination, not local checkout source browsing).
 
-This is a read-only alpha feature for Unix hosts. It reads one checkout selected by the local
+This is a read-only feature for Unix hosts. It reads one checkout selected by the local
 operator. It does not fetch, check out a branch, run an agent or execute a check.
 
 ## Connect the optional read-only API

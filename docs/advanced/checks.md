@@ -4,7 +4,7 @@ title: "Trusted automated checks"
 
 # Trusted automated checks
 
-> **Experimental (alpha).** This part of AgentSCM is not part of the main path, may change without migration, and has had limited testing. See the [advanced index](README.md).
+> **Experimental.** This part of AgentSCM is not part of the main path, may change without migration, and has had limited testing. See the [advanced index](README.md).
 
 AgentSCM records check attempts and evidence against an exact native source and review subject. Check success is evidence about one execution. It is separate from human approval, installed policy sufficiency and integration authority.
 
@@ -143,4 +143,4 @@ ModelAdapter::assess(
 
 `ModelRequest` binds the same check subject, allowed source paths and one installed provider/model scope. `BoundedSource` enforces and records file, read and byte coverage. `ModelBudget` fixes attempts, wall time, source reads/bytes, prompt bytes, input/output tokens and cost micros when a pinned price schedule or provider control makes that monetary cap provable. There is no automatic provider fallback. `ModelOutcome` records requested and observed provider/model identities, usage, stop reason, findings, coverage and unresolved scope. Unknown identity, partial capture or exceeded/unprovable budget is incomplete. A model returns an assessment only and cannot issue trusted execution evidence or authorization. No model call or cloud credential is part of this version.
 
-Full completion requires a qualified isolated test command, one bounded real model-adapter run, named policy evaluation distinct from evidence truth, atomic admission revalidation, privacy/provider controls, authenticated portable evidence, retention/deletion, PostgreSQL/object-store equivalence and the committed recovery/fencing tests. Until those pass, AgentSCM remains a trusted-local alpha and makes no hostile-worker or production automated-review claim.
+Full completion requires a qualified isolated test command, one bounded real model-adapter run, named policy evaluation distinct from evidence truth, atomic admission revalidation, privacy/provider controls, authenticated portable evidence, retention/deletion, PostgreSQL/object-store equivalence and the committed recovery/fencing tests. Until those pass, this native review path remains experimental and trusted-local, with no hostile-worker or production automated-review claim.

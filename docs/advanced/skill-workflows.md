@@ -4,7 +4,7 @@ title: "Source-bound skill workflows"
 
 # Source-bound skill workflows
 
-> **Experimental (alpha).** This local workflow profile has limited testing and its CLI,
+> **Experimental.** This local workflow profile has limited testing and its CLI,
 > schema and storage may change without migration. It runs against an existing native AgentSCM
 > data directory owned by the local operator.
 

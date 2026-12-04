@@ -4,7 +4,7 @@ title: "Portable evidence verifier"
 
 # Portable evidence verifier
 
-> **Experimental (alpha).** This part of AgentSCM is not part of the main path, may change without migration, and has had limited testing. See the [advanced index](README.md).
+> **Experimental.** This part of AgentSCM is not part of the main path, may change without migration, and has had limited testing. See the [advanced index](README.md).
 
 `tools/portable-verifier` is a separate Rust package for inspecting portable
 evidence without linking the AgentSCM engine. It implements the

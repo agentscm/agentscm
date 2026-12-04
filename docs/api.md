@@ -4,9 +4,9 @@ title: "Read-only HTTP API"
 
 # Read-only HTTP API
 
-> **Alpha: not for production.** APIs, CLI, storage and schemas may change without migration. See the [README](../README.md) for status and the [changelog](../CHANGELOG.md) for known limits.
+> APIs, CLI, storage and schemas may change between releases. See the [README](../README.md) for status and the [changelog](../CHANGELOG.md) for known limits.
 
-`agentscm serve` exposes a read-only JSON API and `/health`. It has no web interface.
+`agentscm serve` exposes a read-only JSON API and `/health`. The self-hosted engine serves no bundled web interface (the web UI is part of [AgentSCM Hosted](https://agentscm.ai)).
 The CLI and this API are the supported surface. `GET /v1/collisions` belongs to the main path;
 the revision, diff and workflow routes read the experimental native store (see
 [advanced](advanced/README.md)).

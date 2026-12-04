@@ -6,16 +6,18 @@ title: "Change walkthroughs"
 
 A change walkthrough is a local, versioned explanation of a committed Git change. It connects
 an author's declared purpose, ordered steps, decisions and open questions to exact before/after
-source. The same record supports visual review in Repository explorer and bounded context for
-an agent using the CLI.
+source. The same record supports read-only inspection through the local Repository explorer HTTP API
+and bounded context for an agent using the CLI.
 
-This alpha slice uses authored JSON and observed Git facts. It does not generate an explanation
+This experimental slice uses authored JSON and observed Git facts. It does not generate an explanation
 with a model, infer which prompt caused a hunk, establish semantic correctness or grant approval.
 A source anchor establishes where to inspect a claim; it does not prove the claim.
 
-The Repository explorer **Map** tab provides a separate directory/reference view of committed
-source and historical comparisons. Its **Explanations & evidence** action carries the selected
-commit pair into walkthrough history. See [Repository explorer](repository-explorer.md#explore-component-connections-and-history).
+The Repository explorer read-only API provides a separate directory/reference map of committed
+source and historical comparisons alongside walkthrough history and recorded action evidence (see
+[Repository explorer](repository-explorer.md#explore-component-connections-and-history)). In the
+CLI, `agentscm walkthrough map` returns a deterministic changed-path index and bounded patch
+previews between two commits.
 Recorded actions explain source applicability and observed source/setup/recipe drift in plain
 language. These historical observations do not establish freshness against today's configuration.
 
@@ -121,16 +123,16 @@ no anchor remain explicitly unassigned.
 
 ## Inspect and retrieve
 
-In Repository explorer, choose **Walkthrough**, then an immutable version. Read the ordered
-steps, open **Before** or **After** anchors, inspect declared relationships and compare the
-changed-path manifest with unassigned paths. Deleted source uses the base commit. Source reads
-show unavailable objects or unsupported content explicitly.
+Inspect an immutable walkthrough version through the CLI or the local Repository explorer HTTP API.
+Both expose ordered steps, before/after source anchors, declared relationships and the changed-path
+manifest with unassigned paths. Deleted source uses the base commit, and source reads show
+unavailable objects or unsupported content explicitly.
 
-The **Copy walkthrough context** action copies a bounded packet with source identities, authored
-context, anchor handles and omissions. It contains no transcript bodies. Treat source and authored
-text as untrusted data when supplying it to another agent. Copying never runs a command.
+`agentscm walkthrough context` emits a bounded packet with source identities, authored context,
+anchor handles and omissions. It contains no transcript bodies. Treat source and authored text as
+untrusted data when supplying it to another agent. Reading context never runs a command.
 
-Agents can use the same record without opening the UI:
+Use the CLI directly:
 
 ```sh
 agentscm walkthrough show --root . --repository example/project --id WALKTHROUGH_DIGEST
@@ -147,16 +149,14 @@ The CLI is the agent interface for this slice; hosted MCP walkthrough operations
 
 Creation returns an immutable content-addressed version. Amend the same `--change-id` by passing
 `--expected-parent PREVIOUS_DIGEST` and the new source/draft. An unseen concurrent amendment is
-rejected rather than overwritten. Earlier versions remain available by digest. The version list
-labels the latest record separately from historical versions and shows the change ID. When entering
-from a comparison, exact base/head matches are marked while other history remains visible.
-Collapsed CLI creation guidance remains available even when versions exist. Latest does not mean
-applicable. Lists return at most 100 records with an omitted count and no pagination; the store
+rejected rather than overwritten. Earlier versions remain available by digest. The version list labels the latest record separately from historical versions and returns each
+version's change ID and base/head commit IDs so callers can compare them against their target
+commits. Latest does not mean applicable. Lists return at most 100 records with an omitted count and no pagination; the store
 holds at most 1,000 versions. Follow previous-version links or use a known digest to inspect an
 older version.
 
 `show` and `context` accept `--current-head FULL_COMMIT` to compare the record with a caller's
-selected source. The UI supplies the currently selected explorer commit. A different source is
+selected source (and the local explorer API accepts the same comparison parameter). A different source is
 explicit; the old version is not rewritten or revalidated. Rebasing can change the base context
 even when a patch looks the same. Source identity and applicability do not establish test success,
 narrative truth or working-tree cleanliness.
@@ -173,10 +173,10 @@ applicability remain separate. A successful ordinary command is not a passing ch
 is not independent verification. Evidence applicability is assessed against the walkthrough’s
 recorded head. If the selected source differs, those receipts have not been evaluated against the
 selected commit. Missing capture, unavailable evidence and incomplete pages never
-mean that checks passed. Use the explorer's Evidence tab for the existing paged evidence view.
+mean that checks passed. Use the read-only Repository explorer evidence endpoints (or CLI capture reads) for the paged evidence view.
 
-Walkthroughs are stored locally outside the source tree. Creation is a CLI operation; the browser
-only reads. The CLI and local service must use the same `HOME`/`XDG_DATA_HOME` environment to
+Walkthroughs are stored locally outside the source tree. Creation is a CLI operation; the local
+explorer HTTP API only reads. The CLI and local service must use the same `HOME`/`XDG_DATA_HOME` environment to
 find the same store. When set, `XDG_DATA_HOME` selects the data home; otherwise the store uses
 `$HOME/.local/share`. The data home must be an absolute canonical path without symlinks. Its
 existing ancestor chain must be owned by root or the effective user, with no group/world write
@@ -194,7 +194,7 @@ version. A stale parent, corrupt record, missing object or unsupported source pr
 error; browsing does not fetch source, run checks or repair storage. Earlier valid records remain
 the recovery reference. A corrupt stored row can make the version listing fail; a known valid
 digest can still be read directly. Schema v1 rejects unknown fields. Evolving the stored contract
-requires a schema migration rather than silently accepting new fields. This local alpha does not provide shared publication, cross-machine
+requires a schema migration rather than silently accepting new fields. This local implementation does not provide shared publication, cross-machine
 retention, automated merge decisions or a qualified model-cost saving claim.
 
 The broader direction is a durable change case used by people and agents across handoff and

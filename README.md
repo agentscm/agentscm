@@ -16,9 +16,9 @@ source and saved agent conversations to that view. Experimental native workflows
 revision-bound checks, review and explicit human approval; adopting coordination does
 not require migrating your repository.
 
-> **Alpha: try it, don't depend on it.** CLI, APIs and storage may change without migration.
-> Production security and scale are not qualified. Git and your forge retain their merge
-> authority; native landing requirements do not protect raw Git pushes or forge merges.
+> Production security and scale are not qualified, and CLI, APIs and storage may change without
+> automatic migration. Git and your forge retain their merge authority; optional native landing
+> requirements do not protect raw Git pushes or forge merges.
 
 [Install](docs/install.md) · [Supported agents](docs/agents.md) ·
 [Documentation](docs/README.md) · [Releases](https://github.com/agentscm/agentscm/releases)
@@ -77,17 +77,18 @@ npx agentscm client status --check
 npx agentscm client doctor
 ```
 
-AgentSCM has no web interface. The CLI retains setup, sharing controls, sign-out, diagnostics and recovery; see
-[this computer](docs/connect-this-computer.md).
+The self-hosted engine ships no bundled web interface; the CLI retains setup, sharing controls,
+sign-out, diagnostics and recovery (see [this computer](docs/connect-this-computer.md)). For a
+managed Hub with a web UI, see [AgentSCM Hosted](https://agentscm.ai).
 
 See [install options](docs/install.md) for platform/runtime requirements, `--only`, `--dry-run`,
 containers and uninstall (`npx agentscm uninstall`). A managed native Hub is qualified on Apple
-Silicon macOS; Docker is an explicit fallback. Server deployment is
-[agent-guided and unsupported in the alpha](docs/hosted.md).
+Silicon macOS; Docker is an explicit fallback. Self-hosted server deployment is
+[agent-guided](docs/hosted.md).
 
 ## What you can do
 
-| Need | Available alpha capability | Start here |
+| Need | Available capability | Start here |
 |---|---|---|
 | Continue during a forge disconnection | Private task context, local command receipts, saved PR/MR drafts and explicit read-only GitHub/GitLab revalidation | [Continuity preparation](docs/continuity.md) |
 | Catch up before taking over | Durable work claims, checkpoints, blockers, handovers and bounded agent briefings | [Stand-up and catch-up](docs/standup.md) |
@@ -101,8 +102,10 @@ Silicon macOS; Docker is an explicit fallback. Server deployment is
 | Pilot controlled native landing | Immutable revisions, pinned checks, bounded Claude Code review and human approval checked at native admission | [Native workflow loop](docs/advanced/claude-code-workflows.md) |
 
 Coordination is **not locking**. Supported hooks refuse the first contested edit once per
-session and file; a repeat passes, and hook failures let edits through. Cursor receives a
-note after the edit; MCP-only clients receive advice. Shell writes are not checked
+session and file; a repeat passes, and handled Hub outages or hook timeouts let edits through
+(Copilot CLI command hooks fail closed on a missing command, crash or other non-timeout non-zero
+exit; see [Hooks fail open](docs/agents.md#hooks-fail-open)). Cursor is currently wired for
+post-edit notes; MCP-only clients receive advice. Shell writes are not checked
 beforehand; Claude Code and Codex hooks report which files a shell call changed only after it
 ran. Only announced work is visible, and
 same-file overlap is not proof of conflict. See [support boundaries](docs/agents.md).
@@ -167,7 +170,7 @@ AgentSCM does not configure branch protection or grant forge merge authority. An
 a session report or an advisory status cannot authorize different source. Moving authority from
 Git to the native ledger remains a separate proposed cutover, described in the [roadmap](docs/roadmap.md).
 
-## Operating the alpha
+## Operating a self-hosted Hub
 
 - **You run the Hub.** Shared data goes to the service you configure. Review its
   [data handling](docs/hub.md#data-the-hub-stores) and [deployment guide](docs/deployment.md).

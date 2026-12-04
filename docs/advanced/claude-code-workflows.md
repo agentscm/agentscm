@@ -4,7 +4,7 @@ title: "Claude Code workflow loop"
 
 # Claude Code workflow loop
 
-> Experimental, trusted-local alpha. Use synthetic or approved source first. The local
+> **Experimental, trusted-local.** Use synthetic or approved source first. The local
 > controller, installed Claude CLI, managed host policy and authority directory are trusted.
 > This is not a hostile-host sandbox or a general hosted runner.
 
@@ -48,7 +48,7 @@ agentscm --data-dir /path/to/native-data skill-workflow configure CHANGE_ID \
 
 This operator action creates the starter graph: required `tests`, then required `review`.
 It updates the Change's command context, installs a target requirement and advances policy.
-The requirement pins the graph, model selection, skill and recipe bytes. The alpha profile
+The requirement pins the graph, model selection, skill and recipe bytes. This experimental profile
 allows only the first immutable requirement per target; it has no update/remove operation.
 Configuration requires a context without a separate source-path recipe. Skill, source and model
 preflight rejects invalid setup before mutation. Explicit configuration refreshes an otherwise

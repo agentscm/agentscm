@@ -36,7 +36,7 @@ export default defineConfig({
           { label: 'Join a team Hub', link: '/team-member-onboarding/' },
           { label: 'Telemetry', link: '/telemetry/' },
         ] },
-        { label: 'Native alpha', items: [
+        { label: 'Native workflows', items: [
           { label: 'Claude Code workflow loop', link: '/advanced/claude-code-workflows/' },
           { label: 'Community workspace', link: '/advanced/community-workspace/' },
           { label: 'Architecture', link: '/architecture/' },

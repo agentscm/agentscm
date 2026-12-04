@@ -5,7 +5,7 @@ title: "Local change capture"
 # Local change capture
 
 AgentSCM can retain a bounded local account of an agent session and bind an observed command to
-the source, recipe, and setup that existed before it ran. This is an alpha capture path. It does
+the source, recipe, and setup that existed before it ran. This is an early capture path. It does
 not grant approval, claim that an agent is trustworthy, or turn a local developer checkout into a
 protected execution environment.
 
@@ -149,7 +149,7 @@ one priority `capture_interrupted` pause marker, and remains fail-open.
 
 ## Sharing conversations with the Hub
 
-This is alpha. A session in `shared-conversation` mode retains the same selected bodies as
+A session in `shared-conversation` mode retains the same selected bodies as
 `local-conversation` (visible prompts, assistant messages, tool input and tool results; never
 thinking blocks), but scrubs each one for secrets before it is written to the spool and then
 uploads it to the Hub's object store.

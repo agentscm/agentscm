@@ -4,7 +4,7 @@ title: "Autopsy: how often did your own sessions collide?"
 
 # Autopsy: how often did your own sessions collide?
 
-> **Alpha: not for production.** APIs, CLI, storage and schemas may change without migration. See the [README](../README.md) for status and the [changelog](../CHANGELOG.md) for known limits.
+> APIs, CLI, storage and schemas may change between releases. See the [README](../README.md) for status and the [changelog](../CHANGELOG.md) for known limits.
 
 `agentscm autopsy` answers one question about the repository you are in: in the last few days, how often did two of your own Claude Code sessions edit the same file while the other still held it? The analysis is read-only and local, and needs no account or hub. If product usage telemetry is configured and enabled, running the command may record one coarse `autopsy` feature outcome for the UTC day; log contents, report results and paths are not included. See [usage telemetry](telemetry.md).
 

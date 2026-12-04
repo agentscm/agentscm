@@ -4,7 +4,7 @@ title: "Reusable immutable source reads"
 
 # Reusable immutable source reads
 
-> **Experimental (alpha).** This part of AgentSCM is not part of the main path, may change without migration, and has had limited testing. See the [advanced index](README.md).
+> **Experimental.** This part of AgentSCM is not part of the main path, may change without migration, and has had limited testing. See the [advanced index](README.md).
 
 `store::SourceReader` reads native source objects through an
 `EncodedObjectReader` supplied by a controller. It shares the production codec,

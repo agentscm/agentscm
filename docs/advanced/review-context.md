@@ -4,7 +4,7 @@ title: "Review contexts"
 
 # Review contexts
 
-> **Experimental (alpha).** This part of AgentSCM is not part of the main path, may change without migration, and has had limited testing. See the [advanced index](README.md).
+> **Experimental.** This part of AgentSCM is not part of the main path, may change without migration, and has had limited testing. See the [advanced index](README.md).
 
 A source Revision identifies immutable source. A Change identifies a continuing line of work. A ReviewContext identifies the exact task and declared inputs being approved. Changing criteria or a recipe creates a new context without changing source identity.
 

@@ -4,7 +4,7 @@ title: "Local workspace snapshot timeline"
 
 # Local workspace snapshot timeline
 
-> **Experimental (alpha).** This local native-workspace feature may change without migration.
+> **Experimental.** This local native-workspace feature may change without migration.
 > It is not an attached-Git history, backup system, approval record or automatic agent audit.
 
 The workspace timeline records selected observations of an existing native AgentSCM workspace.

@@ -4,7 +4,7 @@ title: "Portable evidence"
 
 # Portable evidence
 
-> **Experimental (alpha).** This part of AgentSCM is not part of the main path, may change without migration, and has had limited testing. See the [advanced index](README.md).
+> **Experimental.** This part of AgentSCM is not part of the main path, may change without migration, and has had limited testing. See the [advanced index](README.md).
 
 AgentSCM's portable evidence format carries one bounded, detached Ed25519
 signature over a complete check-attempt claim. It is a pure interchange and

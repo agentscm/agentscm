@@ -4,7 +4,7 @@ title: "Isolated command checks"
 
 # Isolated command checks
 
-> **Experimental (alpha).** This part of AgentSCM is not part of the main path, may change without migration, and has had limited testing. See the [advanced index](README.md).
+> **Experimental.** This part of AgentSCM is not part of the main path, may change without migration, and has had limited testing. See the [advanced index](README.md).
 
 Isolated command checks run through the Unix-host `execution` Rust library module, which collects a command result for an exact `CheckSubject`. It is separate from the built-in `source_paths/v1` check; the durable `command/v1` check below connects it to the authority. The collector itself does not install policy, issue signatures, grant approval or move targets. The controller and its local filesystem, Docker executable, daemon and acquired image are trusted.
 

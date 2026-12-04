@@ -4,7 +4,7 @@ title: "Explicit local Git remote exchange"
 
 # Explicit local Git remote exchange
 
-> **Experimental (alpha).** This transport supports one operator-trusted local bare
+> **Experimental.** This transport supports one operator-trusted local bare
 > SHA-1 remote. HTTPS, SSH, authentication, GitHub/GitLab code synchronization and
 > PR/MR creation are outside this local profile. See [authenticated HTTPS/SSH
 > transport](git-remote-network.md) for explicit network access.

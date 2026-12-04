@@ -4,7 +4,7 @@ title: "Work insights"
 
 # Work insights
 
-> **Alpha: not for production.** The API and storage schema may change without migration.
+> The API and storage schema may change between releases.
 
 Work insights provide a bounded, repository-scoped view of reported work duration, coordination signals, usage reports and stored publication observations. They are available to the same repository readers as other Hub reads. The API defaults to a seven-day window and returns at most 20 work items per page.
 

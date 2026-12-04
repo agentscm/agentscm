@@ -4,7 +4,7 @@ title: "Usage telemetry"
 
 # Usage telemetry
 
-> **Staged and inactive by default in this source checkout.** Published alpha releases before this change do not contain product telemetry. This capability cannot transmit until an operator configures an HTTPS endpoint and a data-handling profile and the user-facing notice and choice are completed. AgentSCM has no production telemetry endpoint configured or deployed today.
+> **Staged and inactive by default in this source checkout.** Earlier releases before this change do not contain product telemetry. This capability cannot transmit until an operator configures an HTTPS endpoint and a data-handling profile and the user-facing notice and choice are completed. AgentSCM has no production telemetry endpoint configured or deployed today.
 
 AgentSCM can collect bounded product usage indicators to help the maintainers understand installation, first use and which coarse feature areas are used. It does not treat a stable identifier as anonymous, and its profiles are configuration controls rather than a guarantee of compliance in every jurisdiction.
 

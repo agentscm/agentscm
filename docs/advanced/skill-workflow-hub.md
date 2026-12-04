@@ -4,7 +4,7 @@ title: "Authenticated hub reads for skill workflows"
 
 # Authenticated hub reads for skill workflows
 
-> **Experimental (alpha).** The hub can expose retained native skill workflow status only when
+> **Experimental.** The hub can expose retained native skill workflow status only when
 > its operator explicitly maps a hub repository to an existing native store. The mapping grants
 > read access; it does not grant execution, resumption, cancellation, approval or admission.
 

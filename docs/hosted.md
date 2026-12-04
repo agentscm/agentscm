@@ -4,7 +4,7 @@ title: "Hosted hub setup (agent-guided)"
 
 # Hosted hub setup (agent-guided)
 
-> **Operating a hosted hub is not supported in the alpha. It will likely break and is not for production.** APIs, CLI, storage and schemas may change without migration, and the authority database cannot be downgraded. Nobody is on call for a hosted hub. See the [changelog](../CHANGELOG.md) for known limits.
+> **Self-hosted server deployment is self-managed and not qualified for production.** APIs, CLI, storage and schemas may change without automatic migration, the authority database cannot be downgraded, and nobody is on call for a self-hosted hub. For a managed Hub with a web UI, see [AgentSCM Hosted](https://agentscm.ai). See the [changelog](../CHANGELOG.md) for known limits.
 
 This guide is for a coding agent working through a hosted hub setup with a person. A hosted hub is one shared `agentscm hub serve` process on a server, which a team's agents connect to over HTTPS.
 
@@ -130,7 +130,7 @@ A passing `check` proves only the local binding. See [Verify trust and behavior]
 - Revoked or expired tokens do not release their intents. (Browser sign-ins and computer credentials are stored in the Hub's database, so a restart does not sign anyone out.)
 - Nothing is locked. Intents and collision warnings are advice. Only edit and write tool calls are announced before they run. Shell writes are not announced; Claude Code and Codex hooks can report afterwards which files a shell call changed (see [shell-call observation](agents.md#shell-call-observation)).
 - GitHub and GitLab sync and GitHub publishing have been tested only against in-process fakes, not live forges. `agentscm hub publish` cannot create GitLab merge requests; attached-worktree candidate merge requests are tested only against a fake GitLab.
-- Schemas may change between alpha releases without migration. Back up before upgrading, and use the same `agentscm` version on the hub and clients. SQLite backup is cold: stop the hub first ([backup](hub.md#running-in-containers)).
+- Schemas may change between releases without automatic migration. Back up before upgrading, and use the same `agentscm` version on the hub and clients. SQLite backup is cold: stop the hub first ([backup](hub.md#running-in-containers)).
 - One writable hub process per data directory. There is no high availability, failover or online backup, and nothing is measured at tens or hundreds of agents.
 - The stock `Dockerfile` default command runs the unauthenticated read-only `agentscm serve`. Use `compose.hub.yaml` (which runs `hub serve`) and never expose `serve` on a network.
 - Windows supports only a subset of commands. The five agent integrations are candidate behavior and are not fully qualified against a hosted hub.

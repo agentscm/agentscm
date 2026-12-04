@@ -4,8 +4,7 @@ title: "How AgentSCM works"
 
 # How AgentSCM works
 
-> **Alpha: try it, don't depend on it.** The CLI, APIs and storage may change between releases
-> without migration. See the [changelog](../CHANGELOG.md) for known limits.
+> CLI, APIs and storage may change between releases. See the [changelog](../CHANGELOG.md) for known limits.
 
 When several coding agents work in one repository, nothing tells one agent that another is already
 changing the same file. AgentSCM adds that shared view without replacing Git or your forge:
@@ -117,8 +116,7 @@ names only internal counters. A **revision** is a native object and a **snapshot
 
 | Term | Plain English |
 |---|---|
-| **Alpha** | The whole project's maturity: not for production, and APIs, CLI, storage and schemas may change without migration. |
-| **Implemented** | In this repository's code and tests. The native ledger is the trusted-local, single-operator profile; hub features are an alpha multi-user service. Not a production or scale claim. |
+| **Implemented** | In this repository's code and tests. The native ledger is the trusted-local, single-operator profile; hub features are a multi-user coordination service. Not a production or scale claim. |
 | **Experimental** | Implemented, but exercised only against fakes or a narrow environment, with the limits stated: isolated command checks, GitHub publication, and GitHub and GitLab observation. |
 | **Partial** | Some of the behavior exists; the gap is named. |
 | **Proposed** | Described, with no implementation yet. |

@@ -4,7 +4,7 @@ title: "Multi-user coordination hub"
 
 # Multi-user coordination hub
 
-> **Alpha: not for production.** APIs, CLI, storage and schemas may change without migration. See the [README](../README.md) for status and the [changelog](../CHANGELOG.md) for known limits.
+> APIs, CLI, storage and schemas may change between releases. See the [README](../README.md) for status and the [changelog](../CHANGELOG.md) for known limits.
 
 `agentscm hub serve` runs the shared coordination service for several people
 and their agents. It provides storage, sign-in with GitHub or GitLab, agent
@@ -197,7 +197,8 @@ a path of plain segments (letters, digits, `-._~`) that starts and ends with `/`
 `/v1/`, such as `/` or `/next/`. A successful sign-in then uses that path instead of `/`,
 while a refusal still goes to `/auth/complete/`; any other value is
 refused with 400 `invalid_request` before the forge is asked, so the sign-in never redirects off
-the Hub. The Hub serves no web interface of its own.
+the Hub. The self-hosted Hub serves no bundled web interface of its own; the web UI is part of
+[AgentSCM Hosted](https://agentscm.ai).
 
 - The Hub keeps only a domain-separated digest of the cookie, in the database (named migration
   `browser_sessions`), so a restart or deploy keeps people signed in. It ends 8 hours after the
@@ -833,7 +834,8 @@ Windows uses a same-user named pipe. Only hooks with the same Hub, config direct
 and proxy environment share it; others call the Hub directly. Missing or incompatible relays
 cost at most a 10 ms probe, within the existing 3 s hook / 4.5 s session-start budget. Once a
 relay accepts a call it is never resent, even if its reply is lost: coordination is unknown
-and the hook fails open. Pools with no completed reply in 30 s are refreshed using
+and the hook fails open (except Copilot CLI `preToolUse` command hooks on crash or non-zero exit;
+see [Hooks fail open](agents.md#hooks-fail-open)). Pools with no completed reply in 30 s are refreshed using
 wall time, including laptop sleep. A connection that dies silently inside that window fails
 that one call open; it is never retried. Tokens cross only the same-user local transport per
 request and HTTPS, never a relay file or log. No secret is persisted by the relay.
@@ -1148,9 +1150,9 @@ are dropped.
 
 The `generic` body is `{agent?, session?, event, paths?, task?, cwd?}`, for
 clients without a hook format of their own; it never refuses. Other events
-and tools get the agent's no-op reply (`{}`). Cursor cannot carry text before a
-tool runs without refusing it, so it gets the note after the edit and is never
-refused. The "coordination unknown" note is given once per session and hub
+and tools get the agent's no-op reply (`{}`). AgentSCM currently wires Cursor on `postToolUse`
+rather than `preToolUse` deny (Cursor `preToolUse` deny is not yet wired or live-tested), so it
+gets the note after the edit and is not refused. The "coordination unknown" note is given once per session and hub
 process; later failures in that session get the agent's no-op reply.
 
 Sessions write `session_started`, `session_connected` (a new connection mode),
@@ -1318,7 +1320,7 @@ The `shared_conversations` migration changed during development: a dev or stagin
 pre-release build of this branch must drop `hub_change_shared_bodies` and its named-migration record
 (or start fresh).
 
-This path remains alpha. Real Claude host, complete integrated browser, and deployment qualification
+Real Claude host, complete integrated browser, and deployment qualification
 are pending. See [local change capture](change-capture.md) for configuration and exact limits.
 
 ## Weekly digest
@@ -2403,7 +2405,7 @@ What the hub keeps, in its database and object store:
   GitHub App credentials are files in the secrets directory, not in the
   database.
 
-Limits in this alpha:
+Current limits:
 
 - Events and stored objects are never deleted, apart from shared-conversation bodies (only the session, handoff,
   intent path and delivery rows named above are, and observations of pull

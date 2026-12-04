@@ -4,7 +4,7 @@ title: "Task-scoped source and workspaces"
 
 # Task-scoped source and workspaces
 
-> **Experimental, trusted-local alpha.** This profile uses one local native source store and workspace journal. It does not add a remote task API, a virtual filesystem, directory IAM or a hostile-code boundary.
+> **Experimental, trusted-local.** This profile uses one local native source store and workspace journal. It does not add a remote task API, a virtual filesystem, directory IAM or a hostile-code boundary.
 
 A task can inspect one immutable revision before creating a working directory, then materialize only the paths it needs into an ordinary filesystem workspace. Later expansion is explicit and durable. Checkpoints still produce complete native revisions: files that were never materialized remain inherited from the full base rather than becoming deletions.
 

@@ -4,7 +4,7 @@ title: "Reusable skill workflow templates"
 
 # Reusable skill workflow templates
 
-> **Experimental (alpha).** This is a trusted-local, single-writer workflow library for an
+> **Experimental.** This is a trusted-local, single-writer workflow library for an
 > existing native AgentSCM repository. Its CLI and schema may change without migration.
 
 A reusable workflow is one strict JSON manifest stored with a packaged `SKILL.md` in immutable
