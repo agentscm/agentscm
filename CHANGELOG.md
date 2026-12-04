@@ -2,6 +2,29 @@
 
 All notable changes are listed here, newest first. AgentSCM is alpha: any release may change the CLI, the HTTP API, storage and schemas without a migration.
 
+## [0.12.0](https://github.com/agentscm/agentscm/compare/v0.11.1...v0.12.0) - 2026-12-04
+
+### Added
+
+- *(hub)* ask an idle session to settle shipped quiet Work
+- *(hub)* abandon Work quiet for a week, once
+- *(hub)* list Work quiet for a week as a proposal to abandon
+- Isolate concurrent Git checkout writers in linked worktrees
+- Link quiet Work to the issue its title names
+- Complete Work when its issue closes as completed
+
+### Fixed
+
+- Finish shipped Work settlement on the first prompt
+- Reach a recent session for shipped quiet Work
+- Name blocked writers and their overlap in holder notices
+- Give briefing refusals their reason; keep unaffected briefings
+- Let a web sign-in return to a Hub page at the root
+
+### Other
+
+- Remove the Dependabot configuration
+
 ## [0.11.1](https://github.com/agentscm/agentscm/compare/v0.10.0...v0.11.1) - 2026-12-02
 
 ### Added
