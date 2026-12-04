@@ -190,9 +190,16 @@ wait_healthy() {
 }
 # client MACHINE TOKEN SCRIPT: a throwaway container in the hub's network namespace; stdin passes through.
 client() {
-  dc run --rm -T -e AGENTSCM_MACHINE="$1" -e AGENTSCM_HUB_TOKEN_FILE="/tokens/$2.token" "$client" "$3"
+  # Each call rebuilds the same logical checkout in a new container. Keep its Git identity
+  # stable across calls and different between the two clients.
+  dc run --rm -T -e AGENTSCM_MACHINE="$1" -e AGENTSCM_HUB_TOKEN_FILE="/tokens/$2.token" \
+    -e "E2E_CHECKOUT_NONCE=0000000000000000000000000000000$2" "$client" "$3"
 }
-repo='git init -q /work/repo && git -C /work/repo remote add origin git@github.com:acme/widgets.git && cd /work/repo'
+# shellcheck disable=SC2016 # The client container expands E2E_CHECKOUT_NONCE.
+repo='git init -q /work/repo &&
+  git -C /work/repo remote add origin git@github.com:acme/widgets.git &&
+  printf "%s" "$E2E_CHECKOUT_NONCE" > /work/repo/.git/agentscm-checkout-id &&
+  cd /work/repo'
 # edit MACHINE TOKEN SESSION: that agent's Claude Code hook sees an edit to src/billing.rs; prints the reply.
 edit() {
   printf '{"session_id":"%s","cwd":"/work/repo","hook_event_name":"PreToolUse","tool_name":"Edit","tool_input":{"file_path":"/work/repo/src/billing.rs","old_string":"round(x)","new_string":"round(x, 2)"}}' "$3" |
@@ -221,11 +228,16 @@ pass "hub healthy"
 dc run --rm "$seed"
 pass "seeded two users and two tokens"
 
-out=$(printf '%s' '{"task":"Fix invoice rounding","request_key":"e2e-invoice-rounding","session":"a","scope":["src/billing.rs"],"issue_choice":{"kind":"not_provided"}}' |
-  client laptop-a a "$repo && agentscm work start")
-grep -q '"claim_status":"active"' <<<"$out"
-out=$(edit laptop-a a a)
-allowed "$out"
+if ! out=$(printf '%s' '{"task":"Fix invoice rounding","request_key":"e2e-invoice-rounding","session":"a","scope":["src/billing.rs"],"issue_choice":{"kind":"not_provided"}}' |
+  client laptop-a a "$repo && agentscm work start") ||
+  ! grep -q '"claim_status":"active"' <<<"$out"; then
+  printf 'First Work did not become active: %s\n' "$out" >&2
+  exit 1
+fi
+if ! out=$(edit laptop-a a a) || ! allowed "$out"; then
+  printf 'First edit was refused: %s\n' "$out" >&2
+  exit 1
+fi
 pass "agent A started Work on src/billing.rs and edited it unrefused"
 
 out=$(check_b sb1)
