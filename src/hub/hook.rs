@@ -1,4 +1,4 @@
-//! `POST /v1/hub/hook/{agent}`: the endpoint an agent's hooks call. Every answer is HTTP 200
+//! `POST /v1/hub/hook/{agent}`: the endpoint an agent's hooks call. Agent hosts get HTTP 200
 //! with JSON in that agent's own output format. The only refusal is the first attempt, per
 //! session and file, to edit a file another agent holds (before the edit, for the agents whose
 //! hooks can refuse); it never asks or blocks otherwise. Failures (bad token, wrong repository,
@@ -396,6 +396,9 @@ async fn native_effect<T: Send + 'static>(
     })
     .await
 }
+
+/// Managed clients can handle authentication failure locally and still fail open to the host.
+pub const AUTH_STATUS_HEADER: &str = "x-agentscm-hook-auth-status";
 
 async fn hook(
     State(state): State<HubState>,
@@ -913,6 +916,17 @@ async fn hook(
         &parts.headers,
     );
     super::hook_overhead::record(&state, measured.0.as_deref(), measured.1, sample);
+    if parts
+        .headers
+        .get(AUTH_STATUS_HEADER)
+        .is_some_and(|value| value == "1")
+        && failure
+            .as_ref()
+            .is_some_and(|error| error.code == ErrorCode::Unauthorized.as_str())
+        && let Some(error) = failure
+    {
+        return Err(ApiError::from(HubError::from(Box::new(error))));
+    }
     let mut response = Json(rendered).into_response();
     if let Some(reference) = failure.and_then(|error| error.correlation_id) {
         response.headers_mut().insert(

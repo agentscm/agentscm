@@ -37,6 +37,7 @@ fn request() -> HookRequest {
         root: None,
         checkout_id: None,
         client: None,
+        auth_status: false,
         report_completion: false,
         report: None,
         body: b"{}".to_vec(),

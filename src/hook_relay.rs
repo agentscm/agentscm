@@ -105,6 +105,8 @@ pub struct HookRequest {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub checkout_id: Option<String>,
     pub client: Option<String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub auth_status: bool,
     pub report_completion: bool,
     /// The hook client's measure of its earlier calls (`hook_overhead::REPORT_HEADER`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -146,6 +148,9 @@ impl HookRequest {
         }
         if let Some(client) = &self.client {
             request = request.header(crate::hub::onboarding::CLIENT_HEADER, client);
+        }
+        if self.auth_status {
+            request = request.header(crate::hub::hook::AUTH_STATUS_HEADER, "1");
         }
         if self.report_completion {
             request = request.header(crate::hub::insights::COMPLETION_HEADER, "true");

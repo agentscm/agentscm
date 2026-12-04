@@ -661,14 +661,27 @@ pub(crate) async fn sign_in_with(
 ) -> Result<String> {
     let client = forge_http::client().map_err(map_hub_error)?;
     // Signing in again on this computer replaces its previous credential, and only that one.
-    let previous = saved_device(hub).ok().flatten();
-    let replaces = previous.as_ref().map(|device| device.secret.clone());
+    let previous = saved_sign_in(hub)?;
+    let previous_device = previous.as_ref().and_then(|saved| saved.device.as_ref());
+    let previous_owner =
+        if let Some(owner) = previous.as_ref().and_then(|saved| saved.owner_id.clone()) {
+            Some(owner)
+        } else if let Some(device) = previous_device {
+            // Older clients did not retain the owner. Verify it while the old credential works.
+            let url = format!("{hub}/v1/hub/device");
+            match call(&client, Method::GET, &url, Some(&device.secret), None).await {
+                Ok((200, reply)) => sign_in_owner(&reply),
+                _ => None,
+            }
+        } else {
+            None
+        };
     let mut device = json!({});
     if let Some(name) = computer_name() {
         device["name"] = json!(name);
     }
-    if let Some(replaces) = replaces {
-        device["replaces"] = json!(replaces);
+    if let Some(previous) = previous_device {
+        device["replaces"] = json!(previous.secret);
     }
     let browser = match how {
         SignIn::Device => false,
@@ -704,33 +717,59 @@ pub(crate) async fn sign_in_with(
     let secret = signed["session"]
         .as_str()
         .ok_or_else(|| invalid("hub returned no session"))?;
-    save_session(
-        hub,
-        secret,
-        signed["expires_at"].as_i64(),
-        SavedDevice::from_reply(&signed["device"]),
-    )?;
-    // The Hub replaces only the same person's computer. A sign-in as someone else (another
-    // forge on this Hub) would leave the old credential live with its secret forgotten.
-    if let Some(previous) = previous.as_ref() {
-        let url = format!("{hub}/v1/hub/device");
-        match call(&client, Method::GET, &url, Some(&previous.secret), None).await {
-            Ok((200, _)) => {
-                sign_computer_out(&client, hub, previous).await;
-                eprintln!(
-                    "This computer was signed in to {hub} as someone else; that sign-in ended, and checkouts connected through it need connecting again. A computer holds one sign-in per Hub."
-                );
-            }
-            // Replaced: the Hub revoked the agent tokens the old credential issued.
-            Ok((401, _)) => {
-                for failure in crate::client_cli::renew_after_sign_in(hub).await {
-                    eprintln!("{failure}");
-                }
-            }
-            _ => eprintln!(
-                "Could not check this computer's previous sign-in to {hub}; if a connected checkout stops working, reconnect it with `agentscm client connect` in that folder."
-            ),
+    let device = SavedDevice::from_reply(&signed["device"]);
+    let owner = sign_in_owner(&signed);
+    let (renew, fenced, switched, retired_device) = {
+        let _lifecycle = crate::client_cli::lifecycle_lock()?;
+        let current = saved_sign_in(hub)?;
+        let prior_owner = current.as_ref().and_then(|current| {
+            current.owner_id.as_ref().or_else(|| {
+                previous
+                    .as_ref()
+                    .filter(|previous| previous.session == current.session)
+                    .and(previous_owner.as_ref())
+            })
+        });
+        let same_owner = owner
+            .as_ref()
+            .zip(prior_owner)
+            .is_some_and(|(new, old)| new == old);
+        let switched = owner
+            .as_ref()
+            .zip(prior_owner)
+            .is_some_and(|(new, old)| new != old);
+        let renew = device.is_some() && same_owner;
+        let fenced = if same_owner {
+            false
+        } else {
+            // A revoked or absent credential alone cannot establish account continuity.
+            crate::client_cli::reconnect_after_account_change(
+                hub,
+                &crate::client_session::nonce()?,
+            )?
+        };
+        let retired_device = current
+            .and_then(|saved| saved.device)
+            .filter(|prior| !same_owner && device.as_ref() != Some(prior));
+        save_session(hub, secret, signed["expires_at"].as_i64(), device, owner)?;
+        (renew, fenced, switched, retired_device)
+    };
+    // An account switch does not revoke the former account's credential on the Hub.
+    if let Some(device) = retired_device.as_ref() {
+        sign_computer_out(&client, hub, device).await;
+    }
+    if renew {
+        for failure in crate::client_cli::renew_after_sign_in(hub).await {
+            eprintln!("{failure}");
         }
+    } else if switched {
+        eprintln!(
+            "This computer was signed in to {hub} as someone else. Reconnect any checkouts from that sign-in with `agentscm client connect`."
+        );
+    } else if fenced {
+        eprintln!(
+            "Could not verify the account that connected existing checkouts to {hub}. Reconnect them with `agentscm client connect`."
+        );
     }
     let user = &signed["user"];
     Ok(format!(
@@ -738,6 +777,17 @@ pub(crate) async fn sign_in_with(
         clean(user["provider"].as_str().unwrap_or(provider)),
         clean(user["login"].as_str().unwrap_or("?"))
     ))
+}
+
+fn sign_in_owner(reply: &Value) -> Option<String> {
+    reply["user"]["id"]
+        .as_str()
+        .filter(|id| valid_owner_id(id))
+        .map(str::to_owned)
+}
+
+fn valid_owner_id(id: &str) -> bool {
+    !id.is_empty() && id.len() <= 128 && !id.chars().any(char::is_control)
 }
 
 /// The name the person gave this computer (macOS Sharing settings), never the host name.
@@ -1682,6 +1732,9 @@ struct SavedSession {
     /// This computer's credential for the Hub; it outlives the session.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     device: Option<SavedDevice>,
+    /// Opaque Hub account ID, retained even if the computer credential is revoked.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    owner_id: Option<String>,
     /// Whether agents connect themselves in repositories on this Hub; None until asked.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     auto_connect: Option<bool>,
@@ -1776,6 +1829,7 @@ fn checked_session(hub: &str, session: &str, expires_at: Option<i64>) -> Result<
         session: session.to_owned(),
         expires_at,
         device: None,
+        owner_id: None,
         auto_connect: None,
     })
 }
@@ -1802,12 +1856,20 @@ fn parse_sessions(text: &str, legacy: bool) -> Result<SavedSessions> {
     let default_hub = check_base_url(&parsed.default_hub).map_err(map_hub_error)?;
     let mut sessions = Vec::with_capacity(parsed.sessions.len());
     for saved in parsed.sessions {
-        if saved.device.as_ref().is_some_and(|device| !device.valid()) {
+        if saved.device.as_ref().is_some_and(|device| !device.valid())
+            || saved
+                .owner_id
+                .as_deref()
+                .is_some_and(|id| !valid_owner_id(id))
+        {
             return Err(invalid("bad session file"));
         }
-        let (device, auto_connect) = (saved.device, saved.auto_connect);
-        let mut saved = checked_session(&saved.hub, &saved.session, saved.expires_at)?;
-        (saved.device, saved.auto_connect) = (device, auto_connect);
+        let saved = SavedSession {
+            device: saved.device,
+            auto_connect: saved.auto_connect,
+            owner_id: saved.owner_id,
+            ..checked_session(&saved.hub, &saved.session, saved.expires_at)?
+        };
         if sessions
             .iter()
             .any(|existing: &SavedSession| existing.hub == saved.hub)
@@ -1923,9 +1985,11 @@ fn save_session(
     secret: &str,
     expires_at: Option<i64>,
     device: Option<SavedDevice>,
+    owner_id: Option<String>,
 ) -> Result<()> {
     let mut new = checked_session(hub, secret, expires_at)?;
     new.device = device;
+    new.owner_id = owner_id;
     save_session_to(&session_files()?, new)
 }
 
@@ -1946,10 +2010,13 @@ fn upsert_saved_session(store: Option<SavedSessions>, new: SavedSession) -> Resu
     if let Some(saved) = store.sessions.iter_mut().find(|saved| saved.hub == new.hub) {
         // A new sign-in keeps the answer about auto-connect and, unless it brought a new one,
         // the computer credential.
-        let (device, auto_connect) = (saved.device.take(), saved.auto_connect);
+        let old_device = saved
+            .device
+            .take()
+            .filter(|_| saved.owner_id == new.owner_id);
         *saved = SavedSession {
-            device: new.device.or(device),
-            auto_connect: new.auto_connect.or(auto_connect),
+            device: new.device.or(old_device),
+            auto_connect: new.auto_connect.or(saved.auto_connect),
             ..new
         };
     } else {
@@ -2042,13 +2109,15 @@ pub(crate) fn is_signed_in(hub: Option<&str>) -> Result<bool> {
 
 /// The computer credential saved for exactly `hub`, if any.
 pub(crate) fn saved_device(hub: &str) -> Result<Option<SavedDevice>> {
+    Ok(saved_sign_in(hub)?.and_then(|saved| saved.device))
+}
+
+fn saved_sign_in(hub: &str) -> Result<Option<SavedSession>> {
     if !session_files_present()? {
         return Ok(None);
     }
     let store = load_sessions()?;
-    Ok(saved_session(&store, Some(hub))
-        .ok()
-        .and_then(|saved| saved.device.clone()))
+    Ok(saved_session(&store, Some(hub)).ok().cloned())
 }
 
 /// At most this many Hubs are asked about one checkout, the default Hub first.
@@ -2069,6 +2138,17 @@ pub(crate) fn auto_connect_hubs() -> Result<Vec<String>> {
     hubs.sort_by_key(|hub| *hub != store.default_hub);
     hubs.truncate(MAX_AUTO_CONNECT_HUBS);
     Ok(hubs)
+}
+
+/// Whether a computer credential is saved, independently of automatic repository disclosure.
+pub(crate) fn has_computer_sign_in() -> Result<bool> {
+    if !session_files_present()? {
+        return Ok(false);
+    }
+    Ok(load_sessions()?
+        .sessions
+        .iter()
+        .any(|saved| saved.device.is_some()))
 }
 
 /// Hubs with a computer credential whose owner was never asked about auto-connect.

@@ -32,31 +32,9 @@ the forge did not accept the code. What signing in gives you:
   owner-only `$XDG_CONFIG_HOME/agentscm/hub-sessions.json` (default under `~/.config`), next to
   the 8-hour session, and is sent only to the Hub that issued it. Signing in again on the same
   computer replaces its credential; the Hub never matches computers by name. Replacing it revokes
-  the agent tokens the old credential issued, so the sign-in renews the token of each checkout
-  connected to that Hub, and names any it could not renew with the command that reconnects it.
-- **Agents connect themselves**, if you say so. AgentSCM's agent plugin runs a quick check
-  whenever an agent starts. The sign-in asks once at a terminal: "Turn on
-  auto-connect for <hub>? [Y/n]" (`--no-auto-connect` answers no). A sign-in made before this
-  question existed is asked at the next interactive `agentscm hub` or `agentscm client` command. Change it with
-  `agentscm hub auto-connect on|off [--hub URL]`. With it on, when a coding agent starts a session
-  in a checkout that has no connection, its hook connects the checkout to the first such Hub (the
-  default Hub first, at most four) that has the repository and where you have the role, and the
-  agent's context starts with `AgentSCM: coordinating on owner/name at <Hub>. This checkout was just
-  connected.` Every later session in a connected checkout starts with the same line, without the
-  last sentence, followed by whether conversation sharing is on for the session. When something
-stops coordination (the token was refused, or access ended), that reason replaces the line. It writes only AgentSCM's
-  own files under your config directory, never a file in the checkout, and runs the same checks as
-  `client connect`. It waits at most 2.5 seconds; a slower attempt says nothing and finishes for
-  the next session. In a repository no such Hub has, the check stays silent, and that Hub is not
-  asked about it again for an hour. A Hub that sees your origin is a fork of a repository it has
-  says so, and names the repository to use as `origin`. Any other attempt is retried after five
-  minutes. The agent's start context also names the other repositories connected on this computer,
-  and an AgentSCM call with absolute paths in one of them, or with `root` set to its checkout, goes
-  to that repository.
-- **Tokens renew.** An agent token minted through this computer lasts 24 hours. When less than 12
-  hours are left, the next hook call renews it in the background: the Hub re-checks your access, a
-  new token is saved, and the old one is revoked. A running MCP server switches to the new token.
-  A laptop that slept for days renews at the first hook call after waking.
+  the agent tokens the old credential issued. Sign-in renews each managed checkout for that Hub, including when the computer had already forgotten a revoked credential. AgentSCM names any checkout it could not renew. If you switch accounts, reconnect the affected checkouts explicitly.
+- **Agents connect themselves** if you enable auto-connect for a Hub. The sign-in asks once at a terminal. Use `agentscm hub auto-connect on|off [--hub URL]` to change the setting or `agentscm client connect` to connect a single checkout. If auto-connect is enabled, hooks and the local MCP server look for a connection in a Git checkout even after the session starts. AgentSCM tries up to four eligible Hubs, starting with the default. It waits at most 2.5 seconds in a hook and reserves time to forward the hook event. If the connection finishes in the background, the next call picks it up. An unreachable Hub can be retried after 10 seconds. A Hub that says it lacks the repository is cached for an hour, and may suggest the upstream if the repository is a fork. Signing in again lets the new credential bypass the old cooldowns. AgentSCM writes only to its config directory. A tool call that gives absolute paths in another connected checkout or sets `root` there goes to that checkout.
+- **Tokens renew.** An agent token minted through this computer lasts 24 hours. When less than 12 hours remain, a hook can renew it in the background. If the token file goes missing, the token expires, or the Hub rejects its authentication, hooks and the local MCP server can renew it and try again using this computer's sign-in. The Hub rechecks access when it issues a replacement. A running session picks up the new token automatically. If the Hub takes too long, hooks allow the edit and a later call can pick up the replacement.
 - **Agent labels carry no host name.** The token's label is `client-<id>-<hex>`, where `<id>` is a random machine id kept in a private
   `machine-id` file next to `hub-session.json` (never derived from the host name). To choose a name
   instead, write one line to `machine-name` in the same directory; labels then read `<name>-<hex>`

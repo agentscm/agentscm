@@ -23,6 +23,18 @@ use crate::hub_cli::{self, HubAuth, SavedDevice, call};
 pub(crate) const RENEW_BEFORE_SECONDS: i64 = 12 * 60 * 60;
 /// A Hub that does not have a repository is not asked about it again for this long.
 const NOT_CONNECTED_FOR: Duration = Duration::from_secs(60 * 60);
+const RETRY_AFTER: Duration = Duration::from_secs(10);
+
+fn attempt_lock(root: &Path, operation: &str) -> Result<std::fs::File> {
+    crate::client_config::acquire_lock(&attention_path(root)?.with_extension(operation))
+}
+
+fn device_generation(hub: &str) -> Option<String> {
+    hub_cli::saved_device(hub)
+        .ok()
+        .flatten()
+        .map(|device| device.id)
+}
 
 /// The reason and the one fix for a refusal kind, for a Hub too old to send its own message.
 pub(crate) fn refusal_text(kind: &str, repo: &str, forge: &str) -> String {
@@ -287,12 +299,16 @@ pub(crate) async fn enroll(hub: &str) {
 /// A refusal that needs the person, kept per checkout for the hook:
 /// `$XDG_CONFIG_HOME/agentscm/attention/<hash of the root>.json`, owner-only.
 fn attention_path(root: &Path) -> Result<std::path::PathBuf> {
+    maintenance_path(root.as_os_str().as_encoded_bytes(), "json")
+}
+
+fn maintenance_path(subject: &[u8], extension: &str) -> Result<PathBuf> {
     use sha2::{Digest, Sha256};
-    let digest = Sha256::digest(root.as_os_str().as_encoded_bytes());
+    let digest = Sha256::digest(subject);
     Ok(hub_cli::config_dir()?
         .join("agentscm")
         .join("attention")
-        .join(format!("{digest:x}.json")))
+        .join(format!("{digest:x}.{extension}")))
 }
 
 fn record_attention(root: &Path, message: Option<&str>) {
@@ -334,6 +350,79 @@ pub(crate) fn due(connection: &Connection, now: i64) -> bool {
             .is_some_and(|expires| expires - now < RENEW_BEFORE_SECONDS)
 }
 
+pub(crate) fn token_expired(connection: &Connection) -> bool {
+    connection.owned_token_id.is_some()
+        && connection
+            .owned_token_expires_at
+            .is_some_and(|expires| expires <= unix_now())
+}
+
+/// A managed rotation may change the token fields while keeping the checkout binding.
+pub(crate) fn renewed_in_place(saved: &Connection, current: &Connection) -> bool {
+    saved.owned_token_id.is_some()
+        && current.owned_token_id.is_some()
+        && Connection {
+            token_file: current.token_file.clone(),
+            owned_token_id: current.owned_token_id.clone(),
+            owned_token_expires_at: current.owned_token_expires_at,
+            ..saved.clone()
+        } == *current
+}
+
+pub(crate) fn refreshed_token(saved: &Connection, checkout: &Path) -> Option<(Connection, String)> {
+    let connections = load().ok()?;
+    let (current, _) = crate::client_config::connection_for_checkout(&connections, checkout)?;
+    if saved.owned_token_id == current.owned_token_id
+        || !renewed_in_place(saved, current)
+        || reconnect_required(saved)
+        || token_expired(current)
+        || !crate::client_config::is_current_in(current, checkout)
+    {
+        return None;
+    }
+    let token = super::read_token(&current.token_file).ok()?;
+    Some((current.clone(), token))
+}
+
+pub(crate) fn reconnect_required(connection: &Connection) -> bool {
+    let Some(id) = connection.owned_token_id.as_deref() else {
+        return false;
+    };
+    let Ok(path) = attention_path(&connection.root) else {
+        return true;
+    };
+    match std::fs::read_to_string(path.with_extension("reconnect")) {
+        Ok(saved) => saved == id,
+        Err(error) => error.kind() != std::io::ErrorKind::NotFound,
+    }
+}
+
+/// Fence the old account's managed connections before publishing another account's credential.
+/// An explicit reconnect installs a new token ID, which makes the fence inapplicable.
+pub(crate) fn reconnect_after_account_change(hub: &str, generation: &str) -> Result<bool> {
+    let mut fenced = false;
+    for connection in load()?.into_iter().filter(|saved| saved.hub == hub) {
+        if let Some(id) = connection.owned_token_id {
+            hub_cli::write_private(
+                &attention_path(&connection.root)?.with_extension("reconnect"),
+                &id,
+            )?;
+            fenced = true;
+        }
+    }
+    hub_cli::write_private(&maintenance_path(hub.as_bytes(), "account")?, generation)?;
+    Ok(fenced)
+}
+
+/// The account marker changes on a detected account switch, including after a prior rotation.
+pub(crate) fn account_generation(hub: &str) -> Result<Option<String>> {
+    match std::fs::read_to_string(maintenance_path(hub.as_bytes(), "account")?) {
+        Ok(generation) => Ok(Some(generation)),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(error.into()),
+    }
+}
+
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum Renewal {
     NotDue,
@@ -356,15 +445,26 @@ fn superseded(saved: &Connection, latest: &Connection, now: i64) -> bool {
 
 /// Renews the checkout's managed token when it is due, or always with `force`: mint a new one,
 /// save it, then revoke the old one, so a failure part way leaves a working token.
-async fn renew(root: &Path, force: bool) -> Result<Renewal> {
+async fn renew(root: &Path, force: bool, expected: Option<&str>) -> Result<Renewal> {
     let Some(saved) = load()?
         .into_iter()
         .find(|connection| connection.root == root)
     else {
         return Ok(Renewal::NotDue);
     };
-    if !force && !due(&saved, unix_now()) {
+    if saved.owned_token_id.is_none()
+        || expected.is_some_and(|id| saved.owned_token_id.as_deref() != Some(id))
+        || (!force && !due(&saved, unix_now()))
+    {
         return Ok(Renewal::NotDue);
+    }
+    if reconnect_required(&saved) {
+        return Ok(Renewal::Refused(
+            "The Hub sign-in changed. Run `agentscm client connect` in this checkout".into(),
+        ));
+    }
+    if !crate::client_config::is_current(&saved) {
+        return Ok(Renewal::Unavailable);
     }
     enroll(&saved.hub).await;
     let minted = match mint(&saved, None, false).await {
@@ -410,7 +510,13 @@ async fn renew(root: &Path, force: bool) -> Result<Renewal> {
         revoke_minted(&saved, &minted).await;
         return Ok(Renewal::Renewed);
     }
-    let unchanged = latest.is_some_and(|latest| latest == saved);
+    let unchanged = latest.is_some_and(|latest| latest == saved)
+        && !reconnect_required(&saved)
+        && crate::client_config::is_current(&saved)
+        && hub_cli::saved_device(&saved.hub)
+            .ok()
+            .flatten()
+            .is_some_and(|device| device.secret == minted.auth.secret());
     let saved_new = unchanged
         && write_owned_token(&renewed.token_file, &minted.token).is_ok()
         && match update(root, Some(&saved), Some(renewed.clone())) {
@@ -429,14 +535,54 @@ async fn renew(root: &Path, force: bool) -> Result<Renewal> {
     Ok(Renewal::Renewed)
 }
 
+/// Coalesce automatic recovery across MCP and hooks. The rejected token and computer
+/// credential distinguish a fresh failure from a retry after another process or login.
+pub(crate) async fn recover(root: &Path, rejected: &str) -> Result<Renewal> {
+    let _attempt = attempt_lock(root, "recover-lock")?;
+    let Some(saved) = load()?.into_iter().find(|saved| saved.root == root) else {
+        return Ok(Renewal::NotDue);
+    };
+    if saved.owned_token_id.as_deref() != Some(rejected)
+        || !crate::client_config::is_current(&saved)
+    {
+        return Ok(Renewal::NotDue);
+    }
+    let config = hub_cli::config_dir()?;
+    let generation = device_generation(&saved.hub);
+    let key = format!(
+        "recover\0{}\0{}\0{rejected}",
+        saved.root.display(),
+        generation.as_deref().unwrap_or_default()
+    );
+    if crate::hook_cli::marked_within(&config, &key, RETRY_AFTER) {
+        return Ok(Renewal::Unavailable);
+    }
+    crate::hook_cli::mark(&config, &key);
+    let result = renew(root, true, Some(rejected)).await?;
+    match &result {
+        Renewal::Renewed => record_attention(root, None),
+        Renewal::Refused(message)
+            if device_generation(&saved.hub) == generation
+                || device_generation(&saved.hub).is_none() =>
+        {
+            record_attention(root, Some(message));
+        }
+        _ => {}
+    }
+    Ok(result)
+}
+
 /// `agentscm client renew`: prints one JSON line, `{"result": "renewed" | "not_due" |
 /// "unavailable" | "refused", "message"?}`.
-pub(crate) async fn renew_command(root: &Path) -> Result<()> {
-    let renewal = renew(root, false).await?;
+pub(crate) async fn renew_command(root: &Path, rejected: Option<&str>) -> Result<()> {
+    let renewal = match rejected {
+        Some(rejected) => recover(root, rejected).await?,
+        None => renew(root, false, None).await?,
+    };
     match &renewal {
         Renewal::Renewed => record_attention(root, None),
-        Renewal::Refused(message) => record_attention(root, Some(message)),
-        Renewal::NotDue | Renewal::Unavailable => {}
+        Renewal::Refused(message) if rejected.is_none() => record_attention(root, Some(message)),
+        Renewal::NotDue | Renewal::Unavailable | Renewal::Refused(_) => {}
     }
     let line = match renewal {
         Renewal::NotDue => json!({"result": "not_due"}),
@@ -460,7 +606,7 @@ pub(crate) async fn renew_after_sign_in(hub: &str) -> Vec<String> {
         .collect();
     let mut failed = Vec::new();
     for root in roots {
-        let why = match renew(&root, true).await {
+        let why = match renew(&root, true, None).await {
             // NotDue: the connection was removed meanwhile.
             Ok(Renewal::Renewed | Renewal::NotDue) => {
                 record_attention(&root, None);
@@ -493,9 +639,9 @@ pub(crate) enum AutoConnect {
     Skipped,
 }
 
-fn not_connected_key(hub: &str, host: &str, repo: &str) -> String {
+fn not_connected_key(hub: &str, device: &str, host: &str, repo: &str) -> String {
     format!(
-        "not-connected\0{hub}\0{host}\0{}",
+        "not-connected\0{hub}\0{device}\0{host}\0{}",
         repo.to_ascii_lowercase()
     )
 }
@@ -505,6 +651,14 @@ fn not_connected_key(hub: &str, host: &str, repo: &str) -> String {
 /// and no file in the checkout is written; the connect path keeps its program fence,
 /// lifecycle lock and origin revalidation.
 async fn auto_connect(root: &Path, agent: Option<&str>) -> AutoConnect {
+    let Ok(_attempt) = attempt_lock(root, "connect-lock") else {
+        return AutoConnect::Skipped;
+    };
+    if let Ok(saved) = load()
+        && let Some(saved) = saved.iter().find(|saved| saved.root == root)
+    {
+        return AutoConnect::Connected(saved.repo.clone());
+    }
     let Ok(hubs) = hub_cli::auto_connect_hubs() else {
         return AutoConnect::Skipped;
     };
@@ -513,11 +667,19 @@ async fn auto_connect(root: &Path, agent: Option<&str>) -> AutoConnect {
     };
     let mut not_connected = None;
     for hub in hubs {
-        let key = not_connected_key(&hub, &host, &repo);
+        let Some(device) = device_generation(&hub) else {
+            continue;
+        };
+        let key = not_connected_key(&hub, &device, &host, &repo);
         if crate::hook_cli::marked_within(&config, &key, NOT_CONNECTED_FOR) {
             not_connected.get_or_insert(None);
             continue;
         }
+        let attempt = format!("auto-connect\0{}\0{device}\0{host}\0{repo}", root.display());
+        if crate::hook_cli::marked_within(&config, &attempt, RETRY_AFTER) {
+            continue;
+        }
+        crate::hook_cli::mark(&config, &attempt);
         let probe = Connection {
             root: root.to_owned(),
             origin_host: host.clone(),
@@ -539,7 +701,12 @@ async fn auto_connect(root: &Path, agent: Option<&str>) -> AutoConnect {
                 not_connected = Some(not_connected.flatten().or(hint));
                 continue;
             }
-            Err(MintError::Refused(message)) => return AutoConnect::Refused(message),
+            Err(MintError::Refused(message))
+                if device_generation(&hub).as_deref() == Some(&device) =>
+            {
+                return AutoConnect::Refused(message);
+            }
+            Err(MintError::Refused(_)) => continue,
         };
         let (id, auth) = (minted.id.clone(), minted.auth.clone());
         let args = ConnectArgs {

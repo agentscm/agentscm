@@ -38,12 +38,15 @@ struct HookFailure {
 
 impl HookFailure {
     fn remote(envelope: agentscm::hub::error_envelope::ErrorEnvelope, token: &str) -> Self {
+        Self::from_envelope(envelope).with_token(token)
+    }
+
+    fn from_envelope(envelope: agentscm::hub::error_envelope::ErrorEnvelope) -> Self {
         Self {
             text: envelope.render(),
             code: envelope.code,
             token_marker: None,
         }
-        .with_token(token)
     }
 
     fn with_token(mut self, token: &str) -> Self {
@@ -972,8 +975,8 @@ async fn call_hub(
     let (url, token, repo, root, endpoint_agent, outbound, client_connection, report_completion) =
         if plugin_route {
             let mut routed = match route_client(&agent, &payload) {
-                Err(reason) if reason == NO_CONNECTION && is_session_start(&agent, &payload) => {
-                    match auto_connect(&agent, &payload).await {
+                Err(reason) if matches!(reason.as_str(), NO_CONNECTION | NO_EDIT_CONNECTION) => {
+                    match auto_connect(&agent, &payload, deadline).await {
                         Some(Ok(repo)) => {
                             note = Some(format!("AgentSCM: coordinating on {repo}."));
                             route_client(&agent, &payload)
@@ -984,6 +987,12 @@ async fn call_hub(
                 }
                 routed => routed,
             }?;
+            if crate::client_cli::reconnect_required(&routed.connection) {
+                return Err(
+                    "The Hub sign-in changed. Run `agentscm client connect` in this checkout"
+                        .into(),
+                );
+            }
             // Routing has verified the checkout identity. Start local observation
             // without delaying token renewal or the Hub registration request.
             #[cfg(unix)]
@@ -1008,8 +1017,17 @@ async fn call_hub(
             #[cfg(not(unix))]
             let _ = (&local_note, &observed_slot, deadline);
             let session_start = is_session_start(&agent, &payload);
-            if renew(&routed.connection, session_start).await {
-                routed = route_client(&agent, &payload)?;
+            if routed.connection.owned_token_id.is_some()
+                && (crate::client_cli::token_expired(&routed.connection)
+                    || crate::client_cli::read_token(&routed.connection.token_file).is_err())
+            {
+                if let Some((current, _)) =
+                    recover_token(&routed.connection, &routed.checkout, deadline).await
+                {
+                    routed.connection = current;
+                }
+            } else {
+                renew_if_due(&routed.connection);
             }
             record_session_route(&payload, &routed.connection);
             if end_contexts.is_none()
@@ -1118,7 +1136,16 @@ async fn call_hub(
             .map_err(|_| "no token")?
             .trim()
             .to_owned(),
-        Token::PrivateFile(path) => crate::client_cli::read_token(&path).map_err(|_| "no token")?,
+        Token::PrivateFile(path) => crate::client_cli::read_token(&path).map_err(|_| {
+            if client_connection
+                .as_ref()
+                .is_some_and(signed_in_for_recovery)
+            {
+                HookFailure::from_envelope(recovery_unavailable(None))
+            } else {
+                HookFailure::from("no token")
+            }
+        })?,
     };
     if token.is_empty() {
         return Err("no token".into());
@@ -1138,64 +1165,65 @@ async fn call_hub(
             .and_then(|session| crate::client_cooperation::transport_context(connection, session)),
         _ => None,
     };
-    let request = HookRequest {
-        native: native_context
-            .as_ref()
-            .map(|context| agentscm::hub::cooperation::NativeMetadata {
-                session: context.session.clone(),
-                incarnation: context.incarnation.clone().expect("validated incarnation"),
-            })
-            .or_else(|| {
-                end_contexts
+    let request =
+        |token: &str, native: Option<&crate::client_session::SessionContext>| HookRequest {
+            native: native
+                .map(|context| agentscm::hub::cooperation::NativeMetadata {
+                    session: context.session.clone(),
+                    incarnation: context.incarnation.clone().expect("validated incarnation"),
+                })
+                .or_else(|| {
+                    end_contexts
+                        .as_ref()
+                        .and_then(|_| session_of(&payload))
+                        .map(|session| agentscm::hub::cooperation::NativeMetadata {
+                            session: session.into(),
+                            incarnation: agentscm::hub::session_lifecycle::EXPECT_NO_LIFECYCLE
+                                .into(),
+                        })
+                }),
+            agent: path_segment(&endpoint_agent),
+            repo: repo.clone(),
+            client: client_connection
+                .as_ref()
+                .map(|connection| client_config::onboarding_client(&connection.root, token)),
+            auth_status: end_contexts.is_none()
+                && client_connection
                     .as_ref()
-                    .and_then(|_| session_of(&payload))
-                    .map(|session| agentscm::hub::cooperation::NativeMetadata {
-                        session: session.into(),
-                        incarnation: agentscm::hub::session_lifecycle::EXPECT_NO_LIFECYCLE.into(),
-                    })
-            }),
-        agent: path_segment(&endpoint_agent),
-        repo,
-        client: client_connection
-            .as_ref()
-            .map(|connection| client_config::onboarding_client(&connection.root, &token)),
-        token: token.clone(),
-        root: root.as_deref().and_then(Path::to_str).map(str::to_owned),
-        checkout_id,
-        report_completion,
-        report,
-        body: outbound_body,
-    };
-    // Legacy hooks also use the relay: its key binds the Hub/config, and framing preserves raw JSON.
-    let forwarded = match config_dir()
-        .ok()
-        .and_then(|dir| Address::new(&dir, &url).ok())
+                    .is_some_and(|connection| connection.owned_token_id.is_some()),
+            token: token.to_owned(),
+            root: root.as_deref().and_then(Path::to_str).map(str::to_owned),
+            checkout_id: checkout_id.clone(),
+            report_completion,
+            report: report.clone(),
+            body: outbound_body.clone(),
+        };
+    let (mut status, mut reply) =
+        forward_hook(&url, request(&token, native_context.as_ref()), deadline).await?;
+    let renewal_notice = client_connection
+        .as_ref()
+        .filter(|_| status == 401)
+        .and_then(|connection| crate::client_cli::attention(&connection.root));
+    let mut token = token;
+    let mut retried = false;
+    if status == 401
+        && end_contexts.is_none()
+        && let Some(connection) = &client_connection
+        && let Ok(routed) = route_client(&agent, &payload)
+        && let Some((_, refreshed)) = recover_token(connection, &routed.checkout, deadline).await
     {
-        Some(address) => hook_relay::try_forward(&address, &request, deadline).await,
-        None => None,
-    };
-    let (status, reply) = match forwarded {
-        Some(reply) => {
-            reply.map_err(|_| HookFailure::from("hub unreachable").with_token(&token))?
-        }
-        None => {
-            let client = forge_http::client()
-                .map_err(|_| HookFailure::from("hub unreachable").with_token(&token))?;
-            let request = request
-                .request(&client, &url)
-                .map_err(|_| HookFailure::from("hub unreachable").with_token(&token))?;
-            // `send` errors carry no URL or credentials. An accepted relay call is never resent.
-            send(request, REPLY_BYTES)
-                .await
-                .map_err(|_| HookFailure::from("hub unreachable").with_token(&token))?
-        }
-    };
+        // The prior token's incarnation is not authority under the new token.
+        (status, reply) = forward_hook(&url, request(&refreshed, None), deadline).await?;
+        token = refreshed;
+        retried = true;
+    }
     match status {
         200 if reply.is_object() => {
             if matches!(
                 payload["hook_event_name"].as_str(),
                 Some("SessionEnd" | "sessionEnd")
-            ) && let (Some(connection), Some(expected)) = (&client_connection, &native_context)
+            ) && !retried
+                && let (Some(connection), Some(expected)) = (&client_connection, &native_context)
             {
                 let _ = crate::client_cooperation::finish_hook(connection, expected).await;
             }
@@ -1215,10 +1243,57 @@ async fn call_hub(
             ),
             &token,
         )),
+        401 if client_connection
+            .as_ref()
+            .is_some_and(signed_in_for_recovery) =>
+        {
+            Err(HookFailure::remote(
+                recovery_unavailable(renewal_notice),
+                &token,
+            ))
+        }
         _ => Err(HookFailure::remote(
             agentscm::hub::error_envelope::decode(status, &reply),
             &token,
         )),
+    }
+}
+
+fn signed_in_for_recovery(connection: &Connection) -> bool {
+    connection.owned_token_id.is_some()
+        && crate::hub_cli::is_signed_in(Some(&connection.hub)).unwrap_or(false)
+}
+
+fn recovery_unavailable(notice: Option<String>) -> agentscm::hub::error_envelope::ErrorEnvelope {
+    use agentscm::hub::error_envelope::{ErrorCode, ErrorEnvelope};
+    let mut error = ErrorEnvelope::local(ErrorCode::Unavailable);
+    error.message = notice.unwrap_or_else(|| "The checkout token could not be renewed".into());
+    error
+}
+
+async fn forward_hook(
+    url: &str,
+    request: HookRequest,
+    deadline: Instant,
+) -> Result<(u16, Value), HookFailure> {
+    let token = request.token.clone();
+    let failure = || HookFailure::from("hub unreachable").with_token(&token);
+    // Legacy hooks also use the relay: its key binds the Hub/config, and framing preserves raw JSON.
+    let forwarded = match config_dir()
+        .ok()
+        .and_then(|dir| Address::new(&dir, url).ok())
+    {
+        Some(address) => hook_relay::try_forward(&address, &request, deadline).await,
+        None => None,
+    };
+    match forwarded {
+        Some(reply) => reply.map_err(|_| failure()),
+        None => {
+            let client = forge_http::client().map_err(|_| failure())?;
+            let request = request.request(&client, url).map_err(|_| failure())?;
+            // `send` errors carry no URL or credentials. An accepted relay call is never resent.
+            send(request, REPLY_BYTES).await.map_err(|_| failure())
+        }
     }
 }
 
@@ -2072,7 +2147,7 @@ const AUTO_CONNECT_REFUSED: &str = "auto-connect refused: ";
 /// Runs `agentscm client <command> --root <root>` as its own process, so its work finishes even
 /// after this hook has answered. With `wait`, returns its one-line JSON result if it ends in
 /// time; otherwise it runs on unwatched.
-fn client_child(command: &[&str], root: &Path, wait: Option<Duration>) -> Option<Value> {
+pub(crate) fn client_child(command: &[&str], root: &Path, wait: Option<Duration>) -> Option<Value> {
     use std::process::{Command, Stdio};
     let program = std::env::current_exe().ok()?;
     let mut child = Command::new(program)
@@ -2089,7 +2164,12 @@ fn client_child(command: &[&str], root: &Path, wait: Option<Duration>) -> Option
         .stderr(Stdio::null())
         .spawn()
         .ok()?;
-    let wait = wait?;
+    let Some(wait) = wait else {
+        std::thread::spawn(move || {
+            let _ = child.wait();
+        });
+        return None;
+    };
     let stdout = child.stdout.take()?;
     let (sender, receiver) = std::sync::mpsc::sync_channel(1);
     std::thread::spawn(move || {
@@ -2102,34 +2182,41 @@ fn client_child(command: &[&str], root: &Path, wait: Option<Duration>) -> Option
     serde_json::from_str(text.trim()).ok()
 }
 
-/// At the start of a session in a checkout with no connection: connect it through a Hub with
-/// auto-connect on. Some(Ok(repository)) when connected, Some(Err(reason and fix)) when a Hub
-/// that has the repository refused, None when there is nothing to say (auto-connect is off, no
-/// Hub has the repository, or it did not finish in time; it may still finish for the next
-/// session).
-async fn auto_connect(agent: &str, payload: &Value) -> Option<std::result::Result<String, String>> {
-    let checkout = repo_root(&cwd_of(payload))?;
+/// Try an opted-in connection for a single unambiguous checkout.
+async fn auto_connect(
+    agent: &str,
+    payload: &Value,
+    deadline: Instant,
+) -> Option<std::result::Result<String, String>> {
+    if crate::hub_cli::auto_connect_hubs().ok()?.is_empty() {
+        return None;
+    }
+    let cwd = cwd_of(payload);
+    let checkout = repo_root(&cwd)?;
     let main = client_config::main_checkout(&checkout);
-    let config = config_dir().ok()?;
-    if crate::hub_cli::auto_connect_hubs()
-        .ok()
-        .is_none_or(|hubs| hubs.is_empty())
-    {
+    let roots = payload["workspace_roots"].as_array();
+    if roots.is_some_and(|roots| {
+        roots.len() > MAX_WORKSPACE_ROOTS
+            || roots.iter().any(|root| {
+                root.as_str()
+                    .and_then(|root| repo_root(Path::new(root)))
+                    .as_ref()
+                    != Some(&checkout)
+            })
+    }) || edit_paths(agent, payload).ok()?.iter().any(|edit| {
+        cwd.join(&edit.path)
+            .ancestors()
+            .find(|path| path.exists())
+            .and_then(repo_root)
+            .as_ref()
+            != Some(&checkout)
+    }) {
         return None;
     }
-    let key = format!("auto-connect\0{}", main.display());
-    if marked_within(&config, &key, RETRY_EVERY) {
-        return None;
-    }
-    // Marked first, so a hung Hub or a slow child is not retried at every session start.
-    mark(&config, &key);
+    let wait = recovery_wait(deadline);
     let agent = agent.to_owned();
     let result = tokio::task::spawn_blocking(move || {
-        client_child(
-            &["auto-connect", "--agent", &agent],
-            &main,
-            Some(AUTO_CONNECT_WAIT),
-        )
+        client_child(&["auto-connect", "--agent", &agent], &main, wait)
     })
     .await
     .ok()??;
@@ -2140,45 +2227,61 @@ async fn auto_connect(agent: &str, payload: &Value) -> Option<std::result::Resul
             .map(|message| Err(format!("{AUTO_CONNECT_REFUSED}{message}")))
     };
     match result["result"].as_str() {
-        Some("connected") => {
-            let _ = std::fs::remove_file(marker_path(&config, &key));
-            result["repository"]
-                .as_str()
-                .filter(|repo| valid_repo(repo))
-                .map(|repo| Ok(repo.to_owned()))
-        }
+        Some("connected") => result["repository"]
+            .as_str()
+            .filter(|repo| valid_repo(repo))
+            .map(|repo| Ok(repo.to_owned())),
         // A refusal, or a fork's hint, with its fix.
         Some("refused" | "not_connected") => message(),
         _ => None,
     }
 }
 
-/// Starts renewing the checkout's agent token in its own process when it is due, at most once
-/// every few minutes per checkout. It waits only at session start for a token that has already
-/// ended (a computer idle for a day), within the hook's budget; true when that renewed it.
-async fn renew(connection: &Connection, session_start: bool) -> bool {
-    let Ok(config) = config_dir() else {
-        return false;
-    };
-    let now = agentscm::hub::store::unix_now();
-    let key = format!("renew\0{}", connection.root.display());
-    if !crate::client_cli::due(connection, now) || marked_within(&config, &key, RETRY_EVERY) {
-        return false;
-    }
-    mark(&config, &key);
-    let ended = connection
-        .owned_token_expires_at
-        .is_some_and(|expires| expires <= now);
-    if !(session_start && ended) {
-        client_child(&["renew"], &connection.root, None);
-        return false;
+/// Give forwarding part of the existing hook budget; the child may finish after the hook.
+fn recovery_wait(deadline: Instant) -> Option<Duration> {
+    deadline
+        .saturating_duration_since(Instant::now())
+        .checked_sub(Duration::from_millis(500))
+        .filter(|remaining| !remaining.is_zero())
+        .map(|remaining| remaining.min(AUTO_CONNECT_WAIT))
+}
+
+async fn recover_token(
+    connection: &Connection,
+    checkout: &Path,
+    deadline: Instant,
+) -> Option<(Connection, String)> {
+    let id = connection.owned_token_id.clone()?;
+    if let Some(current) = crate::client_cli::refreshed_token(connection, checkout) {
+        return Some(current);
     }
     let root = connection.root.clone();
-    tokio::task::spawn_blocking(move || client_child(&["renew"], &root, Some(AUTO_CONNECT_WAIT)))
-        .await
+    let wait = recovery_wait(deadline);
+    tokio::task::spawn_blocking(move || {
+        client_child(&["renew", "--recover-token", &id], &root, wait)
+    })
+    .await
+    .ok()?;
+    crate::client_cli::refreshed_token(connection, checkout)
+}
+
+/// Renew near-expiry tokens without adding latency to the hook.
+fn renew_if_due(connection: &Connection) {
+    let Ok(config) = config_dir() else {
+        return;
+    };
+    let device = crate::hub_cli::saved_device(&connection.hub)
         .ok()
         .flatten()
-        .is_some_and(|result| result["result"] == "renewed")
+        .map(|device| device.id)
+        .unwrap_or_default();
+    let key = format!("renew\0{}\0{device}", connection.root.display());
+    if crate::client_cli::due(connection, agentscm::hub::store::unix_now())
+        && !marked_within(&config, &key, RETRY_EVERY)
+    {
+        mark(&config, &key);
+        client_child(&["renew"], &connection.root, None);
+    }
 }
 
 /// Append historical local advice after connection and Hub context. Local scan
@@ -2273,6 +2376,7 @@ pub(crate) async fn forward_questions(
         native: None,
         repo: Some(connection.repo.clone()),
         client: Some(client_config::onboarding_client(&connection.root, &token)),
+        auth_status: false,
         token,
         root: None,
         checkout_id: None,
@@ -6119,6 +6223,7 @@ mod tests {
             root: None,
             checkout_id: None,
             client: None,
+            auth_status: false,
             report_completion: false,
             report: None,
             body: serde_json::to_vec(&routed.payload).unwrap(),

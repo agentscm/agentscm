@@ -20,7 +20,9 @@ mod computer;
 use crate::intent_cli::valid_repo;
 use crate::prompt::Ui;
 pub(crate) use computer::{
-    RENEW_BEFORE_SECONDS, attention, auto_connect_command, due, renew_after_sign_in, renew_command,
+    RENEW_BEFORE_SECONDS, account_generation, attention, auto_connect_command, due,
+    reconnect_after_account_change, reconnect_required, refreshed_token, renew_after_sign_in,
+    renew_command, renewed_in_place, token_expired,
 };
 // The local Hub page, quickstart and the macOS tray enroll from outside the client.
 #[cfg(unix)]
@@ -69,7 +71,7 @@ pub enum ClientCommand {
     },
     /// Renew this checkout's agent token with this computer's credential when it is due.
     #[command(hide = true)]
-    Renew(RootArgs),
+    Renew(RenewArgs),
     /// Connect this checkout through a Hub with auto-connect on; prints one JSON result.
     #[command(hide = true)]
     AutoConnect(AutoConnectArgs),
@@ -157,6 +159,15 @@ pub struct RootArgs {
     /// Checkout root, or any existing path inside it (default: current directory).
     #[arg(long)]
     root: Option<PathBuf>,
+}
+
+#[derive(Debug, Args)]
+pub struct RenewArgs {
+    #[command(flatten)]
+    checkout: RootArgs,
+    /// Identity of the managed token that could not be used.
+    #[arg(long, hide = true)]
+    recover_token: Option<String>,
 }
 
 #[derive(Debug, Args)]
@@ -252,7 +263,13 @@ pub(crate) async fn run(command: ClientCommand) -> Result<()> {
         ClientCommand::Doctor(args) => doctor(args).await,
         ClientCommand::Mcp(args) => crate::client_mcp::run(args.root.as_deref()).await,
         ClientCommand::Reporting { command } => reporting(command),
-        ClientCommand::Renew(args) => renew_command(&selected_root(args.root.as_deref())?).await,
+        ClientCommand::Renew(args) => {
+            renew_command(
+                &selected_root(args.checkout.root.as_deref())?,
+                args.recover_token.as_deref(),
+            )
+            .await
+        }
         ClientCommand::AutoConnect(args) => {
             let root = selected_root(args.checkout.root.as_deref())?;
             auto_connect_command(&root, args.agent.as_deref()).await
@@ -1344,6 +1361,11 @@ async fn connect_inner(
     let supplied_secret = supplied_token.as_deref().map(read_token).transpose()?;
     let connections = load()?;
     let existing = connections.iter().find(|saved| saved.root == root).cloned();
+    if args.auto && existing.is_some() {
+        return Err(invalid(
+            "the checkout was connected while auto-connect was running",
+        ));
+    }
     let existing_token = existing
         .as_ref()
         .map(|saved| (saved.token_file.clone(), read_token(&saved.token_file).ok()));
@@ -1435,7 +1457,9 @@ async fn connect_inner(
     drop(initial_lifecycle);
     if supplied_token.is_none()
         && !changed
-        && let Some(saved) = existing.as_ref().filter(|saved| is_current(saved))
+        && let Some(saved) = existing
+            .as_ref()
+            .filter(|saved| is_current(saved) && !reconnect_required(saved))
         && let Some(saved_token) = existing_token
             .as_ref()
             .and_then(|(_, token)| token.as_ref())
@@ -1582,7 +1606,7 @@ async fn connect_inner(
                 .as_ref()
                 .map(|(path, token)| (path.as_path(), token.as_deref()))
         });
-    if let Err(error) = revalidate_after_wait(
+    let revalidated = revalidate_after_wait(
         &root,
         (&origin_host, &inferred_repo),
         existing.as_ref(),
@@ -1590,7 +1614,22 @@ async fn connect_inner(
         setup.as_ref(),
         setup_program_identity.as_ref(),
         &invocation_program,
-    ) {
+    )
+    .and_then(|()| {
+        if args.auto
+            && let Some(minted) = &owned_minted
+            && (!crate::hub_cli::auto_connect_hubs()
+                .is_ok_and(|hubs| hubs.contains(&connection.hub))
+                || crate::hub_cli::saved_device(&connection.hub)
+                    .ok()
+                    .flatten()
+                    .is_none_or(|device| device.secret != minted.auth.secret()))
+        {
+            return Err(invalid("the Hub sign-in or auto-connect setting changed"));
+        }
+        Ok(())
+    });
+    if let Err(error) = revalidated {
         drop(final_lifecycle);
         if let Some(minted) = owned_minted.as_ref() {
             revoke_minted(&connection, minted).await;

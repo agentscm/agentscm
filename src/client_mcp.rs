@@ -15,7 +15,9 @@ use agentscm::hub::cooperation::{INCARNATION_HEADER, NativeMetadata, SESSION_HEA
 use agentscm::hub::forge_http::{self, send_full};
 use agentscm::{Error, Result};
 
-use crate::client_cli::read_token;
+use crate::client_cli::{
+    read_token, reconnect_required, refreshed_token, renewed_in_place, token_expired,
+};
 use crate::client_config::{
     Connection, canonical_root, connection_for_checkout, is_current_in, load, relative,
 };
@@ -37,7 +39,7 @@ fn selected(root: &Path, connections: &[Connection]) -> Result<Connection> {
         .ok_or_else(|| invalid("this checkout has no saved client connection"))
 }
 
-fn connection(root: Option<&Path>) -> Result<(Connection, PathBuf, String)> {
+fn connection(root: Option<&Path>) -> Result<(Connection, PathBuf, Option<String>)> {
     let cwd = std::env::current_dir()?;
     let checkout = canonical_root(root.unwrap_or(&cwd))?;
     let connections = load()?;
@@ -49,20 +51,19 @@ fn connection(root: Option<&Path>) -> Result<(Connection, PathBuf, String)> {
             "the saved client connection no longer matches this checkout",
         ));
     }
-    let token = read_token(&connection.token_file)?;
+    let token = usable_token(&connection)?;
     Ok((connection, checkout, token))
 }
 
-/// True when `saved` differs from `connection` only by a renewed managed token.
-fn renewed_in_place(saved: &Connection, connection: &Connection) -> bool {
-    saved.owned_token_id.is_some()
-        && connection.owned_token_id.is_some()
-        && Connection {
-            token_file: connection.token_file.clone(),
-            owned_token_id: connection.owned_token_id.clone(),
-            owned_token_expires_at: connection.owned_token_expires_at,
-            ..saved.clone()
-        } == *connection
+fn usable_token(connection: &Connection) -> Result<Option<String>> {
+    if token_expired(connection) {
+        return Ok(None);
+    }
+    match read_token(&connection.token_file) {
+        Ok(token) => Ok(Some(token)),
+        Err(_) if connection.owned_token_id.is_some() => Ok(None),
+        Err(error) => Err(error),
+    }
 }
 
 /// The token to use for the next request. The same binding keeps working when only its
@@ -75,9 +76,9 @@ fn renewed_in_place(saved: &Connection, connection: &Connection) -> bool {
 fn current_token(
     connection: &Connection,
     checkout: &Path,
-    token: &str,
+    token: Option<&str>,
     verified: &mut Option<(Connection, Instant)>,
-) -> Result<String> {
+) -> Result<(Connection, Option<String>)> {
     let changed = || invalid("client connection changed; restart the AgentSCM MCP server");
     let connections = load()?;
     let saved = match selected(&connection.root, &connections) {
@@ -91,12 +92,16 @@ fn current_token(
             if current.hub != connection.hub
                 || current.repo != connection.repo
                 || !is_current_in(current, checkout)
+                || reconnect_required(connection)
             {
                 return Err(changed());
             }
-            return read_token(&current.token_file);
+            return Ok((current.clone(), usable_token(current)?));
         }
     };
+    if saved.owned_token_id != connection.owned_token_id && reconnect_required(connection) {
+        return Err(changed());
+    }
     let renewed = renewed_in_place(&saved, connection);
     let fresh = verified
         .as_ref()
@@ -107,12 +112,17 @@ fn current_token(
     if !fresh {
         *verified = Some((saved.clone(), Instant::now()));
     }
-    let current = read_token(&saved.token_file)?;
+    let current = usable_token(&saved)?;
     // A supplied token file whose contents changed is another credential, not a renewal.
-    if current != token && !renewed {
+    if !renewed
+        && current
+            .as_deref()
+            .zip(token)
+            .is_some_and(|(current, original)| current != original)
+    {
         return Err(changed());
     }
-    Ok(current)
+    Ok((saved, current))
 }
 
 fn endpoint(connection: &Connection) -> Result<reqwest::Url> {
@@ -262,7 +272,9 @@ fn write_json(writer: &mut impl Write, value: &Value) -> Result<()> {
 
 const NOT_SIGNED_IN: &str = "AgentSCM is not signed in on this computer, so this checkout cannot connect yet. Run `agentscm hub login`, then try again.";
 const STILL_CONNECTING: &str = "AgentSCM is still connecting this checkout to its Hub. Try again in a few seconds. If this keeps happening, the repository may not be on your Hub; ask a Hub admin to connect it.";
+const AUTO_CONNECT_OFF: &str = "This computer is signed in to AgentSCM. Run `agentscm hub auto-connect on` to enable automatic connection, or `agentscm client connect` in this checkout.";
 const POLL: Duration = Duration::from_secs(10);
+const RECOVERY_WAIT: Duration = Duration::from_millis(2500);
 const ORIGIN_RECHECK: Duration = Duration::from_secs(30);
 
 /// Why this checkout has no connection yet, in words for the person or agent reading it. A
@@ -273,10 +285,16 @@ fn why_not_connected(root: Option<&Path>) -> String {
         .ok()
         .and_then(|cwd| canonical_root(root.unwrap_or(&cwd)).ok())
         .and_then(|checkout| crate::client_cli::attention(&checkout));
-    match (recorded, crate::hub_cli::auto_connect_hubs()) {
-        (Some(message), _) => format!("AgentSCM cannot connect this checkout: {message}."),
-        (None, Ok(hubs)) if hubs.is_empty() => NOT_SIGNED_IN.to_owned(),
-        _ => STILL_CONNECTING.to_owned(),
+    match (
+        crate::hub_cli::has_computer_sign_in(),
+        crate::hub_cli::auto_connect_hubs(),
+    ) {
+        (Ok(false), _) => NOT_SIGNED_IN.to_owned(),
+        (Ok(true), Ok(hubs)) if hubs.is_empty() => AUTO_CONNECT_OFF.to_owned(),
+        _ => recorded.map_or_else(
+            || STILL_CONNECTING.to_owned(),
+            |message| format!("AgentSCM cannot connect this checkout: {message}."),
+        ),
     }
 }
 
@@ -503,19 +521,25 @@ fn session_connection(default: &Connection, session: &str) -> Option<(Connection
         .then_some((connection, root))
 }
 
-/// The token of another repository's connection, after the checks the default connection gets.
-fn open(connection: &Connection, checkout: &Path) -> std::result::Result<String, String> {
-    let stale = || {
-        format!(
-            "AgentSCM: the saved connection for {} cannot be used from {}. {NOT_SENT} {CONNECT}",
-            connection.repo,
-            checkout.display()
-        )
-    };
-    if !is_current_in(connection, checkout) {
-        return Err(stale());
+async fn recover_mcp_token(
+    connection: &Connection,
+    checkout: &Path,
+) -> Option<(Connection, String)> {
+    let id = connection.owned_token_id.clone()?;
+    if let Some(current) = refreshed_token(connection, checkout) {
+        return Some(current);
     }
-    read_token(&connection.token_file).map_err(|_| stale())
+    let root = connection.root.clone();
+    tokio::task::spawn_blocking(move || {
+        crate::hook_cli::client_child(
+            &["renew", "--recover-token", &id],
+            &root,
+            Some(RECOVERY_WAIT),
+        )
+    })
+    .await
+    .ok()?;
+    refreshed_token(connection, checkout)
 }
 
 /// Whether an MCP client's name is one of the agents that run AgentSCM hooks. A client that
@@ -560,7 +584,7 @@ fn own_session(client: &str) -> String {
 /// Where one request goes.
 struct Sent<'a> {
     connection: &'a Connection,
-    token: &'a str,
+    token: Option<&'a str>,
 }
 
 /// What the server knows about the agent it serves, apart from its default connection.
@@ -626,11 +650,13 @@ struct Client {
     native_bindings: HashMap<NativeKey, Option<NativeMetadata>>,
     /// The actual forwarded credential, including while discovery awaits SessionStart.
     native_credentials: HashMap<NativeKey, String>,
+    account_generations: HashMap<String, Option<String>>,
     /// The tools that take `session`, from the last `tools/list`.
     session_tools: HashSet<String>,
     /// The server answered `initialize` or `tools/list` itself because the Hub did not; the
     /// next Hub reply announces the tools changed so the host lists the Hub's own.
     answered_locally: bool,
+    prompted_sign_in: bool,
     #[cfg(unix)]
     capture_tasks: std::collections::HashMap<String, tokio::task::JoinHandle<()>>,
 }
@@ -645,9 +671,11 @@ impl Client {
             own_session: None,
             native_bindings: HashMap::new(),
             native_credentials: HashMap::new(),
+            account_generations: HashMap::new(),
             // Opt-in tools are unlisted by default but still callable by name, so they get a session too.
             session_tools: session_tools(&agentscm::hub::mcp::session_agent_tools()),
             answered_locally: false,
+            prompted_sign_in: false,
             #[cfg(unix)]
             capture_tasks: std::collections::HashMap::new(),
         })
@@ -904,74 +932,107 @@ impl Client {
         } else {
             None
         };
-        let reply = match (&elsewhere, default) {
-            (Some((connection, checkout)), _) => {
-                let token = match open(connection, checkout) {
-                    Ok(token) => token,
-                    Err(reason) => return refuse(id.as_ref(), &reason, writer),
-                };
-                let sent = Sent {
-                    connection,
-                    token: &token,
-                };
-                let native = self.native_metadata(sent.connection, sent.token, session_call);
-                exchange(
-                    &self.http,
-                    &sent,
-                    body,
-                    id.clone(),
-                    native.as_ref(),
-                    checkout_id.as_deref(),
-                    writer,
-                )
-                .await?
-            }
-            // A host drops a server whose `initialize` fails and never retries it, so while the
-            // Hub cannot answer, the server answers `initialize` and `tools/list` itself and each
-            // tool call reports the outage. Every request is sent again, so it recovers by itself.
-            (None, Some(default)) if local_result(&message, HUB_UNAVAILABLE).is_some() => {
-                let native = self.native_metadata(default.connection, default.token, session_call);
-                let mut failed = Vec::new();
-                match exchange(
-                    &self.http,
-                    default,
-                    body,
-                    id.clone(),
-                    native.as_ref(),
-                    checkout_id.as_deref(),
-                    &mut failed,
-                )
-                .await?
-                {
-                    Some(reply) => Some(reply),
-                    None => {
-                        self.answered_locally = true;
-                        let (Some(id), Some(result)) =
-                            (&id, local_result(&message, HUB_UNAVAILABLE))
-                        else {
-                            return Ok(());
-                        };
-                        return write_json(
+        let (connection, checkout, token) = match (&elsewhere, default) {
+            (Some((connection, checkout)), _) if is_current_in(connection, checkout) => {
+                match usable_token(connection) {
+                    Ok(token) => (connection, checkout.as_path(), token),
+                    Err(_) => {
+                        return refuse(
+                            id.as_ref(),
+                            &format!(
+                                "AgentSCM cannot read the token for {}. {NOT_SENT} {CONNECT}",
+                                connection.repo
+                            ),
                             writer,
-                            &json!({"jsonrpc": "2.0", "id": id, "result": result}),
                         );
                     }
                 }
             }
-            (None, Some(default)) => {
-                let native = self.native_metadata(default.connection, default.token, session_call);
-                exchange(
-                    &self.http,
-                    default,
-                    body,
-                    id.clone(),
-                    native.as_ref(),
-                    checkout_id.as_deref(),
+            (Some((connection, _)), _) => {
+                return refuse(
+                    id.as_ref(),
+                    &format!(
+                        "AgentSCM: the saved connection for {} cannot be used from this checkout. {NOT_SENT} {CONNECT}",
+                        connection.repo
+                    ),
                     writer,
-                )
-                .await?
+                );
             }
+            (None, Some(default)) => (
+                default.connection,
+                self.start.as_path(),
+                default.token.map(str::to_owned),
+            ),
             (None, None) => return refuse(id.as_ref(), STILL_CONNECTING, writer),
+        };
+        let generation = crate::client_cli::account_generation(&connection.hub)?;
+        if self
+            .account_generations
+            .entry(connection.hub.clone())
+            .or_insert_with(|| generation.clone())
+            != &generation
+        {
+            if let Some(id) = id {
+                write_json(
+                    writer,
+                    &rpc_error(&id, -32000, "AgentSCM Hub account changed; restart MCP"),
+                )?;
+            }
+            return Ok(());
+        }
+        if reconnect_required(connection) {
+            let reason = "The Hub sign-in changed. Run `agentscm client connect` in this checkout";
+            if let (Some(id), Some(result)) = (&id, local_result(&message, reason)) {
+                return write_json(writer, &json!({"jsonrpc":"2.0", "id":id, "result":result}));
+            }
+            return refuse(id.as_ref(), reason, writer);
+        }
+        let checkout = checkout.to_owned();
+        let mut forwarded = if let Some(token) = token.as_deref() {
+            self.forward_call(
+                connection,
+                token,
+                body.clone(),
+                session_call,
+                checkout_id.as_deref(),
+            )
+            .await
+        } else {
+            match recover_mcp_token(connection, &checkout).await {
+                Some((current, token)) => {
+                    self.forward_call(
+                        &current,
+                        &token,
+                        body.clone(),
+                        session_call,
+                        checkout_id.as_deref(),
+                    )
+                    .await
+                }
+                None => Ok(self.recovery_unavailable(connection)),
+            }
+        };
+        if matches!(forwarded, Ok((401, _, _)))
+            && token.is_some()
+            && connection.owned_token_id.is_some()
+        {
+            forwarded = match recover_mcp_token(connection, &checkout).await {
+                Some((current, token)) => {
+                    self.forward_call(&current, &token, body, session_call, checkout_id.as_deref())
+                        .await
+                }
+                None => Ok(self.recovery_unavailable(connection)),
+            };
+        }
+        // A host drops a server whose initialize fails, so discovery also has a local answer.
+        let reply = if elsewhere.is_none()
+            && let (Some(id), Some(result)) = (&id, local_result(&message, HUB_UNAVAILABLE))
+            && !matches!(&forwarded, Ok((200, true, reply)) if valid_reply(reply, id))
+        {
+            self.answered_locally = true;
+            return write_json(writer, &json!({"jsonrpc":"2.0", "id":id, "result":result}));
+        } else {
+            finish_exchange(id.clone(), forwarded, writer)?
         };
         let Some(mut reply) = reply else {
             return Ok(());
@@ -1057,6 +1118,39 @@ impl Client {
         }
         Ok(())
     }
+    async fn forward_call(
+        &mut self,
+        connection: &Connection,
+        token: &str,
+        body: Vec<u8>,
+        session_call: bool,
+        checkout_id: Option<&str>,
+    ) -> Result<(u16, bool, Value)> {
+        let native = self.native_metadata(connection, token, session_call);
+        let client_id = crate::client_config::onboarding_client(&connection.root, token);
+        forward(
+            &self.http,
+            &endpoint(connection)?,
+            token,
+            body,
+            &client_id,
+            connection.report_completion,
+            CallMetadata {
+                native: native.as_ref(),
+                checkout_id,
+            },
+        )
+        .await
+    }
+
+    fn recovery_unavailable(&mut self, connection: &Connection) -> (u16, bool, Value) {
+        if crate::hub_cli::is_signed_in(Some(&connection.hub)).is_ok_and(|signed_in| !signed_in)
+            && !std::mem::replace(&mut self.prompted_sign_in, true)
+        {
+            return (401, true, json!({"error": "sign_in_required"}));
+        }
+        (503, true, json!({"error": "unavailable"}))
+    }
 }
 
 #[cfg(unix)]
@@ -1129,6 +1223,7 @@ fn unconnected<T>(
     mut find: impl FnMut() -> std::result::Result<T, String>,
     poll: Duration,
     mut look: impl FnMut(&Value) -> std::result::Result<bool, String>,
+    prompted: &mut bool,
 ) -> Result<Option<Waited<T>>> {
     std::thread::scope(|scope| {
         // The reader thread reads one line per request, so none is pending once a connection is found
@@ -1192,7 +1287,17 @@ fn unconnected<T>(
                     local_result(&message, NOT_CONNECTED).unwrap_or_default()
                 }
                 Some("ping") => json!({}),
-                Some("tools/call") => refused(looked.as_ref().err().unwrap_or(&reason)),
+                Some("tools/call") => {
+                    let reason = looked.as_ref().err().unwrap_or(&reason);
+                    refused(
+                        if reason == NOT_SIGNED_IN && std::mem::replace(prompted, true) {
+                            NOT_CONNECTED
+                        } else {
+                            reason
+                        },
+                    )
+                }
+
                 _ => {
                     write_json(
                         writer,
@@ -1262,32 +1367,12 @@ fn upgrade_reply(mut reply: Value) -> Value {
     reply
 }
 
-/// Forwards one request. A well-formed reply is returned for the caller to finish and write;
-/// every other outcome is reported to the client here.
-async fn exchange(
-    http: &reqwest::Client,
-    sent: &Sent<'_>,
-    body: Vec<u8>,
+/// Report a failed exchange or hand a valid reply back for local processing.
+fn finish_exchange(
     id: Option<Value>,
-    native: Option<&NativeMetadata>,
-    checkout_id: Option<&str>,
+    forwarded: Result<(u16, bool, Value)>,
     writer: &mut impl Write,
 ) -> Result<Option<Value>> {
-    let &Sent { connection, token } = sent;
-    let client_id = crate::client_config::onboarding_client(&connection.root, token);
-    let forwarded = forward(
-        http,
-        &endpoint(connection)?,
-        token,
-        body,
-        &client_id,
-        connection.report_completion,
-        CallMetadata {
-            native,
-            checkout_id,
-        },
-    )
-    .await;
     match (id, forwarded) {
         (None, Ok((202 | 204, _, _))) => {}
         (None, _) => eprintln!("AgentSCM MCP: Hub notification failed"),
@@ -1324,18 +1409,16 @@ async fn exchange(
 
 async fn serve(
     connection: &Connection,
-    token: &str,
     mut first: Option<Vec<u8>>,
     reader: &mut impl BufRead,
     writer: &mut impl Write,
-    mut current_token: impl FnMut() -> Result<String>,
+    mut current_token: impl FnMut() -> Result<(Connection, Option<String>)>,
     client: &mut Client,
 ) -> Result<()> {
     let _relay = crate::hub_cli::config_dir()
         .ok()
         .and_then(|dir| agentscm::hook_relay::Address::new(&dir, &connection.hub).ok())
         .map(agentscm::hook_relay::Relay::spawn);
-    let mut token = token.to_owned();
     loop {
         let line = match first
             .take()
@@ -1362,26 +1445,23 @@ async fn serve(
             write_json(writer, &rpc_error(&Value::Null, -32600, "invalid request"))?;
             continue;
         }
-        let checked = current_token();
-        if let Ok(current) = &checked
-            && *current != token
-        {
-            token.clone_from(current);
-        }
-        if checked.is_err() {
-            if let Some(id) = response_id(&message) {
-                write_json(
-                    writer,
-                    &rpc_error(&id, -32000, "AgentSCM connection changed; restart MCP"),
-                )?;
+        let (current, token) = match current_token() {
+            Ok(found) => found,
+            Err(_) => {
+                if let Some(id) = response_id(&message) {
+                    write_json(
+                        writer,
+                        &rpc_error(&id, -32000, "AgentSCM connection changed; restart MCP"),
+                    )?;
+                }
+                return Err(invalid(
+                    "client connection changed; restart the AgentSCM MCP server",
+                ));
             }
-            return Err(invalid(
-                "client connection changed; restart the AgentSCM MCP server",
-            ));
-        }
+        };
         let default = Sent {
-            connection,
-            token: &token,
+            connection: &current,
+            token: token.as_deref(),
         };
         client.send(message, line, Some(&default), writer).await?;
     }
@@ -1400,14 +1480,35 @@ pub(crate) async fn run(root: Option<&Path>) -> Result<()> {
             eprintln!(
                 "AgentSCM MCP: {why}; tool calls for this checkout fail until it is connected"
             );
+            let mut prompted = client.prompted_sign_in;
             loop {
-                let find = || connection(root).map_err(|_| why_not_connected(root));
+                let find = || {
+                    connection(root)
+                        .or_else(|_| {
+                            if crate::hub_cli::auto_connect_hubs()
+                                .is_ok_and(|hubs| !hubs.is_empty())
+                                && let Ok(checkout) = canonical_root(root.unwrap_or(&cwd))
+                            {
+                                crate::hook_cli::client_child(
+                                    &["auto-connect"],
+                                    &crate::client_config::main_checkout(&checkout),
+                                    Some(RECOVERY_WAIT),
+                                );
+                            }
+                            connection(root)
+                        })
+                        .map_err(|_| why_not_connected(root))
+                };
                 let look = |message: &Value| client.look(message);
-                match unconnected(&mut reader, &mut writer, find, POLL, look)? {
-                    Some(Waited::Connected(found, line)) => break (found, Some(line)),
+                match unconnected(&mut reader, &mut writer, find, POLL, look, &mut prompted)? {
+                    Some(Waited::Connected(found, line)) => {
+                        client.prompted_sign_in = prompted;
+                        break (found, Some(line));
+                    }
                     Some(Waited::Elsewhere(line)) => {
                         let message = serde_json::from_slice(&line)?;
                         client.send(message, line, None, &mut writer).await?;
+                        prompted |= client.prompted_sign_in;
                     }
                     None => return Ok(()),
                 }
@@ -1418,11 +1519,10 @@ pub(crate) async fn run(root: Option<&Path>) -> Result<()> {
     let mut verified = None;
     serve(
         &connection,
-        &token,
         first,
         &mut reader,
         &mut writer,
-        || current_token(&connection, &checkout, &token, &mut verified),
+        || current_token(&connection, &checkout, token.as_deref(), &mut verified),
         &mut client,
     )
     .await
@@ -1766,18 +1866,10 @@ mod tests {
     ) -> String {
         let mut reader = Cursor::new(input.as_bytes());
         let mut output = Vec::new();
-        let current = || Ok(token.to_owned());
-        serve(
-            connection,
-            token,
-            None,
-            &mut reader,
-            &mut output,
-            current,
-            client,
-        )
-        .await
-        .unwrap();
+        let current = || Ok((connection.clone(), Some(token.to_owned())));
+        serve(connection, None, &mut reader, &mut output, current, client)
+            .await
+            .unwrap();
         String::from_utf8(output).unwrap()
     }
 
@@ -1899,7 +1991,10 @@ mod tests {
             )]);
             let mut verified = None;
             assert_eq!(
-                current_token(&own, &linked, "own-token", &mut verified).unwrap(),
+                current_token(&own, &linked, Some("own-token"), &mut verified)
+                    .unwrap()
+                    .1
+                    .unwrap(),
                 "main-token"
             );
             // Another repository's connection is never taken over.
@@ -1908,7 +2003,7 @@ mod tests {
                 "acme/other",
                 token("other", "other-token"),
             )]);
-            assert!(current_token(&own, &linked, "own-token", &mut verified).is_err());
+            assert!(current_token(&own, &linked, Some("own-token"), &mut verified).is_err());
         });
     }
 
@@ -2477,7 +2572,6 @@ mod tests {
             assert!(
                 serve(
                     &connection,
-                    "private-token",
                     None,
                     &mut reader,
                     &mut output,
@@ -2785,11 +2879,10 @@ mod tests {
                 runtime
                     .block_on(serve(
                         &connection,
-                        "token-widgets",
                         None,
                         &mut reader,
                         &mut output,
-                        || current_token(&connection, &root, "token-widgets", &mut verified),
+                        || current_token(&connection, &root, Some("token-widgets"), &mut verified),
                         &mut client,
                     ))
                     .unwrap();
@@ -3147,13 +3240,15 @@ mod tests {
         };
         let wait = Duration::from_secs(60);
         // A call that names another connected checkout is handed back to be sent there.
-        let found = unconnected(&mut reader, &mut output, &mut find, wait, look).unwrap();
+        let found =
+            unconnected(&mut reader, &mut output, &mut find, wait, look, &mut false).unwrap();
         let Some(Waited::Elsewhere(line)) = found else {
             panic!("{found:?}");
         };
         assert!(String::from_utf8(line).unwrap().contains("\"id\":7"));
         // The wait goes on with the next request, until the start checkout connects.
-        let found = unconnected(&mut reader, &mut output, &mut find, wait, look).unwrap();
+        let found =
+            unconnected(&mut reader, &mut output, &mut find, wait, look, &mut false).unwrap();
         let Some(Waited::Connected(connection, line)) = found else {
             panic!("{found:?}");
         };
@@ -3189,7 +3284,8 @@ mod tests {
                 &mut Vec::new(),
                 || Err::<(), _>(String::new()),
                 Duration::from_secs(60),
-                |_| Ok(false)
+                |_| Ok(false),
+                &mut false,
             )
             .unwrap()
             .is_none()
@@ -3250,6 +3346,7 @@ mod tests {
                     },
                     Duration::from_millis(20),
                     |_| Ok(false),
+                    &mut false,
                 )
             });
             // The announcement is written while the client is still silent.

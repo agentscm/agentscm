@@ -1239,9 +1239,14 @@ impl Mcp {
         let request = json!({"jsonrpc": "2.0", "id": self.next, "method": "tools/call",
             "params": {"name": name, "arguments": arguments}});
         writeln!(self.stdin, "{request}").unwrap();
-        let mut line = String::new();
-        self.stdout.read_line(&mut line).unwrap();
-        serde_json::from_str::<Value>(&line).unwrap()["result"].take()
+        loop {
+            let mut line = String::new();
+            assert_ne!(self.stdout.read_line(&mut line).unwrap(), 0, "MCP closed");
+            let mut reply: Value = serde_json::from_str(&line).unwrap();
+            if reply["id"] == self.next {
+                return reply["result"].take();
+            }
+        }
     }
 }
 
@@ -1587,6 +1592,17 @@ async fn signing_in_again_keeps_connected_checkouts_working() {
     let first = machine.token();
     assert_eq!(env.whoami(&first).await, 200);
 
+    // Older clients stored no owner. A still-live device proves the account before sign-in.
+    let mut sessions = machine.file("hub-sessions.json");
+    sessions["sessions"][0]
+        .as_object_mut()
+        .unwrap()
+        .remove("owner_id");
+    std::fs::write(
+        machine.config.path().join("agentscm/hub-sessions.json"),
+        sessions.to_string(),
+    )
+    .unwrap();
     let (ok, _, stderr) = machine.run(&login);
     assert!(ok, "{stderr}");
     assert!(!stderr.contains("was not renewed"), "{stderr}");
@@ -1612,6 +1628,215 @@ async fn signing_in_again_keeps_connected_checkouts_working() {
     // The next agent in the checkout is told too.
     let reply = machine.session_start("s2");
     assert!(context(&reply).contains("was not renewed"), "{reply}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn signing_in_renews_a_checkout_after_the_old_device_was_forgotten() {
+    let env = Env::start("github").await;
+    env.fake.lock().unwrap().approve = ALICE;
+    let machine = Machine::new(REPO);
+    let login = ["hub", "login", "--hub", &env.hub, "--provider", "github"];
+    let (ok, _, stderr) = machine.run(&login);
+    assert!(ok, "{stderr}");
+    let (ok, _, stderr) = machine.run(&["hub", "auto-connect", "on"]);
+    assert!(ok, "{stderr}");
+    machine.session_start("s1");
+    let first = machine.token();
+    assert_eq!(env.whoami(&first).await, 200);
+    let mut mcp = machine.mcp();
+    assert!(mcp.tools_list().contains("agentscm_work_status"));
+
+    let sessions = machine.file("hub-sessions.json");
+    let device = sessions["sessions"][0]["device"]["id"].as_str().unwrap();
+    assert!(
+        env.store
+            .revoke_device(device, None, "usr_admin", unix_now())
+            .unwrap()
+    );
+    machine.age_token();
+    assert_eq!(machine.renew()["result"], "refused");
+    assert!(machine.file("hub-sessions.json")["sessions"][0]["device"].is_null());
+
+    let (ok, _, stderr) = machine.run(&login);
+    assert!(ok, "{stderr}");
+    let renewed = machine.token();
+    assert_ne!(first, renewed);
+    assert_eq!(env.whoami(&renewed).await, 200);
+    let result = mcp.call("agentscm_work_status", json!({}));
+    assert_eq!(result["isError"], false, "{result}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn changing_hub_accounts_requires_explicit_checkout_reconnect() {
+    assert_account_change_requires_reconnect(false).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn changing_hub_accounts_after_forgetting_a_device_requires_explicit_reconnect() {
+    assert_account_change_requires_reconnect(true).await;
+}
+
+async fn assert_account_change_requires_reconnect(forget_device: bool) {
+    let env = Env::start("github").await;
+    env.fake.lock().unwrap().approve = ALICE;
+    let machine = Machine::new(REPO);
+    let login = ["hub", "login", "--hub", &env.hub, "--provider", "github"];
+    let (ok, _, stderr) = machine.run(&login);
+    assert!(ok, "{stderr}");
+    assert!(machine.run(&["hub", "auto-connect", "on"]).0);
+    machine.session_start("alice");
+    let first = machine.token();
+    assert_eq!(env.whoami(&first).await, 200);
+
+    env.role(BOB, "write", "write", 30);
+    let mut mcp = machine.mcp();
+    assert!(mcp.tools_list().contains("agentscm_work_status"));
+    machine.age_token();
+    assert_eq!(machine.renew()["result"], "renewed");
+    let rotated = machine.token();
+    assert_ne!(first, rotated);
+    if forget_device {
+        let sessions = machine.file("hub-sessions.json");
+        let device = sessions["sessions"][0]["device"]["id"].as_str().unwrap();
+        assert!(
+            env.store
+                .revoke_device(device, None, "usr_admin", unix_now())
+                .unwrap()
+        );
+        machine.age_token();
+        assert_eq!(machine.renew()["result"], "refused");
+        assert!(machine.file("hub-sessions.json")["sessions"][0]["device"].is_null());
+        assert!(machine.file("hub-sessions.json")["sessions"][0]["owner_id"].is_string());
+    }
+    env.fake.lock().unwrap().approve = BOB;
+    let (ok, _, stderr) = machine.run(&login);
+    assert!(ok && stderr.contains("as someone else"), "{stderr}");
+    assert_eq!(env.whoami(&rotated).await, 401);
+    machine.age_token();
+    let refused = machine.renew();
+    assert_eq!(refused["result"], "refused", "{refused}");
+    assert!(
+        refused["message"]
+            .as_str()
+            .unwrap()
+            .contains("client connect"),
+        "{refused}"
+    );
+    assert_eq!(machine.token(), rotated);
+
+    let root = machine.root();
+    let (ok, _, stderr) = machine.run(&["client", "connect", "--root", root.to_str().unwrap()]);
+    assert!(ok, "{stderr}");
+    assert_eq!(env.whoami(&machine.token()).await, 200);
+    let reply = mcp.tools_list();
+    assert!(reply.contains("restart MCP"), "{reply}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn live_mcp_and_hooks_recover_managed_checkout_tokens() {
+    let env = Env::start("github").await;
+    env.fake.lock().unwrap().approve = ALICE;
+    let machine = Machine::new(REPO);
+    let (ok, _, stderr) = machine.run(&["hub", "login", "--hub", &env.hub, "--provider", "github"]);
+    assert!(ok, "{stderr}");
+    let (ok, _, stderr) = machine.run(&["hub", "auto-connect", "on"]);
+    assert!(ok, "{stderr}");
+    machine.session_start("live");
+    let mut mcp = machine.mcp();
+    assert!(mcp.tools_list().contains("agentscm_work_status"));
+
+    for transport in ["mcp", "hook"] {
+        for failure in ["rejected", "missing", "expired"] {
+            let saved = machine.connection();
+            let id = saved["owned_token_id"].as_str().unwrap();
+            let first = machine.token();
+            match failure {
+                "rejected" => assert!(env.store.revoke_agent_token(id).unwrap()),
+                "missing" => std::fs::remove_file(saved["token_file"].as_str().unwrap()).unwrap(),
+                "expired" => {
+                    let path = machine.config.path().join("agentscm/connections.json");
+                    let mut configuration = machine.file("connections.json");
+                    configuration["connections"][0]["owned_token_expires_at"] =
+                        json!(unix_now() - 1);
+                    std::fs::write(path, configuration.to_string()).unwrap();
+                }
+                _ => unreachable!(),
+            }
+            if transport == "mcp" {
+                let result = mcp.call("agentscm_work_status", json!({}));
+                assert_eq!(result["isError"], false, "{transport} {failure}: {result}");
+            } else {
+                let root = machine.root();
+                let reply = machine.hook_in(
+                    &root,
+                    "live",
+                    json!({
+                        "hook_event_name": "PreToolUse", "tool_name": "Write",
+                        "tool_input": {"file_path": root.join("example.txt")}
+                    }),
+                );
+                assert!(
+                    !context(&reply).contains("coordination unknown"),
+                    "{failure}: {reply}"
+                );
+            }
+            let renewed = machine.token();
+            assert_ne!(first, renewed, "{transport} {failure}");
+            assert_eq!(env.whoami(&first).await, 401);
+            assert_eq!(env.whoami(&renewed).await, 200);
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn already_running_mcp_and_later_hooks_connect_after_login() {
+    let env = Env::start("github").await;
+    env.fake.lock().unwrap().approve = ALICE;
+    let machine = Machine::new(REPO);
+    let other = checkout_of(REPO);
+    let mut mcp = machine.mcp_at(other.path(), &[]);
+    let status = |mcp: &mut Mcp| mcp.call("agentscm_work_status", json!({}));
+    let signed_out = status(&mut mcp);
+    assert!(
+        signed_out.to_string().contains("agentscm hub login"),
+        "{signed_out}"
+    );
+    assert!(!status(&mut mcp).to_string().contains("agentscm hub login"));
+    assert!(context(&machine.session_start("live")).contains("no client connection"));
+
+    let (ok, _, stderr) = machine.run(&["hub", "login", "--hub", &env.hub, "--provider", "github"]);
+    assert!(ok, "{stderr}");
+    for state in ["unset", "off"] {
+        if state == "off" {
+            let (ok, _, stderr) = machine.run(&["hub", "auto-connect", "off"]);
+            assert!(ok, "{stderr}");
+        }
+        let report = status(&mut mcp).to_string();
+        assert!(
+            report.contains("is signed in") && report.contains("agentscm hub auto-connect on"),
+            "{state}: {report}"
+        );
+        assert!(!report.contains("agentscm hub login"), "{state}: {report}");
+    }
+
+    let (ok, _, stderr) = machine.run(&["hub", "auto-connect", "on"]);
+    assert!(ok, "{stderr}");
+    let reply = machine.hook_in(
+        &machine.root(),
+        "live",
+        json!({"hook_event_name":"PreToolUse", "tool_name":"Write",
+            "tool_input":{"file_path": machine.root().join("example.txt")}}),
+    );
+    assert!(context(&reply).contains("coordinating"), "{reply}");
+    let recovered = status(&mut mcp);
+    assert_eq!(recovered["isError"], false, "{recovered}");
+    assert_eq!(
+        machine.file("connections.json")["connections"]
+            .as_array()
+            .unwrap()
+            .len(),
+        2
+    );
 }
 
 /// A session that starts in one repository and edits another declares its Work in the other:

@@ -132,17 +132,8 @@ Manual `hub token create` keeps its 30-day maximum; only the device path is shor
 
 ## Renewal
 
-- The client renews a device-minted token when less than 12 hours remain, or when it has expired.
-  Any hook call starts `agentscm client renew` in its own process when one is due, at most once per
-  checkout every 5 minutes, and never waits for it. Renewal mints a new token, saves it under the
-  client lifecycle lock by compare-and-swap on `connections.json` (the token file is outside the
-  checkout), and only then revokes the old token, so a failure part way leaves a working token. A
-  The new token file is written durably (temporary file, fsync, rename, directory fsync) before
-  `connections.json` points at it. Two hook processes can both mint; the one that finds a newer,
-  not-yet-due token saved when it takes the lock revokes its own surplus token and reports the
-  checkout renewed, not failed. A
-  running MCP server picks up the renewed token at its next request. A laptop asleep for days
-  renews at the first hook call after waking.
+- When less than 12 hours remain, hooks can start `agentscm client renew` in its own process at most once per checkout every five minutes. A missing token file, recorded expiry, or an HTTP 401 on a managed connection triggers a separate recovery path in hooks and the local MCP server. Recovery checks for a concurrent rotation first, then coordinates one attempt per checkout and throttles retries using the failed token and computer credential. Forwarding gets one retry after a definite authentication rejection. The request uses the refreshed checkout binding and cannot carry the retired token's native session incarnation.
+- Renewal mints and verifies a token, writes it durably outside the checkout, updates `connections.json` by compare-and-swap under the client lifecycle lock, then retires the old token. Concurrent proactive or sign-in renewals revoke surplus tokens if another process committed a newer token first. The client retains the opaque Hub account ID even after it forgets a revoked computer credential. Signing in to the same account renews its managed checkouts. An account change or missing proof of the previous account requires explicit reconnect.
 - A pre-existing 30-day token (no `device_id`) is renewed the same way once the computer has a
   credential.
 - A refusal (`insufficient_role`, `not_allowed`, `user_disabled`, `access_check_unavailable`,
@@ -158,15 +149,8 @@ Manual `hub token create` keeps its 30-day maximum; only the device path is shor
   default; `hub login --no-auto-connect` answers No without a prompt. The help says that the checkout's origin (forge host and owner/name) is sent
   to every Hub with auto-connect on. It can be changed later
   (`agentscm hub auto-connect on|off [--hub URL]`).
-- Only at session start (each supported agent's session start hook), never on every tool call. When an agent starts in a Git checkout with no client
-  connection, the hook re-derives the origin from the checkout (`origin_identity`), and for each
-  saved Hub with `auto_connect` (at most 4, the default Hub first) asks `POST /v1/hub/device/tokens`
-  with `auto: true`, through `agentscm client auto-connect` in its own process, waiting at most 2.5
-  seconds. `not_connected` moves on to the next Hub; any other refusal stops.
-- A `not_connected` answer is cached per (Hub, origin) for an hour in the client state directory.
-  Every attempt is throttled per checkout for 5 minutes, marked before it starts. If the attempt
-  cannot finish within the hook's time budget, the hook says nothing to the agent and the process
-  finishes for the next session.
+- SessionStart, later eligible hooks, and an unconnected MCP server can start `agentscm client auto-connect` in its own process. The attempt re-derives the origin (`origin_identity`) and sends it to at most four opted-in Hubs, default first, via `POST /v1/hub/device/tokens` with `auto: true`. `not_connected` moves on to the next Hub. Access refusals stop that attempt.
+- There is one automatic connection attempt per checkout at a time. Attempts for the same credential and origin can retry after 10 seconds. A Hub that definitively lacks the repository is cached for an hour. Successful sign-in changes the credential used to look up those markers and the renewal markers. Unrelated hook notices retain their deduplication. A hook waits within its existing deadline, at most 2.5 seconds for recovery and with 500 milliseconds reserved for forwarding. A child that finishes later can update the connection for the next call.
 - For `not_connected` on an `owner/name`, the Hub asks, for each connected repository with the
   same name (at most five), only that repository's own connection whether the requested one is
   its fork; when its parent or source is that repository, the refusal says so and names it
