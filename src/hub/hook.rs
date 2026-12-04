@@ -752,10 +752,41 @@ async fn hook(
                 let merged_scope = (principal.clone(), session.clone());
                 if context && outcome.status != "unknown" {
                     let (store, via) = (state.store.clone(), call.via.clone());
+                    let waiting = state.onboarding.clone();
+                    let first_prompt = matches!(call.kind, Kind::Prompt)
+                        && !principal.read_only
+                        && call.session.is_some()
+                        && super::agent_messages::first_settlement_prompt(
+                            &principal.token_id,
+                            &session,
+                        );
                     let incarnation =
                         super::cooperation::incarnation(&parts.headers, call.session.as_deref())
                             .ok()
                             .flatten();
+                    if first_prompt
+                        && waiting
+                            .waiting()
+                            .finished(&principal, unix_now())
+                            .is_empty()
+                    {
+                        let (store, owner, native) =
+                            (store.clone(), principal.clone(), session.clone());
+                        let settle = blocking(&state, move || {
+                            let now = unix_now();
+                            let domain =
+                                store.session_name_for(&owner.token_id, Some(&native), now)?;
+                            if let Err(error) =
+                                super::merged_holds::settle_at_prompt(&*store, &owner, &domain, now)
+                            {
+                                crate::hub::error_envelope::log_internal(&error);
+                            }
+                            Ok(())
+                        });
+                        let _ =
+                            timeout_at(deadline.min(Instant::now() + MERGED_NOTICE_BUDGET), settle)
+                                .await;
+                    }
                     let taken = blocking(&state, move || {
                         if let Some(incarnation) = incarnation {
                             super::cooperation::offer_on_call(

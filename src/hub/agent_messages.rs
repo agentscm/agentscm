@@ -561,6 +561,9 @@ pub struct Client {
     /// When a call of its own last read its person's other tokens for requests ([`take`]).
     #[serde(skip)]
     elsewhere_at: i64,
+    /// This Hub process has already checked for settlement on the session's first prompt.
+    #[serde(skip)]
+    checked_prompt_settlement: bool,
 }
 
 impl Client {
@@ -825,6 +828,15 @@ pub fn note_hook(token: &str, session: &str, via: &str, top_level: bool, context
     // A resumed session keeps its id; its subagents' calls do not bring it back.
     client.ended &= !top_level;
     bounded(&mut map, |client| client.seen_at);
+}
+
+/// Reserve the first prompt's settlement check for this session.
+pub(super) fn first_settlement_prompt(token: &str, session: &str) -> bool {
+    let mut map = SESSIONS.lock().unwrap_or_else(PoisonError::into_inner);
+    let Some(client) = map.get_mut(&(token.to_owned(), session.to_owned())) else {
+        return false;
+    };
+    !std::mem::replace(&mut client.checked_prompt_settlement, true)
 }
 
 /// At a wait from the session's background hook, which runs only in the session a person leads;

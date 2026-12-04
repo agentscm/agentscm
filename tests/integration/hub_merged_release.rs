@@ -2471,6 +2471,65 @@ fn the_hub_asks_an_idle_session_to_settle_shipped_work(db: &Db) {
 }
 
 #[test]
+fn a_new_prompt_queues_settlement_only_after_the_hold_lapses() {
+    use agentscm::hub::merged_holds::{QUIET_WEEK_SECONDS, settle_at_prompt};
+
+    let db = Db::sqlite();
+    let w = world(&db, None);
+    assert!(
+        db.store
+            .claim_merge_prompt(&w.work, "hub_complete", 1)
+            .unwrap()
+    );
+    let shipped = start_on_branch(&db, &w, "prompt-shipped", 8);
+    db.store
+        .observe(
+            &w.repo.id,
+            OBSERVATION_KIND,
+            &observation_key(8),
+            &serde_json::to_string(&IssueClosure {
+                closed_at: Some(100),
+                ..completed_by(99)
+            })
+            .unwrap(),
+            2_000,
+        )
+        .unwrap();
+    let now = unix_now();
+    let principal = db
+        .store
+        .authenticate(&agent_token_digest(&w.secret).unwrap(), now)
+        .unwrap()
+        .unwrap();
+    let messages = || -> Vec<Value> {
+        db.store
+            .get_setting(&format!("agent_messages:{}:{REPO_ID}", w.owner))
+            .unwrap()
+            .map(|raw| serde_json::from_str(&raw).unwrap())
+            .unwrap_or_default()
+    };
+    settle_at_prompt(&*db.store, &principal, "new-session", now).unwrap();
+    assert!(
+        messages().is_empty(),
+        "the existing Work still holds its scope"
+    );
+
+    let later = now + QUIET_WEEK_SECONDS + 60;
+    let reader = store::Principal {
+        read_only: true,
+        ..principal.clone()
+    };
+    settle_at_prompt(&*db.store, &reader, "reader-session", later).unwrap();
+    assert!(messages().is_empty());
+    settle_at_prompt(&*db.store, &principal, "new-session", later).unwrap();
+    settle_at_prompt(&*db.store, &principal, "another-session", later).unwrap();
+    let sent = messages();
+    assert_eq!(sent.len(), 1);
+    assert_eq!(sent[0]["work_id"], shipped.id);
+    assert_eq!(sent[0]["session"], "new-session");
+}
+
+#[test]
 fn sqlite_the_hub_asks_an_idle_session_to_settle_shipped_work() {
     the_hub_asks_an_idle_session_to_settle_shipped_work(&Db::sqlite());
 }

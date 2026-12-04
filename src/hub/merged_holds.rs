@@ -876,10 +876,52 @@ pub fn settle_shipped(
     idle: impl Fn(&User) -> Vec<(String, String)>,
     now: i64,
 ) -> super::Result<Vec<String>> {
-    use super::work_lifecycle::ActivityStatus;
+    settle_shipped_for(store, provider, repo, None, idle, now)
+}
+
+/// Queue settlement for the owner's newly prompted session through the regular delivery path.
+pub fn settle_at_prompt(
+    store: &dyn Store,
+    principal: &Principal,
+    session: &str,
+    now: i64,
+) -> super::Result<()> {
+    if principal.read_only {
+        return Ok(());
+    }
+    let Some(repo) = super::sync::find_repository(
+        store,
+        &principal.owner.identity.host,
+        &principal.repository,
+        principal.repository_id,
+    )?
+    else {
+        return Ok(());
+    };
+    settle_shipped_for(
+        store,
+        &principal.owner.identity.provider,
+        &repo,
+        Some(&principal.owner.id),
+        |_| vec![(principal.token_id.clone(), session.to_owned())],
+        now,
+    )?;
+    Ok(())
+}
+
+fn settle_shipped_for(
+    store: &dyn Store,
+    provider: &str,
+    repo: &ConnectedRepository,
+    owner_id: Option<&str>,
+    idle: impl Fn(&User) -> Vec<(String, String)>,
+    now: i64,
+) -> super::Result<Vec<String>> {
+    use super::work_lifecycle::{ActivityStatus, ReservationStatus};
     use sha2::{Digest, Sha256};
     let found = repository_facts_where(store, provider, repo, now, |item| {
-        matches!(item.state, WorkState::Active | WorkState::Paused)
+        owner_id.is_none_or(|id| item.owner == id)
+            && matches!(item.state, WorkState::Active | WorkState::Paused)
             && item.last_checkin_at <= now - QUIET_WEEK_SECONDS
             && [HUB_COMPLETE, HUB_LAPSE]
                 .iter()
@@ -910,6 +952,7 @@ pub fn settle_shipped(
         let Some(current) = overview.work.first().filter(|w| {
             matches!(w.state, WorkState::Active | WorkState::Paused)
                 && w.activity.status != ActivityStatus::Live
+                && w.reservation.status != ReservationStatus::Held
         }) else {
             continue;
         };
