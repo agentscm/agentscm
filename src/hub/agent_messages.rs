@@ -866,6 +866,56 @@ pub fn mcp_delivers(token: &str, session: &str) -> bool {
         .is_some_and(|client| !client.hook_context && (client.top_level || client.mcp))
 }
 
+/// The person's live agent tokens for one repository that can write.
+fn writing_tokens(
+    store: &dyn Store,
+    owner: &str,
+    repository_id: i64,
+    now: i64,
+) -> Result<Vec<super::store::AgentToken>> {
+    Ok(store
+        .list_agent_tokens(owner)?
+        .into_iter()
+        .filter(|t| {
+            !t.revoked
+                && !t.read_only
+                && t.expires_at > now
+                && t.repository_id == Some(repository_id)
+        })
+        .collect())
+}
+
+/// The sessions of `owner` in `repository_id`, under a writing agent token, that a person leads
+/// and that a message reaches at its next prompt or AgentSCM call, as (agent token, session),
+/// newest first: seen in a top-level hook call in the last day, and not ended by their own end
+/// hook or the stored lifecycle.
+pub fn latest_top_level(
+    store: &dyn Store,
+    owner: &str,
+    repository_id: i64,
+    now: i64,
+) -> Result<Vec<(String, String)>> {
+    let tokens: Vec<String> = writing_tokens(store, owner, repository_id, now)?
+        .into_iter()
+        .map(|t| t.id)
+        .collect();
+    let mut found: Vec<_> = clients_of(&tokens)
+        .into_iter()
+        .filter(|(_, client)| client.top_level && now - client.seen_at <= SAVED_FOR_SECS)
+        .map(|((token, session), client)| {
+            let client = lifecycle_client(store, &token, &session, client, now);
+            (client, token, session)
+        })
+        .filter(|(client, ..)| client.top_level && client.reach(now) != Reach::Ended)
+        .map(|(client, token, session)| (client.seen_at, token, session))
+        .collect();
+    found.sort_by(|a, b| b.cmp(a));
+    Ok(found
+        .into_iter()
+        .map(|(_, token, session)| (token, session))
+        .collect())
+}
+
 fn clients_of(tokens: &[String]) -> Vec<((String, String), Client)> {
     SESSIONS
         .lock()
@@ -1792,15 +1842,8 @@ async fn scoped(
     let (store, owner, repository_id) = (state.store.clone(), user.id.clone(), repo.repository_id);
     let tokens = blocking(state, move || {
         let now = unix_now();
-        Ok(store
-            .list_agent_tokens(&owner)?
+        Ok(writing_tokens(&*store, &owner, repository_id, now)?
             .into_iter()
-            .filter(|t| {
-                !t.revoked
-                    && !t.read_only
-                    && t.expires_at > now
-                    && t.repository_id == Some(repository_id)
-            })
             .map(|t| (t.id, t.name))
             .collect::<Vec<_>>())
     })
@@ -2234,6 +2277,58 @@ mod tests {
         }
         assert_eq!(messages.len(), MAX_MESSAGES);
         assert_eq!(messages[0].id, "m1");
+    }
+
+    #[test]
+    fn the_newest_top_level_session_that_has_not_ended_is_the_latest() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = crate::hub::store::open(&format!(
+            "sqlite://{}",
+            dir.path().join("h.sqlite").display()
+        ))
+        .unwrap();
+        let now = unix_now();
+        let a = minted(&*store, now, 7101, "latest-a", "acme/widgets");
+        let b = minted(&*store, now, 7101, "latest-b", "acme/widgets").token_id;
+        let other = minted(&*store, now, 7103, "latest-c", "acme/widgets").token_id;
+        let (owner, a) = (a.owner.id, a.token_id);
+        let latest = |at| {
+            latest_top_level(&*store, &owner, 101, at)
+                .unwrap()
+                .into_iter()
+                .map(|(_, session)| session)
+                .collect::<Vec<_>>()
+        };
+        assert!(latest(now).is_empty());
+        note_hook(&a, "old", "hook:claude", true, true, now - 40);
+        note_hook(&a, "sub", "hook:claude", false, true, now - 10);
+        note_hook(&b, "new", "hook:claude", true, true, now - 20);
+        note_hook(&other, "else", "hook:claude", true, true, now);
+        // A subagent's call and another person's session are never chosen.
+        assert_eq!(latest(now), ["new", "old"]);
+        note_end(&b, "new");
+        assert_eq!(latest(now), ["old"]);
+        // Nor a read-only token's session.
+        let (_, secret, _) = crate::hub::store::mint_bound_agent_token(
+            &*store,
+            &owner,
+            "reader",
+            "acme/widgets",
+            101,
+            3600,
+            true,
+        )
+        .unwrap();
+        let reader = store
+            .authenticate(
+                &crate::hub::store::agent_token_digest(secret.expose()).unwrap(),
+                now,
+            )
+            .unwrap()
+            .unwrap()
+            .token_id;
+        note_hook(&reader, "ro", "hook:claude", true, true, now);
+        assert_eq!(latest(now), ["old"]);
     }
 
     #[test]

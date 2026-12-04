@@ -1362,6 +1362,24 @@ impl Waiting {
         (row.current(now) && dialog).then(|| (row.since, row.asker.clone(), row.reason))
     }
 
+    /// Whether `session` of agent token `token`, of person `owner`, waits on its person now: a
+    /// question, a permission prompt, or a turn that may have asked something. A wait kept under
+    /// the person outlives the token that reported it, so it matches by person and session.
+    pub(super) fn asks_person(&self, owner: &str, token: &str, session: &str, now: i64) -> bool {
+        self.0.lock().is_ok_and(|rows| {
+            rows.values().any(|row| {
+                row.session == session
+                    && (if row.person {
+                        row.principal.owner.id == owner
+                    } else {
+                        row.principal.token_id == token
+                    })
+                    && row.current(now)
+                    && !row.reason.asks_nobody()
+            })
+        })
+    }
+
     /// The top-level sessions of `viewer`'s person in its repository whose last turn finished
     /// and asked the person nothing, as (agent token, session), the most recently finished first:
     /// those the Hub may ask something without burying a question to the person.
@@ -3535,6 +3553,28 @@ mod tests {
             stopping
                 .finished(&principal("tok_b", "usr_other", "acme/widgets"), STOP + 100)
                 .is_empty()
+        );
+        // A read-only token records no wait; the poll's token filter keeps it from being asked.
+        assert!(stopping.asks_person("usr_me", "tok_a", "idle", STOP + 100));
+        assert!(!stopping.asks_person("usr_me", "tok_a", "done", STOP + 100));
+        // A question kept under the person still counts once the token is renewed.
+        assert!(stopping.asks_person("usr_me", "tok_renewed", NATIVE, STOP + 100));
+        let mut reader = principal("tok_r", "usr_me", "acme/widgets");
+        reader.expires_at = i64::MAX;
+        reader.read_only = true;
+        assert!(
+            stopping
+                .record(
+                    &reader,
+                    "ro",
+                    "ro",
+                    "claude",
+                    WaitReason::Finished,
+                    None,
+                    None,
+                    STOP - 10
+                )
+                .is_err()
         );
         assert_eq!(after.len(), 2);
         for (was, is) in before.iter().zip(&after) {

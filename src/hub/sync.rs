@@ -1507,9 +1507,11 @@ async fn complete_merged_work(
     let done = db(state, move |store| {
         super::merged_holds::complete_merged(store, &provider, &repo, &read, now)?;
         super::merged_holds::lapse_quiet(store, &provider, &repo, &read, now)?;
-        // The owner's top-level sessions in this repository whose turn finished asking nothing.
+        // The owner's top-level sessions in this repository whose turn finished asking nothing;
+        // with none, the newest one this Hub has seen that is not waiting on its person, which
+        // takes it at its next prompt.
         let idle = |owner: &super::store::User| {
-            onboarding.waiting().finished(
+            let finished = onboarding.waiting().finished(
                 &super::store::Principal {
                     token_id: String::new(),
                     name: String::new(),
@@ -1520,7 +1522,20 @@ async fn complete_merged_work(
                     owner: owner.clone(),
                 },
                 now,
-            )
+            );
+            if !finished.is_empty() {
+                return finished;
+            }
+            super::agent_messages::latest_top_level(store, &owner.id, repo.repository_id, now)
+                .unwrap_or_default()
+                .into_iter()
+                .find(|(token, session)| {
+                    !onboarding
+                        .waiting()
+                        .asks_person(&owner.id, token, session, now)
+                })
+                .into_iter()
+                .collect()
         };
         super::merged_holds::settle_shipped(store, &provider, &repo, idle, now)
     })
