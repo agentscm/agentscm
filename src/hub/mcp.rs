@@ -216,7 +216,7 @@ struct DoneArgs {
 #[derive(Deserialize, Default, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 enum DoneOutcome {
-    /// Unfinished: paused for its lead or another agent to resume.
+    /// Unfinished: paused for its lead or another agent to resume, holding no files.
     #[default]
     Pause,
     /// Done: completed, so its scope is freed and nobody is asked to finish it.
@@ -1188,7 +1188,7 @@ fn tool_list(read_only: bool, all: bool, skills: bool) -> Value {
          "description": "Other agents and open pull requests on this repository.",
          "inputSchema": schema(json!({"session": session}), &[])},
         {"name": "agentscm_done",
-         "description": "Call when you stop work on the task; releases your files. When the task is done (its change merged, or nothing is left to do), pass outcome complete and a one-line summary: that completes the Work this session leads, with no work_id or fences. Without it the Work is paused for resumption.",
+         "description": "Call when you stop work on the task; releases your files. Pass outcome complete and a one-line summary once the change is made and tested and this session has nothing left to do: that completes the Work this session leads, with no work_id or fences. Without it the Work is paused: kept for resumption, but no longer holding its files.",
          "inputSchema": schema(json!({
              "outcome": {"type": "string", "enum": ["complete", "pause"], "default": "pause",
                  "description": "complete when the task is done; pause (the default) when it is unfinished."},

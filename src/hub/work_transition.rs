@@ -667,6 +667,15 @@ impl ReleaseCause {
         }
     }
 
+    /// The end of the lead session of an agent token owned by `owner`, which paused its Work.
+    pub(super) fn session_end(owner: &str) -> Self {
+        Self {
+            transition: "pause",
+            actor: json!({"kind": WorkActorKind::Lead, "id": owner, "via": ActorVia::Agent}),
+            paths: Vec::new(),
+        }
+    }
+
     /// A `finish` checkpoint by the lead session of an agent token owned by `owner`.
     pub(super) fn finish_checkpoint(owner: &str) -> Self {
         Self {

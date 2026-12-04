@@ -301,6 +301,8 @@ fn ending_pauses_the_work_and_ends_the_session_together(db: &Db) {
     assert_eq!(paused.state, WorkState::Paused);
     assert_eq!(paused.current.as_ref().unwrap().summary, PAUSE_SUMMARY);
     assert_eq!(paused.next_action.as_deref(), Some("continue"));
+    // A stopped session holds nothing (#619): the reservation is released with the pause.
+    assert_eq!(db.basis(&item.id), "");
     assert!(live(&*store, now + 10).is_empty());
     assert_eq!(db.sessions(), "0");
     assert_eq!(

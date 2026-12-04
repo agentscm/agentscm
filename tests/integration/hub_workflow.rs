@@ -3038,3 +3038,99 @@ async fn coordination_mcp_reply_distinguishes_role_denial_from_bad_credentials()
         );
     }
 }
+
+/// Issue #619: once the holder stops, by `agentscm_done` with either outcome, a waiter on the same
+/// file starts Work and edits. A hook's end with no done, between two turns, keeps the live hold.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_stopped_holder_frees_its_files_for_a_waiter() {
+    for ending in ["complete", "pause", "session end"] {
+        let hub = Hub::start().await;
+        let holder = hub.token(61, "holder", REPOSITORY, false).await;
+        let waiter = hub.token(62, "waiter", REPOSITORY, false).await;
+        let hook = "/v1/hub/hook/claude";
+        let (a, b) = (
+            "11111111-aaaa-4bbb-8ccc-000000000619",
+            "22222222-aaaa-4bbb-8ccc-000000000619",
+        );
+        let event = |session: &str, name: &str| json!({"session_id": session, "cwd": "/work/acme-widgets", "hook_event_name": name});
+        hub.call(Method::POST, hook, &holder, Some(event(a, "SessionStart")))
+            .await;
+        let begun = hub
+            .mcp(
+                &holder,
+                "agentscm_start",
+                json!({"task": "Add discount", "paths": ["cart.py"], "session": a}),
+            )
+            .await;
+        assert_eq!(
+            begun["structuredContent"]["claim_acquired"], true,
+            "{begun}"
+        );
+        // The waiter asks while the file is held; the start queues a request to the holder.
+        hub.call(Method::POST, hook, &waiter, Some(event(b, "SessionStart")))
+            .await;
+        let asked = hub
+            .mcp(
+                &waiter,
+                "agentscm_start",
+                json!({"task": "Add tax", "paths": ["cart.py"], "session": b}),
+            )
+            .await;
+        assert_eq!(
+            asked["structuredContent"]["claim_acquired"], false,
+            "{asked}"
+        );
+        if ending != "session end" {
+            let done = hub
+                .mcp(
+                    &holder,
+                    "agentscm_done",
+                    json!({"session": a, "outcome": ending, "summary": "done"}),
+                )
+                .await;
+            assert_eq!(done["isError"], false, "{done}");
+        }
+        hub.call(Method::POST, hook, &holder, Some(event(a, "SessionEnd")))
+            .await;
+        let inbox = hub
+            .mcp(
+                &waiter,
+                "agentscm_coordination_inbox",
+                json!({"session": b}),
+            )
+            .await;
+        let free = ending != "session end";
+        // The waiter's request reads released once the holder stops, and the release is
+        // recorded on it.
+        let request = &inbox["structuredContent"]["requests"][0];
+        let told = if free { "released" } else { "held" };
+        assert_eq!(request["requested_paths"], told, "{ending}: {inbox}");
+        let asked_seq = &asked["structuredContent"]["work"]["coordination_request"]["updated_seq"];
+        assert_eq!(
+            request["updated_seq"].as_i64() > asked_seq.as_i64(),
+            free,
+            "{ending}: {inbox}"
+        );
+
+        let started = hub
+            .mcp(
+                &waiter,
+                "agentscm_start",
+                json!({"task": "Add tax", "paths": ["cart.py"], "session": b}),
+            )
+            .await;
+        let (_, edit) = hub
+            .call(
+                Method::POST,
+                hook,
+                &waiter,
+                Some(claude_edit(b, "cart.py", None)),
+            )
+            .await;
+        assert_eq!(
+            started["structuredContent"]["claim_acquired"], free,
+            "{ending}: {started}"
+        );
+        assert_eq!(refusal(&edit).is_none(), free, "{ending}: {edit}");
+    }
+}

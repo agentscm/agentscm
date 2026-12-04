@@ -202,10 +202,14 @@ request to resume first, so a re-reading lead cannot flip the state to active wi
 The `agentscm_done` and hook session end release any session intent and pause the Work in one transaction,
 on both stores, except that a hook's end leaves Work whose hold is live as it is (see the next
 paragraph). The Work is the active Work the session leads, read inside that transaction, and the
-pause is the checkpoint a lead would write: the reservation keeps its basis, so a `retained` hold
-stays `retained`. If the pause fails, nothing is written: the intent stays held and the end can be
-repeated. Blocked Work stays blocked, and paused, handed-over and finished Work are not found, so a
-repeat of an end that committed changes nothing. A session with no Work still releases its intent.
+pause is the checkpoint a lead would write, after which the end releases the reservation as a
+release does: a session that stopped holds nothing, open asks to it lapse, coordination requests
+aimed at it read released, and a waiting agent's start is admitted at once. The paused Work keeps
+its record, scope and resume path (a resume is a start, and meets any new holder as an admission
+does). A `retained` hold, the owner's decision, stays `retained`. If the pause fails, nothing is
+written: the intent stays held and the end can be repeated. Blocked Work stays blocked, and paused,
+handed-over and finished Work are not found, so a repeat of an end that committed changes nothing.
+A session with no Work still releases its intent.
 
 A hook's session end does not pause Work whose hold is still live. Some clients end the session
 after every turn and start it again under the same session id, so the end may be only the gap

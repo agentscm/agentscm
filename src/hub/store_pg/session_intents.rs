@@ -1369,18 +1369,19 @@ impl PgStore {
             session_lifecycle::check(&mut tx, token, &native_session, incarnation, now)?;
             active_token(&mut tx, token, now)?;
             let name = session_name(&mut tx, token, session, now)?;
-            let work = match work_who(&mut tx, token, now) {
+            let (who, work) = match work_who(&mut tx, token, now) {
                 Ok(who) => {
                     lock_work_capacity(&mut tx, &who)?;
                     // Read again under the row lock, so a write that landed since the first
                     // read cannot fence the pause.
-                    match unfinished_for_session(&mut tx, &who, &name, now)? {
+                    let work = match unfinished_for_session(&mut tx, &who, &name, now)? {
                         Some(found) => scoped_work(&mut tx, &who, &found.id, now, true)?,
                         None => None,
-                    }
+                    };
+                    (Some(who), work)
                 }
                 // A token that can no longer act on Work cannot pause it; its session still ends.
-                Err(HubError::Unauthorized) => None,
+                Err(HubError::Unauthorized) => (None, None),
                 Err(error) => return Err(error),
             };
             // Work is locked before intents, as every Work write does, so a Work transition of the
@@ -1396,12 +1397,26 @@ impl PgStore {
                     if between_turns {
                         renew_leases(&mut tx, token, &name, now)?;
                     } else {
-                        work_checkpoint_in(
+                        let paused = work_checkpoint_in(
                             &mut tx,
                             token,
                             &WorkCheckpoint::auto_pause(item, via),
                             now,
-                        )?;
+                        )?
+                        .item;
+                        // A session that stopped holds nothing: the paused Work keeps its record
+                        // and scope, and its lead starts again to resume. A deliberate `retained`
+                        // hold stays.
+                        if let Some(who) = &who
+                            && work_reservation_basis(&mut tx, &item.id)?
+                                != Some(work_transition::ReservationBasis::Retained)
+                        {
+                            set_work_reservation(&mut tx, &item.id, None, None, now)?;
+                            // The same cleanup as a release, sized without a quota check.
+                            let cause = work_transition::ReleaseCause::session_end(&who.owner.id);
+                            let cleanup = release_work_holds(&mut tx, &paused, &cause, now)?;
+                            record_work_payload_delta(&mut tx, who, cleanup, now)?;
+                        }
                     }
                     !between_turns
                 }

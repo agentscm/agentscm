@@ -1348,10 +1348,13 @@ impl SqliteStore {
         session_lifecycle::check(&tx, token, &native_session, incarnation, now)?;
         active_token(&tx, token, now)?;
         let name = session_name(&tx, token, session, now)?;
-        let work = match work_who(&tx, token, now) {
-            Ok(who) => unfinished_for_session(&tx, &who, &name, now)?,
+        let (who, work) = match work_who(&tx, token, now) {
+            Ok(who) => {
+                let work = unfinished_for_session(&tx, &who, &name, now)?;
+                (Some(who), work)
+            }
             // A token that can no longer act on Work cannot pause it; its session still ends.
-            Err(HubError::Unauthorized) => None,
+            Err(HubError::Unauthorized) => (None, None),
             Err(error) => return Err(error),
         };
         // The Work is paused before the session ends, as in the PostgreSQL store, which locks
@@ -1367,7 +1370,25 @@ impl SqliteStore {
                 if between_turns {
                     renew_leases(&tx, token, &name, now)?;
                 } else {
-                    work_checkpoint_in(&tx, token, &WorkCheckpoint::auto_pause(item, via), now)?;
+                    let paused = work_checkpoint_in(
+                        &tx,
+                        token,
+                        &WorkCheckpoint::auto_pause(item, via),
+                        now,
+                    )?
+                    .item;
+                    // A session that stopped holds nothing: the paused Work keeps its record and
+                    // scope, and its lead starts again to resume. A deliberate `retained` hold stays.
+                    if let Some(who) = &who
+                        && work_reservation_basis(&tx, &item.id)?
+                            != Some(work_transition::ReservationBasis::Retained)
+                    {
+                        set_work_reservation(&tx, &item.id, None, None, now)?;
+                        // The same cleanup as a release, sized without a quota check.
+                        let cause = work_transition::ReleaseCause::session_end(&who.owner.id);
+                        let cleanup = release_work_holds(&tx, &paused, &cause, now)?;
+                        record_work_payload_delta(&tx, who, cleanup, now)?;
+                    }
                 }
                 !between_turns
             }
