@@ -1131,8 +1131,7 @@ only the read tools listed under [Read-only tokens](#read-only-tokens); operator
 that agent's hook JSON, at most 1 MiB. The reply is **always** HTTP 200 with
 JSON in that agent's hook output format, also for a missing or rejected token,
 a wrong `repo`, a bad or oversized body, a busy hub and a 5-second hub-side
-timeout. The only permission decision it ever returns is the warn-once deny
-above; it never asks, and a failure never refuses. File paths are made repo-relative by text alone. The root comes from
+timeout. The only permission decisions it returns are the warn-once overlap deny above (and the waiter stop-once deny when an open coordination request covers the file), `WORK_UNDECLARED` once per MCP-connected session on an unheld file, and managed-Work `LEASE_LAPSED` / `EDIT_UNLINKED`; it never asks, a pending coordination request never blocks the holder's own edits, and a failure never refuses. File paths are made repo-relative by text alone. The root comes from
 the `X-Agentscm-Root` header when the hook sends one (an absolute path of at
 most 1024 bytes; for Claude Code, a header set from `$CLAUDE_PROJECT_DIR`),
 else from the payload's `cwd` (Cursor: `workspace_roots`); a relative payload

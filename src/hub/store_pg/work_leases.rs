@@ -70,7 +70,7 @@ pub(super) fn work_scope_overlaps(
            AND repository_id IS NOT DISTINCT FROM $4 AND reservation_basis IS NOT NULL
            AND ($5::text IS NULL OR id <> $5)
            AND (reservation_expires_at > $6 OR $7)
-         ORDER BY id LIMIT 101",
+         ORDER BY COALESCE(created_seq, 0), id LIMIT 101",
         &[
             &who.owner.identity.provider,
             &who.owner.identity.host,

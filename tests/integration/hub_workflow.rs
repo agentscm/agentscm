@@ -957,7 +957,8 @@ async fn durable_coordination_replays_until_ack_and_requires_a_real_resolution()
     assert_eq!(replayed_inbox["requests"][0]["id"], request_id);
     assert_eq!(replayed_inbox["requests"][0]["acknowledgements"], json!([]));
 
-    // The lead's next edit hook carries the request, read in the same store hop as its touch.
+    // The lead's next edit hook carries the request as a non-blocking note, read in the same store
+    // hop as its touch, and never refuses the lead's own edit.
     let edit = json!({
         "session_id": "lead-session",
         "cwd": "/work/repo",
@@ -969,13 +970,10 @@ async fn durable_coordination_replays_until_ack_and_requires_a_real_resolution()
         .call(Method::POST, "/v1/hub/hook/claude", &lead, Some(edit))
         .await;
     assert_eq!(status, 200, "{hooked}");
+    assert_eq!(refusal(&hooked), None, "{hooked}");
     let hooked = hooked.to_string();
     assert!(hooked.contains(&request_id), "{hooked}");
-    assert!(hooked.contains("needs your response"), "{hooked}");
-    assert!(
-        hooked.contains(agentscm::hub::agent_rules::NO_BYPASS),
-        "{hooked}"
-    );
+    assert!(!hooked.contains("needs your response"), "{hooked}");
 
     let acknowledged_seq = first_inbox["requests"][0]["updated_seq"].as_i64().unwrap();
     let (status, acknowledged) = hub
@@ -1777,10 +1775,10 @@ async fn native_hook_adopts_default_work_and_enforces_its_lifecycle() {
                 .is_some_and(|reason| reason.starts_with("AgentSCM: EDIT_UNLINKED: "))
     };
 
-    // Another conversation of the token is its own session once the default Work is adopted. Its
-    // first edit with no Work of its own is refused once with the start call, and the ordinary
-    // warn-once note of a file another session holds rides in that same refusal, not a link
-    // refusal; its repeat passes as its own session's edit.
+    // Another conversation of the token is its own session once the default Work is adopted.
+    // Because `src/native-hook.rs` is already held by another Work, its first edit gets the
+    // ordinary warn-once holder refusal (not `EDIT_UNLINKED`, and without piling `WORK_UNDECLARED`
+    // on top); its repeat passes as its own session's edit.
     let second_unknown_session = "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee";
     let second_edit = edit(
         second_unknown_session,
@@ -1800,10 +1798,7 @@ async fn native_hook_adopts_default_work_and_enforces_its_lifecycle() {
         .as_str()
         .unwrap_or_default();
     assert!(
-        reason.starts_with("AgentSCM: WORK_UNDECLARED: ")
-            && reason.contains(&format!("session \"{second_unknown_session}\""))
-            && reason.contains("[\"src/native-hook.rs\"]")
-            && reason.contains("this refusal happens once per session")
+        !reason.contains("WORK_UNDECLARED")
             && reason.contains("another agent is working on that file")
             && !denied(&undeclared),
         "{undeclared}"
@@ -3133,4 +3128,345 @@ async fn a_stopped_holder_frees_its_files_for_a_waiter() {
         );
         assert_eq!(refusal(&edit).is_none(), free, "{ending}: {edit}");
     }
+}
+
+/// Issue #637 (A4): a waiter's pending overlap request notifies the holder without blocking the
+/// holder's own edits, and multi-holder overlaps are ordered by Hub event order (`created_seq`).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_waiters_pending_request_never_blocks_the_holders_edits() {
+    let hub = Hub::start().await;
+    let first = hub.token(71, "holder-one", REPOSITORY, false).await;
+    let second = hub.token(72, "holder-two", REPOSITORY, false).await;
+    let waiter = hub.token(73, "waiter", REPOSITORY, false).await;
+    let hook = "/v1/hub/hook/claude";
+    let (s1, s2, sw) = (
+        "11111111-aaaa-4bbb-8ccc-000000000637",
+        "22222222-aaaa-4bbb-8ccc-000000000637",
+        "33333333-aaaa-4bbb-8ccc-000000000637",
+    );
+
+    let first_start = hub
+        .mcp(
+            &first,
+            "agentscm_start",
+            json!({"task": "First hold", "paths": ["src/a.rs"], "session": s1}),
+        )
+        .await;
+    assert_eq!(first_start["structuredContent"]["claim_acquired"], true);
+    let first_id = first_start["structuredContent"]["work"]["item"]["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    let second_start = hub
+        .mcp(
+            &second,
+            "agentscm_start",
+            json!({"task": "Second hold", "paths": ["src/b.rs"], "session": s2}),
+        )
+        .await;
+    assert_eq!(second_start["structuredContent"]["claim_acquired"], true);
+    let second_id = second_start["structuredContent"]["work"]["item"]["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    // Waiter overlaps both; earliest hold by Hub event order (`first_id`) leads the overlaps list.
+    let asked = hub
+        .mcp(
+            &waiter,
+            "agentscm_start",
+            json!({
+                "task": "Waiter task",
+                "paths": ["src/a.rs", "src/b.rs"],
+                "session": sw,
+                "detail": "full"
+            }),
+        )
+        .await;
+    assert_eq!(asked["structuredContent"]["claim_acquired"], false);
+    let overlaps = asked["structuredContent"]["work"]["conflict"]["overlaps"]
+        .as_array()
+        .unwrap();
+    assert_eq!(overlaps.len(), 2, "{asked}");
+    assert_eq!(overlaps[0]["item"]["id"], first_id, "{asked}");
+    assert_eq!(overlaps[1]["item"]["id"], second_id, "{asked}");
+    let request_id = asked["structuredContent"]["work"]["coordination_request"]["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    // First holder edits freely while waiter's request is pending; note arrives once per version.
+    let (status, first_edit) = hub
+        .call(
+            Method::POST,
+            hook,
+            &first,
+            Some(claude_edit(s1, "src/a.rs", None)),
+        )
+        .await;
+    assert_eq!(status, 200, "{first_edit}");
+    assert_eq!(refusal(&first_edit), None, "{first_edit}");
+    assert!(
+        first_edit.to_string().contains(&request_id),
+        "first edit should carry the non-blocking coordination note: {first_edit}"
+    );
+
+    let (status, repeat_edit) = hub
+        .call(
+            Method::POST,
+            hook,
+            &first,
+            Some(claude_edit(s1, "src/a.rs", None)),
+        )
+        .await;
+    assert_eq!(status, 200, "{repeat_edit}");
+    assert_eq!(refusal(&repeat_edit), None, "{repeat_edit}");
+    assert!(
+        !repeat_edit.to_string().contains(&request_id),
+        "unchanged request version should not repeat on every edit: {repeat_edit}"
+    );
+}
+
+/// Issue #637 (A14): when `agentscm_start` opens no Work because another Work holds the file
+/// (live exact file, live folder `src/**`, or paused `retained`), the waiter's edit refusal names
+/// the holder and choices rather than `WORK_UNDECLARED` / `agentscm_start`, and a repeat passes.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_waiters_edit_refusal_names_the_holder_not_work_undeclared() {
+    for mode in ["live-file", "live-folder", "paused-retained"] {
+        let hub = Hub::start().await;
+        let holder = hub.token(81, "holder", REPOSITORY, false).await;
+        let waiter = hub.token(82, "waiter", REPOSITORY, false).await;
+        let hook = "/v1/hub/hook/claude";
+        let (sh, sw) = (
+            "11111111-aaaa-4bbb-8ccc-000000000638",
+            "22222222-aaaa-4bbb-8ccc-000000000638",
+        );
+
+        let scope = if mode == "live-folder" {
+            json!(["src/**"])
+        } else {
+            json!(["src/target.rs"])
+        };
+        let begun = hub
+            .mcp(
+                &holder,
+                "agentscm_start",
+                json!({"task": "Holder task", "paths": scope, "session": sh}),
+            )
+            .await;
+        assert_eq!(
+            begun["structuredContent"]["claim_acquired"], true,
+            "{mode}: {begun}"
+        );
+        let work_id = begun["structuredContent"]["work"]["item"]["id"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        let seq = begun["structuredContent"]["work"]["item"]["updated_seq"]
+            .as_i64()
+            .unwrap();
+
+        if mode == "paused-retained" {
+            let retained = hub
+                .mcp(
+                    &holder,
+                    "agentscm_work_transition",
+                    json!({
+                        "work_id": work_id,
+                        "operation_id": "retain-1",
+                        "generation": 1,
+                        "expected_updated_seq": seq,
+                        "session": sh,
+                        "transition": "retain",
+                        "reason": "keeping scope while paused"
+                    }),
+                )
+                .await;
+            assert_eq!(retained["isError"], false, "{retained}");
+            let paused = hub
+                .mcp(
+                    &holder,
+                    "agentscm_done",
+                    json!({"session": sh, "outcome": "pause", "summary": "pausing with retain"}),
+                )
+                .await;
+            assert_eq!(paused["isError"], false, "{paused}");
+        }
+
+        // Waiter tries to start Work on `src/target.rs`; overlap queues a coordination request.
+        let asked = hub
+            .mcp(
+                &waiter,
+                "agentscm_start",
+                json!({"task": "Waiter task", "paths": ["src/target.rs"], "session": sw}),
+            )
+            .await;
+        assert_eq!(
+            asked["structuredContent"]["claim_acquired"], false,
+            "{mode}: {asked}"
+        );
+        let request_id = asked["structuredContent"]["work"]["coordination_request"]["id"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+
+        // Waiter's first edit is refused once naming the holder/choices, NEVER `WORK_UNDECLARED`.
+        let (status, first_edit) = hub
+            .call(
+                Method::POST,
+                hook,
+                &waiter,
+                Some(claude_edit(sw, "src/target.rs", None)),
+            )
+            .await;
+        assert_eq!(status, 200, "{mode}: {first_edit}");
+        let reason = refusal(&first_edit)
+            .unwrap_or_else(|| panic!("{mode}: expected edit refusal, got {first_edit}"));
+        assert!(
+            !reason.contains("WORK_UNDECLARED") && !reason.contains("agentscm_start"),
+            "{mode}: refusal must not send waiter back to agentscm_start: {reason}"
+        );
+        assert!(
+            reason.contains("src/target.rs")
+                && (reason.contains("Options, in order:")
+                    || reason.contains("Options meanwhile, in order:")),
+            "{mode}: refusal must name file and choices: {reason}"
+        );
+        if mode != "live-file" {
+            assert!(
+                reason.contains(&request_id) && reason.contains(&work_id),
+                "{mode}: fallback waiter refusal should name request and target Work: {reason}"
+            );
+        }
+
+        // Repeating the edit passes cleanly under stop-once (no second refusal, no WORK_UNDECLARED).
+        let (status, repeat_edit) = hub
+            .call(
+                Method::POST,
+                hook,
+                &waiter,
+                Some(claude_edit(sw, "src/target.rs", None)),
+            )
+            .await;
+        assert_eq!(status, 200, "{mode}: {repeat_edit}");
+        assert_eq!(refusal(&repeat_edit), None, "{mode}: {repeat_edit}");
+    }
+}
+
+/// Issue #637 (A2): a session with hooks but no MCP connection is never refused with
+/// `WORK_UNDECLARED` (on an unheld file it passes cleanly; on a held file it still gets the
+/// holder's warn-once refusal). An MCP-connected session with no Work still gets `WORK_UNDECLARED`
+/// once on an unheld file and passes on repeat.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn hook_only_sessions_are_never_refused_for_undeclared_work() {
+    let hub = Hub::start().await;
+    let hook_only = hub.token(91, "hook-only", REPOSITORY, false).await;
+    let holder = hub.token(92, "holder", REPOSITORY, false).await;
+    let mcp_agent = hub.token(93, "mcp-agent", REPOSITORY, false).await;
+    let hook = "/v1/hub/hook/claude";
+    let (s_hook, s_holder, s_mcp) = (
+        "11111111-aaaa-4bbb-8ccc-000000000639",
+        "22222222-aaaa-4bbb-8ccc-000000000639",
+        "33333333-aaaa-4bbb-8ccc-000000000639",
+    );
+
+    // 1. Hook-only session edits an unheld file -> allowed with no `WORK_UNDECLARED`.
+    let (status, allowed) = hub
+        .call(
+            Method::POST,
+            hook,
+            &hook_only,
+            Some(claude_edit(s_hook, "src/unheld.rs", None)),
+        )
+        .await;
+    assert_eq!(status, 200, "{allowed}");
+    assert_eq!(refusal(&allowed), None, "{allowed}");
+    assert!(
+        !allowed.to_string().contains("WORK_UNDECLARED"),
+        "{allowed}"
+    );
+
+    // 2. Hook-only session edits a file held by another agent -> gets holder refusal (not
+    //    `WORK_UNDECLARED`), and repeat passes.
+    let begun = hub
+        .mcp(
+            &holder,
+            "agentscm_start",
+            json!({"task": "Holder work", "paths": ["src/held.rs"], "session": s_holder}),
+        )
+        .await;
+    assert_eq!(
+        begun["structuredContent"]["claim_acquired"], true,
+        "{begun}"
+    );
+
+    let (status, held_refusal) = hub
+        .call(
+            Method::POST,
+            hook,
+            &hook_only,
+            Some(claude_edit(s_hook, "src/held.rs", None)),
+        )
+        .await;
+    assert_eq!(status, 200, "{held_refusal}");
+    let reason = refusal(&held_refusal).expect("held file should still be refused once");
+    assert!(
+        !reason.contains("WORK_UNDECLARED")
+            && reason.contains("another agent is working on that file"),
+        "{reason}"
+    );
+    let (status, held_repeat) = hub
+        .call(
+            Method::POST,
+            hook,
+            &hook_only,
+            Some(claude_edit(s_hook, "src/held.rs", None)),
+        )
+        .await;
+    assert_eq!(status, 200, "{held_repeat}");
+    assert_eq!(refusal(&held_repeat), None, "{held_repeat}");
+
+    // 3. MCP-connected session (initialized, no Work declared) edits an unheld file -> gets
+    //    `WORK_UNDECLARED` once, and repeat passes.
+    let (status, init) = hub
+        .call(
+            Method::POST,
+            "/mcp",
+            &mcp_agent,
+            Some(json!({
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "initialize",
+                "params": {"protocolVersion": "2025-11-25", "capabilities": {}, "clientInfo": {"name": "claude-code", "version": "1.0"}}
+            })),
+        )
+        .await;
+    assert_eq!(status, 200, "{init}");
+
+    let (status, undeclared) = hub
+        .call(
+            Method::POST,
+            hook,
+            &mcp_agent,
+            Some(claude_edit(s_mcp, "src/mcp_unheld.rs", None)),
+        )
+        .await;
+    assert_eq!(status, 200, "{undeclared}");
+    let reason =
+        refusal(&undeclared).expect("MCP-connected undeclared edit should be refused once");
+    assert!(
+        reason.contains("WORK_UNDECLARED") && reason.contains("agentscm_start"),
+        "{reason}"
+    );
+    let (status, mcp_repeat) = hub
+        .call(
+            Method::POST,
+            hook,
+            &mcp_agent,
+            Some(claude_edit(s_mcp, "src/mcp_unheld.rs", None)),
+        )
+        .await;
+    assert_eq!(status, 200, "{mcp_repeat}");
+    assert_eq!(refusal(&mcp_repeat), None, "{mcp_repeat}");
 }

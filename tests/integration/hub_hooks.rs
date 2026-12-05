@@ -522,9 +522,6 @@ enum Expect {
     Context(&'static str),
     Allow,
     Generic(&'static str),
-    /// The one-time note at this JSON pointer, where the host cannot refuse a session's first
-    /// edit while it has declared no Work.
-    Undeclared(&'static str),
     /// A shell call's end that reports what the hook client observed: context with this text,
     /// never a refusal.
     Observed(&'static str),
@@ -533,7 +530,7 @@ enum Expect {
 const CLAUDE_CONTEXT: &str = "/hookSpecificOutput/additionalContext";
 
 fn expectations() -> Vec<(&'static str, Expect)> {
-    use Expect::{Allow, Context, Empty, Generic, Observed, Undeclared};
+    use Expect::{Allow, Context, Empty, Generic, Observed};
     vec![
         ("claude-SessionStart", Context(CLAUDE_CONTEXT)),
         ("claude-PreToolUse-Edit", Empty),
@@ -555,7 +552,7 @@ fn expectations() -> Vec<(&'static str, Expect)> {
         ("codex-SessionEnd", Empty),
         ("cursor-sessionStart", Context("/additional_context")),
         ("cursor-preToolUse", Allow),
-        ("cursor-postToolUse", Undeclared("/additional_context")),
+        ("cursor-postToolUse", Empty),
         ("cursor-afterFileEdit", Empty),
         ("cursor-stop", Empty),
         ("cursor-sessionEnd", Empty),
@@ -620,17 +617,6 @@ async fn every_fixture_gets_its_agents_output_shape() {
                 }
             }
             Expect::Allow => assert_eq!(answer, json!({"permission": "allow"}), "{name}"),
-            Expect::Undeclared(pointer) => {
-                let text = text_at(&answer, pointer);
-                // The refusal leads with the WORK_UNDECLARED code; its parts are checked in
-                // `a_second_agent_on_the_same_file_is_refused_once` and
-                // `hub_workflow::native_hook_adopts_default_work_and_enforces_its_lifecycle`.
-                assert!(
-                    text.lines().next().unwrap().contains(WORK_UNDECLARED),
-                    "{name}: {answer}"
-                );
-                assert_eq!(answer.as_object().unwrap().len(), 1, "{name}");
-            }
             Expect::Observed(needle) => {
                 let text = text_at(&answer, CLAUDE_CONTEXT);
                 assert!(text.contains(needle), "{name}: {answer}");
@@ -1088,18 +1074,10 @@ async fn a_second_agent_on_the_same_file_is_refused_once() {
         reason.contains("holder read coverage complete: false"),
         "{reason}"
     );
-    // This session has declared no Work, so the one-time WORK_UNDECLARED request leads the same
-    // refusal. Its wording is written in `hook.rs`; also checked in
-    // `hub_workflow::native_hook_adopts_default_work_and_enforces_its_lifecycle`.
-    // Protects: it says the edit was not applied, names the repository, the call that declares
-    // Work, and forbids getting around it.
-    let head = reason.lines().next().unwrap();
+    // Another session already holds this file, so the refusal names the holder and choices
+    // directly without piling `WORK_UNDECLARED` / `agentscm_start` on top (issue #637 A14).
     assert!(
-        head.contains(WORK_UNDECLARED)
-            && head.contains("not applied")
-            && head.contains(REPO)
-            && head.contains("agentscm_start")
-            && head.contains(NO_BYPASS),
+        !reason.contains(WORK_UNDECLARED) && !reason.contains("agentscm_start"),
         "{reason}"
     );
     // Protects: with one holder, the Hub already asked that holder to hand the file over, so
@@ -1113,10 +1091,9 @@ async fn a_second_agent_on_the_same_file_is_refused_once() {
         json!({"hookSpecificOutput": {"hookEventName": "PreToolUse",
             "permissionDecision": "deny", "permissionDecisionReason": reason}})
     );
-    // The one-time request names the caller's own session, for its start call; the holder is
-    // named only by its digest. Both fixtures share one session id.
+    // The holder is named only by its digest, never the raw session id.
     assert!(
-        !warn_once_part(&reason).contains(&raw_session) && !reason.contains("agent,"),
+        !reason.contains(&raw_session) && !reason.contains("agent,"),
         "{reason}"
     );
     // The same edit again goes through, quietly.
@@ -1131,9 +1108,9 @@ async fn a_second_agent_on_the_same_file_is_refused_once() {
     let codex = hub.hook_raw("codex", &x1, &fixture("codex-PreToolUse"));
     let reason = reason_of(&codex, "/hookSpecificOutput/permissionDecisionReason", &key);
     // Protects: the holder's refusal names only the contested file, not the patch's uncontested
-    // one (the one-time WORK_UNDECLARED line ahead of it lists every path, for the start call).
+    // one, and does not pile `WORK_UNDECLARED` ahead of it.
     assert!(
-        !warn_once_part(&reason).contains("src/gadget.rs"),
+        !reason.contains(WORK_UNDECLARED) && !reason.contains("src/gadget.rs"),
         "{reason}"
     );
     assert_eq!(codex["hookSpecificOutput"]["permissionDecision"], "deny");
@@ -1513,13 +1490,21 @@ async fn requests_reach_the_prompted_session_and_subagents_get_a_pointer() {
     prompt["session_id"] = json!("other-session");
     assert_eq!(hub.hook("claude", &other, &prompt), json!({}));
 
-    // The lead's own edit is still held until it answers.
+    // The lead's own edit is not held by a waiter's pending request; it carries the request as a
+    // non-blocking note once per request version.
     let edit = fixture("claude-PreToolUse-Write");
-    let refused = hub.hook_raw("claude", &lead, &edit);
-    assert!(
-        refused.to_string().contains("needs your response"),
-        "{refused}"
+    let first_edit = hub.hook_raw("claude", &lead, &edit);
+    assert_eq!(
+        first_edit.pointer("/hookSpecificOutput/permissionDecision"),
+        None,
+        "{first_edit}"
     );
+    assert!(
+        text_at(&first_edit, CLAUDE_CONTEXT).contains(&request),
+        "{first_edit}"
+    );
+    let second_edit = hub.hook_raw("claude", &lead, &edit);
+    assert_eq!(second_edit, json!({}), "{second_edit}");
 
     let mut subagent = edit.clone();
     subagent["agent_id"] = json!("a1b2c3");
@@ -1929,6 +1914,21 @@ async fn observed_shell_changes_without_work_ask_for_a_start_every_time() {
     let secret = hub.agent();
     let changed = fixture("claude-PostToolUse-Bash");
     let ask = "This session has no Work: call `agentscm_start` with these paths now";
+
+    // Without an MCP connection, shell observation reports the changed files without asking the
+    // session to call `agentscm_start` (issue #637 A2).
+    let hook_only = hub.hook_raw("claude", &secret, &changed);
+    let hook_only_text = text_at(&hook_only, CLAUDE_CONTEXT);
+    assert!(!hook_only_text.contains(ask), "{hook_only}");
+
+    // Once MCP connects, undeclared shell writes ask for `agentscm_start` every time.
+    let (status, _) = hub.post(
+        "/mcp",
+        Some(&secret),
+        br#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-11-25","capabilities":{},"clientInfo":{"name":"claude-code","version":"1.0"}}}"#,
+    );
+    assert_eq!(status, 200);
+
     for _ in 0..2 {
         let answer = hub.hook_raw("claude", &secret, &changed);
         let text = text_at(&answer, CLAUDE_CONTEXT);

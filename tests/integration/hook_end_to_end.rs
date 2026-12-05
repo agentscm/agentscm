@@ -96,7 +96,34 @@ async fn a_claude_http_hook_then_a_cursor_hook_on_the_same_file_gets_a_stop() {
     let (store, hub) = serve(&dir).await;
     let (claude, cursor) = (token(&*store, 1), token(&*store, 2));
 
-    // The session declared no Work: its first edit is refused once, and the repeat passes.
+    // A hook-only session with no MCP connection is never refused with `WORK_UNDECLARED`.
+    let hook_only = token(&*store, 3);
+    let allowed = claude_edit(&hub, &hook_only).await;
+    assert!(
+        allowed.get("hookSpecificOutput").is_none(),
+        "hook-only session should not be refused: {allowed}"
+    );
+    let ended = reqwest::Client::new()
+        .post(format!("{hub}/v1/hub/hook/claude?repo={REPO}"))
+        .bearer_auth(&hook_only)
+        .header("content-type", "application/json")
+        .body(fixture("claude-SessionEnd"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(ended.status(), 200);
+
+    // Once MCP has initialized, an undeclared session's first edit of an unheld file is refused
+    // once with `WORK_UNDECLARED`, and the repeat passes.
+    let init = reqwest::Client::new()
+        .post(format!("{hub}/mcp"))
+        .bearer_auth(&claude)
+        .header("content-type", "application/json")
+        .body(r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-11-25","capabilities":{},"clientInfo":{"name":"claude-code","version":"1.0"}}}"#)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(init.status(), 200);
     let refused = claude_edit(&hub, &claude).await;
     assert!(refused.to_string().contains("WORK_UNDECLARED"), "{refused}");
     let reply = claude_edit(&hub, &claude).await;

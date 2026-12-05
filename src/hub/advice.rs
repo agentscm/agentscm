@@ -6,6 +6,7 @@ use std::collections::BTreeSet;
 use serde_json::{Value, json};
 
 use super::agent_rules::NO_BYPASS;
+use super::coordination::CoordinationRequest;
 use super::handoff::{Answered, Asked, HandoffNote, SessionRef, Via};
 use super::intent::{Intent, Overlap};
 use super::session::Touched;
@@ -501,6 +502,42 @@ pub fn deny_reason(
          {options} A repeat of this edit is allowed while that holder keeps the file; if the file changes hands, the next attempt is refused again. {NO_BYPASS} {ESCALATE}",
         specs(&json!(paths)),
         if one { "that file" } else { "those files" },
+    )
+}
+
+/// Why a waiter's edit was not applied when an open coordination request covers the path but no
+/// exact-file live hold refused it (for example, a folder-scoped or paused retained Work).
+pub fn waiter_deny_reason(request: &CoordinationRequest, paths: &[String]) -> String {
+    let mut holders: Vec<String> = request
+        .targets
+        .iter()
+        .map(|target| {
+            format!(
+                "{}'s {} on Work {}",
+                ascii_name(&target.lead.login),
+                ascii_name(&agent_name(&target.lead.agent)),
+                ascii_name(&target.work_id),
+            )
+        })
+        .collect();
+    let total = holders.len();
+    holders.truncate(SHOWN_PATHS);
+    let mut who = if holders.is_empty() {
+        "another agent".to_owned()
+    } else {
+        holders.join("; ")
+    };
+    if total > SHOWN_PATHS {
+        who.push_str(&format!("; and {} more", total - SHOWN_PATHS));
+    }
+    format!(
+        "AgentSCM: this edit to {} was not applied, because your coordination request {} is still \
+         open against {who}. Options, in order: wait for a reply in agentscm_coordination_inbox, \
+         work on something else first, or repeat this edit if your change leaves their lines alone \
+         (or you accept a possible conflict). A repeat of this edit is allowed while this request \
+         stays open. {NO_BYPASS} {ESCALATE}",
+        specs(&json!(paths)),
+        ascii_name(&request.id),
     )
 }
 

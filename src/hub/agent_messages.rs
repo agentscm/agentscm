@@ -777,19 +777,62 @@ fn label(value: Option<&str>) -> Option<String> {
         .map(str::to_owned)
 }
 
-/// At MCP `initialize`: the client's own name and version.
+/// At MCP `initialize`: the client's own name and version, and the fact that this token/install
+/// has an MCP connection even when `clientInfo` is omitted.
 pub fn note_initialize(token: &str, install: Option<&str>, params: Option<&Value>) {
     let info = params.map(|p| &p["clientInfo"]);
-    let Some(name) = label(info.and_then(|i| i["name"].as_str())) else {
-        return;
+    let name = label(info.and_then(|i| i["name"].as_str())).unwrap_or_default();
+    let version = if name.is_empty() {
+        String::new()
+    } else {
+        label(info.and_then(|i| i["version"].as_str())).unwrap_or_default()
     };
-    let version = label(info.and_then(|i| i["version"].as_str())).unwrap_or_default();
     let mut map = INITIALIZED.lock().unwrap_or_else(PoisonError::into_inner);
     map.insert(
         (token.to_owned(), install.unwrap_or_default().to_owned()),
         (name, version, unix_now()),
     );
     bounded(&mut map, |(_, _, at)| *at);
+}
+
+/// Record that this token/install made an MCP request (such as `tools/list` or a succeeded tool
+/// call), preserving any `clientInfo` recorded at `initialize`.
+pub fn note_mcp_seen(token: &str, install: Option<&str>, now: i64) {
+    let mut map = INITIALIZED.lock().unwrap_or_else(PoisonError::into_inner);
+    let key = (token.to_owned(), install.unwrap_or_default().to_owned());
+    match map.get_mut(&key) {
+        Some((_, _, at)) => *at = now,
+        None => {
+            map.insert(key, (String::new(), String::new(), now));
+        }
+    }
+    bounded(&mut map, |(_, _, at)| *at);
+}
+
+/// Whether this Hub process has observed an active MCP connection for this session or its
+/// `(token, install)` pair within [`SAVED_FOR_SECS`].
+pub fn has_mcp(token: &str, install: Option<&str>, session: Option<&str>, now: i64) -> bool {
+    if let Some(session) = session
+        && SESSIONS
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(&(token.to_owned(), session.to_owned()))
+            .is_some_and(|client| {
+                client.mcp && !client.ended && now.saturating_sub(client.seen_at) <= SAVED_FOR_SECS
+            })
+    {
+        return true;
+    }
+    let map = INITIALIZED.lock().unwrap_or_else(PoisonError::into_inner);
+    let fresh = |key: &(String, String)| {
+        map.get(key)
+            .is_some_and(|(_, _, at)| now.saturating_sub(*at) <= SAVED_FOR_SECS)
+    };
+    if fresh(&(token.to_owned(), install.unwrap_or_default().to_owned())) {
+        return true;
+    }
+    // A direct-HTTP MCP client may omit `x-agentscm-client` while local hooks send it.
+    install.is_some() && fresh(&(token.to_owned(), String::new()))
 }
 
 /// At an MCP tool call naming `session`.
@@ -807,7 +850,9 @@ pub fn note_mcp(token: &str, install: Option<&str>, session: &str, now: i64) {
     client.mcp |= session != super::session::DEFAULT_SESSION;
     client.seen_at = now;
     client.ended = false;
-    if let Some((name, version, _)) = info {
+    if let Some((name, version, _)) = info
+        && !name.is_empty()
+    {
         client.name = Some(name);
         client.version = Some(version).filter(|v| !v.is_empty());
     }
@@ -3777,5 +3822,32 @@ mod tests {
         assert_eq!(seen.len(), 1);
         assert_eq!(seen[0].1.name.as_deref(), Some("gemini-cli"));
         assert_eq!(seen[0].1.tier(5), "mcp", "its MCP calls take its messages");
+    }
+
+    #[test]
+    fn has_mcp_tracks_initialize_tools_and_ttl() {
+        let now = unix_now();
+        let bare = "tok_test_has_mcp_bare";
+        assert!(!has_mcp(bare, Some("inst1"), Some("s1"), now));
+        // Minimal initialize without `clientInfo` still records MCP presence.
+        note_initialize(bare, None, None);
+        assert!(has_mcp(bare, None, Some("s1"), now));
+        assert!(
+            has_mcp(bare, Some("inst1"), Some("s1"), now),
+            "hook with client header matches direct-HTTP MCP initialize"
+        );
+        assert!(
+            !has_mcp(bare, Some("inst1"), Some("s1"), now + SAVED_FOR_SECS + 1),
+            "stale initialize expires after SAVED_FOR_SECS"
+        );
+
+        let seen = "tok_test_has_mcp_seen";
+        assert!(!has_mcp(seen, Some("inst2"), Some("s2"), now));
+        note_mcp_seen(seen, Some("inst2"), now);
+        assert!(has_mcp(seen, Some("inst2"), Some("s2"), now));
+        assert!(
+            !has_mcp(seen, Some("other"), Some("s2"), now),
+            "different client install does not match install-scoped MCP"
+        );
     }
 }

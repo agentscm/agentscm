@@ -67,7 +67,7 @@ pub(super) fn work_scope_overlaps(
          WHERE provider = ?1 AND host = ?2 AND repository = ?3 AND repository_id IS ?4
            AND reservation_basis IS NOT NULL AND (?5 IS NULL OR id <> ?5)
            AND (reservation_expires_at > ?6 OR ?7)
-         ORDER BY id LIMIT 101",
+         ORDER BY COALESCE(created_seq, 0), id LIMIT 101",
     )?;
     let scopes = statement
         .query_map(

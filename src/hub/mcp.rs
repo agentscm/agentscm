@@ -462,6 +462,11 @@ async fn mcp(
         }),
         "ping" => Ok(json!({})),
         "tools/list" => {
+            super::agent_messages::note_mcp_seen(
+                &principal.token_id,
+                super::onboarding::client(&headers),
+                unix_now(),
+            );
             // The skill tools matter only where the repository adopted skills. A failed read
             // lists them: listing is advice, and must not cost an agent its tools.
             let skills = all_tools || principal.read_only || {
@@ -2188,31 +2193,53 @@ async fn call(
     // session. A session whose hook carries context takes them there, where subagents are
     // excluded; any other session takes them here. An MCP call cannot say whether a subagent made
     // it, so the notice tells a subagent to leave the message for the session that started it.
-    if !principal.read_only
-        && value["isError"] != true
-        && let Some(requested) = native_session.map(str::to_owned)
-    {
+    if !principal.read_only && value["isError"] != true {
         let install = super::onboarding::client(headers).map(str::to_owned);
-        let (store, scope) = (state.store.clone(), principal.clone());
-        let observations = state.onboarding.clone();
-        if let Ok(Some(text)) = blocking(state, move || {
-            observations.native_effect(&*store, &scope, Some(&requested), native.as_deref(), || {
-                let now = unix_now();
-                let session = store.session_name_for(&scope.token_id, Some(&requested), now)?;
-                super::agent_messages::note_mcp(&scope.token_id, install.as_deref(), &session, now);
-                // Protocol-1 calls already use the source-notice ledger above.
-                if native.is_some()
-                    || !super::agent_messages::mcp_delivers(&scope.token_id, &session)
-                {
-                    return Ok(None);
-                }
-                super::agent_messages::take(&*store, &scope, &session, "mcp", now)
+        if let Some(requested) = native_session.map(str::to_owned) {
+            let (store, scope) = (state.store.clone(), principal.clone());
+            let observations = state.onboarding.clone();
+            if let Ok(Some(text)) = blocking(state, move || {
+                observations.native_effect(
+                    &*store,
+                    &scope,
+                    Some(&requested),
+                    native.as_deref(),
+                    || {
+                        let now = unix_now();
+                        let session =
+                            store.session_name_for(&scope.token_id, Some(&requested), now)?;
+                        super::agent_messages::note_mcp(
+                            &scope.token_id,
+                            install.as_deref(),
+                            &session,
+                            now,
+                        );
+                        super::agent_messages::note_mcp_seen(
+                            &scope.token_id,
+                            install.as_deref(),
+                            now,
+                        );
+                        // Protocol-1 calls already use the source-notice ledger above.
+                        if native.is_some()
+                            || !super::agent_messages::mcp_delivers(&scope.token_id, &session)
+                        {
+                            return Ok(None);
+                        }
+                        super::agent_messages::take(&*store, &scope, &session, "mcp", now)
+                    },
+                )
             })
-        })
-        .await
-            && let Some(content) = value["content"].as_array_mut()
-        {
-            content.push(json!({"type": "text", "text": text}));
+            .await
+                && let Some(content) = value["content"].as_array_mut()
+            {
+                content.push(json!({"type": "text", "text": text}));
+            }
+        } else if native.is_none() {
+            super::agent_messages::note_mcp_seen(
+                &principal.token_id,
+                install.as_deref(),
+                unix_now(),
+            );
         }
     }
     Ok(value)
@@ -5253,6 +5280,7 @@ fn start_result(
             "Inspect the conflicting assignments and their overlapping paths.",
             "Split the scope or join an existing work_id as helper or reviewer.",
             "Arrange a deliberate handover with the current lead.",
+            "If the holder does not reply soon and your change leaves their lines alone (or you accept a possible conflict), do not wait out the lease: a repeated edit proceeds under stop-once.",
         ],
         None if work.coordination_request.is_some() => &[
             "Inspect the queued coordination request and await the affected leads' replies.",
@@ -5346,7 +5374,7 @@ fn start_result(
             }
         }
         text.push_str(
-            "\nRead agentscm_coordination_inbox for a reply before planning to wait out a lease.",
+            "\nRead agentscm_coordination_inbox for a reply before planning to wait out a lease. If no reply arrives soon, do not wait out the lease: a repeated edit proceeds under stop-once (accepting a possible conflict).",
         );
     }
     if let Some(conflict) = &work.conflict

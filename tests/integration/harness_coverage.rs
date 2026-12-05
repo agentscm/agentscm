@@ -388,8 +388,8 @@ fn claude_code_gets_what_its_row_says() {
     bench.hook("claude", &edit(&bench, "src/own.rs"));
     end_releases(&bench, "claude", &pascal(&bench.root, "SessionEnd"));
 
-    // Messages from the Hub arrive at session start, on each prompt and at an edit, which is
-    // held until the session answers.
+    // Messages from the Hub arrive at session start, on each prompt and at an edit as a
+    // non-blocking note (never holding the holder's own edits).
     let bench = Bench::start();
     let request = bench.request();
     let started = bench.hook("claude", &pascal(&bench.root, "SessionStart"));
@@ -399,11 +399,9 @@ fn claude_code_gets_what_its_row_says() {
         text(&prompted, HOOK_CONTEXT).contains(&request),
         "{prompted}"
     );
-    let held = bench.hook("claude", &edit(&bench, LED));
-    assert!(
-        text(&held, "/hookSpecificOutput/permissionDecisionReason").contains(&request),
-        "{held}"
-    );
+    let noted = bench.hook("claude", &edit(&bench, LED));
+    cannot_refuse(&noted);
+    assert!(text(&noted, HOOK_CONTEXT).contains(&request), "{noted}");
     // A subagent's call carries its parent's session: its edit is checked under the parent's
     // Work and pointed at the lead session instead of being held.
     let mut subagent = edit(&bench, LED);
@@ -443,17 +441,15 @@ fn codex_gets_what_its_row_says() {
     bench.hook("codex", &edit(&bench, "src/own.rs"));
     end_releases(&bench, "codex", &pascal(&bench.root, "SessionEnd"));
 
-    // Messages from the Hub arrive at session start and at an edit, which is held until the
-    // session answers. No prompt hook is installed for Codex.
+    // Messages from the Hub arrive at session start and at an edit as a non-blocking note.
+    // No prompt hook is installed for Codex.
     let bench = Bench::start();
     let request = bench.request();
     let started = bench.hook("codex", &pascal(&bench.root, "SessionStart"));
     assert!(text(&started, HOOK_CONTEXT).contains(&request), "{started}");
-    let held = bench.hook("codex", &edit(&bench, LED));
-    assert!(
-        text(&held, "/hookSpecificOutput/permissionDecisionReason").contains(&request),
-        "{held}"
-    );
+    let noted = bench.hook("codex", &edit(&bench, LED));
+    cannot_refuse(&noted);
+    assert!(text(&noted, HOOK_CONTEXT).contains(&request), "{noted}");
     // A call that names a subagent is handled as Claude Code's is. Whether Codex sends that
     // field was not checked, which is what the table says.
     let mut subagent = edit(&bench, LED);
@@ -513,6 +509,9 @@ fn cursor_gets_what_its_row_says() {
     );
     cannot_refuse(&noted);
     // Subagents are not told apart: a call that names one is handled as the session's own.
+    // Use a fresh request so the per-version edit-note dedupe does not suppress it.
+    let bench = Bench::start();
+    let request = bench.request();
     let mut subagent = edited(&bench, LED);
     subagent["agent_id"] = json!("a1b2c3");
     let reply = bench.hook("cursor", &subagent);
@@ -554,7 +553,7 @@ fn github_copilot_gets_what_its_row_says() {
     end_releases(&bench, "copilot", &end);
 
     // Messages from the Hub arrive at session start. Before an edit Copilot CLI takes no note,
-    // so a request reaches it there only as the refusal that holds the edit.
+    // and a waiter's pending request never holds the holder's own edits.
     let bench = Bench::start();
     let request = bench.request();
     let mut start = event(&bench);
@@ -564,12 +563,9 @@ fn github_copilot_gets_what_its_row_says() {
         text(&started, "/additionalContext").contains(&request),
         "{started}"
     );
-    let held = bench.hook("copilot", &edit(&bench, LED));
-    assert!(
-        text(&held, "/permissionDecisionReason").contains(&request),
-        "{held}"
-    );
-    assert!(held.get("additionalContext").is_none(), "{held}");
+    let checked = bench.hook("copilot", &edit(&bench, LED));
+    cannot_refuse(&checked);
+    says_nothing(&checked);
     // A call that names a subagent is put under its parent: its edit is not held for the
     // parent's request. Copilot CLI takes no note there, so the pointer to the lead is not shown.
     let mut subagent = edit(&bench, LED);
@@ -626,6 +622,9 @@ fn gemini_cli_gets_what_its_row_says() {
     assert!(text(&noted, "/systemMessage").contains(&request), "{noted}");
     assert!(noted.get("decision").is_none(), "{noted}");
     // Subagents are not told apart: a call that names one is handled as the session's own.
+    // Use a fresh request so the per-version edit-note dedupe does not suppress it.
+    let bench = Bench::start();
+    let request = bench.request();
     let mut subagent = edit(&bench, LED);
     subagent["agent_id"] = json!("a1b2c3");
     let reply = bench.hook("gemini", &subagent);
