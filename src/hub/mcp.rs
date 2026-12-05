@@ -2,9 +2,11 @@
 //! session code with the hooks; durable work tools share the authenticated store. Hand-rolled
 //! JSON-RPC 2.0: one message per request, no
 //! `Mcp-Session-Id`, no SSE, no batches.
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 #[cfg(not(unix))]
 use std::sync::Arc;
+use std::sync::LazyLock;
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use axum::Router;
 use axum::body::Bytes;
@@ -359,6 +361,61 @@ fn default_briefing_limit() -> usize {
     20
 }
 
+pub const SERVER_VERSION: &str = env!("CARGO_PKG_VERSION");
+
+/// Metadata an embedding service may receive for a completed main MCP tool call.
+#[derive(Debug)]
+pub struct ToolCompletion {
+    pub name: &'static str,
+    pub started_at: String,
+    pub duration_ms: f64,
+    pub outcome: ToolOutcome,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ToolOutcome {
+    Success,
+    ToolError,
+    InvalidParams,
+    RpcError,
+}
+
+static ANALYTICS_TOOL_NAMES: LazyLock<BTreeSet<String>> = LazyLock::new(|| {
+    tool_list(false, true, true)
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|tool| tool["name"].as_str().map(str::to_owned))
+        .collect()
+});
+
+fn completion(
+    name: &'static str,
+    started_at: SystemTime,
+    start: Instant,
+    outcome: &std::result::Result<Value, (i32, &'static str)>,
+) -> ToolCompletion {
+    let duration_ms = start.elapsed().as_secs_f64() * 1000.0;
+    let elapsed = started_at.duration_since(UNIX_EPOCH).unwrap_or_default();
+    let (year, month, day, hour, minute, second) =
+        crate::civil::utc_civil(elapsed.as_secs() as i64);
+    let millis = elapsed.subsec_millis();
+    let outcome = match outcome {
+        Ok(result) if result["isError"] == true => ToolOutcome::ToolError,
+        Ok(_) => ToolOutcome::Success,
+        Err(error) if *error == INVALID_PARAMS => ToolOutcome::InvalidParams,
+        Err(_) => ToolOutcome::RpcError,
+    };
+    ToolCompletion {
+        name,
+        started_at: format!(
+            "{year:04}-{month:02}-{day:02}T{hour:02}:{minute:02}:{second:02}.{millis:03}Z"
+        ),
+        duration_ms,
+        outcome,
+    }
+}
+
 async fn mcp(
     State(state): State<HubState>,
     super::onboarding::Epoch(epoch): super::onboarding::Epoch,
@@ -421,11 +478,21 @@ async fn mcp(
             Ok(json!({"tools": tools(principal.read_only, all_tools, skills)}))
         }
         "tools/call" => {
+            let name = params.and_then(|p| p["name"].as_str());
+            let observed = state.mcp_tool_observer.as_ref().and_then(|observer| {
+                let canonical = ANALYTICS_TOOL_NAMES.get(name?)?;
+                Some((
+                    observer,
+                    canonical.as_str(),
+                    SystemTime::now(),
+                    Instant::now(),
+                ))
+            });
             let foreign = query
                 .repo
                 .as_deref()
                 .is_some_and(|repo| repo != principal.repository);
-            if params.and_then(|p| p["name"].as_str()) == Some("agentscm_setup_status") {
+            let outcome = if name == Some("agentscm_setup_status") {
                 if foreign {
                     Ok(refused("wrong_repository"))
                 } else {
@@ -464,7 +531,11 @@ async fn mcp(
                     params,
                 )
                 .await
+            };
+            if let Some((observer, name, started_at, start)) = observed {
+                let _ = observer.try_send(completion(name, started_at, start, &outcome));
             }
+            outcome
         }
         _ => Err(NO_METHOD),
     };
@@ -599,7 +670,7 @@ fn initialize(params: Option<&Value>, read_only: bool, all_tools: bool) -> Value
     json!({
         "protocolVersion": version,
         "capabilities": capabilities,
-        "serverInfo": {"name": "agentscm", "version": env!("CARGO_PKG_VERSION")},
+        "serverInfo": {"name": "agentscm", "version": SERVER_VERSION},
         "instructions": super::agent_rules::mcp_instructions(read_only, all_tools),
     })
 }

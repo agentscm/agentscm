@@ -7,6 +7,7 @@ use agentscm::change_record::{
     AssuranceBasisV1, CheckResultV1, ContentAvailabilityV1, CoverageV1, DriftV1,
     RecipeProvenanceV1, RetentionClassV1, SourceBindingV1,
 };
+use agentscm::hub::mcp::{ToolCompletion, ToolOutcome};
 use agentscm::hub::store::{
     self, ForgeIdentity, Store, mint_agent_token, mint_bound_agent_token, unix_now,
 };
@@ -61,11 +62,20 @@ impl Hub {
         )
     }
     async fn start() -> Self {
+        Self::start_with(None).await
+    }
+
+    async fn start_with(observer: Option<tokio::sync::mpsc::Sender<ToolCompletion>>) -> Self {
         let dir = TempDir::new().unwrap();
         let url = format!("sqlite://{}", dir.path().join("hub.sqlite").display());
         let store = store::open(&url).unwrap();
         let objects = LocalBackend::open(dir.path().join("objects")).unwrap();
-        let app = router(HubState::new(store.clone(), Arc::new(objects)));
+        let state = HubState::new(store.clone(), Arc::new(objects));
+        let state = match observer {
+            Some(observer) => state.with_mcp_tool_observer(observer),
+            None => state,
+        };
+        let app = router(state);
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = listener.local_addr().unwrap();
         tokio::spawn(async move { axum::serve(listener, app).await });
@@ -147,6 +157,55 @@ impl Hub {
         assert_eq!(reply.status, 200, "{}", reply.text);
         reply.json()["result"].clone()
     }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn tool_observer_reports_only_known_completed_calls() {
+    let (sender, mut received) = tokio::sync::mpsc::channel(1);
+    let hub = Hub::start_with(Some(sender)).await;
+    let secret = hub.secret(9001, "observer");
+    let call = |name, arguments| {
+        json!({"jsonrpc":"2.0", "id":1, "method":"tools/call",
+            "params":{"name":name, "arguments":arguments}})
+    };
+    let status = call("agentscm_status", json!({}));
+    let success = hub.rpc(&secret, &status).await;
+    assert_eq!(success.json()["result"]["isError"], false);
+    // A full channel cannot stall a reply and does not enqueue a second observation.
+    assert_eq!(hub.rpc(&secret, &status).await.status, 200);
+    let completed = received.try_recv().unwrap();
+    assert_eq!(completed.name, "agentscm_status");
+    assert_eq!(completed.outcome, ToolOutcome::Success);
+    assert!(completed.duration_ms.is_finite() && completed.duration_ms >= 0.0);
+    assert_eq!(completed.started_at.len(), 24);
+    assert!(completed.started_at.ends_with('Z'));
+    assert!(received.try_recv().is_err());
+
+    let setup = call(
+        "agentscm_setup_status",
+        json!({"session":"synthetic-sensitive-value"}),
+    );
+    let invalid = hub.rpc(&secret, &setup).await;
+    assert_eq!(invalid.json()["result"]["isError"], true);
+    let completed = received.try_recv().unwrap();
+    assert_eq!(completed.name, "agentscm_setup_status");
+    assert_eq!(completed.outcome, ToolOutcome::ToolError);
+
+    let unknown = call("synthetic-sensitive-value", json!({}));
+    assert!(
+        hub.rpc(&secret, &unknown)
+            .await
+            .json()
+            .get("error")
+            .is_some()
+    );
+    let notification =
+        json!({"jsonrpc":"2.0","method":"tools/call","params":{"name":"agentscm_status"}});
+    assert_eq!(hub.rpc(&secret, &notification).await.status, 202);
+    assert!(received.try_recv().is_err());
+
+    drop(received);
+    assert_eq!(hub.rpc(&secret, &status).await.status, 200);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

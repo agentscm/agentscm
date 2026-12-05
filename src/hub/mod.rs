@@ -336,6 +336,7 @@ pub struct HubState {
     skill_workflows: Arc<skill_workflow::SkillWorkflowRegistry>,
     narratives: Arc<narrative::Narratives>,
     onboarding: Arc<onboarding::Observations>,
+    mcp_tool_observer: Option<tokio::sync::mpsc::Sender<mcp::ToolCompletion>>,
     /// Set by `agentscm demo`; health says so, for the status page.
     demo: bool,
     /// Days an uploaded shared-conversation body stays readable.
@@ -370,6 +371,7 @@ impl HubState {
             skill_workflows: Arc::new(skill_workflow::SkillWorkflowRegistry::unconfigured()),
             narratives: Arc::new(narrative::Narratives::default()),
             onboarding: Arc::new(onboarding::Observations::default()),
+            mcp_tool_observer: None,
             demo: false,
             shared_conversation_retention_days: DEFAULT_SHARED_CONVERSATION_RETENTION_DAYS,
             body_retention: None,
@@ -388,6 +390,16 @@ impl HubState {
 
     pub fn with_login(mut self, login: login::Login) -> Self {
         self.login = Arc::new(login);
+        self
+    }
+
+    /// Offers metadata for completed calls on the main MCP endpoint. A full or closed channel
+    /// drops observations without delaying the caller.
+    pub fn with_mcp_tool_observer(
+        mut self,
+        observer: tokio::sync::mpsc::Sender<mcp::ToolCompletion>,
+    ) -> Self {
+        self.mcp_tool_observer = Some(observer);
         self
     }
 
