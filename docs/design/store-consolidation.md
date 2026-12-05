@@ -4,7 +4,9 @@ title: "Design: Hub store consolidation"
 
 # Design: Hub store consolidation
 
-Status: proposed. Nothing in this document is implemented.
+Status: in progress. Step 1 (settings) is done: `src/hub/store_sql.rs` holds the shared statements and
+`settings_read_write_and_create_once` checks them on both stores. Step 2 has started: the usage-summary row mapping is
+shared in `src/hub/insights.rs`. The inventory below was measured before either and still cites the old single files.
 
 The Hub keeps its state in SQLite or PostgreSQL through one `Store` trait (`src/hub/store.rs:206`, 213 methods). Two
 hand-written implementations sit behind it: `src/hub/store_sqlite.rs` (16,848 lines) and `src/hub/store_pg.rs` (15,325

@@ -1,4 +1,5 @@
 use super::*;
+use crate::hub::insights::TokenColumns;
 
 /// SQL for "every branch of this Work has a merged pull request since it was created, and one
 /// postdates its last check-in".
@@ -41,7 +42,7 @@ fn sqlite_usage_summary(
 ) -> Result<UsageSummary> {
     // The cache counts have no column of their own: they are read from the stored report, where
     // an absent count and a null are both unknown, so neither is summed or counted as known.
-    let mut summary = tx.query_row(
+    let summary = tx.query_row(
         "SELECT COUNT(*), SUM(input_tokens), SUM(output_tokens),
                 SUM(json_extract(request,'$.cache_read_input_tokens')),
                 SUM(json_extract(request,'$.cache_creation_input_tokens')),
@@ -54,29 +55,15 @@ fn sqlite_usage_summary(
              AND COALESCE(json_extract(request,'$.measurement_scope'),'request')<>'session_cumulative'",
         [work],
         |r| {
-            let observations: i64 = r.get(0)?;
-            Ok(UsageSummary {
-                observations: observations as usize,
-                coverage: if observations == 0 {
-                    "unknown"
-                } else {
-                    "partial"
-                }
-                .into(),
-                input_tokens: r.get(1)?,
-                output_tokens: r.get(2)?,
-                cache_read_input_tokens: r.get(3)?,
-                cache_creation_input_tokens: r.get(4)?,
-                input_known_observations: r.get::<_, i64>(5)? as usize,
-                output_known_observations: r.get::<_, i64>(6)? as usize,
-                cache_read_input_known_observations: r.get::<_, i64>(7)? as usize,
-                cache_creation_input_known_observations: r.get::<_, i64>(8)? as usize,
-                missing_cost_observations: r.get::<_, i64>(9)? as usize,
-                reported_failed_attempts: r.get::<_, i64>(10)? as usize,
-                groups_complete: true,
-                cost_groups: Vec::new(),
-                token_groups: Vec::new(),
-            })
+            Ok(UsageSummary::from_columns(
+                r.get(0)?,
+                TokenColumns {
+                    sums: [r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?],
+                    known: [r.get(5)?, r.get(6)?, r.get(7)?, r.get(8)?],
+                },
+                r.get(9)?,
+                r.get(10)?,
+            ))
         },
     )?;
     let mut statement = tx.prepare(
@@ -89,71 +76,48 @@ fn sqlite_usage_summary(
            FROM hub_work_model_usage WHERE work=?1
              AND COALESCE(json_extract(request,'$.measurement_scope'),'request')<>'session_cumulative'
           GROUP BY agent,model_provider,model,usage_basis ORDER BY agent,model_provider,model,usage_basis LIMIT ?2")?;
-    let mut token_groups = statement
+    let token_groups = statement
         .query_map(params![work, (group_limit + 1) as i64], |r| {
-            let basis: String = r.get(3)?;
-            Ok(TokenGroup {
-                agent: r.get(0)?,
-                provider: r.get(1)?,
-                model: r.get(2)?,
-                usage_basis: serde_json::from_str(&format!("\"{basis}\""))
-                    .map_err(|e| rusqlite::Error::ToSqlConversionFailure(Box::new(e)))?,
-                observations: r.get::<_, i64>(4)? as usize,
-                input_tokens: r.get(5)?,
-                output_tokens: r.get(6)?,
-                cache_read_input_tokens: r.get(7)?,
-                cache_creation_input_tokens: r.get(8)?,
-                input_known_observations: r.get::<_, i64>(9)? as usize,
-                output_known_observations: r.get::<_, i64>(10)? as usize,
-                cache_read_input_known_observations: r.get::<_, i64>(11)? as usize,
-                cache_creation_input_known_observations: r.get::<_, i64>(12)? as usize,
-            })
+            Ok((
+                r.get(0)?,
+                r.get(1)?,
+                r.get(2)?,
+                r.get::<_, String>(3)?,
+                r.get(4)?,
+                TokenColumns {
+                    sums: [r.get(5)?, r.get(6)?, r.get(7)?, r.get(8)?],
+                    known: [r.get(9)?, r.get(10)?, r.get(11)?, r.get(12)?],
+                },
+            ))
         })?
-        .collect::<std::result::Result<Vec<_>, rusqlite::Error>>()?;
+        .map(|row| {
+            let (agent, provider, model, basis, observations, tokens) = row?;
+            TokenGroup::from_columns(agent, provider, model, &basis, observations, tokens)
+        })
+        .collect::<Result<Vec<_>>>()?;
     let mut statement = tx.prepare(
         "SELECT cost_kind,cost_currency,cost_basis,usage_basis,agent,model_provider,model,SUM(cost_amount_micros),COUNT(*)
            FROM hub_work_model_usage WHERE work=?1 AND cost_amount_micros IS NOT NULL
              AND COALESCE(json_extract(request,'$.measurement_scope'),'request')<>'session_cumulative'
           GROUP BY cost_kind,cost_currency,cost_basis,usage_basis,agent,model_provider,model
           ORDER BY agent,model_provider,model,usage_basis,cost_kind,cost_currency,cost_basis LIMIT ?2")?;
-    let mut cost_groups = statement
+    let cost_groups = statement
         .query_map(params![work, (group_limit + 1) as i64], |r| {
             Ok((
-                r.get::<_, String>(0)?,
-                r.get::<_, String>(1)?,
-                r.get::<_, String>(2)?,
-                r.get::<_, String>(3)?,
-                r.get::<_, String>(4)?,
-                r.get::<_, String>(5)?,
-                r.get::<_, String>(6)?,
-                r.get::<_, i64>(7)?,
-                r.get::<_, i64>(8)?,
+                r.get(0)?,
+                r.get(1)?,
+                r.get(2)?,
+                r.get(3)?,
+                r.get(4)?,
+                r.get(5)?,
+                r.get(6)?,
+                r.get(7)?,
+                r.get(8)?,
             ))
         })?
-        .map(|row| {
-            let (kind, currency, basis, usage_basis, agent, provider, model, amount, n) = row?;
-            Ok(CostGroup {
-                kind: serde_json::from_str(&format!("\"{kind}\""))
-                    .map_err(|e| rusqlite::Error::ToSqlConversionFailure(Box::new(e)))?,
-                currency,
-                basis,
-                usage_basis: serde_json::from_str(&format!("\"{usage_basis}\""))
-                    .map_err(|e| rusqlite::Error::ToSqlConversionFailure(Box::new(e)))?,
-                agent,
-                provider,
-                model,
-                amount_micros: amount,
-                observations: n as usize,
-            })
-        })
-        .collect::<std::result::Result<Vec<_>, rusqlite::Error>>()?;
-    summary.groups_complete = token_groups.len() <= group_limit && cost_groups.len() <= group_limit;
-    token_groups.truncate(group_limit);
-    cost_groups.truncate(group_limit);
-    summary.token_groups = token_groups;
-    summary.cost_groups = cost_groups;
-    summary.mask_agents();
-    Ok(summary)
+        .map(|row| CostGroup::from_columns(row?))
+        .collect::<Result<Vec<_>>>()?;
+    Ok(summary.with_groups(token_groups, cost_groups, group_limit))
 }
 
 fn sqlite_insight_input(

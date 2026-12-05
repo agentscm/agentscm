@@ -1,4 +1,5 @@
 use super::*;
+use crate::hub::insights::TokenColumns;
 
 /// SQL for "every branch of this Work merged, one of them after its last check-in".
 /// See the SQLite twin: `item` aliases `hub_work_items`, `state`, `branch` and `snapshot` are the
@@ -42,42 +43,45 @@ fn pg_usage_summary(
     // The cache counts have no column of their own: they are read from the stored report, where
     // an absent count and a null are both unknown, so neither is summed or counted as known.
     let r=tx.query_one("SELECT COUNT(*)::bigint,SUM(input_tokens)::bigint,SUM(output_tokens)::bigint,COUNT(input_tokens)::bigint,COUNT(output_tokens)::bigint,COUNT(*) FILTER (WHERE cost_amount_micros IS NULL)::bigint,COUNT(*) FILTER (WHERE outcome='failed')::bigint,SUM((request::jsonb->>'cache_read_input_tokens')::bigint)::bigint,SUM((request::jsonb->>'cache_creation_input_tokens')::bigint)::bigint,COUNT(request::jsonb->>'cache_read_input_tokens')::bigint,COUNT(request::jsonb->>'cache_creation_input_tokens')::bigint FROM hub_work_model_usage WHERE work=$1 AND COALESCE(request::jsonb->>'measurement_scope','request')<>'session_cumulative'",&[&work])?;
-    let observations: i64 = r.get(0);
+    let summary = UsageSummary::from_columns(
+        r.get(0),
+        TokenColumns {
+            sums: [r.get(1), r.get(2), r.get(7), r.get(8)],
+            known: [r.get(3), r.get(4), r.get(9), r.get(10)],
+        },
+        r.get(5),
+        r.get(6),
+    );
     let mut token_groups = Vec::new();
     for r in tx.query("SELECT agent,model_provider,model,usage_basis,COUNT(*)::bigint,SUM(input_tokens)::bigint,SUM(output_tokens)::bigint,COUNT(input_tokens)::bigint,COUNT(output_tokens)::bigint,SUM((request::jsonb->>'cache_read_input_tokens')::bigint)::bigint,SUM((request::jsonb->>'cache_creation_input_tokens')::bigint)::bigint,COUNT(request::jsonb->>'cache_read_input_tokens')::bigint,COUNT(request::jsonb->>'cache_creation_input_tokens')::bigint FROM hub_work_model_usage WHERE work=$1 AND COALESCE(request::jsonb->>'measurement_scope','request')<>'session_cumulative' GROUP BY agent,model_provider,model,usage_basis ORDER BY agent COLLATE \"C\",model_provider COLLATE \"C\",model COLLATE \"C\",usage_basis COLLATE \"C\" LIMIT $2",&[&work,&((group_limit+1)as i64)])? {
-        let basis:String=r.get(3); token_groups.push(TokenGroup { agent:r.get(0),provider:r.get(1),model:r.get(2),usage_basis:serde_json::from_str(&format!("\"{basis}\"")).map_err(|e|HubError::Unavailable(e.to_string()))?,observations:r.get::<_,i64>(4) as usize,input_tokens:r.get(5),output_tokens:r.get(6),cache_read_input_tokens:r.get(9),cache_creation_input_tokens:r.get(10),input_known_observations:r.get::<_,i64>(7) as usize,output_known_observations:r.get::<_,i64>(8) as usize,cache_read_input_known_observations:r.get::<_,i64>(11) as usize,cache_creation_input_known_observations:r.get::<_,i64>(12) as usize });
+        let basis: String = r.get(3);
+        token_groups.push(TokenGroup::from_columns(
+            r.get(0),
+            r.get(1),
+            r.get(2),
+            &basis,
+            r.get(4),
+            TokenColumns {
+                sums: [r.get(5), r.get(6), r.get(9), r.get(10)],
+                known: [r.get(7), r.get(8), r.get(11), r.get(12)],
+            },
+        )?);
     }
     let mut cost_groups = Vec::new();
     for r in tx.query("SELECT cost_kind,cost_currency,cost_basis,usage_basis,agent,model_provider,model,SUM(cost_amount_micros)::bigint,COUNT(*)::bigint FROM hub_work_model_usage WHERE work=$1 AND cost_amount_micros IS NOT NULL AND COALESCE(request::jsonb->>'measurement_scope','request')<>'session_cumulative' GROUP BY cost_kind,cost_currency,cost_basis,usage_basis,agent,model_provider,model ORDER BY agent COLLATE \"C\",model_provider COLLATE \"C\",model COLLATE \"C\",usage_basis COLLATE \"C\",cost_kind COLLATE \"C\",cost_currency COLLATE \"C\",cost_basis COLLATE \"C\" LIMIT $2",&[&work,&((group_limit+1)as i64)])? {
-        let kind:String=r.get(0); let usage_basis:String=r.get(3); cost_groups.push(CostGroup { kind:serde_json::from_str(&format!("\"{kind}\"")).map_err(|e|HubError::Unavailable(e.to_string()))?,currency:r.get(1),basis:r.get(2),usage_basis:serde_json::from_str(&format!("\"{usage_basis}\"")).map_err(|e|HubError::Unavailable(e.to_string()))?,agent:r.get(4),provider:r.get(5),model:r.get(6),amount_micros:r.get(7),observations:r.get::<_,i64>(8) as usize });
+        cost_groups.push(CostGroup::from_columns((
+            r.get(0),
+            r.get(1),
+            r.get(2),
+            r.get(3),
+            r.get(4),
+            r.get(5),
+            r.get(6),
+            r.get(7),
+            r.get(8),
+        ))?);
     }
-    let groups_complete = token_groups.len() <= group_limit && cost_groups.len() <= group_limit;
-    token_groups.truncate(group_limit);
-    cost_groups.truncate(group_limit);
-    let mut summary = UsageSummary {
-        observations: observations as usize,
-        coverage: if observations == 0 {
-            "unknown"
-        } else {
-            "partial"
-        }
-        .into(),
-        input_tokens: r.get(1),
-        output_tokens: r.get(2),
-        cache_read_input_tokens: r.get(7),
-        cache_creation_input_tokens: r.get(8),
-        input_known_observations: r.get::<_, i64>(3) as usize,
-        output_known_observations: r.get::<_, i64>(4) as usize,
-        cache_read_input_known_observations: r.get::<_, i64>(9) as usize,
-        cache_creation_input_known_observations: r.get::<_, i64>(10) as usize,
-        missing_cost_observations: r.get::<_, i64>(5) as usize,
-        reported_failed_attempts: r.get::<_, i64>(6) as usize,
-        groups_complete,
-        cost_groups,
-        token_groups,
-    };
-    summary.mask_agents();
-    Ok(summary)
+    Ok(summary.with_groups(token_groups, cost_groups, group_limit))
 }
 
 fn pg_insight_input(

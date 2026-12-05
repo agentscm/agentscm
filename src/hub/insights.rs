@@ -598,6 +598,146 @@ impl UsageSummary {
         }
         self.cost_groups = costs;
     }
+
+    /// The totals with no groups yet; [`UsageSummary::with_groups`] adds them.
+    pub(super) fn from_columns(
+        observations: i64,
+        tokens: TokenColumns,
+        missing_cost: i64,
+        failed: i64,
+    ) -> Self {
+        let TokenColumns {
+            sums: [input, output, cache_read, cache_creation],
+            known:
+                [
+                    input_known,
+                    output_known,
+                    cache_read_known,
+                    cache_creation_known,
+                ],
+        } = tokens;
+        Self {
+            observations: observations as usize,
+            coverage: if observations == 0 {
+                "unknown"
+            } else {
+                "partial"
+            }
+            .into(),
+            input_tokens: input,
+            output_tokens: output,
+            cache_read_input_tokens: cache_read,
+            cache_creation_input_tokens: cache_creation,
+            input_known_observations: input_known as usize,
+            output_known_observations: output_known as usize,
+            cache_read_input_known_observations: cache_read_known as usize,
+            cache_creation_input_known_observations: cache_creation_known as usize,
+            missing_cost_observations: missing_cost as usize,
+            reported_failed_attempts: failed as usize,
+            cost_groups: Vec::new(),
+            token_groups: Vec::new(),
+            groups_complete: true,
+        }
+    }
+
+    /// Adds groups each store read with `LIMIT limit + 1`: a group past `limit` means some were
+    /// left out.
+    pub(super) fn with_groups(
+        mut self,
+        mut tokens: Vec<TokenGroup>,
+        mut costs: Vec<CostGroup>,
+        limit: usize,
+    ) -> Self {
+        self.groups_complete = tokens.len() <= limit && costs.len() <= limit;
+        tokens.truncate(limit);
+        costs.truncate(limit);
+        self.token_groups = tokens;
+        self.cost_groups = costs;
+        self.mask_agents();
+        self
+    }
+}
+
+/// Token totals as both stores read them: the input, output, cache-read and cache-creation sums,
+/// then how many observations reported each of the four.
+pub(super) struct TokenColumns {
+    pub sums: [Option<i64>; 4],
+    pub known: [i64; 4],
+}
+
+/// One cost group as both stores read it: kind, currency, basis, usage basis, agent, provider,
+/// model, the summed amount and the observation count.
+pub(super) type CostColumns = (
+    String,
+    String,
+    String,
+    String,
+    String,
+    String,
+    String,
+    i64,
+    i64,
+);
+
+/// Reads an enum stored as its label, such as `reported` or `list_price_estimate`.
+fn stored_label<T: serde::de::DeserializeOwned>(label: &str) -> Result<T> {
+    serde_json::from_value(serde_json::Value::String(label.into()))
+        .map_err(|error| HubError::Unavailable(error.to_string()))
+}
+
+impl TokenGroup {
+    pub(super) fn from_columns(
+        agent: String,
+        provider: String,
+        model: String,
+        usage_basis: &str,
+        observations: i64,
+        tokens: TokenColumns,
+    ) -> Result<Self> {
+        let TokenColumns {
+            sums: [input, output, cache_read, cache_creation],
+            known:
+                [
+                    input_known,
+                    output_known,
+                    cache_read_known,
+                    cache_creation_known,
+                ],
+        } = tokens;
+        Ok(Self {
+            agent,
+            provider,
+            model,
+            usage_basis: stored_label(usage_basis)?,
+            observations: observations as usize,
+            input_tokens: input,
+            output_tokens: output,
+            cache_read_input_tokens: cache_read,
+            cache_creation_input_tokens: cache_creation,
+            input_known_observations: input_known as usize,
+            output_known_observations: output_known as usize,
+            cache_read_input_known_observations: cache_read_known as usize,
+            cache_creation_input_known_observations: cache_creation_known as usize,
+        })
+    }
+}
+
+impl CostGroup {
+    pub(super) fn from_columns(
+        (kind, currency, basis, usage_basis, agent, provider, model, amount_micros, observations): CostColumns,
+    ) -> Result<Self> {
+        Ok(Self {
+            kind: stored_label(&kind)?,
+            currency,
+            basis,
+            usage_basis: stored_label(&usage_basis)?,
+            agent,
+            provider,
+            model,
+            amount_micros,
+            observations: observations as usize,
+        })
+    }
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
