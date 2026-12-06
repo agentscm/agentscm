@@ -434,6 +434,28 @@ impl CoordinationAck {
         }
         Ok(())
     }
+
+    /// A lead that omits `target_work_id` acknowledges for the one target Work it leads.
+    /// The requester, and a session leading none or several, keep the ack as sent.
+    pub(super) fn with_led_target(
+        &self,
+        request: &CoordinationRequest,
+        token: &str,
+        session: &str,
+    ) -> Self {
+        let mut ack = self.clone();
+        let requester = request.requester.token == token && request.requester.session == session;
+        if ack.target_work_id.is_none() && !requester {
+            let mut led = request
+                .targets
+                .iter()
+                .filter(|target| target.lead.token == token && target.lead.session == session);
+            if let (Some(only), None) = (led.next(), led.next()) {
+                ack.target_work_id = Some(only.work_id.clone());
+            }
+        }
+        ack
+    }
 }
 
 /// Like `text`, but names the field in the typed error so the caller can correct it.
@@ -476,12 +498,12 @@ impl CoordinationReply {
 
     /// The release of the named paths from the target Work, run in the reply's transaction.
     /// Refuses a path the request did not ask for; the transition refuses the rest.
+    /// Naming exactly the paths the Work holds (a full handover) releases the Work.
     pub(super) fn release(
         &self,
         requested: &[String],
-        work_id: &str,
+        work: &super::work::WorkItem,
         generation: i64,
-        updated_seq: i64,
         release_id: &str,
         session: &str,
     ) -> Result<super::work_transition::WorkTransitionRequest> {
@@ -506,21 +528,34 @@ impl CoordinationReply {
                 unrequested.join(", ")
             )));
         }
+        // Extra paths fall through to release_paths, which refuses what the Work does not hold.
+        let mut held = work.scope.clone();
+        held.sort();
+        held.dedup();
+        let whole = super::work::normalized_scope(&self.release_paths)? == held;
         Ok(super::work_transition::WorkTransitionRequest {
-            work_id: work_id.to_owned(),
+            work_id: work.id.clone(),
             operation_id: release_id.to_owned(),
             generation,
-            expected_updated_seq: updated_seq,
+            expected_updated_seq: work.updated_seq,
             // A person acts for the lead without a session; the agent acts in its own.
             session: (self.via == Via::Agent).then(|| session.to_owned()),
-            transition: super::work_transition::WorkTransitionKind::ReleasePaths,
+            transition: if whole {
+                super::work_transition::WorkTransitionKind::Release
+            } else {
+                super::work_transition::WorkTransitionKind::ReleasePaths
+            },
             reason: format!(
                 "released by a reply to coordination request {}",
                 self.request_id
             ),
             superseded_by: None,
             participants: Vec::new(),
-            paths: self.release_paths.clone(),
+            paths: if whole {
+                Vec::new()
+            } else {
+                self.release_paths.clone()
+            },
         })
     }
 }

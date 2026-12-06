@@ -1022,6 +1022,7 @@ impl PgStore {
             let request =
                 coordination_request_at(&mut tx, &who, &ack.request_id, i64::MAX, now)?
                     .ok_or_else(|| HubError::Invalid("unknown coordination request".into()))?;
+            let ack = &ack.with_led_target(&request, &who.token, &native_session);
             let (target, generation) = match &ack.target_work_id {
                 None if coordination_is_requester(&request, &who, &native_session) => ("", 0),
                 Some(work) => {
@@ -1179,6 +1180,8 @@ impl PgStore {
                 return Err(who.capacity(CapacityLimit::CoordinationUpdates));
             }
             let response_id = new_id("crs")?;
+            // A full release moves the Work's generation; the reply answers the generation it leaves.
+            let mut response_generation = target.generation;
             let released: Vec<String> = if reply.release_paths.is_empty() {
                 Vec::new()
             } else {
@@ -1188,9 +1191,8 @@ impl PgStore {
                     .ok_or_else(|| HubError::Unavailable("target work is missing".into()))?;
                 let release = reply.release(
                     &request.proposal.scope,
-                    &work.id,
+                    &work,
                     target.generation,
-                    work.updated_seq,
                     &response_id,
                     &native_session,
                 )?;
@@ -1216,21 +1218,26 @@ impl PgStore {
                         is_admin: false,
                     }
                 };
-                work_transition_in(&mut tx, &actor, &release, now).map_err(|error| {
-                    // The replier passed no updated_seq: the Work changed after the unlocked read.
-                    match error {
-                        HubError::Invalid(message)
-                            if message.starts_with("transition receipt expired") =>
-                        {
-                            HubError::Invalid(
-                                "the target Work changed while replying; send the reply again"
-                                    .into(),
-                            )
+                response_generation = work_transition_in(&mut tx, &actor, &release, now)
+                    .map_err(|error| {
+                        // The replier passed no updated_seq: the Work changed after the unlocked read.
+                        match error {
+                            HubError::Invalid(message)
+                                if message.starts_with("transition receipt expired") =>
+                            {
+                                HubError::Invalid(
+                                    "the target Work changed while replying; send the reply again"
+                                        .into(),
+                                )
+                            }
+                            other => other,
                         }
-                        other => other,
-                    }
-                })?;
-                crate::hub::intent::display_all(&release.released_keys()?)
+                    })?
+                    .item
+                    .generation;
+                crate::hub::intent::display_all(&crate::hub::work::normalized_scope(
+                    &reply.release_paths,
+                )?)
             };
             let released_paths = (!released.is_empty())
                 .then(|| json_string(&released))
@@ -1243,7 +1250,7 @@ impl PgStore {
                     with_released(
                         json!({"response_id": response_id, "target_work_id": target.work_id,
                         "kind": response_kind_name(reply.kind), "token": who.token,
-                        "session": reply.session, "generation": target.generation}),
+                        "session": reply.session, "generation": response_generation}),
                         &released,
                     ),
                     reply.via.tag(),
@@ -1265,7 +1272,7 @@ impl PgStore {
                     &reply.session,
                     &who.owner.id,
                     &who.owner.login,
-                    &target.generation,
+                    &response_generation,
                     &response_kind_name(reply.kind),
                     &reply.note,
                     &now,

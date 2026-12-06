@@ -3029,6 +3029,10 @@ async fn call_inner(
                 "forbidden",
                 super::coordination_http::REPLY_ROLE_DENIED.into(),
             ),
+            Err(HubError::Unauthorized) if name == "agentscm_coordination_ack" => refused_with(
+                "forbidden",
+                super::coordination_http::ACK_ROLE_DENIED.into(),
+            ),
             Err(mut error) => {
                 error.show(Viewer(&principal.owner.id));
                 work_failure(&error)

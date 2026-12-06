@@ -1287,7 +1287,8 @@ async fn takeover_long_poll_and_fixed_pages_follow_current_recipients() {
             })),
         )
         .await;
-    assert_eq!(status, 401, "{old_ack}");
+    // The replaced lead is signed in but no longer leads: a role refusal, not a sign-in one.
+    assert_eq!(status, 403, "{old_ack}");
 
     let (status, successor_inbox) = hub
         .call(

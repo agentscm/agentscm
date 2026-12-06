@@ -4113,20 +4113,113 @@ fn reply_release_refusals_record_nothing(db: &Db) {
         db.rows("SELECT COUNT(*) FROM hub_work_items WHERE scope LIKE '%src/a.rs%'")[0][0],
         "1"
     );
-    // Releasing every entry is refused, naming the whole-hold release.
-    let third = token(&*store, 33, "third");
-    let all = store
+}
+
+fn a_handover_of_every_path_releases_the_work(db: &Db) {
+    let store = db.open();
+    let (holder, requester, work_id, request, now) =
+        holder_and_request(&*store, &FILES[..2], &FILES[..2]);
+    let reply = release_reply(&request, CoordinationResponseKind::Handover, &FILES[..2]);
+    let answered = store.coordination_reply(&holder, &reply, now + 2).unwrap();
+    assert_eq!(
+        answered.responses[0].released_paths,
+        vec!["src/a.rs", "src/b.rs"]
+    );
+    // The reply answers the generation the release left, so the request reads answered.
+    assert_eq!(answered.status, CoordinationStatus::Responded);
+    let held = db.rows(&format!(
+        "SELECT state, reservation_basis FROM hub_work_items WHERE id = '{work_id}'"
+    ));
+    assert_eq!(held[0][0], "paused", "{held:?}");
+    let taken = store
         .work_start(
-            &third,
-            &start_scope("all", "all-session", WorkRole::Lead, None, &FILES),
+            &requester,
+            &start_scope("both", "asker2", WorkRole::Lead, None, &FILES[..2]),
             now + 3,
+        )
+        .unwrap();
+    assert!(taken.conflict.is_none() && taken.created);
+}
+
+fn a_handover_naming_another_holders_path_is_refused(db: &Db) {
+    let store = db.open();
+    let now = unix_now();
+    let first = token(&*store, 37, "first");
+    let second = token(&*store, 38, "second");
+    let requester = token(&*store, 39, "asker");
+    let held_a = store
+        .work_start(
+            &first,
+            &start_scope("a", "lead", WorkRole::Lead, None, &FILES[..1]),
+            now,
+        )
+        .unwrap()
+        .item;
+    store
+        .work_start(
+            &second,
+            &start_scope("b", "lead-b", WorkRole::Lead, None, &FILES[1..2]),
+            now,
+        )
+        .unwrap();
+    let request = store
+        .work_start(
+            &requester,
+            &start_scope("both", "asker", WorkRole::Lead, None, &FILES[..2]),
+            now + 1,
         )
         .unwrap()
         .coordination_request
         .unwrap();
-    let everything = release_reply(&all, CoordinationResponseKind::Decline, &FILES);
-    let error = refused(&everything, &holder);
-    assert!(error.contains("use release"), "{error}");
+    let mut reply = release_reply(&request, CoordinationResponseKind::Handover, &FILES[..2]);
+    reply.target_work_id = held_a.id.clone();
+    let error = store
+        .coordination_reply(&first, &reply, now + 2)
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("src/b.rs"), "{error}");
+    assert_eq!(
+        db.rows(&format!(
+            "SELECT state FROM hub_work_items WHERE id = '{}'",
+            held_a.id
+        ))[0][0],
+        "active"
+    );
+}
+
+fn a_lead_acks_without_naming_its_work(db: &Db) {
+    let store = db.open();
+    let (holder, requester, work_id, request, now) =
+        holder_and_request(&*store, &FILES[..1], &FILES[..1]);
+    let ack = |session: &str| CoordinationAck {
+        request_id: request.id.clone(),
+        target_work_id: None,
+        session: session.into(),
+        expected_updated_seq: request.updated_seq,
+    };
+    let acked = store
+        .coordination_ack(&holder, &ack("lead"), now + 2)
+        .unwrap();
+    assert_eq!(
+        acked.acknowledgements[0].target_work_id.as_deref(),
+        Some(work_id.as_str())
+    );
+    // A session that is neither requester nor lead is still refused.
+    let third = token(&*store, 36, "third");
+    assert!(matches!(
+        store.coordination_ack(&third, &ack("other"), now + 3),
+        Err(HubError::Unauthorized)
+    ));
+    // The requester's ack stays a requester ack.
+    let mine = store.coordination_ack(
+        &requester,
+        &CoordinationAck {
+            expected_updated_seq: acked.updated_seq,
+            ..ack("asker")
+        },
+        now + 4,
+    );
+    assert!(mine.is_ok(), "{mine:?}");
 }
 
 fn decline_grants_a_subset(db: &Db) {
@@ -4142,6 +4235,15 @@ parity_case!(split_grants_subset, split_grants_a_subset);
 parity_case!(
     reply_release_refusals,
     reply_release_refusals_record_nothing
+);
+parity_case!(
+    handover_releases_work,
+    a_handover_of_every_path_releases_the_work
+);
+parity_case!(lead_ack_infers_work, a_lead_acks_without_naming_its_work);
+parity_case!(
+    handover_of_foreign_path_refused,
+    a_handover_naming_another_holders_path_is_refused
 );
 
 fn requester_sees_a_partial_release(db: &Db) {

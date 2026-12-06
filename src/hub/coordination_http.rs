@@ -214,10 +214,16 @@ async fn ack(
             .coordination_ack(&principal.token_id, &request, unix_now())
             .map(|result| shown(result, &principal.owner.id))
     })
-    .await?;
+    .await
+    .map_err(|error| match error {
+        HubError::Unauthorized => ApiError::forbidden().with_message(ACK_ROLE_DENIED),
+        other => other.into(),
+    })?;
     CHANGED.notify_waiters();
     Ok(Json(result))
 }
+
+pub(super) const ACK_ROLE_DENIED: &str = "Only the requester or the lead of one of this request's target Work items can acknowledge it, and the session in this call is neither. A lead of several target Work items passes target_work_id.";
 
 pub(super) const REPLY_ROLE_DENIED: &str = "Only the current affected Work lead can reply. As requester, read the coordination inbox for the lead's response, then resolve or withdraw your request when appropriate.";
 
