@@ -5069,3 +5069,259 @@ async fn a_start_of_folders_only_claims_both_with_no_session_file() {
         "{rival}"
     );
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn released_waiter_start_names_branch_recorded_by_reply_or_done() {
+    let hub = Hub::start().await;
+    let alice = hub.secret(1, "alice");
+    let bob = hub.secret(2, "bob");
+
+    // 1. Holder records branch in agentscm_coordination_reply (with full-scope release).
+    let start_a = hub
+        .tool_result(
+            &alice,
+            "agentscm_start",
+            json!({"task": "edit payroll", "session": "a1", "paths": ["payroll.py"]}),
+        )
+        .await;
+    assert_eq!(start_a["isError"], false, "{start_a}");
+    let blocked_b = hub
+        .tool_result(
+            &bob,
+            "agentscm_start",
+            json!({"task": "append payroll", "session": "b1", "paths": ["payroll.py"]}),
+        )
+        .await;
+    assert_eq!(blocked_b["isError"], true, "{blocked_b}");
+    let req = &blocked_b["structuredContent"]["work"]["coordination_request"];
+    let bad_reply = hub
+        .tool_result(
+            &alice,
+            "agentscm_coordination_reply",
+            json!({
+                "session": "a1",
+                "request_id": req["id"],
+                "operation_id": "bad-br",
+                "target_work_id": req["targets"][0]["work_id"],
+                "expected_updated_seq": req["updated_seq"],
+                "kind": "handover",
+                "branch": "bad..branch"
+            }),
+        )
+        .await;
+    assert_eq!(bad_reply["isError"], true, "{bad_reply}");
+    let replied = hub
+        .tool_result(
+            &alice,
+            "agentscm_coordination_reply",
+            json!({
+                "session": "a1",
+                "request_id": req["id"],
+                "operation_id": "handover-a1",
+                "target_work_id": req["targets"][0]["work_id"],
+                "expected_updated_seq": req["updated_seq"],
+                "kind": "handover",
+                "note": "pushed payroll fix",
+                "release_paths": ["payroll.py"],
+                "branch": "fix/payroll-a1"
+            }),
+        )
+        .await;
+    assert_eq!(replied["isError"], false, "{replied}");
+    let retry_b = hub
+        .tool_result(
+            &bob,
+            "agentscm_start",
+            json!({"task": "append payroll", "session": "b1", "paths": ["payroll.py"]}),
+        )
+        .await;
+    assert_eq!(retry_b["isError"], false, "{retry_b}");
+    let texts: String = retry_b["content"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|c| c["text"].as_str())
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(
+        texts.contains("Before editing these released files:"),
+        "{texts}"
+    );
+    assert_eq!(
+        texts.matches("bring in its change first").count(),
+        1,
+        "{texts}"
+    );
+    assert!(
+        texts.contains("records branch \"fix/payroll-a1\""),
+        "{texts}"
+    );
+    let notice = &retry_b["_meta"]["agentscm"]["coordination_notifications"]["notices"][0];
+    assert_eq!(
+        notice["affected_agents"][0]["branch"], "fix/payroll-a1",
+        "{retry_b}"
+    );
+
+    // 2. Holder records branch in agentscm_done (outcome: complete) without a prior reply.
+    let start_a2 = hub
+        .tool_result(
+            &alice,
+            "agentscm_start",
+            json!({"task": "edit fuel", "session": "a2", "paths": ["fuel.py"]}),
+        )
+        .await;
+    assert_eq!(start_a2["isError"], false, "{start_a2}");
+    let blocked_b2 = hub
+        .tool_result(
+            &bob,
+            "agentscm_start",
+            json!({"task": "append fuel", "session": "b2", "paths": ["fuel.py"]}),
+        )
+        .await;
+    assert_eq!(blocked_b2["isError"], true, "{blocked_b2}");
+    let bad_done = hub
+        .tool_result(
+            &alice,
+            "agentscm_done",
+            json!({"session": "a2", "outcome": "complete", "branch": "bad..branch"}),
+        )
+        .await;
+    assert_eq!(bad_done["isError"], true, "{bad_done}");
+    let done_a2 = hub
+        .tool_result(
+            &alice,
+            "agentscm_done",
+            json!({"session": "a2", "outcome": "complete", "summary": "done", "branch": "fix/fuel-a2"}),
+        )
+        .await;
+    assert_eq!(done_a2["isError"], false, "{done_a2}");
+    let retry_b2 = hub
+        .tool_result(
+            &bob,
+            "agentscm_start",
+            json!({"task": "append fuel", "session": "b2", "paths": ["fuel.py"]}),
+        )
+        .await;
+    assert_eq!(retry_b2["isError"], false, "{retry_b2}");
+    let texts2: String = retry_b2["content"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|c| c["text"].as_str())
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(
+        texts2.contains("Before editing these released files:"),
+        "{texts2}"
+    );
+    assert!(
+        texts2.contains("records branch \"fix/fuel-a2\""),
+        "{texts2}"
+    );
+
+    // 3. Holder records branch in agentscm_done (outcome: pause) and keeps pause reply text.
+    let start_a3 = hub
+        .tool_result(
+            &alice,
+            "agentscm_start",
+            json!({"task": "edit energy", "session": "a3", "paths": ["energy.py"]}),
+        )
+        .await;
+    assert_eq!(start_a3["isError"], false, "{start_a3}");
+    let work_id = start_a3["structuredContent"]["work"]["item"]["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let done_a3 = hub
+        .tool_result(
+            &alice,
+            "agentscm_done",
+            json!({"session": "a3", "outcome": "pause", "branch": "fix/energy-a3"}),
+        )
+        .await;
+    assert_eq!(done_a3["isError"], false, "{done_a3}");
+    assert!(
+        done_a3["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("paused for resumption"),
+        "{done_a3}"
+    );
+    let intent = hub
+        .tool_result(&bob, "agentscm_work_intent", json!({"work_id": work_id}))
+        .await;
+    assert_eq!(
+        intent["structuredContent"]["branch"], "fix/energy-a3",
+        "{intent}"
+    );
+
+    // 4. A failed branch write in agentscm_done still releases the files and reports the miss.
+    let start_a4 = hub
+        .tool_result(
+            &alice,
+            "agentscm_start",
+            json!({"task": "edit tax", "session": "a4", "paths": ["tax.py"]}),
+        )
+        .await;
+    assert_eq!(start_a4["isError"], false, "{start_a4}");
+    let item = &start_a4["structuredContent"]["work"]["item"];
+    let wid = item["id"].as_str().unwrap();
+    let seq = item["updated_seq"].as_i64().unwrap();
+    // Pre-occupy the exact operation_id done's branch write will compute after this checkpoint.
+    let collide = hub
+        .tool_result(
+            &alice,
+            "agentscm_work_checkpoint",
+            json!({
+                "work_id": wid,
+                "operation_id": format!("mcp-done-branch-{wid}-{}", seq + 1),
+                "generation": item["generation"],
+                "expected_updated_seq": seq,
+                "session": "a4",
+                "kind": "progress",
+                "summary": "seed colliding operation_id"
+            }),
+        )
+        .await;
+    assert_eq!(collide["isError"], false, "{collide}");
+    assert_eq!(
+        collide["structuredContent"]["item"]["updated_seq"],
+        seq + 1,
+        "{collide}"
+    );
+    let done_a4 = hub
+        .tool_result(
+            &alice,
+            "agentscm_done",
+            json!({"session": "a4", "outcome": "complete", "summary": "done", "branch": "fix/tax-a4"}),
+        )
+        .await;
+    assert_eq!(done_a4["isError"], false, "{done_a4}");
+    let done_text = done_a4["content"][0]["text"].as_str().unwrap();
+    assert!(done_text.contains("Branch was not recorded."), "{done_a4}");
+    let bob_a4 = hub
+        .tool_result(
+            &bob,
+            "agentscm_start",
+            json!({"task": "take tax", "session": "b4", "paths": ["tax.py"]}),
+        )
+        .await;
+    assert_eq!(bob_a4["isError"], false, "{bob_a4}");
+
+    // 5. Passing branch when leading no Work notes that the branch was not recorded.
+    let done_none = hub
+        .tool_result(
+            &alice,
+            "agentscm_done",
+            json!({"session": "a-no-work", "outcome": "pause", "branch": "fix/none"}),
+        )
+        .await;
+    assert_eq!(done_none["isError"], false, "{done_none}");
+    assert!(
+        done_none["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("Branch was not recorded."),
+        "{done_none}"
+    );
+}

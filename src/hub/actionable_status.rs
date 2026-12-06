@@ -6274,6 +6274,7 @@ mod tests {
                     expected_updated_seq: current.updated_seq,
                     kind: CoordinationResponseKind::Decline,
                     note: Some("Stop sharing this file".into()),
+                    branch: None,
                     via: crate::hub::handoff::Via::Agent,
                 },
                 now,

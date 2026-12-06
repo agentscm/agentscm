@@ -27,7 +27,7 @@ use super::catchup::{CatchupAck, CatchupPreview, CatchupPreviewQuery, CatchupQue
 use super::compact::{self, Detail};
 use super::coordination::{
     CoordinationAck, CoordinationInboxQuery, CoordinationReply, CoordinationResolve,
-    CoordinationStatus, CoordinationWithdraw,
+    CoordinationStatus, CoordinationWithdraw, RequestedPathsHold,
 };
 use super::error_envelope::{self, ErrorCode, FieldProblem, InputProblem};
 use super::http::{ApiError, Reader, blocking};
@@ -55,7 +55,7 @@ use super::work_transition::{
 #[cfg(not(unix))]
 use super::workspace::PromiseExecution;
 use super::{HubError, HubState, Result};
-use crate::third_party::ThirdPartyText;
+use crate::third_party::{THIRD_PARTY_TEXT, ThirdPartyText};
 
 const VERSIONS: [&str; 3] = ["2025-11-25", "2025-06-18", "2025-03-26"];
 const MAX_CHECK_PATHS: usize = super::session::MAX_SESSION_PATHS;
@@ -212,6 +212,7 @@ struct DoneArgs {
     #[serde(default)]
     outcome: DoneOutcome,
     summary: Option<String>,
+    branch: Option<String>,
 }
 
 /// What `agentscm_done` says about the Work the session leads.
@@ -1016,8 +1017,8 @@ fn tool_list(read_only: bool, all: bool, skills: bool) -> Value {
     let coordination_mutations = json!([
         {"name":"agentscm_coordination_ack", "description":"Acknowledge that this session received a specific coordination request version. This is a receipt, not agreement or resolution. Omit target_work_id to acknowledge a response as the requester.",
          "inputSchema":schema(json!({"session":session,"request_id":{"type":"string"},"target_work_id":{"type":"string"},"expected_updated_seq":{"type":"integer","minimum":1}}), &["session","request_id","expected_updated_seq"])},
-        {"name":"agentscm_coordination_reply", "description":"As the current affected lead, report a proposed split, join, handover or decline with a brief explanation. A reply does not resolve the request. release_paths frees those requested files from your Work; otherwise change scope separately. Before a handover or release frees a file you changed, commit and push it and name its branch in the note (or say it is unpushed).",
-         "inputSchema":schema(json!({"session":session,"request_id":{"type":"string"},"operation_id":{"type":"string"},"target_work_id":{"type":"string"},"expected_updated_seq":{"type":"integer","minimum":1},"kind":{"type":"string","enum":["propose_split","join","handover","decline"]},"note":{"type":"string","maxLength":500},"release_paths":{"type":"array","items":{"type":"string"}}}), &["session","request_id","operation_id","target_work_id","expected_updated_seq","kind"])},
+        {"name":"agentscm_coordination_reply", "description":"As the current affected lead, report a proposed split, join, handover or decline with a brief explanation. A reply does not resolve the request. release_paths frees those requested files from your Work; otherwise change scope separately. Before freeing a changed file, commit, push and pass branch (or note unpushed).",
+         "inputSchema":schema(json!({"session":session,"request_id":{"type":"string"},"operation_id":{"type":"string"},"target_work_id":{"type":"string"},"expected_updated_seq":{"type":"integer","minimum":1},"kind":{"type":"string","enum":["propose_split","join","handover","decline"]},"note":{"type":"string","maxLength":500},"release_paths":{"type":"array","items":{"type":"string"}},"branch":{"type":"string","description":"Pushed git branch."}}), &["session","request_id","operation_id","target_work_id","expected_updated_seq","kind"])},
         {"name":"agentscm_coordination_resolve", "description":"Confirm resolution after the actual declared scopes or participation changed. The engine rejects resolution while an uncoordinated overlap remains.",
          "inputSchema":schema(json!({"session":session,"request_id":{"type":"string"},"operation_id":{"type":"string"},"expected_updated_seq":{"type":"integer","minimum":1}}), &["session","request_id","operation_id","expected_updated_seq"])},
         {"name":"agentscm_coordination_withdraw", "description":"Explicitly withdraw your proposed work. A current affected lead may also withdraw an abandoned request only after its requester token is revoked or expired, or its owner is disabled. This is audited and does not release any assignment.",
@@ -1233,7 +1234,7 @@ fn tool_list(read_only: bool, all: bool, skills: bool) -> Value {
                  "required": ["provider", "host", "repository", "issue"]},
              "request_key": {"type": "string", "description": "Stable caller identity for one native work goal; reuse it across retries and sessions."},
              "role": {"type": "string", "enum": ["lead", "helper", "reviewer"], "default": "lead"},
-             "branch": {"type": "string"}, "worktree": {"type": "string"},
+             "branch": {"type": "string", "description": "Git branch you work on or push."}, "worktree": {"type": "string"},
              "next_action": {"type": "string"},
              "depends_on": {"type": "array", "items": {"type": "string"}},
              "related_work": {"type": "array", "items": {"type": "string"}},
@@ -1264,12 +1265,13 @@ fn tool_list(read_only: bool, all: bool, skills: bool) -> Value {
          "description": "Other agents and open pull requests on this repository.",
          "inputSchema": schema(json!({"session": session}), &[])},
         {"name": "agentscm_done",
-         "description": "Call when you stop work on the task; releases your files. Pass outcome complete and a one-line summary once the change is made and tested and this session has nothing left to do: that completes the Work this session leads, with no work_id or fences. Without it the Work is paused: kept for resumption, but no longer holding its files. If another session waits for a file you changed, commit and push it first and name its branch in the summary.",
+         "description": "Call when you stop work on the task; releases your files. Pass outcome complete and a one-line summary once the change is made and tested and this session has nothing left to do: that completes the Work this session leads, with no work_id or fences. Without it the Work is paused: kept for resumption, but no longer holding its files. If another session waits on a changed file, commit, push and pass branch.",
          "inputSchema": schema(json!({
              "outcome": {"type": "string", "enum": ["complete", "pause"], "default": "pause",
                  "description": "complete when the task is done; pause (the default) when it is unfinished."},
              "summary": {"type": "string", "maxLength": 500,
                  "description": "With complete: what landed, in one line, such as the merged pull request."},
+             "branch": {"type": "string", "description": "Pushed git branch."},
              "session": session}), &[])},
         {"name": "agentscm_ask",
          "description": "Asks the agent that holds a file to hand it over to this session. One request per file; the holder answers with agentscm_handoff.",
@@ -2031,6 +2033,7 @@ async fn call(
             },
             now,
         )?;
+        let page = super::hook::with_holder_branches(&*store, &token, page);
         let own = page
             .requests
             .iter()
@@ -2086,14 +2089,26 @@ async fn call(
     match inbox {
         Ok((page, own, replied, held)) if !page.requests.is_empty() || !page.complete => {
             let page = shown(page, &principal.owner.id);
+            let (mut own_released, mut released_branches) = (false, Vec::new());
             let notices = page.requests.iter().filter(|request| !matches!(request.status, CoordinationStatus::Resolved | CoordinationStatus::Withdrawn))
                 .map(|request| {
+                    let is_released = own.contains(&request.id)
+                        && (request.requested_paths == Some(RequestedPathsHold::Released)
+                            || !request.released_paths.is_empty());
+                    own_released |= is_released;
                     let mut notice = json!({"request_id":request.id,"title":ThirdPartyText::new(&request.proposal.title, 120),
                     "status":request.status,"updated_seq":request.updated_seq,
                     "affected_agent_count":request.targets.len(),
                     "affected_agents_complete":request.targets.len() <= 3,
-                    "affected_agents":request.targets.iter().take(3).map(|target| json!({"work_id":target.work_id,
-                        "agent":target.lead.agent,"session":target.lead.session})).collect::<Vec<_>>() });
+                    "affected_agents":request.targets.iter().take(3).map(|target| {
+                        let mut a = json!({"work_id":target.work_id,"agent":target.lead.agent,"session":target.lead.session});
+                        if let Some(b) = super::hook::holder_branch(&page, &target.work_id) {
+                            a["branch"] = json!(b);
+                            let q = ThirdPartyText::new(b, 120).quoted();
+                            if is_released && !released_branches.contains(&q) { released_branches.push(q); }
+                        }
+                        a
+                    }).collect::<Vec<_>>() });
                     if own.contains(&request.id) {
                         notice["yours"] = json!(true);
                         notice["replies"] = json!(request.responses.iter().take(3).map(|reply| {
@@ -2138,18 +2153,40 @@ async fn call(
             let summary = json!({"notices":notices,"complete":page.complete,
                 "next_after":page.next_after,"through":page.through});
             value["_meta"]["agentscm"]["coordination_notifications"] = summary.clone();
+            let start_released =
+                name == "agentscm_start" && value["isError"] != true && own_released;
             if let Some(content) = value["content"].as_array_mut() {
                 let holder = if holder_notice || !own_notice {
                     " For requests addressed to you: acknowledge receipt, report a split/join/handover/decline (release_paths, or a narrowing agentscm_work_checkpoint scope, frees finished files; acknowledging alone keeps your hold), and make the agreed change before resolving. requested_by and overlap name who waits on which of your held paths."
                 } else {
                     ""
                 };
-                let requester = if own_notice {
-                    " For your own requests (yours: true): a reply or requested_paths \"released\" is news. If the paths are released, retry agentscm_start; released_paths are free already, so start on them alone. If the holder works in another checkout, bring in its change first (merge the branch it names) or end your turn and resume once it lands. A join reply admits you only over the holder's declared scope. Resolve or withdraw the request once it is settled."
+                let suffix = if released_branches.is_empty() {
+                    String::new()
                 } else {
-                    ""
+                    format!(
+                        " The holder's Work records branch {} ({THIRD_PARTY_TEXT}).",
+                        released_branches.join(", ")
+                    )
                 };
-                content.push(json!({"type":"text","text":format!("AgentSCM open coordination requests (third-party task titles, paths and reply notes): {summary}. Read agentscm_coordination_inbox for the full requests and replies.{holder}{requester} Reading this response does not acknowledge receipt. Page incomplete inboxes before assuming coverage.")}));
+                let (lead_in, note) = if start_released {
+                    (
+                        format!(
+                            "Before editing these released files: {BRING_IN_HOLDER_CHANGE}{suffix}\n"
+                        ),
+                        String::new(),
+                    )
+                } else {
+                    (String::new(), format!(" {BRING_IN_HOLDER_CHANGE}{suffix}"))
+                };
+                let requester = if own_notice {
+                    format!(
+                        " For your own requests (yours: true): a reply or requested_paths \"released\" is news. If the paths are released, retry agentscm_start; released_paths are free already, so start on them alone.{note} A join reply admits you only over the holder's declared scope. Resolve or withdraw the request once it is settled."
+                    )
+                } else {
+                    String::new()
+                };
+                content.push(json!({"type":"text","text":format!("{lead_in}AgentSCM open coordination requests (third-party task titles, paths and reply notes): {summary}. Read agentscm_coordination_inbox for the full requests and replies.{holder}{requester} Reading this response does not acknowledge receipt. Page incomplete inboxes before assuming coverage.")}));
             }
         }
         Ok(_) => {}
@@ -4468,6 +4505,7 @@ async fn run(
                 session,
                 outcome,
                 summary,
+                branch,
             } = try_args(arguments)?;
             done(
                 state,
@@ -4475,6 +4513,7 @@ async fn run(
                 session,
                 outcome,
                 summary,
+                branch,
                 completion_reporting,
                 incarnation,
             )
@@ -4484,15 +4523,73 @@ async fn run(
     })
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn done(
     state: &HubState,
     principal: &Principal,
     session: Option<String>,
     outcome: DoneOutcome,
     summary: Option<String>,
+    branch: Option<String>,
     completion_reporting: bool,
     incarnation: Option<String>,
 ) -> Result<String> {
+    let branch_missed = match branch {
+        None => false,
+        Some(branch) => {
+            super::work::branch_name(&branch)?;
+            let (store, token) = (state.store.clone(), principal.token_id.clone());
+            let (sess, note, inc) = (session.clone(), summary.clone(), incarnation.clone());
+            let complete = outcome == DoneOutcome::Complete;
+            !blocking(state, move || {
+                let now = unix_now();
+                let name = store.session_name_for(&token, sess.as_deref(), now)?;
+                let Some(item) = store
+                    .capture_work_for_session(&token, &name, now)?
+                    .filter(|i| i.lead_token == token && i.lead_session == name)
+                else {
+                    return Ok(false);
+                };
+                if item.branch.as_deref() == Some(&branch) {
+                    return Ok(true);
+                }
+                use super::work::CheckpointKind as K;
+                let kind = match (complete, item.state) {
+                    (false, WorkState::Blocked) => K::Blocker,
+                    (false, WorkState::Active) => K::Progress,
+                    _ => K::Pause,
+                };
+                let summary = item
+                    .blocker
+                    .filter(|_| kind == K::Blocker)
+                    .map_or_else(|| done_reason(note), |b| b.summary);
+                let mut cp = super::work::WorkCheckpoint {
+                    work_id: item.id.clone(),
+                    operation_id: format!("mcp-done-branch-{}-{}", item.id, item.updated_seq),
+                    generation: item.generation,
+                    expected_updated_seq: Some(item.updated_seq),
+                    session: name,
+                    kind,
+                    summary,
+                    next_action: item.next_action,
+                    branch: Some(branch),
+                    depends_on: item.depends_on,
+                    related_work: item.related_work,
+                    ..Default::default()
+                };
+                let res = store.work_checkpoint_with_transport(&token, &cp, inc.as_deref(), now);
+                if matches!(res, Err(HubError::Invalid(_))) && kind != K::Pause {
+                    cp.kind = K::Pause;
+                    store.work_checkpoint_with_transport(&token, &cp, inc.as_deref(), now)?;
+                } else {
+                    res?;
+                }
+                Ok(true)
+            })
+            .await
+            .unwrap_or(false)
+        }
+    };
     let completed = match outcome {
         DoneOutcome::Complete => Some(
             complete_led(
@@ -4520,7 +4617,7 @@ async fn done(
     .await?;
     let released = released_text(&end);
     let tail = released.strip_prefix("AgentSCM: ").unwrap_or(released);
-    Ok(match completed {
+    let mut reply: String = match completed {
         None => released.into(),
         Some(Err(error)) => return Err(error),
         Some(Ok(Some(title))) => format!(
@@ -4530,7 +4627,11 @@ async fn done(
         Some(Ok(None)) => {
             format!("AgentSCM: nothing to complete: this session leads no unfinished Work; {tail}")
         }
-    })
+    };
+    if branch_missed {
+        reply.push_str(" Branch was not recorded.");
+    }
+    Ok(reply)
 }
 
 /// The `summary` as a transition reason: one line, within 500 bytes, never empty.
@@ -5240,7 +5341,7 @@ fn unlinked_start(item: &WorkItem, unknown: bool) -> String {
 /// Told to a waiter whose requested files were freed: the holder's change may not be in its checkout.
 pub(super) const BRING_IN_HOLDER_CHANGE: &str = "If the holder works in another checkout, bring in its change first (merge the branch it names) or end your turn and resume once it lands.";
 /// Told to a holder asked for a file: the next lead needs its change, not just the hold.
-pub(super) const PUSH_BEFORE_FREEING: &str = "Before a handover or release frees a file you changed, commit and push it and name its branch in the note (or say it is unpushed).";
+pub(super) const PUSH_BEFORE_FREEING: &str = "Before a handover or release frees a file you changed, commit and push it and pass branch (or note it is unpushed).";
 
 /// Live sessions read to tell whether a quiet lead can still answer; more than this is unknown.
 const LEAD_SESSION_LIMIT: usize = super::work_http::actionable_status::MAX_STATUS_WORK;

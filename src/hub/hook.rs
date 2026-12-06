@@ -1118,7 +1118,7 @@ fn read_inbox(
 
 /// Reads the holders' intents for requests whose paths were freed, so the requester's line can
 /// name the branch that holds the change to bring in. Other pages skip the extra reads.
-fn with_holder_branches(
+pub(super) fn with_holder_branches(
     store: &dyn Store,
     token: &str,
     mut page: CoordinationInbox,
@@ -1136,6 +1136,12 @@ fn with_holder_branches(
         page.holder_intents = Some(super::work_intent::holders(store, token, ids, unix_now()));
     }
     page
+}
+
+pub(super) fn holder_branch<'a>(page: &'a CoordinationInbox, work_id: &str) -> Option<&'a str> {
+    let items = &page.holder_intents.as_ref()?.items;
+    let item = items.iter().find(|i| i.work_id == work_id)?;
+    item.intent.as_ref()?.branch.as_deref()
 }
 
 async fn authenticate(

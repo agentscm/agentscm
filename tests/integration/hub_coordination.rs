@@ -348,6 +348,7 @@ fn durable_refusal_replays_on_both_stores(db: &Db) {
         expected_updated_seq: acknowledged.updated_seq,
         kind: CoordinationResponseKind::Join,
         note: Some("Join the incumbent work as a helper".into()),
+        branch: None,
         via: agentscm::hub::handoff::Via::Agent,
     };
     let long_note = CoordinationReply {
@@ -706,6 +707,7 @@ fn response_projection_does_not_change_status(db: &Db) {
                 expected_updated_seq: request.updated_seq,
                 kind: CoordinationResponseKind::Decline,
                 note: None,
+                branch: None,
                 via: agentscm::hub::handoff::Via::Agent,
             },
             now + 3,
@@ -724,6 +726,7 @@ fn response_projection_does_not_change_status(db: &Db) {
                     expected_updated_seq: current.updated_seq,
                     kind: CoordinationResponseKind::ProposeSplit,
                     note: None,
+                    branch: None,
                     via: agentscm::hub::handoff::Via::Agent,
                 },
                 now + 4 + index,
@@ -1471,6 +1474,7 @@ fn a_person_reply_through_the_hub_is_marked_and_delivered(db: &Db) {
         expected_updated_seq: seq,
         kind: CoordinationResponseKind::ProposeSplit,
         note: Some("I take tax, you take rounding".into()),
+        branch: None,
         via: if via_hub {
             agentscm::hub::handoff::Via::Hub
         } else {
@@ -1811,6 +1815,7 @@ fn join_reply_outside_the_holders_scope_is_refused(db: &Db) {
         expected_updated_seq: request.updated_seq,
         kind,
         note: None,
+        branch: None,
         via: agentscm::hub::handoff::Via::Agent,
     };
     let refusal = store
@@ -2069,6 +2074,7 @@ fn responded_request_does_not_block_checkpoint_once_unheld(db: &Db) {
                 expected_updated_seq: request.updated_seq,
                 kind: CoordinationResponseKind::Decline,
                 note: None,
+                branch: None,
                 via: agentscm::hub::handoff::Via::Agent,
             },
             now + 2,
@@ -2467,6 +2473,7 @@ fn requester_sees_reply_and_release(db: &Db) {
                 expected_updated_seq: acknowledged.updated_seq,
                 kind: CoordinationResponseKind::Decline,
                 note: Some("Not before the release".into()),
+                branch: None,
                 via: agentscm::hub::handoff::Via::Agent,
             },
             now + 4,
@@ -3027,6 +3034,7 @@ fn named_overlap_consent_lapses_and_decline_revokes(db: &Db) {
                 expected_updated_seq: granted.consent.event_seq,
                 kind: CoordinationResponseKind::Decline,
                 note: Some("keep separate".into()),
+                branch: None,
                 via: agentscm::hub::handoff::Via::Agent,
             },
             now + 3,
@@ -4002,6 +4010,7 @@ fn release_reply(
         expected_updated_seq: request.updated_seq,
         kind,
         note: Some("take a".into()),
+        branch: None,
         via: agentscm::hub::handoff::Via::Agent,
     }
 }
@@ -4657,6 +4666,54 @@ fn reopen_clears_finished_paths(db: &Db) {
     );
 }
 
+fn reply_branch_updates_target_work_before_release(db: &Db) {
+    let store = db.open();
+    let holder = token(&*store, 37, "holder-branch");
+    let waiter = token(&*store, 38, "waiter-branch");
+    let now = unix_now();
+    let held = store
+        .work_start(
+            &holder,
+            &start_scope("held", "s-a", WorkRole::Lead, None, &["src/a.rs"]),
+            now,
+        )
+        .unwrap()
+        .item;
+    assert_eq!(held.branch, None);
+    let conflict = store
+        .work_start(
+            &waiter,
+            &start_scope("want", "s-b", WorkRole::Lead, None, &["src/a.rs"]),
+            now + 1,
+        )
+        .unwrap();
+    let request = conflict.coordination_request.unwrap();
+    let reply = CoordinationReply {
+        request_id: request.id.clone(),
+        operation_id: "handover-with-branch".into(),
+        target_work_id: held.id.clone(),
+        session: "s-a".into(),
+        expected_updated_seq: request.updated_seq,
+        kind: CoordinationResponseKind::Handover,
+        note: Some("pushed to fix/a13-holder".into()),
+        release_paths: vec!["src/a.rs".into()],
+        branch: Some("fix/a13-holder".into()),
+        via: agentscm::hub::handoff::Via::Agent,
+    };
+    store.coordination_reply(&holder, &reply, now + 2).unwrap();
+    let intent = store
+        .work_intent(&waiter, &held.id, now + 3)
+        .unwrap()
+        .expect("holder intent");
+    assert_eq!(intent.branch.as_deref(), Some("fix/a13-holder"));
+    let bad = CoordinationReply {
+        operation_id: "bad-branch".into(),
+        branch: Some("bad..branch".into()),
+        ..reply
+    };
+    assert!(store.coordination_reply(&holder, &bad, now + 4).is_err());
+}
+
 parity_case!(
     reply_release_under_requested_directory,
     reply_release_accepts_a_file_under_a_requested_directory
@@ -4666,3 +4723,7 @@ parity_case!(
     narrowing_checkpoint_tells_the_requester_which_files_were_dropped
 );
 parity_case!(reopen_drops_finished_paths, reopen_clears_finished_paths);
+parity_case!(
+    reply_records_branch_on_target_work,
+    reply_branch_updates_target_work_before_release
+);

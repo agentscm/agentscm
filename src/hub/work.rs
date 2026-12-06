@@ -78,9 +78,10 @@ pub struct WorkStart {
     pub preflight: Option<WorkPreflightRequest>,
 }
 
-#[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum CheckpointKind {
+    #[default]
     Progress,
     Decision,
     Blocker,
@@ -113,7 +114,7 @@ pub enum SourceRef {
     },
 }
 
-#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct WorkCheckpoint {
     pub work_id: String,
@@ -900,6 +901,18 @@ impl WorkItem {
         }
     }
 
+    pub(super) fn set_primary_branch(&mut self, primary: &str) {
+        let mut list: Vec<_> = self
+            .branch_list()
+            .into_iter()
+            .skip(1)
+            .map(str::to_owned)
+            .collect();
+        list.retain(|b| b != primary);
+        list.insert(0, primary.to_owned());
+        self.set_branches(list);
+    }
+
     /// Normalizes per the invariant (0/1 -> branches empty; 2+ -> branch = list[0]).
     pub(super) fn set_branches(&mut self, mut list: Vec<String>) {
         self.branch = list.first().cloned();
@@ -1304,7 +1317,7 @@ fn label(name: &str, value: &str) -> Result<()> {
     text(name, value, MAX_LABEL_BYTES)
 }
 
-fn branch_name(branch: &str) -> Result<()> {
+pub(super) fn branch_name(branch: &str) -> Result<()> {
     label("branch", branch)?;
     if !valid_ref_name(branch) {
         return Err(invalid("branch is not a valid git ref name"));

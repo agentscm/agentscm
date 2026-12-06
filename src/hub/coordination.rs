@@ -342,6 +342,9 @@ pub struct CoordinationReply {
     /// target. Not valid with `join`.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub release_paths: Vec<String>,
+    /// Git branch carrying the target Work's pushed change; recorded on the target Work when set.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub branch: Option<String>,
     /// Set only by the person routes, never read from a request body: the person who owns the
     /// lead agent answered for it from the Hub's web pages (`via: "hub"` on the response) or
     /// through a connected app (`via: "slack"`). `Agent` when the agent answered itself.
@@ -484,6 +487,9 @@ impl CoordinationReply {
         text("operation_id", &self.operation_id, 255)?;
         if let Some(note) = &self.note {
             validate_note(note)?;
+        }
+        if let Some(branch) = &self.branch {
+            super::work::branch_name(branch)?;
         }
         if !self.release_paths.is_empty() {
             if self.kind == CoordinationResponseKind::Join {

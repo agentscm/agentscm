@@ -1182,6 +1182,16 @@ impl PgStore {
             let response_id = new_id("crs")?;
             // A full release moves the Work's generation; the reply answers the generation it leaves.
             let mut response_generation = target.generation;
+            if let Some(branch) = &reply.branch {
+                let mut work = scoped_work(&mut tx, &who, &target.work_id, now, false)?
+                    .ok_or_else(|| HubError::Unavailable("target work is missing".into()))?;
+                if work.branch.as_deref() != Some(branch.as_str()) {
+                    work.set_primary_branch(branch);
+                    work.updated_at = now;
+                    work.updated_seq = append(&mut tx, &work_event("work_checkpoint", &work)?)?;
+                    save_work_version(&mut tx, &work, work.updated_seq)?;
+                }
+            }
             let released: Vec<String> = if reply.release_paths.is_empty() {
                 Vec::new()
             } else {
