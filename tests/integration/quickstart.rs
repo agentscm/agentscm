@@ -1614,12 +1614,26 @@ printf '%s\n' "$*" >> "$HOME/docker.log"
 case "$1 $2" in
   'ps -aq')
     if [ "${FAKE_FAIL_HELPER_CONFIRM:-}" = 1 ] && [ -e "$FAKE_HELPER_CONFIRM_ATTEMPT" ]; then exit 17; fi
+    case "$*" in
+      *'label=com.counterbranch.agentscm.slack-helper=1'*'label=com.counterbranch.agentscm.slack-project=fixture-hub'*)
+        if [ -n "${FAKE_LEGACY_SLACK_HELPER_ID:-}" ] && [ ! -e "$HOME/legacy-helper-removed" ]; then
+          echo "$FAKE_LEGACY_SLACK_HELPER_ID"
+        fi ;;
+    esac
     exit 0 ;;
   'inspect --format')
     if [ "${FAKE_FAIL_HELPER_CONFIRM:-}" = 1 ]; then /usr/bin/touch "$FAKE_HELPER_CONFIRM_ATTEMPT"; fi
+    if [ -n "${FAKE_LEGACY_SLACK_HELPER_ID:-}" ] && [ "$4" = "$FAKE_LEGACY_SLACK_HELPER_ID" ] && [ ! -e "$HOME/legacy-helper-removed" ]; then
+      echo "||1|fixture-hub"
+      exit 0
+    fi
     exit 1 ;;
   'inspect '* ) exit 1 ;;
-  'rm -f') exit 0 ;;
+  'rm -f')
+    if [ -n "${FAKE_LEGACY_SLACK_HELPER_ID:-}" ] && [ "$3" = "$FAKE_LEGACY_SLACK_HELPER_ID" ]; then
+      /usr/bin/touch "$HOME/legacy-helper-removed"
+    fi
+    exit 0 ;;
   'version '*|'compose version') exit 0 ;;
   'info --format') echo linux/amd64; exit 0 ;;
   'context inspect') echo unix:///var/run/docker.sock; exit 0 ;;
@@ -1845,8 +1859,8 @@ fn docker_slack_recovery_gates_restart_and_retains_retry_evidence() {
         }
         let output = command.output().unwrap();
         let docker_log = std::fs::read_to_string(machine.home.path().join("docker.log")).unwrap();
-        assert!(docker_log.contains("com.counterbranch.agentscm.slack-helper=1"));
-        assert!(docker_log.contains("com.counterbranch.agentscm.slack-project=fixture-hub"));
+        assert!(docker_log.contains("dev.agentscm.slack-helper=1"));
+        assert!(docker_log.contains("dev.agentscm.slack-project=fixture-hub"));
         if failure != "manifest-save" {
             assert!(
                 docker_log.contains("inspect --format"),
@@ -2679,6 +2693,11 @@ fn a_docker_resume_without_slack_does_not_run_the_previous_image() {
 
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
 fn native_fixture(machine: &Machine, hub: &Hub) -> (PathBuf, PathBuf) {
+    native_fixture_with_prefix(machine, hub, "dev.agentscm")
+}
+
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+fn native_fixture_with_prefix(machine: &Machine, hub: &Hub, prefix: &str) -> (PathBuf, PathBuf) {
     use sha2::{Digest, Sha256};
     let digest = |bytes: &[u8]| format!("{:x}", Sha256::digest(bytes));
     let home = machine.home.path();
@@ -2700,12 +2719,12 @@ fn native_fixture(machine: &Machine, hub: &Hub) -> (PathBuf, PathBuf) {
     )
     .unwrap();
     let executable = executable.canonicalize().unwrap();
-    let plist = home.join("Library/LaunchAgents/com.counterbranch.agentscm.fixture-native.plist");
+    let plist = home.join(format!("Library/LaunchAgents/{prefix}.{project}.plist"));
     std::fs::create_dir_all(plist.parent().unwrap()).unwrap();
     std::fs::write(&plist, "previous plist").unwrap();
     std::fs::create_dir_all(machine.config()).unwrap();
     let label = format!(
-        "com.counterbranch.agentscm.{project}.{}",
+        "{prefix}.{project}.{}",
         &digest(home.as_os_str().as_encoded_bytes())[..10]
     );
     let record = json!({
@@ -2742,6 +2761,7 @@ fn native_fixture(machine: &Machine, hub: &Hub) -> (PathBuf, PathBuf) {
     )
     .unwrap();
     symlink("/usr/bin/id", machine.bin.path().join("id")).unwrap();
+    std::fs::write(home.join("launchctl-loaded-label"), &label).unwrap();
     let launchctl = machine.bin.path().join("launchctl");
     std::fs::write(&launchctl, r#"#!/bin/sh
 printf '%s\n' "$*" >> "$HOME/launchctl.log"
@@ -2749,19 +2769,24 @@ case "$1" in
  print)
   case "$FAKE_PRINT_MODE" in
    unavailable) echo "fixture: GUI domain unavailable" >&2; exit 5 ;;
-   wrong-label) echo 'Could not find service "com.counterbranch.agentscm.other" in domain for user gui' >&2; exit 113 ;;
+   wrong-label) echo 'Could not find service "dev.agentscm.other" in domain for user gui' >&2; exit 113 ;;
    # Stay well past the control deadline (shortened by AGENTSCM_TEST_CONTROL_TIMEOUT_SECS) so load cannot turn this into a successful exit.
    timeout) exec /bin/sleep 120 ;;
    absent) printf 'Could not find service "%s" in domain for user gui\n' "${2##*/}" >&2; exit 113 ;;
   esac
-  if [ -e "$HOME/launchctl-stopped" ]; then
+  loaded_label=""
+  if [ -f "$HOME/launchctl-loaded-label" ]; then
+   loaded_label="$(/bin/cat "$HOME/launchctl-loaded-label")"
+  fi
+  if [ -e "$HOME/launchctl-stopped" ] || { [ -n "$loaded_label" ] && [ "${2##*/}" != "$loaded_label" ]; }; then
    printf 'Could not find service "%s" in domain for user gui\n' "${2##*/}" >&2
    exit 113
   fi
   printf 'program = %s\n' "$FAKE_EXECUTABLE" ;;
  bootstrap|bootout)
   if [ "$FAKE_FAILURE" = bootout ] && [ "$1" = bootout ]; then echo "fixture bootout failed" >&2; exit 17; fi
-  if /usr/bin/grep -q AGENTSCM_ADMINS "$FAKE_PLIST"; then
+  if [ "$FAKE_FAILURE" = "new-bootstrap" ] && [ "$1" = bootstrap ] && [ "$3" = "$FAKE_NEW_PLIST" ]; then echo "fixture new bootstrap failed" >&2; exit 17; fi
+  if [ -n "$FAKE_PLIST" ] && /usr/bin/grep -q AGENTSCM_ADMINS "$FAKE_PLIST"; then
    if [ "$FAKE_FAILURE" = health-stop ] && [ "$1" = bootout ]; then echo "fixture recovery bootout failed" >&2; exit 17; fi
    [ "$FAKE_FAILURE" != "$1" ] || { echo "fixture $1 failed" >&2; exit 17; }
    if { [ "$FAKE_FAILURE" = health ] || [ "$FAKE_FAILURE" = health-stop ]; } && [ "$1" = bootstrap ]; then printf broken > "$FAKE_HEALTH_MARKER"; fi
@@ -2771,7 +2796,10 @@ case "$1" in
 esac
 case "$1" in
  bootout) /usr/bin/touch "$HOME/launchctl-stopped" ;;
- bootstrap) /bin/rm -f "$HOME/launchctl-stopped" ;;
+ bootstrap)
+  /bin/rm -f "$HOME/launchctl-stopped"
+  boot_label="$(/usr/bin/sed -n 's|.*<string>\([^<]*\)</string>.*|\1|p' "$3" | /usr/bin/head -n 1)"
+  if [ -n "$boot_label" ]; then printf '%s' "$boot_label" > "$HOME/launchctl-loaded-label"; fi ;;
 esac
 exit 0
 "#).unwrap();
@@ -3423,41 +3451,40 @@ fn forged_native_dot_projects_cannot_delete_the_native_root_or_parent() {
     let native_marker = machine.home.path().join(".agentscm/hub-native/keep.txt");
     std::fs::write(&marker, "preserve").unwrap();
     std::fs::write(&native_marker, "preserve").unwrap();
-    for project in [".", ".."] {
-        let mut forged = original.clone();
-        let r = &mut forged["native_hub"];
-        r["project"] = json!(project);
-        use sha2::{Digest, Sha256};
-        let home_hash = format!(
-            "{:x}",
-            Sha256::digest(machine.home.path().as_os_str().as_encoded_bytes())
-        );
-        r["label"] = json!(format!(
-            "com.counterbranch.agentscm.{project}.{}",
-            &home_hash[..10]
-        ));
-        r["config_dir"] = json!(
-            machine
-                .home
-                .path()
-                .join(".agentscm/hub-native")
-                .join(project)
-        );
-        r["data_dir"] = json!(Path::new(r["config_dir"].as_str().unwrap()).join("data"));
-        r["plist"] = json!(
-            machine
-                .home
-                .path()
-                .join("Library/LaunchAgents")
-                .join(format!("com.counterbranch.agentscm.{project}.plist"))
-        );
-        std::fs::write(Path::new(r["plist"].as_str().unwrap()), "previous plist").unwrap();
-        std::fs::write(machine.config().join("quickstart.json"), forged.to_string()).unwrap();
-        let output = machine.run(repo.path(), &["uninstall", "--yes", "--remove-hub-data"]);
-        assert_eq!(output.status.code(), Some(1));
-        assert_eq!(std::fs::read_to_string(&marker).unwrap(), "preserve");
-        assert_eq!(std::fs::read_to_string(&native_marker).unwrap(), "preserve");
-        assert!(!machine.home.path().join("launchctl.log").exists());
+    for prefix in ["dev.agentscm", "com.counterbranch.agentscm"] {
+        for project in [".", ".."] {
+            let mut forged = original.clone();
+            let r = &mut forged["native_hub"];
+            r["project"] = json!(project);
+            use sha2::{Digest, Sha256};
+            let home_hash = format!(
+                "{:x}",
+                Sha256::digest(machine.home.path().as_os_str().as_encoded_bytes())
+            );
+            r["label"] = json!(format!("{prefix}.{project}.{}", &home_hash[..10]));
+            r["config_dir"] = json!(
+                machine
+                    .home
+                    .path()
+                    .join(".agentscm/hub-native")
+                    .join(project)
+            );
+            r["data_dir"] = json!(Path::new(r["config_dir"].as_str().unwrap()).join("data"));
+            r["plist"] = json!(
+                machine
+                    .home
+                    .path()
+                    .join("Library/LaunchAgents")
+                    .join(format!("{prefix}.{project}.plist"))
+            );
+            std::fs::write(Path::new(r["plist"].as_str().unwrap()), "previous plist").unwrap();
+            std::fs::write(machine.config().join("quickstart.json"), forged.to_string()).unwrap();
+            let output = machine.run(repo.path(), &["uninstall", "--yes", "--remove-hub-data"]);
+            assert_eq!(output.status.code(), Some(1));
+            assert_eq!(std::fs::read_to_string(&marker).unwrap(), "preserve");
+            assert_eq!(std::fs::read_to_string(&native_marker).unwrap(), "preserve");
+            assert!(!machine.home.path().join("launchctl.log").exists());
+        }
     }
 }
 
@@ -5798,4 +5825,768 @@ fn setup_and_remove_in_a_linked_worktree_use_the_main_clones_connection() {
     assert!(!linked.join(".gemini/settings.json").exists());
     // The main clone keeps its own files.
     assert!(repo.path().join(".gemini/settings.json").exists());
+}
+
+#[cfg(target_os = "macos")]
+struct ClientServiceFixture {
+    machine: Machine,
+    legacy_label: String,
+    legacy_plist: PathBuf,
+    current_label: String,
+    current_plist: PathBuf,
+    receipt_path: PathBuf,
+    pending_path: PathBuf,
+}
+
+#[cfg(target_os = "macos")]
+impl Drop for ClientServiceFixture {
+    fn drop(&mut self) {
+        let pid_dir = self.machine.home.path().join("launchctl-pids");
+        if let Ok(entries) = std::fs::read_dir(&pid_dir) {
+            for entry in entries.flatten() {
+                if let Ok(pid) = std::fs::read_to_string(entry.path())
+                    && let Ok(pid) = pid.trim().parse::<i32>()
+                {
+                    // SAFETY: best-effort cleanup of test-spawned child process in temp fixture.
+                    unsafe {
+                        libc::kill(pid, libc::SIGKILL);
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn client_service_plist_xml(label: &str, executable: &Path, config: &Path, home: &Path) -> String {
+    let xml = |value: &str| {
+        value
+            .replace('&', "&amp;")
+            .replace('<', "&lt;")
+            .replace('>', "&gt;")
+            .replace('"', "&quot;")
+            .replace('\'', "&apos;")
+    };
+    format!(
+        "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n<plist version=\"1.0\"><dict>\n<key>Label</key><string>{}</string>\n<key>ProgramArguments</key><array><string>{}</string><string>--no-telemetry</string><string>client</string><string>run</string></array>\n<key>EnvironmentVariables</key><dict><key>XDG_CONFIG_HOME</key><string>{}</string><key>HOME</key><string>{}</string></dict>\n<key>RunAtLoad</key><true/>\n<key>KeepAlive</key><dict><key>SuccessfulExit</key><false/></dict>\n<key>ThrottleInterval</key><integer>10</integer>\n<key>ProcessType</key><string>Background</string>\n<key>StandardOutPath</key><string>/dev/null</string>\n<key>StandardErrorPath</key><string>/dev/null</string>\n</dict></plist>\n",
+        xml(label),
+        xml(&executable.display().to_string()),
+        xml(&config.display().to_string()),
+        xml(&home.display().to_string()),
+    )
+}
+
+#[cfg(target_os = "macos")]
+fn client_service_legacy_fixture(
+    desired_running: bool,
+    initially_loaded: bool,
+    write_receipt: bool,
+) -> ClientServiceFixture {
+    use sha2::{Digest, Sha256};
+    let digest = |bytes: &[u8]| format!("{:x}", Sha256::digest(bytes));
+    let machine = Machine::new();
+    let home = machine.home.path();
+    let xdg_config = home.join(".config");
+    let suffix = &digest(xdg_config.as_os_str().as_encoded_bytes())[..16];
+    let legacy_label = format!("com.counterbranch.agentscm.client.{suffix}");
+    let current_label = format!("dev.agentscm.client.{suffix}");
+    let launch_agents = home.join("Library/LaunchAgents");
+    let legacy_plist = launch_agents.join(format!("{legacy_label}.plist"));
+    let current_plist = launch_agents.join(format!("{current_label}.plist"));
+    let service_dir = machine.config().join("client-service");
+    let receipt_path = service_dir.join("receipt.json");
+    let pending_path = service_dir.join("pending.json");
+
+    std::fs::create_dir_all(&launch_agents).unwrap();
+    std::fs::create_dir_all(&service_dir).unwrap();
+    std::fs::set_permissions(&service_dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+    std::fs::create_dir_all(machine.bin_dir()).unwrap();
+
+    let versioned = machine
+        .bin_dir()
+        .join(format!("agentscm-{}", env!("AGENTSCM_INSTALL_VERSION")));
+    place_binary(&versioned);
+    let executable = versioned.canonicalize().unwrap();
+
+    let plist_body = client_service_plist_xml(&legacy_label, &executable, &xdg_config, home);
+    std::fs::write(&legacy_plist, &plist_body).unwrap();
+    std::fs::set_permissions(&legacy_plist, std::fs::Permissions::from_mode(0o600)).unwrap();
+
+    if write_receipt {
+        let receipt = json!({
+            "schema": 1,
+            "generation": "a".repeat(32),
+            "executable": executable,
+            "executable_sha256": digest(&std::fs::read(&executable).unwrap()),
+            "version": env!("AGENTSCM_INSTALL_VERSION"),
+            "plist": legacy_plist,
+            "plist_sha256": digest(plist_body.as_bytes()),
+            "label": legacy_label,
+            "installed": true,
+            "desired_running": desired_running,
+        });
+        std::fs::write(&receipt_path, receipt.to_string()).unwrap();
+        std::fs::set_permissions(&receipt_path, std::fs::Permissions::from_mode(0o600)).unwrap();
+    }
+
+    let state_dir = home.join("launchctl-loaded");
+    let pid_dir = home.join("launchctl-pids");
+    std::fs::create_dir_all(&state_dir).unwrap();
+    std::fs::create_dir_all(&pid_dir).unwrap();
+    if initially_loaded {
+        std::fs::write(
+            state_dir.join(&legacy_label),
+            format!(
+                "path = {}\nprogram = {}\n",
+                legacy_plist.display(),
+                executable.display()
+            ),
+        )
+        .unwrap();
+    }
+
+    let launchctl = machine.bin.path().join("launchctl");
+    std::fs::write(
+        &launchctl,
+        r#"#!/bin/sh
+printf '%s\n' "$*" >> "$HOME/launchctl.log"
+STATE_DIR="$HOME/launchctl-loaded"
+PID_DIR="$HOME/launchctl-pids"
+case "$1" in
+  print)
+    label="${2##*/}"
+    if [ -f "$STATE_DIR/$label" ]; then
+      /bin/cat "$STATE_DIR/$label"
+      exit 0
+    fi
+    printf 'Could not find service "%s" in domain for user gui\n' "$label" >&2
+    exit 113
+    ;;
+  bootout)
+    label="${2##*/}"
+    if [ -f "$PID_DIR/$label" ]; then
+      pid="$(/bin/cat "$PID_DIR/$label")"
+      /bin/kill "$pid" 2>/dev/null || true
+      /bin/rm -f "$PID_DIR/$label"
+    fi
+    /bin/rm -f "$STATE_DIR/$label"
+    exit 0
+    ;;
+  bootstrap)
+    plist="$3"
+    label="$(/usr/bin/sed -n 's|.*<key>Label</key><string>\([^<]*\)</string>.*|\1|p' "$plist")"
+    program="$(/usr/bin/sed -n 's|.*<key>ProgramArguments</key><array><string>\([^<]*\)</string>.*|\1|p' "$plist")"
+    if [ -n "$FAKE_FAIL_BOOTSTRAP_LABEL" ] && [ "$label" = "$FAKE_FAIL_BOOTSTRAP_LABEL" ]; then
+      echo "fixture bootstrap failed for $label" >&2
+      exit 17
+    fi
+    printf 'path = %s\nprogram = %s\n' "$plist" "$program" > "$STATE_DIR/$label"
+    /usr/bin/python3 -c 'import subprocess, sys; p = subprocess.Popen([sys.argv[1], "--no-telemetry", "client", "run"], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True); print(p.pid)' "$program" > "$PID_DIR/$label"
+    exit 0
+    ;;
+esac
+exit 0
+"#,
+    )
+    .unwrap();
+    std::fs::set_permissions(&launchctl, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    ClientServiceFixture {
+        machine,
+        legacy_label,
+        legacy_plist,
+        current_label,
+        current_plist,
+        receipt_path,
+        pending_path,
+    }
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn client_service_start_migrates_legacy_launch_agent_to_dev_agentscm() {
+    let fixture = client_service_legacy_fixture(true, true, true);
+    let repo = fixture.machine.repo();
+
+    let output = fixture.machine.run(
+        repo.path(),
+        &["--no-telemetry", "client", "service", "start"],
+    );
+    assert!(output.status.success(), "{output:?}");
+
+    let calls = std::fs::read_to_string(fixture.machine.home.path().join("launchctl.log")).unwrap();
+    assert!(
+        calls.contains("bootout gui/") && calls.contains(&fixture.legacy_label),
+        "{calls}"
+    );
+    assert!(
+        calls.contains("bootstrap ")
+            && calls.contains(&fixture.current_plist.display().to_string()),
+        "{calls}"
+    );
+    assert!(
+        !fixture.legacy_plist.exists(),
+        "legacy plist should be removed"
+    );
+    assert!(
+        fixture.current_plist.exists(),
+        "new dev.agentscm plist should exist"
+    );
+    let plist_body = std::fs::read_to_string(&fixture.current_plist).unwrap();
+    assert!(
+        plist_body.contains(&format!("<string>{}</string>", fixture.current_label)),
+        "{plist_body}"
+    );
+    assert!(!fixture.pending_path.exists());
+    let receipt: Value =
+        serde_json::from_str(&std::fs::read_to_string(&fixture.receipt_path).unwrap()).unwrap();
+    assert_eq!(receipt["label"], json!(fixture.current_label));
+    assert_eq!(receipt["plist"], json!(fixture.current_plist));
+    assert_eq!(receipt["installed"], json!(true));
+    assert_eq!(receipt["desired_running"], json!(true));
+
+    // Stopping after migration cleanly boots out the migrated label.
+    let stop = fixture.machine.run(
+        repo.path(),
+        &["--no-telemetry", "client", "service", "stop"],
+    );
+    assert!(stop.status.success(), "{stop:?}");
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn client_service_stop_migrates_legacy_launch_agent_and_keeps_it_stopped() {
+    let fixture = client_service_legacy_fixture(true, true, true);
+    let repo = fixture.machine.repo();
+
+    let output = fixture.machine.run(
+        repo.path(),
+        &["--no-telemetry", "client", "service", "stop"],
+    );
+    assert!(output.status.success(), "{output:?}");
+
+    let calls = std::fs::read_to_string(fixture.machine.home.path().join("launchctl.log")).unwrap();
+    assert!(
+        calls.contains("bootout gui/") && calls.contains(&fixture.legacy_label),
+        "{calls}"
+    );
+    assert!(
+        !calls.contains("bootstrap "),
+        "stop must not bootstrap: {calls}"
+    );
+    assert!(
+        !fixture.legacy_plist.exists(),
+        "legacy plist should be removed"
+    );
+    assert!(
+        fixture.current_plist.exists(),
+        "migrated plist should be written"
+    );
+    assert!(!fixture.pending_path.exists());
+    let receipt: Value =
+        serde_json::from_str(&std::fs::read_to_string(&fixture.receipt_path).unwrap()).unwrap();
+    assert_eq!(receipt["label"], json!(fixture.current_label));
+    assert_eq!(receipt["plist"], json!(fixture.current_plist));
+    assert_eq!(receipt["installed"], json!(true));
+    assert_eq!(receipt["desired_running"], json!(false));
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn client_service_setup_migrates_stopped_legacy_install_without_starting_it() {
+    let fixture = client_service_legacy_fixture(false, false, true);
+    let hub = Hub::start();
+    let repo = fixture.machine.repo();
+    let token = hub.token_file(fixture.machine.home.path());
+
+    let output = fixture.machine.run(
+        repo.path(),
+        &[
+            "--no-telemetry",
+            "client",
+            "setup",
+            "--agent",
+            "gemini",
+            "--checkout-only",
+            "--hub",
+            &hub.url,
+            "--token-file",
+            token.to_str().unwrap(),
+        ],
+    );
+    assert!(output.status.success(), "{output:?}");
+
+    let calls = std::fs::read_to_string(fixture.machine.home.path().join("launchctl.log")).unwrap();
+    assert!(
+        !calls.contains("bootstrap "),
+        "stopped legacy install must not start: {calls}"
+    );
+    assert!(
+        !fixture.legacy_plist.exists(),
+        "legacy plist should be removed"
+    );
+    assert!(
+        fixture.current_plist.exists(),
+        "migrated plist should be written"
+    );
+    assert!(!fixture.pending_path.exists());
+    let receipt: Value =
+        serde_json::from_str(&std::fs::read_to_string(&fixture.receipt_path).unwrap()).unwrap();
+    assert_eq!(receipt["label"], json!(fixture.current_label));
+    assert_eq!(receipt["plist"], json!(fixture.current_plist));
+    assert_eq!(receipt["installed"], json!(true));
+    assert_eq!(receipt["desired_running"], json!(false));
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn client_service_uninstall_boots_out_and_removes_unmigrated_legacy_launch_agent() {
+    let fixture = client_service_legacy_fixture(true, true, true);
+    let repo = fixture.machine.repo();
+
+    let output = fixture
+        .machine
+        .run(repo.path(), &["--no-telemetry", "uninstall", "--yes"]);
+    assert!(output.status.success(), "{output:?}");
+
+    let calls = std::fs::read_to_string(fixture.machine.home.path().join("launchctl.log")).unwrap();
+    assert!(
+        calls.contains("bootout ") && calls.contains(&fixture.legacy_label),
+        "{calls}"
+    );
+    assert!(
+        !fixture.legacy_plist.exists(),
+        "legacy plist should be deleted"
+    );
+    assert!(!fixture.current_plist.exists());
+    let receipt: Value =
+        serde_json::from_str(&std::fs::read_to_string(&fixture.receipt_path).unwrap()).unwrap();
+    assert_eq!(receipt["installed"], json!(false));
+    assert_eq!(receipt["desired_running"], json!(false));
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn client_service_migration_rolls_back_to_legacy_when_new_bootstrap_fails() {
+    let fixture = client_service_legacy_fixture(true, true, true);
+    let repo = fixture.machine.repo();
+    let legacy_plist_before = std::fs::read(&fixture.legacy_plist).unwrap();
+    let legacy_receipt_before: Value =
+        serde_json::from_slice(&std::fs::read(&fixture.receipt_path).unwrap()).unwrap();
+
+    let output = fixture
+        .machine
+        .command(
+            repo.path(),
+            &["--no-telemetry", "client", "service", "start"],
+        )
+        .env("FAKE_FAIL_BOOTSTRAP_LABEL", &fixture.current_label)
+        .output()
+        .unwrap();
+    assert!(!output.status.success(), "{output:?}");
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("previous resident state restored"),
+        "{stderr}"
+    );
+    assert!(
+        !fixture.current_plist.exists(),
+        "failed new plist must be removed"
+    );
+    assert!(
+        !fixture.pending_path.exists(),
+        "pending handoff should be cleared after rollback"
+    );
+    assert_eq!(
+        std::fs::read(&fixture.legacy_plist).unwrap(),
+        legacy_plist_before
+    );
+    let restored_receipt: Value =
+        serde_json::from_slice(&std::fs::read(&fixture.receipt_path).unwrap()).unwrap();
+    assert_eq!(restored_receipt, legacy_receipt_before);
+    let calls = std::fs::read_to_string(fixture.machine.home.path().join("launchctl.log")).unwrap();
+    assert!(
+        calls.contains("bootstrap ") && calls.contains(&fixture.legacy_plist.display().to_string()),
+        "rollback should restart the legacy plist: {calls}"
+    );
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn client_service_refuses_unrecorded_legacy_plist() {
+    let fixture = client_service_legacy_fixture(true, false, false);
+    let repo = fixture.machine.repo();
+    let before = std::fs::read(&fixture.legacy_plist).unwrap();
+
+    let output = fixture.machine.run(
+        repo.path(),
+        &["--no-telemetry", "client", "service", "start"],
+    );
+    assert!(!output.status.success(), "{output:?}");
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("unrecorded resident service file"),
+        "{stderr}"
+    );
+    assert_eq!(std::fs::read(&fixture.legacy_plist).unwrap(), before);
+    assert!(!fixture.current_plist.exists());
+    assert!(!fixture.receipt_path.exists());
+}
+
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+#[test]
+fn native_hub_start_migrates_legacy_launch_agent_to_dev_agentscm() {
+    let (machine, hub) = (Machine::new(), Hub::start());
+    let repo = machine.repo();
+    let (legacy_plist, executable) =
+        native_fixture_with_prefix(&machine, &hub, "com.counterbranch.agentscm");
+    let home = machine.home.path();
+    let new_plist = home.join("Library/LaunchAgents/dev.agentscm.fixture-native.plist");
+    let manifest_path = machine.config().join("quickstart.json");
+    let legacy_label = json_file(&manifest_path)["native_hub"]["label"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let expected_new_label =
+        legacy_label.replacen("com.counterbranch.agentscm.", "dev.agentscm.", 1);
+    let port = hub.url.rsplit(':').next().unwrap();
+
+    let output = machine
+        .command(
+            repo.path(),
+            &[
+                "quickstart",
+                "--yes",
+                "--hub",
+                "local",
+                "--hub-runtime",
+                "native",
+                "--hub-project",
+                "fixture-native",
+                "--hub-port",
+                port,
+                "--github-login",
+                "octo",
+                "--no-agents",
+                "--no-collisions",
+            ],
+        )
+        .env("FAKE_EXECUTABLE", &executable)
+        .env("FAKE_PLIST", &new_plist)
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{output:?}");
+
+    let calls = std::fs::read_to_string(home.join("launchctl.log")).unwrap();
+    assert!(
+        calls.contains("bootout ") && calls.contains(&legacy_label),
+        "{calls}"
+    );
+    assert!(
+        calls.contains("bootstrap ") && calls.contains(&new_plist.display().to_string()),
+        "{calls}"
+    );
+    assert!(
+        !legacy_plist.exists(),
+        "legacy plist should be removed after migration"
+    );
+    assert!(new_plist.exists(), "new dev.agentscm plist should exist");
+    let new_body = std::fs::read_to_string(&new_plist).unwrap();
+    assert!(new_body.contains(&format!("<string>{expected_new_label}</string>")));
+    let updated = json_file(&manifest_path)["native_hub"].clone();
+    assert_eq!(updated["label"], json!(expected_new_label));
+    assert_eq!(updated["plist"], json!(new_plist));
+}
+
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+#[test]
+fn native_hub_migration_rolls_back_to_legacy_when_new_bootstrap_fails() {
+    let (machine, hub) = (Machine::new(), Hub::start());
+    let repo = machine.repo();
+    let (legacy_plist, executable) =
+        native_fixture_with_prefix(&machine, &hub, "com.counterbranch.agentscm");
+    let home = machine.home.path();
+    let new_plist = home.join("Library/LaunchAgents/dev.agentscm.fixture-native.plist");
+    let manifest_path = machine.config().join("quickstart.json");
+    let mut before_record = json_file(&manifest_path)["native_hub"].clone();
+    before_record["slack_files"] = json!({});
+    let before_plist = std::fs::read(&legacy_plist).unwrap();
+    let port = hub.url.rsplit(':').next().unwrap();
+
+    let output = machine
+        .command(
+            repo.path(),
+            &[
+                "quickstart",
+                "--yes",
+                "--hub",
+                "local",
+                "--hub-runtime",
+                "native",
+                "--hub-project",
+                "fixture-native",
+                "--hub-port",
+                port,
+                "--github-login",
+                "octo",
+                "--no-agents",
+                "--no-collisions",
+            ],
+        )
+        .env("FAKE_EXECUTABLE", &executable)
+        .env("FAKE_NEW_PLIST", &new_plist)
+        .env("FAKE_FAILURE", "new-bootstrap")
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(1), "{output:?}");
+    let said = out(&output);
+    assert!(
+        said.contains("previous native Hub configuration was restored"),
+        "{said}"
+    );
+    assert!(
+        !new_plist.exists(),
+        "failed new plist must be deleted on rollback"
+    );
+    assert_eq!(std::fs::read(&legacy_plist).unwrap(), before_plist);
+    assert_eq!(json_file(&manifest_path)["native_hub"], before_record);
+    let calls = std::fs::read_to_string(home.join("launchctl.log")).unwrap();
+    assert!(
+        calls.contains("bootstrap ") && calls.contains(&legacy_plist.display().to_string()),
+        "rollback must restart the legacy plist: {calls}"
+    );
+}
+
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+#[test]
+fn native_hub_uninstall_removes_unmigrated_legacy_launch_agent() {
+    let (machine, hub) = (Machine::new(), Hub::start());
+    let repo = machine.repo();
+    let (legacy_plist, executable) =
+        native_fixture_with_prefix(&machine, &hub, "com.counterbranch.agentscm");
+    let home = machine.home.path();
+    let manifest_path = machine.config().join("quickstart.json");
+    let legacy_label = json_file(&manifest_path)["native_hub"]["label"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    let output = machine
+        .command(repo.path(), &["uninstall", "--yes"])
+        .env("FAKE_EXECUTABLE", &executable)
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{output:?}");
+
+    let calls = std::fs::read_to_string(home.join("launchctl.log")).unwrap();
+    assert!(
+        calls.contains("bootout ") && calls.contains(&legacy_label),
+        "{calls}"
+    );
+    assert!(!legacy_plist.exists(), "legacy plist should be deleted");
+    assert!(
+        !manifest_path.exists() || json_file(&manifest_path)["native_hub"].is_null(),
+        "manifest should clear native_hub after uninstall"
+    );
+}
+
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+#[test]
+fn native_hub_start_refuses_unrecorded_legacy_plist() {
+    let machine = Machine::new();
+    let repo = machine.repo();
+    let home = machine.home.path();
+    let legacy_plist =
+        home.join("Library/LaunchAgents/com.counterbranch.agentscm.fixture-native.plist");
+    std::fs::create_dir_all(legacy_plist.parent().unwrap()).unwrap();
+    std::fs::write(&legacy_plist, "unrecorded legacy plist").unwrap();
+    symlink("/usr/bin/id", machine.bin.path().join("id")).unwrap();
+    let launchctl = machine.bin.path().join("launchctl");
+    std::fs::write(
+        &launchctl,
+        "#!/bin/sh\nprintf 'Could not find service \"%s\" in domain for user gui\\n' \"${2##*/}\" >&2\nexit 113\n",
+    )
+    .unwrap();
+    std::fs::set_permissions(&launchctl, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    drop(listener);
+
+    let output = machine.run(
+        repo.path(),
+        &[
+            "quickstart",
+            "--yes",
+            "--hub",
+            "local",
+            "--hub-runtime",
+            "native",
+            "--hub-project",
+            "fixture-native",
+            "--hub-port",
+            &port.to_string(),
+            "--github-login",
+            "octo",
+            "--no-agents",
+            "--no-collisions",
+        ],
+    );
+    assert_eq!(output.status.code(), Some(1), "{output:?}");
+    assert!(
+        out(&output).contains("already exists without a quickstart ownership record"),
+        "{output:?}"
+    );
+    assert_eq!(
+        std::fs::read_to_string(&legacy_plist).unwrap(),
+        "unrecorded legacy plist"
+    );
+}
+
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+#[test]
+fn native_hub_start_handles_leftover_legacy_plist_next_to_current_record() {
+    let (machine, hub) = (Machine::new(), Hub::start());
+    let repo = machine.repo();
+    let (new_plist, executable) = native_fixture(&machine, &hub);
+    let home = machine.home.path();
+    let legacy_plist =
+        home.join("Library/LaunchAgents/com.counterbranch.agentscm.fixture-native.plist");
+    let port = hub.url.rsplit(':').next().unwrap();
+
+    // First run quickstart once so new_plist contains the real generated plist body.
+    let setup_run = || {
+        machine
+            .command(
+                repo.path(),
+                &[
+                    "quickstart",
+                    "--yes",
+                    "--hub",
+                    "local",
+                    "--hub-runtime",
+                    "native",
+                    "--hub-project",
+                    "fixture-native",
+                    "--hub-port",
+                    port,
+                    "--github-login",
+                    "octo",
+                    "--no-agents",
+                    "--no-collisions",
+                ],
+            )
+            .env("FAKE_EXECUTABLE", &executable)
+            .env("FAKE_PLIST", &new_plist)
+            .output()
+            .unwrap()
+    };
+    assert!(setup_run().status.success());
+
+    // Case 1: An unowned/drifted legacy plist left beside a current record is refused and kept.
+    std::fs::write(&legacy_plist, "tampered legacy plist").unwrap();
+    let refused = setup_run();
+    assert_eq!(refused.status.code(), Some(1), "{refused:?}");
+    assert!(
+        out(&refused).contains("legacy native Hub LaunchAgent still exists"),
+        "{refused:?}"
+    );
+    assert_eq!(
+        std::fs::read_to_string(&legacy_plist).unwrap(),
+        "tampered legacy plist"
+    );
+
+    // Case 2: An exact-match legacy plist left behind after migration is cleanly removed on rerun.
+    let new_body = std::fs::read_to_string(&new_plist).unwrap();
+    let legacy_body = new_body.replace("dev.agentscm.", "com.counterbranch.agentscm.");
+    std::fs::write(&legacy_plist, legacy_body).unwrap();
+    let cleaned = setup_run();
+    assert!(cleaned.status.success(), "{cleaned:?}");
+    assert!(
+        !legacy_plist.exists(),
+        "exact leftover legacy plist should be removed on rerun"
+    );
+}
+
+#[test]
+fn docker_slack_quiesce_removes_legacy_counterbranch_labeled_helper() {
+    let (hub, machine) = (Hub::start(), Machine::new());
+    let repo = machine.repo();
+    recovery_fake_docker(&machine);
+    let config = slack_install_fixture(&machine);
+    let port = hub.url.rsplit(':').next().unwrap();
+    let setup = machine.home.path().join(".agentscm/hub");
+    std::fs::create_dir_all(&setup).unwrap();
+    let old_env = "AGENTSCM_SLACK_FILE=/data/secrets/slack/config.json\nAGENTSCM_SLACK_BUNDLE_FILES=config.json,signing-secret,bot-token,agent-0.token\n";
+    let old_compose = "previous compose\n";
+    std::fs::write(setup.join(".env"), old_env).unwrap();
+    std::fs::write(setup.join("compose.yaml"), old_compose).unwrap();
+    seed_docker_slack_receipt(&setup);
+    std::fs::create_dir_all(machine.config()).unwrap();
+    let old_manifest = json!({
+        "local_hub": {"dir":setup,"project":"fixture-hub","port":port.parse::<u16>().unwrap()}
+    })
+    .to_string();
+    std::fs::write(machine.config().join("quickstart.json"), &old_manifest).unwrap();
+    let old_volume = machine.home.path().join("fake-volume-old-config.json");
+    let volume = machine.home.path().join("fake-volume-config.json");
+    std::fs::write(&old_volume, b"old-slack-config").unwrap();
+    std::fs::write(&volume, b"old-slack-config").unwrap();
+    let legacy_id = "deadbeef0123456789abcdef";
+
+    let output = machine
+        .command(
+            repo.path(),
+            &[
+                "quickstart",
+                "--yes",
+                "--hub",
+                "local",
+                "--hub-runtime",
+                "docker",
+                "--hub-project",
+                "fixture-hub",
+                "--hub-port",
+                port,
+                "--github-login",
+                "octo",
+                "--slack-config-file",
+                config.to_str().unwrap(),
+                "--no-agents",
+                "--no-collisions",
+            ],
+        )
+        .env("FAKE_HUB_URL", &hub.url)
+        .env("FAKE_CONFIG_DIR", machine.config())
+        .env("FAKE_OLD_CONFIG", &old_volume)
+        .env("FAKE_VOLUME_CONFIG", &volume)
+        .env("FAKE_PENDING", machine.home.path().join("fake-pending"))
+        .env("FAKE_RUNNING", machine.home.path().join("fake-running"))
+        .env("FAKE_RESTARTED", machine.home.path().join("fake-restarted"))
+        .env("FAKE_STOPPED", machine.home.path().join("fake-stopped"))
+        .env("FAKE_LIVE_MUTATION", machine.home.path().join("fake-live"))
+        .env(
+            "FAKE_COMMIT_MARKED",
+            machine.home.path().join("fake-commit"),
+        )
+        .env("FAKE_LEGACY_SLACK_HELPER_ID", legacy_id)
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(3), "{output:?}");
+
+    let docker_log = std::fs::read_to_string(machine.home.path().join("docker.log")).unwrap();
+    assert!(
+        docker_log.contains("label=com.counterbranch.agentscm.slack-helper=1"),
+        "quiesce must query legacy labels: {docker_log}"
+    );
+    assert!(
+        docker_log.contains(&format!("rm -f {legacy_id}")),
+        "quiesce must remove legacy container: {docker_log}"
+    );
+    assert!(
+        docker_log.contains("dev.agentscm.slack-helper=1")
+            && docker_log.contains("dev.agentscm.slack-project=fixture-hub"),
+        "new helper must use dev.agentscm labels: {docker_log}"
+    );
+    assert!(machine.home.path().join("legacy-helper-removed").exists());
 }

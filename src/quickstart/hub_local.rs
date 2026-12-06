@@ -21,8 +21,10 @@ use crate::prompt::Ui;
 
 const SECRETS: &str = "/data/secrets";
 const QUICK: Duration = Duration::from_secs(20);
-const SLACK_HELPER_LABEL: &str = "com.counterbranch.agentscm.slack-helper";
-const SLACK_PROJECT_LABEL: &str = "com.counterbranch.agentscm.slack-project";
+const SLACK_HELPER_LABEL: &str = "dev.agentscm.slack-helper";
+const SLACK_PROJECT_LABEL: &str = "dev.agentscm.slack-project";
+const LEGACY_SLACK_HELPER_LABEL: &str = "com.counterbranch.agentscm.slack-helper";
+const LEGACY_SLACK_PROJECT_LABEL: &str = "com.counterbranch.agentscm.slack-project";
 static SLACK_HELPER_SEQUENCE: AtomicU64 = AtomicU64::new(0);
 
 pub(crate) struct Options {
@@ -903,14 +905,29 @@ fn helper_name(args: &[String]) -> Result<&str, String> {
         .ok_or_else(|| "The Docker Slack helper has no owned name.".into())
 }
 
+fn slack_helper_inspect_format() -> String {
+    format!(
+        "{{{{ index .Config.Labels \"{SLACK_HELPER_LABEL}\" }}}}|{{{{ index .Config.Labels \"{SLACK_PROJECT_LABEL}\" }}}}|{{{{ index .Config.Labels \"{LEGACY_SLACK_HELPER_LABEL}\" }}}}|{{{{ index .Config.Labels \"{LEGACY_SLACK_PROJECT_LABEL}\" }}}}"
+    )
+}
+
+fn slack_helper_owned(inspect_stdout: &str, project: &str) -> bool {
+    let mut parts = inspect_stdout.trim().splitn(4, '|');
+    let (Some(helper), Some(helper_project), Some(legacy_helper), Some(legacy_project)) =
+        (parts.next(), parts.next(), parts.next(), parts.next())
+    else {
+        return false;
+    };
+    (helper == "1" && helper_project == project)
+        || (legacy_helper == "1" && legacy_project == project)
+}
+
 fn terminate_slack_helper(name: &str, project: &str) -> Result<(), String> {
     let inspect = run(
         std::process::Command::new(docker()?).args([
             "inspect",
             "--format",
-            &format!(
-                "{{{{ index .Config.Labels \"{SLACK_HELPER_LABEL}\" }}}}|{{{{ index .Config.Labels \"{SLACK_PROJECT_LABEL}\" }}}}"
-            ),
+            &slack_helper_inspect_format(),
             name,
         ]),
         QUICK,
@@ -918,7 +935,7 @@ fn terminate_slack_helper(name: &str, project: &str) -> Result<(), String> {
     if !inspect.success {
         return confirm_slack_helper_absent(name);
     }
-    if inspect.stdout.trim() != format!("1|{project}") {
+    if !slack_helper_owned(&inspect.stdout, project) {
         return Err(
             "A Docker container using the Slack helper name is not owned by this setup.".into(),
         );
@@ -971,30 +988,39 @@ fn confirm_slack_helper_absent(identifier: &str) -> Result<(), String> {
 }
 
 fn quiesce_slack_helpers(project: &str) -> Result<(), String> {
-    let output = run(
-        std::process::Command::new(docker()?).args([
-            "ps",
-            "-aq",
-            "--filter",
-            &format!("label={SLACK_HELPER_LABEL}=1"),
-            "--filter",
-            &format!("label={SLACK_PROJECT_LABEL}={project}"),
-        ]),
-        QUICK,
-    )?;
-    if !output.success {
-        return Err("Docker could not inspect owned Slack helper containers.".into());
-    }
-    for id in output
-        .stdout
-        .lines()
-        .map(str::trim)
-        .filter(|id| !id.is_empty())
-    {
-        if !(12..=64).contains(&id.len()) || !id.bytes().all(|byte| byte.is_ascii_hexdigit()) {
-            return Err("Docker returned an invalid Slack helper container id.".into());
+    let mut ids = BTreeSet::new();
+    for (helper_label, project_label) in [
+        (SLACK_HELPER_LABEL, SLACK_PROJECT_LABEL),
+        (LEGACY_SLACK_HELPER_LABEL, LEGACY_SLACK_PROJECT_LABEL),
+    ] {
+        let output = run(
+            std::process::Command::new(docker()?).args([
+                "ps",
+                "-aq",
+                "--filter",
+                &format!("label={helper_label}=1"),
+                "--filter",
+                &format!("label={project_label}={project}"),
+            ]),
+            QUICK,
+        )?;
+        if !output.success {
+            return Err("Docker could not inspect owned Slack helper containers.".into());
         }
-        terminate_slack_helper(id, project)?;
+        for id in output
+            .stdout
+            .lines()
+            .map(str::trim)
+            .filter(|id| !id.is_empty())
+        {
+            if !(12..=64).contains(&id.len()) || !id.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+                return Err("Docker returned an invalid Slack helper container id.".into());
+            }
+            ids.insert(id.to_owned());
+        }
+    }
+    for id in ids {
+        terminate_slack_helper(&id, project)?;
     }
     Ok(())
 }
@@ -2434,8 +2460,9 @@ mod tests {
         assert!(rendered.contains("--user 0:0"));
         assert!(rendered.contains("--cap-add DAC_OVERRIDE --cap-add CHOWN"));
         assert!(rendered.contains("--name agentscm-slack-"));
-        assert!(rendered.contains("com.counterbranch.agentscm.slack-helper=1"));
-        assert!(rendered.contains("com.counterbranch.agentscm.slack-project=agentscm-hub"));
+        assert!(rendered.contains("dev.agentscm.slack-helper=1"));
+        assert!(rendered.contains("dev.agentscm.slack-project=agentscm-hub"));
+        assert!(!rendered.contains("com.counterbranch.agentscm.slack-"));
         assert!(rendered.contains("flock -x 9"));
         assert!(
             rendered.find("set -eu").unwrap() < rendered.find("private_dir /data/secrets").unwrap()
@@ -2624,5 +2651,26 @@ mod tests {
         });
         assert!(restarted.get());
         assert!(!finalized.get(), "failed health retained rollback evidence");
+    }
+
+    #[test]
+    fn slack_helper_ownership_accepts_current_or_legacy_pair_and_rejects_mixed() {
+        let format = slack_helper_inspect_format();
+        assert!(format.contains("dev.agentscm.slack-helper"));
+        assert!(format.contains("dev.agentscm.slack-project"));
+        assert!(format.contains("com.counterbranch.agentscm.slack-helper"));
+        assert!(format.contains("com.counterbranch.agentscm.slack-project"));
+
+        assert!(slack_helper_owned("1|agentscm-hub||\n", "agentscm-hub"));
+        assert!(slack_helper_owned("||1|agentscm-hub\n", "agentscm-hub"));
+        assert!(slack_helper_owned(
+            "1|agentscm-hub|1|agentscm-hub\n",
+            "agentscm-hub"
+        ));
+        assert!(!slack_helper_owned("1||1|other-project\n", "agentscm-hub"));
+        assert!(!slack_helper_owned("1|||agentscm-hub\n", "agentscm-hub"));
+        assert!(!slack_helper_owned("|agentscm-hub|1|\n", "agentscm-hub"));
+        assert!(!slack_helper_owned("|||\n", "agentscm-hub"));
+        assert!(!slack_helper_owned("1|agentscm-hub\n", "agentscm-hub"));
     }
 }

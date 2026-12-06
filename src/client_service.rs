@@ -18,6 +18,8 @@ const SCHEMA: u8 = 1;
 const RECORD_LIMIT: u64 = 32 * 1024;
 const START_WAIT: Duration = Duration::from_secs(10);
 const CONTROL_WAIT: Duration = Duration::from_secs(10);
+const LABEL_PREFIX: &str = "dev.agentscm.client.";
+const LEGACY_LABEL_PREFIX: &str = "com.counterbranch.agentscm.client.";
 
 #[derive(Debug, Subcommand)]
 pub enum ServiceCommand {
@@ -89,6 +91,8 @@ struct Paths {
     dir: PathBuf,
     plist: PathBuf,
     label: String,
+    legacy_plist: PathBuf,
+    legacy_label: String,
 }
 
 impl Paths {
@@ -102,19 +106,31 @@ impl Paths {
         if !normalized(&config) || !normalized(&home) {
             return Err(invalid("resident paths must be absolute and normalized"));
         }
-        let label = format!(
-            "com.counterbranch.agentscm.client.{}",
-            &sha_hex(config.as_os_str().as_encoded_bytes())[..16]
-        );
+        let suffix = &sha_hex(config.as_os_str().as_encoded_bytes())[..16];
+        let label = format!("{LABEL_PREFIX}{suffix}");
+        let legacy_label = format!("{LEGACY_LABEL_PREFIX}{suffix}");
+        let launch_agents = home.join("Library/LaunchAgents");
         Ok(Self {
             dir: config.join("agentscm/client-service"),
-            plist: home
-                .join("Library/LaunchAgents")
-                .join(format!("{label}.plist")),
+            plist: launch_agents.join(format!("{label}.plist")),
+            legacy_plist: launch_agents.join(format!("{legacy_label}.plist")),
             config,
             home,
             label,
+            legacy_label,
         })
+    }
+
+    fn matches_current(&self, label: &str, plist: &Path) -> bool {
+        label == self.label && plist == self.plist
+    }
+
+    fn matches_legacy(&self, label: &str, plist: &Path) -> bool {
+        label == self.legacy_label && plist == self.legacy_plist
+    }
+
+    fn matches_identity(&self, label: &str, plist: &Path) -> bool {
+        self.matches_current(label, plist) || self.matches_legacy(label, plist)
     }
 
     fn receipt(&self) -> PathBuf {
@@ -253,8 +269,7 @@ fn receipt(paths: &Paths) -> Result<Option<Receipt>> {
 
 fn validate(paths: &Paths, saved: &Receipt) -> Result<()> {
     if saved.schema != SCHEMA
-        || saved.label != paths.label
-        || saved.plist != paths.plist
+        || !paths.matches_identity(&saved.label, &saved.plist)
         || !normalized(&saved.executable)
         || !hex(&saved.generation, 32)
         || !hex(&saved.executable_sha256, 64)
@@ -315,11 +330,11 @@ fn check_files(paths: &Paths, saved: &Receipt) -> Result<()> {
             "resident executable changed; recovery receipt was retained",
         ));
     }
-    check_plist(paths, saved)
+    check_plist(saved)
 }
 
-fn check_plist(paths: &Paths, saved: &Receipt) -> Result<()> {
-    let bytes = private_file(&paths.plist, false)?.ok_or_else(|| {
+fn check_plist(saved: &Receipt) -> Result<()> {
+    let bytes = private_file(&saved.plist, false)?.ok_or_else(|| {
         invalid("resident service file is missing; recovery receipt was retained")
     })?;
     let mut text = String::new();
@@ -356,27 +371,23 @@ fn manager(args: &[&str]) -> Result<crate::quickstart::process::Output> {
         .map_err(|_| invalid("resident service manager could not be run"))
 }
 
-fn target(paths: &Paths) -> Result<String> {
+fn target(label: &str) -> Result<String> {
     #[cfg(unix)]
     {
         // SAFETY: geteuid has no preconditions.
-        Ok(format!(
-            "gui/{}/{}",
-            unsafe { libc::geteuid() },
-            paths.label
-        ))
+        Ok(format!("gui/{}/{}", unsafe { libc::geteuid() }, label))
     }
     #[cfg(not(unix))]
     {
-        let _ = paths;
+        let _ = label;
         Err(invalid(
             "managed resident startup is supported only on macOS",
         ))
     }
 }
 
-fn loaded(paths: &Paths, allowed: &[&Receipt]) -> Result<bool> {
-    let output = manager(&["print", &target(paths)?])?;
+fn loaded(label: &str, plist_path: &Path, allowed: &[&Receipt]) -> Result<bool> {
+    let output = manager(&["print", &target(label)?])?;
     if output.timed_out || output.truncated || output.incomplete || !output.stdout_valid_utf8 {
         return Err(invalid(
             "resident service manager status is incomplete; no service was altered",
@@ -386,7 +397,7 @@ fn loaded(paths: &Paths, allowed: &[&Receipt]) -> Result<bool> {
         if output.code == Some(113)
             && output
                 .stderr
-                .contains(&format!("Could not find service \"{}\"", paths.label))
+                .contains(&format!("Could not find service \"{label}\""))
         {
             return Ok(false);
         }
@@ -400,10 +411,12 @@ fn loaded(paths: &Paths, allowed: &[&Receipt]) -> Result<bool> {
             .lines()
             .find_map(|line| line.trim().strip_prefix(key))
     };
-    if line("path = ") != Some(paths.plist.to_string_lossy().as_ref())
-        || !allowed
-            .iter()
-            .any(|saved| line("program = ") == Some(saved.executable.to_string_lossy().as_ref()))
+    if line("path = ") != Some(plist_path.to_string_lossy().as_ref())
+        || !allowed.iter().any(|saved| {
+            saved.label == label
+                && saved.plist == plist_path
+                && line("program = ") == Some(saved.executable.to_string_lossy().as_ref())
+        })
     {
         return Err(invalid(
             "loaded resident identity differs from its receipt; no process was stopped",
@@ -412,10 +425,19 @@ fn loaded(paths: &Paths, allowed: &[&Receipt]) -> Result<bool> {
     Ok(true)
 }
 
-fn stop_loaded(paths: &Paths, allowed: &[&Receipt]) -> Result<()> {
-    if loaded(paths, allowed)? {
-        let _ = manager(&["bootout", &target(paths)?])?;
-        if loaded(paths, allowed)? {
+fn refuse_unknown_loaded(label: &str, plist_path: &Path) -> Result<()> {
+    if loaded(label, plist_path, &[])? {
+        return Err(invalid(
+            "loaded resident identity differs from its receipt; no process was stopped",
+        ));
+    }
+    Ok(())
+}
+
+fn stop_loaded(label: &str, plist_path: &Path, allowed: &[&Receipt]) -> Result<()> {
+    if loaded(label, plist_path, allowed)? {
+        let _ = manager(&["bootout", &target(label)?])?;
+        if loaded(label, plist_path, allowed)? {
             return Err(invalid(
                 "resident did not stop; recovery receipt was retained",
             ));
@@ -424,18 +446,25 @@ fn stop_loaded(paths: &Paths, allowed: &[&Receipt]) -> Result<()> {
     Ok(())
 }
 
-fn start_loaded(paths: &Paths) -> Result<()> {
-    let domain = target(paths)?
+fn start_loaded(label: &str, plist_path: &Path) -> Result<()> {
+    let domain = target(label)?
         .rsplit_once('/')
         .ok_or_else(|| invalid("bad resident service target"))?
         .0
         .to_owned();
-    if !manager(&["bootstrap", &domain, &paths.plist.display().to_string()])?.success {
+    if !manager(&["bootstrap", &domain, &plist_path.display().to_string()])?.success {
         return Err(invalid(
             "resident startup failed; recovery receipt was retained",
         ));
     }
     Ok(())
+}
+
+fn new_generation() -> Result<String> {
+    let mut random = [0_u8; 16];
+    getrandom::fill(&mut random)
+        .map_err(|_| invalid("resident generation random source unavailable"))?;
+    Ok(random.iter().map(|byte| format!("{byte:02x}")).collect())
 }
 
 fn running(paths: &Paths) -> Result<Option<Running>> {
@@ -474,6 +503,21 @@ async fn healthy(paths: &Paths, saved: &Receipt) -> Result<()> {
     ))
 }
 
+fn check_optional_plist_digest(path: &Path, expected_hashes: &[&str]) -> Result<bool> {
+    let Some(file) = private_file(path, false)? else {
+        return Ok(false);
+    };
+    let mut text = Vec::new();
+    file.take(RECORD_LIMIT + 1).read_to_end(&mut text)?;
+    let digest = sha_hex(&text);
+    if !expected_hashes.iter().any(|expected| *expected == digest) {
+        return Err(invalid(
+            "resident handoff service file changed; evidence retained",
+        ));
+    }
+    Ok(true)
+}
+
 /// Finish an interrupted handoff conservatively before another setup/stop/uninstall mutation.
 async fn recover(paths: &Paths) -> Result<()> {
     let Some(pending) = read::<Pending>(&paths.pending())? else {
@@ -494,27 +538,40 @@ async fn recover(paths: &Paths) -> Result<()> {
             "resident handoff receipt changed; recovery requires inspection",
         ));
     }
-    match private_file(&paths.plist, false)? {
-        Some(file) => {
-            let mut text = Vec::new();
-            file.take(RECORD_LIMIT + 1).read_to_end(&mut text)?;
-            if sha_hex(&text) != pending.candidate.plist_sha256
-                && pending
-                    .previous
-                    .as_ref()
-                    .is_none_or(|old| sha_hex(&text) != old.plist_sha256)
-            {
-                return Err(invalid(
-                    "resident handoff service file changed; evidence retained",
-                ));
-            }
-        }
-        None if pending.previous.as_ref().is_some_and(|old| old.installed) => {
+    let cross_identity = pending
+        .previous
+        .as_ref()
+        .is_some_and(|old| old.plist != pending.candidate.plist);
+    if cross_identity {
+        let previous = pending
+            .previous
+            .as_ref()
+            .ok_or_else(|| invalid("resident handoff previous receipt missing"))?;
+        let candidate_exists = check_optional_plist_digest(
+            &pending.candidate.plist,
+            &[pending.candidate.plist_sha256.as_str()],
+        )?;
+        let previous_exists =
+            check_optional_plist_digest(&previous.plist, &[previous.plist_sha256.as_str()])?;
+        if previous.installed
+            && !previous_exists
+            && !(candidate_exists && current.as_ref() == Some(&pending.candidate))
+        {
             return Err(invalid(
                 "previous resident service file disappeared during handoff; evidence retained",
             ));
         }
-        None => {}
+    } else {
+        let mut expected = vec![pending.candidate.plist_sha256.as_str()];
+        if let Some(old) = &pending.previous {
+            expected.push(old.plist_sha256.as_str());
+        }
+        let exists = check_optional_plist_digest(&pending.candidate.plist, &expected)?;
+        if !exists && pending.previous.as_ref().is_some_and(|old| old.installed) {
+            return Err(invalid(
+                "previous resident service file disappeared during handoff; evidence retained",
+            ));
+        }
     }
     let mut allowed = vec![&pending.candidate];
     if let Some(previous) = &pending.previous {
@@ -527,26 +584,40 @@ async fn recover(paths: &Paths) -> Result<()> {
             ));
         }
     }
-    stop_loaded(paths, &allowed)?;
+    if let Some(previous) = &pending.previous
+        && previous.label != pending.candidate.label
+    {
+        stop_loaded(
+            &pending.candidate.label,
+            &pending.candidate.plist,
+            &[&pending.candidate],
+        )?;
+        stop_loaded(&previous.label, &previous.plist, &[previous])?;
+    } else {
+        stop_loaded(&pending.candidate.label, &pending.candidate.plist, &allowed)?;
+    }
     if let Some(previous) = &pending.previous {
+        if previous.plist != pending.candidate.plist && pending.candidate.plist.try_exists()? {
+            std::fs::remove_file(&pending.candidate.plist)?;
+        }
         if previous.installed {
             if executable_hash(&previous.executable)? != previous.executable_sha256 {
                 return Err(invalid(
                     "previous resident executable changed; rollback evidence retained",
                 ));
             }
-            crate::hub_cli::write_private(&paths.plist, &plist(paths, previous))?;
-        } else if paths.plist.try_exists()? {
-            std::fs::remove_file(&paths.plist)?;
+            crate::hub_cli::write_private(&previous.plist, &plist(paths, previous))?;
+        } else if previous.plist.try_exists()? {
+            std::fs::remove_file(&previous.plist)?;
         }
         write(&paths.receipt(), previous)?;
         if previous.installed && pending.previous_loaded && previous.desired_running {
-            start_loaded(paths)?;
+            start_loaded(&previous.label, &previous.plist)?;
             healthy(paths, previous).await?;
         }
     } else {
-        if paths.plist.try_exists()? {
-            std::fs::remove_file(&paths.plist)?;
+        if pending.candidate.plist.try_exists()? {
+            std::fs::remove_file(&pending.candidate.plist)?;
         }
         if paths.receipt().try_exists()? {
             std::fs::remove_file(paths.receipt())?;
@@ -600,36 +671,98 @@ pub(crate) fn protects_executable(path: &Path) -> Result<bool> {
     }))
 }
 
+async fn apply_handoff(
+    paths: &Paths,
+    previous: Option<&Receipt>,
+    candidate: &Receipt,
+    previous_loaded: bool,
+) -> Result<()> {
+    directory(
+        paths
+            .plist
+            .parent()
+            .ok_or_else(|| invalid("resident service parent missing"))?,
+        false,
+    )?;
+    let pending = Pending {
+        schema: SCHEMA,
+        previous: previous.cloned(),
+        candidate: candidate.clone(),
+        previous_loaded,
+    };
+    write(&paths.pending(), &pending)?;
+    let install = async {
+        if let Some(previous) = previous {
+            stop_loaded(&previous.label, &previous.plist, &[previous])?;
+        }
+        crate::hub_cli::write_private(&paths.plist, &plist(paths, candidate))?;
+        write(&paths.receipt(), candidate)?;
+        if candidate.desired_running {
+            start_loaded(&candidate.label, &candidate.plist)?;
+            healthy(paths, candidate).await?;
+        }
+        if let Some(previous) = previous
+            && previous.plist != candidate.plist
+            && previous.plist.try_exists()?
+        {
+            std::fs::remove_file(&previous.plist)?;
+        }
+        Ok::<(), Error>(())
+    }
+    .await;
+    if let Err(cause) = install {
+        return match recover(paths).await {
+            Ok(()) => Err(Error::Invalid(format!(
+                "{cause}; previous resident state restored"
+            ))),
+            Err(recovery) => Err(Error::Invalid(format!(
+                "{cause}; resident rollback incomplete: {recovery}"
+            ))),
+        };
+    }
+    std::fs::remove_file(paths.pending())?;
+    Ok(())
+}
+
 async fn setup_inner(program: &Path, desired: Option<bool>) -> Result<SetupOutcome> {
     let paths = Paths::new()?;
     paths.ensure()?;
     recover(&paths).await?;
     let previous = receipt(&paths)?;
-    if previous.as_ref().is_some_and(|saved| !saved.installed) && paths.plist.try_exists()? {
-        let saved = previous
-            .as_ref()
-            .ok_or_else(|| invalid("resident receipt missing"))?;
-        check_plist(&paths, saved)?;
-        if loaded(&paths, &[saved])? {
+    if let Some(saved) = previous.as_ref().filter(|saved| !saved.installed)
+        && saved.plist.try_exists()?
+    {
+        check_plist(saved)?;
+        if loaded(&saved.label, &saved.plist, &[saved])? {
             return Err(invalid(
                 "an uninstalled resident is still loaded; recovery evidence retained",
             ));
         }
-        std::fs::remove_file(&paths.plist)?;
+        std::fs::remove_file(&saved.plist)?;
     }
     let was_loaded = if let Some(previous) = &previous {
         if previous.installed {
             check_files(&paths, previous)?;
         }
-        loaded(&paths, &[previous])?
+        if !paths.matches_current(&previous.label, &previous.plist) {
+            if paths.plist.try_exists()? {
+                return Err(invalid(
+                    "an unrecorded resident service file exists; it was not replaced",
+                ));
+            }
+            refuse_unknown_loaded(&paths.label, &paths.plist)?;
+        }
+        loaded(&previous.label, &previous.plist, &[previous])?
     } else {
-        if paths.plist.try_exists()? {
+        if paths.plist.try_exists()? || paths.legacy_plist.try_exists()? {
             return Err(invalid(
                 "an unrecorded resident service file exists; it was not replaced",
             ));
         }
         // Even a missing plist cannot authorize replacing an unknown loaded service.
-        loaded(&paths, &[])?
+        refuse_unknown_loaded(&paths.legacy_label, &paths.legacy_plist)?;
+        refuse_unknown_loaded(&paths.label, &paths.plist)?;
+        false
     };
     if previous.as_ref().is_some_and(|saved| !saved.installed) && was_loaded {
         return Err(invalid(
@@ -662,6 +795,7 @@ async fn setup_inner(program: &Path, desired: Option<bool>) -> Result<SetupOutco
     let desired_running =
         desired.unwrap_or_else(|| previous.as_ref().is_none_or(|saved| saved.desired_running));
     if let Some(previous) = &previous
+        && paths.matches_current(&previous.label, &previous.plist)
         && previous.executable == executable
         && previous.executable_sha256 == executable_sha256
         && previous.installed
@@ -671,7 +805,7 @@ async fn setup_inner(program: &Path, desired: Option<bool>) -> Result<SetupOutco
         if desired_running {
             healthy(&paths, previous).await?;
         } else if was_loaded {
-            stop_loaded(&paths, &[previous])?;
+            stop_loaded(&previous.label, &previous.plist, &[previous])?;
         }
         return Ok(SetupOutcome {
             managed_startup_supported: true,
@@ -679,12 +813,9 @@ async fn setup_inner(program: &Path, desired: Option<bool>) -> Result<SetupOutco
             running: desired_running,
         });
     }
-    let mut random = [0_u8; 16];
-    getrandom::fill(&mut random)
-        .map_err(|_| invalid("resident generation random source unavailable"))?;
     let mut candidate = Receipt {
         schema: SCHEMA,
-        generation: random.iter().map(|byte| format!("{byte:02x}")).collect(),
+        generation: new_generation()?,
         executable,
         executable_sha256,
         version: env!("AGENTSCM_INSTALL_VERSION").into(),
@@ -695,44 +826,7 @@ async fn setup_inner(program: &Path, desired: Option<bool>) -> Result<SetupOutco
         desired_running,
     };
     candidate.plist_sha256 = sha_hex(plist(&paths, &candidate).as_bytes());
-    directory(
-        paths
-            .plist
-            .parent()
-            .ok_or_else(|| invalid("resident service parent missing"))?,
-        false,
-    )?;
-    let pending = Pending {
-        schema: SCHEMA,
-        previous: previous.clone(),
-        candidate: candidate.clone(),
-        previous_loaded: was_loaded,
-    };
-    write(&paths.pending(), &pending)?;
-    let install = async {
-        if let Some(previous) = &previous {
-            stop_loaded(&paths, &[previous])?;
-        }
-        crate::hub_cli::write_private(&paths.plist, &plist(&paths, &candidate))?;
-        write(&paths.receipt(), &candidate)?;
-        if desired_running {
-            start_loaded(&paths)?;
-            healthy(&paths, &candidate).await?;
-        }
-        Ok::<(), Error>(())
-    }
-    .await;
-    if let Err(cause) = install {
-        return match recover(&paths).await {
-            Ok(()) => Err(Error::Invalid(format!(
-                "{cause}; previous resident state restored"
-            ))),
-            Err(recovery) => Err(Error::Invalid(format!(
-                "{cause}; resident rollback incomplete: {recovery}"
-            ))),
-        };
-    }
-    std::fs::remove_file(paths.pending())?;
+    apply_handoff(&paths, previous.as_ref(), &candidate, was_loaded).await?;
     Ok(SetupOutcome {
         managed_startup_supported: true,
         changed: true,
@@ -797,10 +891,36 @@ pub(crate) async fn run(command: ServiceCommand) -> Result<()> {
                 if saved.installed {
                     check_files(&paths, &saved)?;
                 }
-                // Desired state precedes stopping so a restart/login cannot undo an explicit stop.
-                saved.desired_running = false;
-                write(&paths.receipt(), &saved)?;
-                stop_loaded(&paths, &[&saved])?;
+                if saved.installed && paths.matches_legacy(&saved.label, &saved.plist) {
+                    if paths.plist.try_exists()? {
+                        return Err(invalid(
+                            "an unrecorded resident service file exists; it was not replaced",
+                        ));
+                    }
+                    refuse_unknown_loaded(&paths.label, &paths.plist)?;
+                    // Desired state precedes stopping so a restart/login cannot undo an explicit stop.
+                    saved.desired_running = false;
+                    write(&paths.receipt(), &saved)?;
+                    let mut candidate = Receipt {
+                        schema: SCHEMA,
+                        generation: new_generation()?,
+                        executable: saved.executable.clone(),
+                        executable_sha256: saved.executable_sha256.clone(),
+                        version: saved.version.clone(),
+                        plist: paths.plist.clone(),
+                        plist_sha256: String::new(),
+                        label: paths.label.clone(),
+                        installed: true,
+                        desired_running: false,
+                    };
+                    candidate.plist_sha256 = sha_hex(plist(&paths, &candidate).as_bytes());
+                    apply_handoff(&paths, Some(&saved), &candidate, false).await?;
+                } else {
+                    // Desired state precedes stopping so a restart/login cannot undo an explicit stop.
+                    saved.desired_running = false;
+                    write(&paths.receipt(), &saved)?;
+                    stop_loaded(&saved.label, &saved.plist, &[&saved])?;
+                }
             }
         }
         ServiceCommand::Status => unreachable!(),
@@ -820,24 +940,24 @@ pub(crate) async fn uninstall() -> Result<()> {
         return Ok(());
     };
     if !saved.installed {
-        if paths.plist.try_exists()? {
-            check_plist(&paths, &saved)?;
-            if loaded(&paths, &[&saved])? {
+        if saved.plist.try_exists()? {
+            check_plist(&saved)?;
+            if loaded(&saved.label, &saved.plist, &[&saved])? {
                 return Err(invalid(
                     "an uninstalled resident is still loaded; recovery evidence retained",
                 ));
             }
-            std::fs::remove_file(&paths.plist)?;
+            std::fs::remove_file(&saved.plist)?;
         }
         return Ok(());
     }
     check_files(&paths, &saved)?;
     saved.desired_running = false;
     write(&paths.receipt(), &saved)?;
-    stop_loaded(&paths, &[&saved])?;
+    stop_loaded(&saved.label, &saved.plist, &[&saved])?;
     saved.installed = false;
     write(&paths.receipt(), &saved)?;
-    std::fs::remove_file(&paths.plist)?;
+    std::fs::remove_file(&saved.plist)?;
     // The sidecar remains as an explicit stopped choice, independent of legacy manifest writers.
     Ok(())
 }
@@ -956,13 +1076,22 @@ mod tests {
 
     impl Fixture {
         fn new(desired_running: bool) -> Self {
+            Self::with_legacy(desired_running, false)
+        }
+
+        fn with_legacy(desired_running: bool, legacy: bool) -> Self {
             let root = tempfile::tempdir().unwrap();
             let config = root.path().join("config");
+            let label = "dev.agentscm.client.fixture".to_owned();
+            let legacy_label = "com.counterbranch.agentscm.client.fixture".to_owned();
+            let launch_agents = root.path().join("Library/LaunchAgents");
             let paths = Paths {
                 home: root.path().to_owned(),
                 dir: config.join("agentscm/client-service"),
-                plist: root.path().join("Library/LaunchAgents/test.plist"),
-                label: "com.counterbranch.agentscm.client.fixture".into(),
+                plist: launch_agents.join(format!("{label}.plist")),
+                label,
+                legacy_plist: launch_agents.join(format!("{legacy_label}.plist")),
+                legacy_label,
                 config,
             };
             paths.ensure().unwrap();
@@ -970,20 +1099,30 @@ mod tests {
             let executable = root.path().join("native-fixture");
             std::fs::write(&executable, b"synthetic native artifact").unwrap();
             let executable = executable.canonicalize().unwrap();
+            let active_label = if legacy {
+                paths.legacy_label.clone()
+            } else {
+                paths.label.clone()
+            };
+            let active_plist = if legacy {
+                paths.legacy_plist.clone()
+            } else {
+                paths.plist.clone()
+            };
             let mut saved = Receipt {
                 schema: SCHEMA,
                 generation: "a".repeat(32),
                 executable: executable.clone(),
                 executable_sha256: executable_hash(&executable).unwrap(),
                 version: "fixture-old".into(),
-                plist: paths.plist.clone(),
+                plist: active_plist.clone(),
                 plist_sha256: String::new(),
-                label: paths.label.clone(),
+                label: active_label,
                 installed: true,
                 desired_running,
             };
             saved.plist_sha256 = sha_hex(plist(&paths, &saved).as_bytes());
-            crate::hub_cli::write_private(&paths.plist, &plist(&paths, &saved)).unwrap();
+            crate::hub_cli::write_private(&active_plist, &plist(&paths, &saved)).unwrap();
             write(&paths.receipt(), &saved).unwrap();
             Self {
                 _root: root,
@@ -1038,8 +1177,114 @@ mod tests {
         assert!(check_files(&fixture.paths, &fixture.saved).is_err());
         assert!(fixture.paths.receipt().exists());
         crate::hub_cli::write_private(&fixture.paths.plist, "changed service").unwrap();
-        assert!(check_plist(&fixture.paths, &fixture.saved).is_err());
+        assert!(check_plist(&fixture.saved).is_err());
         assert!(fixture.paths.plist.exists());
+    }
+
+    #[test]
+    fn legacy_receipt_and_plist_validate_while_mixed_identities_are_refused() {
+        let fixture = Fixture::with_legacy(true, true);
+        assert_eq!(
+            receipt(&fixture.paths).unwrap(),
+            Some(fixture.saved.clone())
+        );
+        check_files(&fixture.paths, &fixture.saved).unwrap();
+        assert!(fixture.paths.legacy_plist.exists());
+        assert!(!fixture.paths.plist.exists());
+
+        // Legacy receipt with drifted legacy plist is refused.
+        crate::hub_cli::write_private(&fixture.paths.legacy_plist, "tampered").unwrap();
+        assert!(check_files(&fixture.paths, &fixture.saved).is_err());
+
+        // Mixed pair (legacy label + current plist) is refused even with a matching plist digest.
+        let mut mixed = fixture.saved.clone();
+        mixed.plist = fixture.paths.plist.clone();
+        mixed.plist_sha256 = sha_hex(plist(&fixture.paths, &mixed).as_bytes());
+        assert!(validate(&fixture.paths, &mixed).is_err());
+
+        // Reverse mixed pair (current label + legacy plist) is also refused.
+        let mut reverse_mixed = fixture.saved.clone();
+        reverse_mixed.label = fixture.paths.label.clone();
+        reverse_mixed.plist_sha256 = sha_hex(plist(&fixture.paths, &reverse_mixed).as_bytes());
+        assert!(validate(&fixture.paths, &reverse_mixed).is_err());
+    }
+
+    #[test]
+    fn paths_new_uses_dev_agentscm_prefix_and_recognizes_legacy_prefix() {
+        crate::client_config::in_isolated_config_home(|_| {
+            let paths = Paths::new().unwrap();
+            assert!(paths.label.starts_with("dev.agentscm.client."));
+            assert!(
+                paths
+                    .legacy_label
+                    .starts_with("com.counterbranch.agentscm.client.")
+            );
+            assert_eq!(
+                paths.label.strip_prefix("dev.agentscm.client."),
+                paths
+                    .legacy_label
+                    .strip_prefix("com.counterbranch.agentscm.client.")
+            );
+            assert!(paths.plist.ends_with(format!("{}.plist", paths.label)));
+            assert!(
+                paths
+                    .legacy_plist
+                    .ends_with(format!("{}.plist", paths.legacy_label))
+            );
+        });
+    }
+
+    #[test]
+    fn begin_run_honors_legacy_receipt_and_stopped_preference() {
+        let stopped = Fixture::with_legacy(false, true);
+        assert!(
+            begin_run_at(stopped.paths, &stopped.executable)
+                .unwrap()
+                .is_none()
+        );
+        let running = Fixture::with_legacy(true, true);
+        let guard = begin_run_at(running.paths, &running.executable)
+            .unwrap()
+            .unwrap();
+        assert!(guard.is_current().unwrap());
+    }
+
+    #[test]
+    fn cross_identity_handoff_plist_checks_enforce_digests_and_missing_previous_rules() {
+        let fixture = Fixture::with_legacy(false, true);
+        let mut candidate = fixture.saved.clone();
+        candidate.generation = "b".repeat(32);
+        candidate.label = fixture.paths.label.clone();
+        candidate.plist = fixture.paths.plist.clone();
+        candidate.plist_sha256 = sha_hex(plist(&fixture.paths, &candidate).as_bytes());
+
+        // Valid legacy plist on disk, candidate not yet written -> ok.
+        assert!(
+            !check_optional_plist_digest(&candidate.plist, &[candidate.plist_sha256.as_str()],)
+                .unwrap()
+        );
+        assert!(
+            check_optional_plist_digest(
+                &fixture.saved.plist,
+                &[fixture.saved.plist_sha256.as_str()],
+            )
+            .unwrap()
+        );
+
+        // Candidate plist tampered -> error.
+        crate::hub_cli::write_private(&candidate.plist, "tampered candidate").unwrap();
+        assert!(
+            check_optional_plist_digest(&candidate.plist, &[candidate.plist_sha256.as_str()],)
+                .is_err()
+        );
+
+        // Candidate plist valid -> ok.
+        crate::hub_cli::write_private(&candidate.plist, &plist(&fixture.paths, &candidate))
+            .unwrap();
+        assert!(
+            check_optional_plist_digest(&candidate.plist, &[candidate.plist_sha256.as_str()],)
+                .unwrap()
+        );
     }
 
     #[test]

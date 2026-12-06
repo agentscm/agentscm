@@ -73,9 +73,42 @@ struct PendingGithubUpdate {
     prior_receipt: String,
 }
 
+const LABEL_PREFIX: &str = "dev.agentscm.";
+const LEGACY_LABEL_PREFIX: &str = "com.counterbranch.agentscm.";
+
 fn service_label(home: &Path, project: &str) -> String {
     let home_id = &sha_hex(home.as_os_str().as_encoded_bytes())[..10];
-    format!("com.counterbranch.agentscm.{project}.{home_id}")
+    format!("{LABEL_PREFIX}{project}.{home_id}")
+}
+
+fn legacy_service_label(home: &Path, project: &str) -> String {
+    let home_id = &sha_hex(home.as_os_str().as_encoded_bytes())[..10];
+    format!("{LEGACY_LABEL_PREFIX}{project}.{home_id}")
+}
+
+fn plist_path(home: &Path, project: &str) -> PathBuf {
+    home.join("Library")
+        .join("LaunchAgents")
+        .join(format!("{LABEL_PREFIX}{project}.plist"))
+}
+
+fn legacy_plist_path(home: &Path, project: &str) -> PathBuf {
+    home.join("Library")
+        .join("LaunchAgents")
+        .join(format!("{LEGACY_LABEL_PREFIX}{project}.plist"))
+}
+
+fn matches_current_identity(home: &Path, project: &str, label: &str, plist: &Path) -> bool {
+    label == service_label(home, project) && plist == plist_path(home, project)
+}
+
+fn matches_legacy_identity(home: &Path, project: &str, label: &str, plist: &Path) -> bool {
+    label == legacy_service_label(home, project) && plist == legacy_plist_path(home, project)
+}
+
+fn matches_known_identity(home: &Path, project: &str, label: &str, plist: &Path) -> bool {
+    matches_current_identity(home, project, label, plist)
+        || matches_legacy_identity(home, project, label, plist)
 }
 
 fn receipt_path(config_dir: &Path) -> PathBuf {
@@ -136,6 +169,7 @@ struct NativeRollback<'a> {
     receipt: &'a Path,
     prior_receipt: &'a Option<Vec<u8>>,
     plist: &'a Path,
+    prior_plist_path: &'a Path,
     prior_plist: &'a Option<Vec<u8>>,
     manifest: &'a mut Manifest,
     prior_record: &'a Option<Record>,
@@ -178,16 +212,19 @@ fn validate_native_restoration(recovery: &NativeRollback<'_>) -> Result<(), Stri
             None
         }
     };
+    if recovery.plist != recovery.prior_plist_path && recovery.plist.symlink_metadata().is_ok() {
+        return Err("The new native Hub LaunchAgent remains after rollback.".into());
+    }
     match recovery.prior_plist {
         Some(expected) => {
-            if std::fs::read(recovery.plist)
+            if std::fs::read(recovery.prior_plist_path)
                 .map(|actual| actual != *expected)
                 .unwrap_or(true)
             {
                 return Err("The previous native Hub LaunchAgent was not restored exactly.".into());
             }
         }
-        None if recovery.plist.symlink_metadata().is_ok() => {
+        None if recovery.prior_plist_path.symlink_metadata().is_ok() => {
             return Err("The new native Hub LaunchAgent remains after rollback.".into());
         }
         None => {}
@@ -204,7 +241,8 @@ fn validate_native_restoration(recovery: &NativeRollback<'_>) -> Result<(), Stri
         };
         if load_receipt(&record.config_dir, &record.project)? != expected
             || receipt.is_none()
-            || super::manifest::file_hash(recovery.plist).as_deref() != Some(&record.plist_sha256)
+            || super::manifest::file_hash(recovery.prior_plist_path).as_deref()
+                != Some(&record.plist_sha256)
         {
             return Err(
                 "The previous native Hub generation did not validate after rollback.".into(),
@@ -244,7 +282,12 @@ where
             "restoring the Slack bundle and receipt failed: {error}"
         ));
     }
-    if let Err(error) = restore_private_file(recovery.plist, recovery.prior_plist) {
+    if recovery.plist != recovery.prior_plist_path
+        && let Err(error) = restore_private_file(recovery.plist, &None)
+    {
+        errors.push(format!("removing the new LaunchAgent failed: {error}"));
+    }
+    if let Err(error) = restore_private_file(recovery.prior_plist_path, recovery.prior_plist) {
         errors.push(format!(
             "restoring the previous LaunchAgent failed: {error}"
         ));
@@ -601,6 +644,7 @@ fn recover_pending_slack(
     data_dir: &Path,
     receipt_file: &Path,
     expected_plist: &Path,
+    legacy_plist: &Path,
     manifest: &mut Manifest,
 ) -> Result<(), String> {
     recover_pending_slack_with(
@@ -608,6 +652,7 @@ fn recover_pending_slack(
         data_dir,
         receipt_file,
         expected_plist,
+        legacy_plist,
         manifest,
         save_manifest_durable,
     )
@@ -618,6 +663,7 @@ fn recover_pending_slack_with<F>(
     data_dir: &Path,
     receipt_file: &Path,
     expected_plist: &Path,
+    legacy_plist: &Path,
     manifest: &mut Manifest,
     save_manifest: F,
 ) -> Result<(), String>
@@ -658,11 +704,12 @@ where
     {
         return Err("The pending native Hub Slack update has invalid file names.".into());
     }
-    if pending.plist != expected_plist
+    let allowed_plist = |path: &Path| path == expected_plist || path == legacy_plist;
+    if !allowed_plist(&pending.plist)
         || pending
             .old_record
             .as_ref()
-            .is_some_and(|record| record.plist != pending.plist)
+            .is_some_and(|record| !allowed_plist(&record.plist))
     {
         return Err("The pending native Hub Slack update has an invalid LaunchAgent path.".into());
     }
@@ -703,8 +750,8 @@ where
             .is_some_and(|record| record.slack_files == pending.new_files);
     if commit {
         let record = manifest.native_hub.as_ref().expect("checked above");
-        if record.plist != expected_plist
-            || super::manifest::file_hash(expected_plist).as_deref() != Some(&record.plist_sha256)
+        if record.plist != pending.plist
+            || super::manifest::file_hash(&pending.plist).as_deref() != Some(&record.plist_sha256)
         {
             return Err("The pending native Hub LaunchAgent has not been committed safely.".into());
         }
@@ -722,6 +769,31 @@ where
                     .map_err(|_| "cannot encode native Hub ownership receipt")?
             ),
         )?;
+        if let Some(old_record) = pending.old_record.as_ref()
+            && old_record.plist != pending.plist
+        {
+            match old_record.plist.symlink_metadata() {
+                Ok(metadata) if metadata.file_type().is_symlink() => {
+                    return Err(
+                        "The legacy native Hub LaunchAgent is a symbolic link; refusing to remove it."
+                            .into(),
+                    );
+                }
+                Ok(_) => {
+                    if super::manifest::file_hash(&old_record.plist).as_deref()
+                        != Some(&old_record.plist_sha256)
+                    {
+                        return Err(
+                            "The legacy native Hub LaunchAgent changed before cleanup; refusing to remove it."
+                                .into(),
+                        );
+                    }
+                    std::fs::remove_file(&old_record.plist).map_err(|error| error.to_string())?;
+                }
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                Err(error) => return Err(error.to_string()),
+            }
+        }
         std::fs::remove_dir_all(&backup).map_err(|error| error.to_string())?;
         if next.exists() {
             std::fs::remove_dir_all(next).map_err(|error| error.to_string())?;
@@ -762,9 +834,16 @@ where
             ),
         )?;
     }
-    restore_private_file(expected_plist, &prior_plist)?;
+    let prior_plist_path = old_record
+        .as_ref()
+        .map(|record| record.plist.as_path())
+        .unwrap_or(&pending.plist);
+    if pending.plist != prior_plist_path {
+        restore_private_file(&pending.plist, &None)?;
+    }
+    restore_private_file(prior_plist_path, &prior_plist)?;
     if let Some(record) = old_record.as_ref()
-        && super::manifest::file_hash(expected_plist).as_deref() != Some(&record.plist_sha256)
+        && super::manifest::file_hash(prior_plist_path).as_deref() != Some(&record.plist_sha256)
     {
         return Err("The previous native Hub LaunchAgent could not be restored.".into());
     }
@@ -776,7 +855,8 @@ where
         swap: &mut recovered_swap,
         receipt: receipt_file,
         prior_receipt: &prior_receipt,
-        plist: expected_plist,
+        plist: &pending.plist,
+        prior_plist_path,
         prior_plist: &prior_plist,
         manifest,
         prior_record: &old_record,
@@ -1133,7 +1213,10 @@ fn github_environment_transition(prior: &Record, next: &Record) -> bool {
     expected == next.environment
 }
 
-fn read_github_update(template: &Record) -> Result<Option<PendingGithubUpdate>, String> {
+fn read_github_update(
+    home: &Path,
+    template: &Record,
+) -> Result<Option<PendingGithubUpdate>, String> {
     let path = github_update_path(&template.config_dir);
     let metadata = match path.symlink_metadata() {
         Ok(metadata) => metadata,
@@ -1158,14 +1241,15 @@ fn read_github_update(template: &Record) -> Result<Option<PendingGithubUpdate>, 
         serde_json::from_slice(&std::fs::read(&path).map_err(|error| error.to_string())?)
             .map_err(|_| "The pending native GitHub configuration record is invalid.".to_owned())?;
     let identity_matches = |record: &Record| {
-        record.label == template.label
-            && record.plist == template.plist
+        matches_known_identity(home, &template.project, &record.label, &record.plist)
             && record.config_dir == template.config_dir
             && record.data_dir == template.data_dir
             && record.project == template.project
     };
     if !identity_matches(&pending.prior_record)
         || !identity_matches(&pending.next_record)
+        || pending.prior_record.label != pending.next_record.label
+        || pending.prior_record.plist != pending.next_record.plist
         || !github_environment_transition(&pending.prior_record, &pending.next_record)
         || sha_hex(pending.prior_plist.as_bytes()) != pending.prior_record.plist_sha256
         || sha_hex(plist_text(&pending.next_record, &pending.next_record.environment).as_bytes())
@@ -1274,13 +1358,14 @@ fn validate_github_generation(manifest: &Manifest, record: &Record) -> Result<()
 }
 
 fn settle_github_update_for_uninstall(
+    home: &Path,
     template: &Record,
     manifest: &mut Manifest,
 ) -> Result<Record, String> {
     if !github_update_exists(&template.config_dir)? {
         return Ok(template.clone());
     }
-    let pending = read_github_update(template)?.ok_or_else(|| {
+    let pending = read_github_update(home, template)?.ok_or_else(|| {
         "The native GitHub configuration recovery record changed while it was being inspected."
             .to_owned()
     })?;
@@ -1292,7 +1377,7 @@ fn settle_github_update_for_uninstall(
         })?;
     }
     let domain = user_domain()?;
-    let target = format!("{domain}/{}", template.label);
+    let target = format!("{domain}/{}", pending.prior_record.label);
     stop_native_service(&target)?;
     let chosen = match pending.phase {
         GithubUpdatePhase::Rollback => {
@@ -1319,16 +1404,17 @@ fn settle_github_update_for_uninstall(
 }
 
 async fn recover_github_update(
+    home: &Path,
     template: &Record,
     manifest: &mut Manifest,
     domain: &str,
 ) -> Result<bool, String> {
-    let Some(pending) = read_github_update(template)? else {
+    let Some(pending) = read_github_update(home, template)? else {
         return Ok(false);
     };
     validate_github_transaction_state(&pending, manifest)?;
-    let target = format!("{domain}/{}", template.label);
-    let service_loaded = native_service_loaded(&target, &template.label)?;
+    let target = format!("{domain}/{}", pending.prior_record.label);
+    let service_loaded = native_service_loaded(&target, &pending.prior_record.label)?;
     let current = match pending.phase {
         GithubUpdatePhase::Rollback => &pending.prior_record,
         GithubUpdatePhase::Commit => &pending.next_record,
@@ -1396,17 +1482,18 @@ async fn recover_github_update(
 }
 
 async fn reconcile_github_error(
+    home: &Path,
     template: &Record,
     manifest: &mut Manifest,
     domain: &str,
     cause: impl Into<String>,
 ) -> String {
     let cause = cause.into();
-    let phase = read_github_update(template)
+    let phase = read_github_update(home, template)
         .ok()
         .flatten()
         .map(|pending| pending.phase);
-    match recover_github_update(template, manifest, domain).await {
+    match recover_github_update(home, template, manifest, domain).await {
         Ok(true) if phase == Some(GithubUpdatePhase::Rollback) => {
             format!("{cause} The previous Hub configuration was restored.")
         }
@@ -1458,6 +1545,7 @@ pub(crate) fn preflight_port(port: u16) -> Result<(), String> {
 }
 
 struct NativeRuntime<'a> {
+    home: PathBuf,
     record: Record,
     environment: BTreeMap<String, String>,
     domain: String,
@@ -1546,6 +1634,7 @@ impl Runtime for NativeRuntime<'_> {
         let target = format!("{}/{}", self.domain, self.record.label);
         if let Err(error) = stop_native_service(&target) {
             return Err(reconcile_github_error(
+                &self.home,
                 &previous_record,
                 self.manifest,
                 &self.domain,
@@ -1555,6 +1644,7 @@ impl Runtime for NativeRuntime<'_> {
         }
         if let Err(error) = atomic_private(&next_record.plist, &text) {
             return Err(reconcile_github_error(
+                &self.home,
                 &previous_record,
                 self.manifest,
                 &self.domain,
@@ -1565,6 +1655,7 @@ impl Runtime for NativeRuntime<'_> {
         self.manifest.native_hub = Some(next_record.clone());
         if let Err(error) = save_manifest_durable(self.manifest) {
             return Err(reconcile_github_error(
+                &self.home,
                 &previous_record,
                 self.manifest,
                 &self.domain,
@@ -1579,6 +1670,7 @@ impl Runtime for NativeRuntime<'_> {
         ]);
         if let Err(error) = replacement {
             return Err(reconcile_github_error(
+                &self.home,
                 &previous_record,
                 self.manifest,
                 &self.domain,
@@ -1588,6 +1680,7 @@ impl Runtime for NativeRuntime<'_> {
         }
         if !super::wait_healthy(&self.url, Duration::from_secs(60)).await {
             return Err(reconcile_github_error(
+                &self.home,
                 &previous_record,
                 self.manifest,
                 &self.domain,
@@ -1600,6 +1693,7 @@ impl Runtime for NativeRuntime<'_> {
             &format!("{receipt}\n"),
         ) {
             return Err(reconcile_github_error(
+                &self.home,
                 &previous_record,
                 self.manifest,
                 &self.domain,
@@ -1610,6 +1704,7 @@ impl Runtime for NativeRuntime<'_> {
         let journal = github_update_path(&previous_record.config_dir);
         if let Err(error) = atomic_private(&journal, &format!("{committed}\n")) {
             return Err(reconcile_github_error(
+                &self.home,
                 &previous_record,
                 self.manifest,
                 &self.domain,
@@ -1678,12 +1773,11 @@ pub(crate) async fn start(
     reject_symlink(&home.join("Library/LaunchAgents"), "LaunchAgents directory")?;
     reject_symlink(&config_dir, "configuration directory")?;
     reject_symlink(&data_dir, "data directory")?;
+    let old_label = legacy_service_label(home, &options.project);
+    let old_plist = legacy_plist_path(home, &options.project);
     let mut record = Record {
         label: service_label(home, &options.project),
-        plist: home.join("Library").join("LaunchAgents").join(format!(
-            "com.counterbranch.agentscm.{}.plist",
-            options.project
-        )),
+        plist: plist_path(home, &options.project),
         config_dir,
         data_dir,
         executable_sha256: executable_digest(&executable)?,
@@ -1695,11 +1789,18 @@ pub(crate) async fn start(
         slack_files: BTreeMap::new(),
     };
     let domain = user_domain()?;
-    let target = format!("{domain}/{}", record.label);
-    let mut service_was_loaded = native_service_loaded(&target, &record.label)?;
+    let new_target = format!("{domain}/{}", record.label);
+    let old_target = format!("{domain}/{old_label}");
+    let mut active_label = existing
+        .as_ref()
+        .filter(|saved| matches_known_identity(home, &options.project, &saved.label, &saved.plist))
+        .map(|saved| saved.label.clone())
+        .unwrap_or_else(|| record.label.clone());
+    let mut active_target = format!("{domain}/{active_label}");
+    let mut service_was_loaded = native_service_loaded(&active_target, &active_label)?;
     let mut service_loaded = service_was_loaded;
     if github_update_exists(&record.config_dir)? {
-        recover_github_update(&record, manifest, &domain).await?;
+        recover_github_update(home, &record, manifest, &domain).await?;
         service_was_loaded = true;
         service_loaded = true;
     }
@@ -1708,32 +1809,97 @@ pub(crate) async fn start(
         .join("secrets/.slack-rollback")
         .symlink_metadata()
         .is_ok();
-    if pending_slack && service_loaded {
-        stop_native_service(&target)?;
-        service_loaded = false;
+    if pending_slack {
+        if service_loaded {
+            stop_native_service(&active_target)?;
+            service_loaded = false;
+        }
+        if active_label != record.label && native_service_loaded(&new_target, &record.label)? {
+            stop_native_service(&new_target)?;
+        }
     }
     recover_pending_slack(
         &options.project,
         &record.data_dir,
         &receipt_path(&record.config_dir),
         &record.plist,
+        &old_plist,
         manifest,
     )?;
     existing = manifest.native_hub.clone();
+    let post_recovery_label = existing
+        .as_ref()
+        .filter(|saved| matches_known_identity(home, &options.project, &saved.label, &saved.plist))
+        .map(|saved| saved.label.clone())
+        .unwrap_or_else(|| record.label.clone());
+    if post_recovery_label != active_label {
+        active_label = post_recovery_label;
+        active_target = format!("{domain}/{active_label}");
+        service_loaded = native_service_loaded(&active_target, &active_label)?;
+        service_was_loaded = service_was_loaded || service_loaded;
+    }
     if let Some(existing) = existing.as_ref() {
         if existing.project != options.project
             || existing.port != options.port
-            || existing.label != record.label
+            || !matches_known_identity(home, &options.project, &existing.label, &existing.plist)
             || existing.config_dir != record.config_dir
             || existing.data_dir != record.data_dir
-            || existing.plist != record.plist
             || std::fs::read(&existing.plist)
                 .ok()
                 .is_none_or(|bytes| sha_hex(&bytes) != existing.plist_sha256)
         {
             return Err("The recorded native Hub identity or LaunchAgent has drifted; refusing to replace it.".into());
         }
-        record.plist = existing.plist.clone();
+        if existing.label != record.label || existing.plist != record.plist {
+            if record.plist.exists() {
+                return Err("A native Hub LaunchAgent already exists without a quickstart ownership record; refusing to replace it.".into());
+            }
+            if native_service_loaded(&new_target, &record.label)? {
+                return Err("A native Hub LaunchAgent is already loaded under the migrated label without an ownership record; refusing to replace it.".into());
+            }
+        } else {
+            match old_plist.symlink_metadata() {
+                Ok(metadata) if metadata.file_type().is_symlink() => {
+                    return Err(
+                        "A legacy native Hub LaunchAgent symbolic link exists alongside the migrated record; refusing to continue."
+                            .into(),
+                    );
+                }
+                Ok(_) => {
+                    let mut legacy_expected = existing.clone();
+                    legacy_expected.label = old_label.clone();
+                    legacy_expected.plist = old_plist.clone();
+                    let expected_bytes =
+                        plist_text(&legacy_expected, &existing.environment).into_bytes();
+                    let actual_bytes =
+                        std::fs::read(&old_plist).map_err(|error| error.to_string())?;
+                    if actual_bytes != expected_bytes {
+                        return Err(
+                            "A legacy native Hub LaunchAgent still exists alongside the migrated record and does not match the current configuration; refusing to replace or remove it."
+                                .into(),
+                        );
+                    }
+                    if native_service_loaded(&old_target, &old_label)? {
+                        stop_native_service(&old_target)?;
+                    }
+                    std::fs::remove_file(&old_plist).map_err(|error| {
+                        format!(
+                            "Removing the leftover legacy LaunchAgent {} failed: {error}",
+                            old_plist.display()
+                        )
+                    })?;
+                }
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                    if native_service_loaded(&old_target, &old_label)? {
+                        return Err(
+                            "A legacy native Hub LaunchAgent is still loaded alongside the migrated Hub; stop it before rerunning quickstart."
+                                .into(),
+                        );
+                    }
+                }
+                Err(error) => return Err(error.to_string()),
+            }
+        }
         record.environment = existing.environment.clone();
         record.slack_files = existing.slack_files.clone();
         validate_slack_state(&record.data_dir, &record.environment, &record.slack_files)?;
@@ -1743,8 +1909,10 @@ pub(crate) async fn start(
         if retained.slack_files != existing.slack_files {
             return Err("The native Hub ownership receipt has drifted.".into());
         }
-    } else if record.plist.exists() {
+    } else if record.plist.exists() || old_plist.exists() {
         return Err("A native Hub LaunchAgent already exists without a quickstart ownership record; refusing to replace it.".into());
+    } else if native_service_loaded(&old_target, &old_label)? {
+        return Err("A legacy native Hub LaunchAgent is already loaded without a quickstart ownership record; refusing to replace it.".into());
     } else if record.config_dir.exists() {
         let receipt = load_receipt(&record.config_dir, &options.project)?;
         record.environment = receipt.environment;
@@ -1777,7 +1945,11 @@ pub(crate) async fn start(
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
         Err(error) => return Err(error.to_string()),
     };
-    let prior_plist = match std::fs::read(&record.plist) {
+    let prior_plist_path = existing
+        .as_ref()
+        .map(|saved| saved.plist.clone())
+        .unwrap_or_else(|| record.plist.clone());
+    let prior_plist = match std::fs::read(&prior_plist_path) {
         Ok(bytes) => Some(bytes),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
         Err(error) => return Err(error.to_string()),
@@ -1798,6 +1970,7 @@ pub(crate) async fn start(
                 receipt: &receipt_file,
                 prior_receipt: &prior_receipt,
                 plist: &plist,
+                prior_plist_path: &prior_plist_path,
                 prior_plist: &prior_plist,
                 manifest,
                 prior_record: &existing,
@@ -1805,7 +1978,13 @@ pub(crate) async fn start(
                 restart_previous,
             },
             cause,
-            || launchctl(&["bootstrap", &domain, &plist.display().to_string()]),
+            || {
+                launchctl(&[
+                    "bootstrap",
+                    &domain,
+                    &prior_plist_path.display().to_string(),
+                ])
+            },
         )
     };
     let slack_will_change = options.slack.as_ref().is_some_and(|bundle| {
@@ -1817,7 +1996,7 @@ pub(crate) async fn start(
         files != record.slack_files
     });
     if slack_will_change && service_loaded {
-        launchctl(&["bootout", &target])?;
+        launchctl(&["bootout", &active_target])?;
         service_loaded = false;
     }
     let mut slack_swap = None;
@@ -1889,7 +2068,9 @@ pub(crate) async fn start(
     let text = plist_text(&record, &environment);
     record.plist_sha256 = sha_hex(text.as_bytes());
     let unchanged = existing.as_ref().is_some_and(|previous| {
-        previous.executable == record.executable
+        previous.label == record.label
+            && previous.plist == record.plist
+            && previous.executable == record.executable
             && previous.executable_sha256 == record.executable_sha256
             && previous.plist_sha256 == record.plist_sha256
             && previous.environment == record.environment
@@ -1918,7 +2099,7 @@ pub(crate) async fn start(
             ));
         }
         if service_loaded {
-            let _ = launchctl(&["bootout", &target]);
+            let _ = launchctl(&["bootout", &active_target]);
         }
         launchctl(&["bootstrap", &domain, &record.plist.display().to_string()])
     };
@@ -1931,6 +2112,7 @@ pub(crate) async fn start(
         ));
     }
     let mut runtime = NativeRuntime {
+        home: home.to_owned(),
         url: format!("http://127.0.0.1:{}", options.port),
         record,
         environment,
@@ -1976,6 +2158,28 @@ pub(crate) async fn start(
     if let Some(swap) = slack_swap.as_mut() {
         swap.commit()?;
     }
+    if let Some(previous) = existing.as_ref()
+        && previous.plist != runtime.record.plist
+    {
+        match previous.plist.symlink_metadata() {
+            Ok(metadata) if metadata.file_type().is_symlink() => {
+                return Err(format!(
+                    "The migrated native Hub is running, but the legacy LaunchAgent {} became a symbolic link; refusing to remove it.",
+                    previous.plist.display()
+                ));
+            }
+            Ok(_) => {
+                std::fs::remove_file(&previous.plist).map_err(|error| {
+                    format!(
+                        "The migrated native Hub is running, but removing the legacy LaunchAgent {} failed: {error}",
+                        previous.plist.display()
+                    )
+                })?;
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error.to_string()),
+        }
+    }
     let started = hub_setup::finish(&mut runtime, ui, login, preset, tty, repo).await?;
     runtime.manifest.native_hub = Some(runtime.record);
     save_manifest_durable(runtime.manifest)?;
@@ -1997,14 +2201,9 @@ pub(crate) fn uninstall(manifest: &mut Manifest, home: &Path, wipe: bool) -> Res
         .ok_or_else(|| "The native Hub has no installation record.".to_owned())?;
     let native_root = home.join(".agentscm").join("hub-native");
     if !crate::quickstart::valid_hub_project(&recorded.project)
-        || recorded.label != service_label(home, &recorded.project)
+        || !matches_known_identity(home, &recorded.project, &recorded.label, &recorded.plist)
         || recorded.config_dir != native_root.join(&recorded.project)
         || recorded.data_dir != recorded.config_dir.join("data")
-        || recorded.plist
-            != home.join("Library").join("LaunchAgents").join(format!(
-                "com.counterbranch.agentscm.{}.plist",
-                recorded.project
-            ))
     {
         return Err(
             "The recorded native Hub identity has drifted; refusing to stop or delete it.".into(),
@@ -2016,7 +2215,7 @@ pub(crate) fn uninstall(manifest: &mut Manifest, home: &Path, wipe: bool) -> Res
     reject_symlink(&home.join("Library/LaunchAgents"), "LaunchAgents directory")?;
     reject_symlink(&recorded.config_dir, "configuration directory")?;
     reject_symlink(&recorded.data_dir, "data directory")?;
-    let record = settle_github_update_for_uninstall(&recorded, manifest)?;
+    let record = settle_github_update_for_uninstall(home, &recorded, manifest)?;
     let plist = match std::fs::read(&record.plist) {
         Ok(bytes) => Some(bytes),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
@@ -2093,7 +2292,7 @@ mod tests {
             incomplete: false,
             stdout_valid_utf8: true,
         };
-        let label = "com.counterbranch.agentscm.test";
+        let label = "dev.agentscm.test";
         assert!(service_absent(
             &output(
                 Some(113),
@@ -2118,7 +2317,7 @@ mod tests {
 
     fn fixture(root: &Path) -> Record {
         Record {
-            label: "com.counterbranch.agentscm.test".into(),
+            label: "dev.agentscm.test".into(),
             plist: root.join("test.plist"),
             config_dir: root.join("config"),
             data_dir: root.join("data"),
@@ -2283,6 +2482,7 @@ mod tests {
             &data,
             &receipt_path(&native),
             &plist,
+            &plist,
             &mut manifest,
             |_| Ok(()),
         )
@@ -2408,6 +2608,7 @@ mod tests {
             "work",
             &data,
             &receipt_path(&native),
+            &plist,
             &plist,
             &mut recovered_manifest,
             |_| Ok(()),
@@ -2538,6 +2739,7 @@ mod tests {
                 receipt: &receipt_path(&native),
                 prior_receipt: &Some(prior_receipt),
                 plist: &plist,
+                prior_plist_path: &plist,
                 prior_plist: &Some(old_plist),
                 manifest: &mut rollback_manifest,
                 prior_record: &Some(current_record),
@@ -2559,5 +2761,288 @@ mod tests {
         std::fs::write(target.join("bot-token"), "changed").unwrap();
         assert!(load_receipt(&native, "work").is_err());
         assert!(validate_slack_state(&data, &environment, &files).is_err());
+    }
+
+    #[test]
+    fn known_identity_accepts_paired_current_or_legacy_and_rejects_mixed() {
+        let home = Path::new("/Users/example");
+        let new_label = service_label(home, "work");
+        let old_label = legacy_service_label(home, "work");
+        let new_plist = plist_path(home, "work");
+        let old_plist = legacy_plist_path(home, "work");
+
+        assert!(new_label.starts_with("dev.agentscm.work."));
+        assert!(old_label.starts_with("com.counterbranch.agentscm.work."));
+        assert!(new_plist.ends_with("Library/LaunchAgents/dev.agentscm.work.plist"));
+        assert!(old_plist.ends_with("Library/LaunchAgents/com.counterbranch.agentscm.work.plist"));
+
+        assert!(matches_known_identity(home, "work", &new_label, &new_plist));
+        assert!(matches_known_identity(home, "work", &old_label, &old_plist));
+        assert!(!matches_known_identity(
+            home, "work", &old_label, &new_plist
+        ));
+        assert!(!matches_known_identity(
+            home, "work", &new_label, &old_plist
+        ));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn migration_rollback_removes_new_plist_and_restores_legacy_plist() {
+        let temp = tempfile::tempdir().unwrap();
+        let home = temp.path();
+        let native = home.join(".agentscm/hub-native/work");
+        let data = native.join("data");
+        std::fs::create_dir_all(data.join("secrets")).unwrap();
+        let legacy_plist = legacy_plist_path(home, "work");
+        let new_plist = plist_path(home, "work");
+        std::fs::create_dir_all(new_plist.parent().unwrap()).unwrap();
+
+        let prior_plist_bytes = b"legacy launch agent".to_vec();
+        atomic_private(&legacy_plist, "legacy launch agent").unwrap();
+        atomic_private(&new_plist, "new launch agent").unwrap();
+
+        let environment = base_environment(&data);
+        let prior_receipt = serde_json::to_vec_pretty(&Receipt {
+            project: "work".into(),
+            environment: environment.clone(),
+            slack_files: BTreeMap::new(),
+        })
+        .unwrap();
+        atomic_private(
+            &receipt_path(&native),
+            std::str::from_utf8(&prior_receipt).unwrap(),
+        )
+        .unwrap();
+
+        let mut old_record = fixture(home);
+        old_record.project = "work".into();
+        old_record.label = legacy_service_label(home, "work");
+        old_record.plist = legacy_plist.clone();
+        old_record.config_dir = native.clone();
+        old_record.data_dir = data.clone();
+        old_record.environment = environment;
+        old_record.plist_sha256 = sha_hex(&prior_plist_bytes);
+
+        let mut new_record = old_record.clone();
+        new_record.label = service_label(home, "work");
+        new_record.plist = new_plist.clone();
+        new_record.plist_sha256 = sha_hex(b"new launch agent");
+
+        let mut manifest = Manifest {
+            native_hub: Some(new_record),
+            ..Manifest::default()
+        };
+        let mut swap = None;
+        let restarted = std::cell::Cell::new(false);
+        let message = restore_native_update_with(
+            NativeRollback {
+                swap: &mut swap,
+                receipt: &receipt_path(&native),
+                prior_receipt: &Some(prior_receipt),
+                plist: &new_plist,
+                prior_plist_path: &legacy_plist,
+                prior_plist: &Some(prior_plist_bytes.clone()),
+                manifest: &mut manifest,
+                prior_record: &Some(old_record.clone()),
+                retain: &None,
+                restart_previous: true,
+            },
+            "bootstrap failed",
+            |_| Ok(()),
+            || {
+                restarted.set(true);
+                Ok(())
+            },
+        );
+        assert!(
+            message.contains("previous native Hub configuration was restored"),
+            "{message}"
+        );
+        assert!(restarted.get());
+        assert!(
+            !new_plist.exists(),
+            "failed new plist must be removed on rollback"
+        );
+        assert_eq!(std::fs::read(&legacy_plist).unwrap(), prior_plist_bytes);
+        assert_eq!(manifest.native_hub, Some(old_record));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn recover_pending_slack_accepts_legacy_plist_and_restores_it() {
+        let temp = tempfile::tempdir().unwrap();
+        let home = temp.path();
+        let native = home.join(".agentscm/hub-native/work");
+        let data = native.join("data");
+        let target = data.join("secrets/slack");
+        let legacy_plist = legacy_plist_path(home, "work");
+        let new_plist = plist_path(home, "work");
+        std::fs::create_dir_all(new_plist.parent().unwrap()).unwrap();
+
+        let old_plist_bytes = b"legacy slack plist".to_vec();
+        atomic_private(&legacy_plist, "legacy slack plist").unwrap();
+        let environment = base_environment(&data);
+        let mut old_record = fixture(home);
+        old_record.project = "work".into();
+        old_record.label = legacy_service_label(home, "work");
+        old_record.plist = legacy_plist.clone();
+        old_record.config_dir = native.clone();
+        old_record.data_dir = data.clone();
+        old_record.environment = environment.clone();
+        old_record.plist_sha256 = sha_hex(&old_plist_bytes);
+
+        let prior_receipt = serde_json::to_vec_pretty(&Receipt {
+            project: "work".into(),
+            environment,
+            slack_files: BTreeMap::new(),
+        })
+        .unwrap();
+        atomic_private(
+            &receipt_path(&native),
+            std::str::from_utf8(&prior_receipt).unwrap(),
+        )
+        .unwrap();
+
+        let (_files, mut interrupted) = install_slack_bundle(
+            &data,
+            &receipt_path(&native),
+            &synthetic_bundle(&target),
+            SlackInstallPrior {
+                files: &BTreeMap::new(),
+                receipt: Some(&prior_receipt),
+                record: Some(&old_record),
+                plist_path: &new_plist,
+                plist: Some(&old_plist_bytes),
+            },
+        )
+        .unwrap();
+        atomic_private(&new_plist, "partial migrated plist").unwrap();
+        interrupted.as_mut().unwrap().active = false;
+        drop(interrupted);
+
+        let mut manifest = Manifest {
+            native_hub: Some(old_record.clone()),
+            ..Manifest::default()
+        };
+        recover_pending_slack_with(
+            "work",
+            &data,
+            &receipt_path(&native),
+            &new_plist,
+            &legacy_plist,
+            &mut manifest,
+            |_| Ok(()),
+        )
+        .unwrap();
+        assert!(!new_plist.exists(), "partial new plist must be cleaned up");
+        assert_eq!(std::fs::read(&legacy_plist).unwrap(), old_plist_bytes);
+        assert_eq!(manifest.native_hub, Some(old_record));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn recover_pending_slack_commit_refuses_tampered_legacy_plist_and_keeps_backup() {
+        let temp = tempfile::tempdir().unwrap();
+        let home = temp.path();
+        let native = home.join(".agentscm/hub-native/work");
+        let data = native.join("data");
+        let target = data.join("secrets/slack");
+        let legacy_plist = legacy_plist_path(home, "work");
+        let new_plist = plist_path(home, "work");
+        std::fs::create_dir_all(new_plist.parent().unwrap()).unwrap();
+
+        let old_plist_bytes = b"legacy slack plist".to_vec();
+        atomic_private(&legacy_plist, "legacy slack plist").unwrap();
+        let environment = base_environment(&data);
+        let mut old_record = fixture(home);
+        old_record.project = "work".into();
+        old_record.label = legacy_service_label(home, "work");
+        old_record.plist = legacy_plist.clone();
+        old_record.config_dir = native.clone();
+        old_record.data_dir = data.clone();
+        old_record.environment = environment.clone();
+        old_record.plist_sha256 = sha_hex(&old_plist_bytes);
+
+        let prior_receipt = serde_json::to_vec_pretty(&Receipt {
+            project: "work".into(),
+            environment: environment.clone(),
+            slack_files: BTreeMap::new(),
+        })
+        .unwrap();
+        atomic_private(
+            &receipt_path(&native),
+            std::str::from_utf8(&prior_receipt).unwrap(),
+        )
+        .unwrap();
+
+        let bundle = synthetic_bundle(&target);
+        let (new_files, mut interrupted) = install_slack_bundle(
+            &data,
+            &receipt_path(&native),
+            &bundle,
+            SlackInstallPrior {
+                files: &BTreeMap::new(),
+                receipt: Some(&prior_receipt),
+                record: Some(&old_record),
+                plist_path: &new_plist,
+                plist: Some(&old_plist_bytes),
+            },
+        )
+        .unwrap();
+        let new_plist_bytes = b"committed new plist".to_vec();
+        atomic_private(&new_plist, "committed new plist").unwrap();
+        interrupted.as_mut().unwrap().active = false;
+        drop(interrupted);
+
+        let mut new_env = environment;
+        new_env.insert(
+            "AGENTSCM_SLACK_FILE".into(),
+            bundle.config.display().to_string(),
+        );
+        let mut new_record = old_record.clone();
+        new_record.label = service_label(home, "work");
+        new_record.plist = new_plist.clone();
+        new_record.plist_sha256 = sha_hex(&new_plist_bytes);
+        new_record.environment = new_env;
+        new_record.slack_files = new_files;
+
+        // Tamper with legacy plist so commit cleanup must refuse and retain backup.
+        atomic_private(&legacy_plist, "tampered legacy plist").unwrap();
+        let mut manifest = Manifest {
+            native_hub: Some(new_record.clone()),
+            ..Manifest::default()
+        };
+        let err = recover_pending_slack_with(
+            "work",
+            &data,
+            &receipt_path(&native),
+            &new_plist,
+            &legacy_plist,
+            &mut manifest,
+            |_| Ok(()),
+        )
+        .unwrap_err();
+        assert!(
+            err.contains("legacy native Hub LaunchAgent changed"),
+            "{err}"
+        );
+        assert!(data.join("secrets/.slack-rollback").exists());
+        assert!(legacy_plist.exists());
+
+        // Restore the exact legacy plist and retry commit: cleanup now succeeds.
+        atomic_private(&legacy_plist, "legacy slack plist").unwrap();
+        recover_pending_slack_with(
+            "work",
+            &data,
+            &receipt_path(&native),
+            &new_plist,
+            &legacy_plist,
+            &mut manifest,
+            |_| Ok(()),
+        )
+        .unwrap();
+        assert!(!legacy_plist.exists());
+        assert!(!data.join("secrets/.slack-rollback").exists());
     }
 }
