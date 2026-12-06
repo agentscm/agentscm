@@ -234,7 +234,7 @@ authenticated approvers, signed approvals, and policy-derived approval rules.
 
 There are two complementary signals. **Declared intents** say what an agent is
 about to edit, before it edits. **Git collision scans** report what branches
-and worktrees have already changed. Both are advisory.
+and worktrees have already changed. Neither is a lock.
 
 **Declared intents (hub).** An agent SHOULD announce an intent before editing.
 On the hub, an agent token announces:
@@ -269,8 +269,10 @@ On the hub, an agent token announces:
 
 See [hub](../hub.md#intents-and-notices) for routes, limits and error cases.
 
-Intents are advisory. They are not locks: a conforming tool MUST NOT block an
-edit because another intent overlaps it.
+Intents are not locks. A conforming tool MAY refuse the first edit that
+overlaps another session's intent, once per session, file and hold, naming the holder.
+It MUST let a repeat of that edit through, and MUST let the edit through when
+the check itself fails.
 
 **Git collision scans.** `agentscm collisions` (CLI) and `GET /v1/collisions`
 (served with `--collisions-repo`) need no ledger or hub. See
