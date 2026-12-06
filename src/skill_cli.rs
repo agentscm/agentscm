@@ -93,6 +93,10 @@ pub enum SkillCommand {
         detail_json: Option<PathBuf>,
         #[arg(long)]
         branch: Option<String>,
+        /// Your native session ID. A reviewer passes it so its own Stop hook does not hold it at
+        /// the author's step.
+        #[arg(long)]
+        session: Option<String>,
     },
     /// Stop-hook mode: read the hook JSON on standard input and block while a gate needs the agent.
     Stop {
@@ -130,6 +134,7 @@ pub async fn run(data_dir: &Path, command: SkillCommand) -> Result<()> {
             skill,
             detail_json,
             branch,
+            session,
         } => {
             let args = EvidenceArgs {
                 gate,
@@ -140,8 +145,9 @@ pub async fn run(data_dir: &Path, command: SkillCommand) -> Result<()> {
                 skill,
                 detail_json,
                 branch,
+                session,
             };
-            record(args).await
+            record(data_dir, args).await
         }
         SkillCommand::Stop { agent } => {
             let agent = match agent {
@@ -830,6 +836,7 @@ async fn status(branch: Option<String>, as_json: bool) -> Result<()> {
 }
 
 struct EvidenceArgs {
+    session: Option<String>,
     gate: String,
     kind: String,
     summary: String,
@@ -840,7 +847,7 @@ struct EvidenceArgs {
     branch: Option<String>,
 }
 
-async fn record(args: EvidenceArgs) -> Result<()> {
+async fn record(data_dir: &Path, args: EvidenceArgs) -> Result<()> {
     let root = repo_root(&cwd()?)?;
     let branch = args
         .branch
@@ -871,18 +878,17 @@ async fn record(args: EvidenceArgs) -> Result<()> {
         assurance: Assurance::SelfReported,
         summary: args.summary,
         url: args.url,
-        branch: Some(branch),
+        branch: Some(branch.clone()),
         pull_request: args.pull_request,
         detail,
     };
     let hub = Hub::for_dir(&root)?;
+    let mut body = serde_json::to_value(&evidence)?;
+    if let Some(session) = &args.session {
+        body["session"] = json!(session);
+    }
     let (code, body) = hub
-        .call(
-            reqwest::Method::POST,
-            "evidence",
-            &[],
-            Some(&serde_json::to_value(&evidence)?),
-        )
+        .call(reqwest::Method::POST, "evidence", &[], Some(&body))
         .await?;
     if code == 409 {
         return Err(invalid(format!(
@@ -898,6 +904,9 @@ async fn record(args: EvidenceArgs) -> Result<()> {
         )));
     }
     agentscm::hub::reply::print(&body, false, render)?;
+    if let (EvidenceKind::IndependentReview, Some(session)) = (kind, &args.session) {
+        mark_reviewer(data_dir, &root, &branch, session);
+    }
     println!("Evidence recorded as self-reported.");
     Ok(())
 }
@@ -908,6 +917,56 @@ async fn record(args: EvidenceArgs) -> Result<()> {
 fn allow(why: impl std::fmt::Display) -> Value {
     eprintln!("agentscm skill stop: {why}; not blocking");
     json!({})
+}
+
+/// Names of the lock's adopted skills that have a gate enforced at Stop. A repository skill
+/// counts once its manifest and procedure resolve, as `skill list` shows them.
+fn stop_skills(root: &Path, lock: &SkillLock) -> Vec<String> {
+    let local = supported::local_skills(&local_bundles(root, lock));
+    supported::resolve_with(lock, &local)
+        .into_iter()
+        .filter(|p| p.status == AdoptionStatus::Adopted)
+        .filter(|p| {
+            let entry = match p.pin.source.repo_local_path() {
+                Some(path) => local.iter().find(|l| l.path == path).map(|l| &l.entry),
+                None => supported::catalog_entry_by_sha256(&p.pin.sha256),
+            };
+            entry.is_some_and(|e| {
+                e.manifest
+                    .gates
+                    .iter()
+                    .any(|g| g.enforce.contains(&supported::Enforce::Stop))
+            })
+        })
+        .map(|p| p.pin.name)
+        .collect()
+}
+
+/// A session that recorded an independent review is not the author, so the author's gates must
+/// not hold it. The marker is keyed by that session's native ID, which the Stop hook also
+/// receives, so the author's session in the same checkout is still held. A reviewer that did not
+/// pass `--session` (or records through MCP) is held until the continuation cap.
+fn reviewer_marker(data_dir: &Path, root: &Path, branch: &str, session: &str) -> PathBuf {
+    use sha2::{Digest, Sha256};
+    let mut h = Sha256::new();
+    h.update(root.as_os_str().as_encoded_bytes());
+    h.update([0]);
+    h.update(branch.as_bytes());
+    h.update([0]);
+    h.update(session.as_bytes());
+    data_dir
+        .join("skill-reviewer")
+        .join(format!("{:x}", h.finalize()))
+}
+
+fn mark_reviewer(data_dir: &Path, root: &Path, branch: &str, session: &str) {
+    let path = reviewer_marker(data_dir, root, branch, session);
+    // Best effort: without the marker the reviewer is only held until the cap.
+    if let Some(dir) = path.parent()
+        && std::fs::create_dir_all(dir).is_ok()
+    {
+        let _ = std::fs::write(path, b"");
+    }
 }
 
 enum Verdict {
@@ -922,11 +981,13 @@ fn bound(text: &str) -> String {
 /// Only gates the agent can act on block; ci, approval, merge and post_merge never do. A local
 /// HEAD the run has not seen blocks at any gate before the merge: the evidence is for an older
 /// commit, so the tests and the review must be redone.
-fn verdict_for_run(view: &RunView, local_head: Option<&str>) -> Verdict {
+fn verdict_for_run(view: &RunView, local_head: Option<&str>, reviewer: bool) -> Verdict {
     let before_merge = view
         .current_gate
         .as_deref()
         .is_some_and(|g| !matches!(g, "merge" | "post_merge"));
+    // The stale-head advice below is pr-gate's tests-and-review loop; other skills block on their gate.
+    let local_head = local_head.filter(|_| view.skill.name == DEFAULT_SKILL);
     if let Some(local) = local_head.filter(|l| before_merge && *l != view.head_sha) {
         let short = |s: &str| s.chars().take(7).collect::<String>();
         // The hub refuses evidence for a head the run already moved past, so asking for tests on
@@ -951,6 +1012,14 @@ fn verdict_for_run(view: &RunView, local_head: Option<&str>) -> Verdict {
             short(local)
         )));
     }
+    // A reviewer cannot do the author's step; the review gate itself is theirs to finish.
+    let authors_step = view
+        .gates
+        .iter()
+        .any(|g| Some(&g.id) == view.current_gate.as_ref() && g.by == supported::Role::Author);
+    if reviewer && authors_step {
+        return Verdict::Allow;
+    }
     if supported::stop_blocks(view) {
         Verdict::Block(bound(&view.next_action))
     } else {
@@ -958,7 +1027,22 @@ fn verdict_for_run(view: &RunView, local_head: Option<&str>) -> Verdict {
     }
 }
 
-async fn decide(root: &Path, branch: &str, default: &str) -> std::result::Result<Verdict, String> {
+async fn hub_adopts_any(hub: &Hub, skills: &[String]) -> std::result::Result<bool, String> {
+    for name in skills {
+        if hub.adopted(name).await.map_err(|e| e.to_string())? {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+async fn decide(
+    root: &Path,
+    branch: &str,
+    default: &str,
+    skills: &[String],
+    reviewer: bool,
+) -> std::result::Result<Verdict, String> {
     let hub = Hub::for_dir(root).map_err(|e| e.to_string())?;
     let (code, body) = hub
         .call(
@@ -972,24 +1056,33 @@ async fn decide(root: &Path, branch: &str, default: &str) -> std::result::Result
     match code {
         200 => {
             let view = decode_run(code, body).map_err(|e| e.to_string())?;
+            // The branch's run may belong to a skill this checkout does not enforce at Stop.
+            if !skills.contains(&view.skill.name) {
+                return Ok(Verdict::Allow);
+            }
             let local_head = git(root, &["rev-parse", "HEAD"]);
-            Ok(verdict_for_run(&view, local_head.as_deref()))
+            Ok(verdict_for_run(&view, local_head.as_deref(), reviewer))
         }
         // No run: a lock the Hub has not adopted yet cannot have one, and must not block.
-        404 if !hub
-            .adopted(DEFAULT_SKILL)
-            .await
-            .map_err(|e| e.to_string())? =>
-        {
-            Err(format!(
-                "{DEFAULT_SKILL} is pinned in {LOCK_PATH} here but not adopted on the hub yet: adoption takes effect once the lock is on the default branch (forge connected), or run `agentscm skill report-adoption` when no forge is connected"
-            ))
+        404 if !hub_adopts_any(&hub, skills).await? => Err(format!(
+            "Skill {} is pinned in {LOCK_PATH} here but not adopted on the hub yet: adoption takes effect once the lock is on the default branch (forge connected), or run `agentscm skill report-adoption` when no forge is connected",
+            skills.join(" and ")
+        )),
+        // Only a missing run needs the (git-spawning) commit count. Only pr-gate starts a run
+        // from the branch gate; a skill that has not started has nothing to block on.
+        404 => {
+            let pr_gate = skills.iter().any(|s| s == DEFAULT_SKILL)
+                && hub
+                    .adopted(DEFAULT_SKILL)
+                    .await
+                    .map_err(|e| e.to_string())?;
+            if pr_gate && commits_ahead(root, default).is_some_and(|n| n > 0) {
+                return Ok(Verdict::Block(format!(
+                    "This repository adopted pr-gate and branch {branch} has commits but no run. Start it: agentscm skill evidence --gate branch --kind task_branch --summary \"<what this branch is for>\""
+                )));
+            }
+            Ok(Verdict::Allow)
         }
-        // Only a missing run needs the (git-spawning) commit count.
-        404 if commits_ahead(root, default).is_some_and(|n| n > 0) => Ok(Verdict::Block(format!(
-            "This repository adopted pr-gate and branch {branch} has commits but no run. Start it: agentscm skill evidence --gate branch --kind task_branch --summary \"<what this branch is for>\""
-        ))),
-        404 => Ok(Verdict::Allow),
         other => Err(format!("the Hub returned status {other}")),
     }
 }
@@ -1012,14 +1105,12 @@ pub async fn stop(data_dir: &Path, agent: StopAgent, mut stdin: impl Read) -> Va
     let Some(root) = dir.as_deref().and_then(|d| repo_root(d).ok()) else {
         return allow("not a Git repository");
     };
-    let adopted = match read_lock(&root) {
-        Ok(Some(lock)) => supported::resolve(&lock)
-            .iter()
-            .any(|p| p.pin.name == DEFAULT_SKILL && p.status == AdoptionStatus::Adopted),
-        Ok(None) => false,
+    let skills = match read_lock(&root) {
+        Ok(Some(lock)) => stop_skills(&root, &lock),
+        Ok(None) => Vec::new(),
         Err(e) => return allow(format!("unreadable lock file: {e}")),
     };
-    if !adopted {
+    if skills.is_empty() {
         return json!({});
     }
     let Some(branch) = current_branch(&root) else {
@@ -1034,7 +1125,11 @@ pub async fn stop(data_dir: &Path, agent: StopAgent, mut stdin: impl Read) -> Va
         Ok(Prepared::Run(guard)) => guard,
         Err(e) => return allow(e),
     };
-    let result = match decide(&root, &branch, &default).await {
+    let reviewer = input
+        .session_id
+        .as_deref()
+        .is_some_and(|session| reviewer_marker(data_dir, &root, &branch, session).exists());
+    let result = match decide(&root, &branch, &default, &skills, reviewer).await {
         Ok(Verdict::Block(reason)) => json!({"failures": [], "next_action": reason}),
         Ok(Verdict::Allow) => json!({"receipt": "allow", "workspace_changed_during_run": false}),
         Err(e) => return allow(e),

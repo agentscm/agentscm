@@ -185,7 +185,11 @@ impl Fixture {
     }
 
     fn stop(&self, active: bool) -> Value {
-        let payload = json!({"hook_event_name": "Stop", "session_id": "s1", "cwd": self.root,
+        self.stop_as("s1", active)
+    }
+
+    fn stop_as(&self, session: &str, active: bool) -> Value {
+        let payload = json!({"hook_event_name": "Stop", "session_id": session, "cwd": self.root,
             "stop_hook_active": active})
         .to_string();
         let out = self.run(&["stop", "--agent", "claude"], &payload);
@@ -732,4 +736,130 @@ fn report_adoption_explains_a_connected_repository_refusal() {
         out.contains("Nothing reported") && out.contains("forge connection"),
         "{out}"
     );
+}
+
+fn style_review_run(current: &str, by: &str) -> String {
+    let gate = |id: &str, by: &str| {
+        json!({"id": id, "state": "current", "by": by, "enforce": ["stop"],
+            "min_assurance": "self_reported", "assurance": null, "evidence": []})
+    };
+    json!({"run_id": "r2", "repo": "acme/widgets", "branch": "feat/x", "pull_request": 41,
+        "head_sha": "@HEAD@", "state": "open",
+        "skill": {"name": "style-review", "workflow_version": 1, "sha256": "0".repeat(64)},
+        "params": {}, "current_gate": current, "next_action": format!("Do the {current} step."),
+        "blocks_finish": true, "gates": [gate(current, by)], "stale_evidence": [],
+        "updated_at": 1})
+    .to_string()
+}
+
+fn pin_repository_skill(fx: &Fixture) {
+    write_repository_skill(&fx.root, "Read STYLE.md and the diff.\n");
+    fx.ok(&[
+        "add",
+        "style-review",
+        "--path",
+        "skills/style-review/skill.json",
+    ]);
+}
+
+#[test]
+fn stop_enforces_a_pinned_repository_skill_without_pr_gate() {
+    let routes = |run: String| {
+        vec![
+            ("by-branch", 200, run),
+            (
+                "PUT",
+                400,
+                r#"{"error":"invalid_request","message":"x"}"#.into(),
+            ),
+        ]
+    };
+    let (hub, _, head) = serve_with_head(routes(style_review_run("style_review", "reviewer")));
+    let fx = fixture(&hub);
+    *head.lock().unwrap() = fx.feature_branch();
+    pin_repository_skill(&fx);
+    let out = fx.stop(false);
+    assert_eq!(out["decision"], "block", "{out}");
+    assert_eq!(out["reason"], "Do the style_review step.");
+    // A run of a skill this checkout does not pin never blocks.
+    let mut other: Value = serde_json::from_str(&style_review_run("x", "author")).unwrap();
+    other["skill"]["name"] = json!("elsewhere");
+    let (hub, _, head) = serve_with_head(routes(other.to_string()));
+    let fx = fixture(&hub);
+    *head.lock().unwrap() = fx.feature_branch();
+    pin_repository_skill(&fx);
+    assert_eq!(fx.stop(false), json!({}));
+}
+
+#[test]
+fn a_recorded_review_releases_only_the_reviewer_session_from_the_authors_step() {
+    let (hub, seen, head) = serve_with_head(vec![
+        ("by-branch", 200, style_review_run("fix", "author")),
+        ("evidence", 200, style_review_run("fix", "author")),
+        (
+            "PUT",
+            400,
+            r#"{"error":"invalid_request","message":"x"}"#.into(),
+        ),
+    ]);
+    let fx = fixture(&hub);
+    *head.lock().unwrap() = fx.feature_branch();
+    pin_repository_skill(&fx);
+    assert_eq!(fx.stop_as("reviewer", false)["decision"], "block");
+    fx.ok(&[
+        "evidence",
+        "--skill",
+        "style-review",
+        "--gate",
+        "style_review",
+        "--kind",
+        "independent_review",
+        "--summary",
+        "reviewed",
+        "--session",
+        "reviewer",
+    ]);
+    assert!(
+        seen.lock()
+            .unwrap()
+            .iter()
+            .any(|r| r.contains("\"session\":\"reviewer\""))
+    );
+    assert_eq!(fx.stop_as("reviewer", false), json!({}));
+    // The author's session in the same checkout is still held at its own step.
+    assert_eq!(fx.stop_as("author", false)["decision"], "block");
+    // A review recorded without a session releases nobody.
+    fx.ok(&[
+        "evidence",
+        "--skill",
+        "style-review",
+        "--gate",
+        "style_review",
+        "--kind",
+        "independent_review",
+        "--summary",
+        "again",
+    ]);
+    assert_eq!(fx.stop_as("someone", false)["decision"], "block");
+}
+
+#[test]
+fn stop_with_no_lock_makes_no_hub_request_and_says_nothing() {
+    let (hub, seen) = serve(vec![("by-branch", 200, style_review_run("fix", "author"))]);
+    let fx = fixture(&hub);
+    fx.feature_branch();
+    let payload = json!({"hook_event_name": "Stop", "session_id": "s1", "cwd": fx.root,
+        "stop_hook_active": false})
+    .to_string();
+    let out = fx.run(&["stop", "--agent", "claude"], &payload);
+    assert_eq!(
+        serde_json::from_slice::<Value>(&out.stdout).unwrap(),
+        json!({})
+    );
+    assert!(
+        out.stderr.is_empty(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(seen.lock().unwrap().is_empty());
 }
