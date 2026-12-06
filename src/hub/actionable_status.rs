@@ -1175,7 +1175,7 @@ fn setup_actions(
                 StatusAction {
                     id: format!("setup:{}:{}", problem.reason.code(), problem.key),
                     kind: "agent_setup".into(),
-                    needs_you: !work_ids.is_empty(),
+                    needs_you: !work_ids.is_empty() && problem.reason.needs_a_decision(),
                     work_ids,
                     recipients: vec![viewer.clone()],
                     action: format!(

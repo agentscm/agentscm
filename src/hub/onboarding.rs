@@ -184,6 +184,9 @@ pub struct Status {
     /// When MCP first verified in this session, so the edit hook gets a fair chance to be seen.
     #[serde(skip)]
     pub mcp_since: Option<i64>,
+    /// When the edit hook first verified in this session, so MCP gets a fair chance to be seen.
+    #[serde(skip)]
+    pub native_since: Option<i64>,
     pub expires_at: i64,
     pub next_action: &'static str,
 }
@@ -197,6 +200,8 @@ struct Row {
     /// The first MCP proof since the row last lost its proof.
     mcp_first: Option<i64>,
     native: Option<i64>,
+    /// The first edit-hook proof since the row last lost its proof.
+    native_first: Option<i64>,
     updated: i64,
     closed: bool,
 }
@@ -270,6 +275,7 @@ impl Row {
             mcp_verified: mcp,
             mcp_since: mcp.then_some(self.mcp_first).flatten(),
             native_verified: native,
+            native_since: native.then_some(self.native_first).flatten(),
             expires_at: expires.min(self.principal.expires_at),
             next_action: action,
         }
@@ -445,6 +451,7 @@ impl Observations {
                 row.mcp = None;
                 row.mcp_first = None;
                 row.native = None;
+                row.native_first = None;
                 // A stale Start still invalidates its own pre-restart proof, but
                 // cannot reopen a row after an intervening end/blocker.
                 row.closed = closed || !may_open;
@@ -498,6 +505,7 @@ impl Observations {
                 row.mcp = None;
                 row.mcp_first = None;
                 row.native = None;
+                row.native_first = None;
             }
         }
         if call.blocker.is_some() {
@@ -540,6 +548,7 @@ impl Observations {
             mcp: None,
             mcp_first: None,
             native: None,
+            native_first: None,
             updated: now,
             closed: true,
         });
@@ -554,6 +563,7 @@ impl Observations {
             row.mcp = None;
             row.mcp_first = None;
             row.native = None;
+            row.native_first = None;
         } else {
             // A blocker is cleared only by new proof of BOTH transports, not a status report.
             if mcp {
@@ -562,6 +572,7 @@ impl Observations {
             }
             if native {
                 row.native = Some(now);
+                row.native_first.get_or_insert(now);
             }
             if row.mcp.is_some_and(|at| now - at < TTL)
                 && row.native.is_some_and(|at| now - at < TTL)

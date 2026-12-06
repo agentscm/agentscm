@@ -5,7 +5,7 @@
 //! this is an authorization decision or a host attestation, and no credential is read.
 
 use super::Result;
-use super::onboarding::{Blocker, Observations};
+use super::onboarding::{Blocker, Observations, Status};
 use super::store::{Principal, Store};
 
 /// A repository's newest agent token counts for this long after its expiry time, so a computer
@@ -14,7 +14,8 @@ use super::store::{Principal, Store};
 pub const RECENT_EXPIRY_SECONDS: i64 = 24 * 60 * 60;
 
 /// An edit hook unseen this long after MCP first verified is a problem; sooner, the session may
-/// simply not have edited yet.
+/// simply not have edited yet. The reverse holds too: MCP unseen this long after the edit hook
+/// first verified.
 pub const EDIT_HOOK_GRACE_SECONDS: i64 = 10 * 60;
 
 /// Why an agent cannot coordinate. `code` is stable for other surfaces to match on.
@@ -32,6 +33,8 @@ pub enum SetupReason {
     Unknown,
     /// MCP reached the Hub in a verifying session, but no native edit hook has.
     EditHookUnverified,
+    /// A native edit hook reached the Hub in a verifying session, but MCP has not.
+    McpUnverified,
     /// No agent token for the repository is valid; the newest one expired.
     TokenExpired,
     /// No agent token for the repository is valid; the newest one was revoked.
@@ -47,6 +50,7 @@ impl SetupReason {
             Self::Unsupported => "agent_unsupported",
             Self::Unknown => "agent_setup_unknown",
             Self::EditHookUnverified => "edit_hook_unverified",
+            Self::McpUnverified => "mcp_unverified",
             Self::TokenExpired => "agent_token_expired",
             Self::TokenRevoked => "agent_token_revoked",
         }
@@ -61,9 +65,16 @@ impl SetupReason {
             Self::Unsupported => "can't verify with this account",
             Self::Unknown => "reported a setup problem",
             Self::EditHookUnverified => "reached the Hub over MCP, but no edit hook has",
+            Self::McpUnverified => "reached the Hub through an edit hook, but MCP has not",
             Self::TokenExpired => "has no valid token for this repository: it expired",
             Self::TokenRevoked => "has no valid token for this repository: it was revoked",
         }
+    }
+
+    /// Whether this problem asks its person for a decision. Coordination still works through the
+    /// edit hook alone, so a missing MCP connection is flagged on the Setup page and nothing more.
+    pub fn needs_a_decision(self) -> bool {
+        self != Self::McpUnverified
     }
 
     /// What the person does about it.
@@ -84,6 +95,9 @@ impl SetupReason {
             }
             Self::EditHookUnverified => {
                 "Ask the agent to use a native edit tool on a disposable file in the same session, then call agentscm_setup_status again."
+            }
+            Self::McpUnverified => {
+                "Add or approve the AgentSCM MCP server in the agent's host and start a fresh session; edits are still coordinated by the hook meanwhile."
             }
             Self::TokenExpired | Self::TokenRevoked => {
                 "Sign this computer in to the Hub again (`agentscm hub login`) so the agent gets a new token."
@@ -112,6 +126,17 @@ pub struct SetupProblem {
     pub agent: String,
     /// Agent token ids concerned, to link the Work they lead. Never shown.
     pub tokens: Vec<String>,
+}
+
+/// The transport one side verified long enough ago that the other should have shown by now:
+/// MCP without an edit hook, or an edit hook without MCP. Neither blocks coordination.
+fn unverified_transport(status: &Status, now: i64) -> Option<SetupReason> {
+    let waited = |since: Option<i64>| since.is_some_and(|at| now - at >= EDIT_HOOK_GRACE_SECONDS);
+    match (status.mcp_verified, status.native_verified) {
+        (true, false) if waited(status.mcp_since) => Some(SetupReason::EditHookUnverified),
+        (false, true) if waited(status.native_since) => Some(SetupReason::McpUnverified),
+        _ => None,
+    }
 }
 
 /// The viewer's own problems in the repository `who` reads. Onboarding rows of a revoked
@@ -151,15 +176,10 @@ pub fn problems(
         }
         let reason = match status.blocker {
             Some(blocker) => SetupReason::of(blocker),
-            None if status.mcp_verified
-                && !status.native_verified
-                && status
-                    .mcp_since
-                    .is_some_and(|at| now - at >= EDIT_HOOK_GRACE_SECONDS) =>
-            {
-                SetupReason::EditHookUnverified
-            }
-            None => continue,
+            None => match unverified_transport(&status, now) {
+                Some(reason) => reason,
+                None => continue,
+            },
         };
         out.push(SetupProblem {
             reason,
@@ -185,4 +205,54 @@ pub fn problems(
         });
     }
     Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::hub::onboarding::Agent;
+
+    fn status(mcp: Option<i64>, native: Option<i64>) -> Status {
+        Status {
+            key: "k".into(),
+            agent: Agent::Claude,
+            session: None,
+            token: None,
+            name: "laptop".into(),
+            owner: "maria".into(),
+            client: None,
+            state: "unverified",
+            blocker: None,
+            mcp_verified: mcp.is_some(),
+            native_verified: native.is_some(),
+            mcp_since: mcp,
+            native_since: native,
+            expires_at: 0,
+            next_action: "",
+        }
+    }
+
+    /// #613 A11: a mismatch is flagged in both directions, after a grace, and never when both agree.
+    #[test]
+    fn a_mismatch_of_mcp_and_edit_hook_is_flagged_both_ways_after_the_grace() {
+        let later = 1_000 + EDIT_HOOK_GRACE_SECONDS;
+        let flagged = |status: &Status, now| unverified_transport(status, now);
+        assert_eq!(
+            flagged(&status(Some(1_000), None), later),
+            Some(SetupReason::EditHookUnverified)
+        );
+        assert_eq!(
+            flagged(&status(None, Some(1_000)), later),
+            Some(SetupReason::McpUnverified)
+        );
+        // Sooner, the other side may simply not have shown yet.
+        assert_eq!(flagged(&status(Some(1_000), None), later - 1), None);
+        assert_eq!(flagged(&status(None, Some(1_000)), later - 1), None);
+        // Both verified, or neither: nothing to flag.
+        assert_eq!(flagged(&status(Some(1_000), Some(1_000)), later), None);
+        assert_eq!(flagged(&status(None, None), later), None);
+        assert_eq!(SetupReason::McpUnverified.code(), "mcp_unverified");
+        assert!(!SetupReason::McpUnverified.needs_a_decision());
+        assert!(SetupReason::EditHookUnverified.needs_a_decision());
+    }
 }
