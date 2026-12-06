@@ -5200,6 +5200,7 @@ mod tests {
                 note: None,
                 via: None,
                 released_paths: Vec::new(),
+                source_revision: None,
                 created_at: 100,
                 seq: 2,
             });
@@ -6275,6 +6276,7 @@ mod tests {
                     kind: CoordinationResponseKind::Decline,
                     note: Some("Stop sharing this file".into()),
                     branch: None,
+                    source_revision: None,
                     via: crate::hub::handoff::Via::Agent,
                 },
                 now,

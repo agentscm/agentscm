@@ -1325,6 +1325,16 @@ pub(super) fn branch_name(branch: &str) -> Result<()> {
     Ok(())
 }
 
+/// A full commit id: the immutable source a holder pushed, never an abbreviation or a ref.
+pub(super) fn source_revision(revision: &str) -> Result<()> {
+    if !matches!(revision.len(), 40 | 64) || !revision.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err(invalid(
+            "source_revision must be a full commit id of 40 or 64 hexadecimal characters",
+        ));
+    }
+    Ok(())
+}
+
 /// Hook-only marker for a client that found Git but could not verify this checkout.
 pub const UNKNOWN_CHECKOUT: &str = "unverified";
 pub const CHECKOUT_HEADER: &str = "x-agentscm-checkout-id";

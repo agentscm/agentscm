@@ -3,7 +3,7 @@
 use serde::{Deserialize, Serialize};
 
 use super::planned_issues::{IssueCoverage, IssueFreshness, IssueIdentity, PlannedIssueSnapshot};
-use super::work::{Checkpoint, ClaimStatus, WorkItem, WorkSource, WorkState, WorkWho};
+use super::work::{Checkpoint, ClaimStatus, SourceRef, WorkItem, WorkSource, WorkState, WorkWho};
 use super::work_dependencies::WorkDependencyProjection;
 use super::work_links::WorkPrLinkTarget;
 use super::work_reconciliation::{
@@ -88,6 +88,10 @@ pub struct WorkIntentV1 {
     pub decisions: Vec<IntentCheckpoint>,
     pub scope: Vec<String>,
     pub branch: Option<String>,
+    /// The newest commit the lead recorded as pushed (a `commit` source ref on its latest
+    /// checkpoint); absent when it named none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_revision: Option<String>,
     pub pr_link: Option<WorkPrLinkTarget>,
     pub pr_links: Vec<DeclaredPrLink>,
     /// Existing structured prerequisite evaluator; prose never creates an edge.
@@ -257,6 +261,12 @@ pub(super) fn project(facts: IntentFacts<'_>) -> super::Result<WorkIntentV1> {
             .map(|s| name(s, 256, &mut cut))
             .collect(),
         branch: item.branch.as_deref().map(|s| name(s, 200, &mut cut)),
+        source_revision: item.current.as_ref().and_then(|c| {
+            c.source_refs.iter().rev().find_map(|r| match r {
+                SourceRef::Commit { oid, .. } => Some(oid.clone()),
+                _ => None,
+            })
+        }),
         pr_link: facts.declared.compatibility_link.clone(),
         pr_links: facts
             .declared

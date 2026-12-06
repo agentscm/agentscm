@@ -209,7 +209,8 @@ pub(super) fn coordination_request_at(
     let mut responses = Vec::new();
     let mut statement = tx.prepare(
         "SELECT id, operation_id, target_work, token, agent, session, owner, login,
-                target_generation, kind, note, created_at, event_seq, via, released_paths
+                target_generation, kind, note, created_at, event_seq, via, released_paths,
+                source_revision
          FROM hub_coordination_responses WHERE request = ?1 AND event_seq <= ?2
          ORDER BY CASE WHEN EXISTS (
              SELECT 1 FROM hub_coordination_targets t JOIN hub_work_items w ON w.id = t.work
@@ -241,6 +242,7 @@ pub(super) fn coordination_request_at(
                     row.get::<_, i64>(12)?,
                     row.get::<_, Option<String>>(13)?,
                     row.get::<_, Option<String>>(14)?,
+                    row.get::<_, Option<String>>(15)?,
                 ))
             },
         )?
@@ -262,6 +264,7 @@ pub(super) fn coordination_request_at(
         seq,
         via,
         released_paths,
+        source_revision,
     ) in rows
         .into_iter()
         .take(MAX_PROJECTED_COORDINATION_UPDATES as usize)
@@ -285,6 +288,7 @@ pub(super) fn coordination_request_at(
                 .map(|paths| json_value(&paths))
                 .transpose()?
                 .unwrap_or_default(),
+            source_revision,
             created_at: at,
             seq,
         });
@@ -1311,8 +1315,9 @@ impl SqliteStore {
         tx.execute(
             "INSERT INTO hub_coordination_responses
                 (id, request, operation_id, target_work, token, agent, session, owner, login,
-                 target_generation, kind, note, created_at, event_seq, via, released_paths)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16)",
+                 target_generation, kind, note, created_at, event_seq, via, released_paths,
+                 source_revision)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17)",
             params![
                 response_id,
                 request.id,
@@ -1329,7 +1334,8 @@ impl SqliteStore {
                 now,
                 seq,
                 reply.via.tag(),
-                released_paths
+                released_paths,
+                reply.source_revision
             ],
         )?;
         tx.execute(

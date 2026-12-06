@@ -213,6 +213,7 @@ struct DoneArgs {
     outcome: DoneOutcome,
     summary: Option<String>,
     branch: Option<String>,
+    source_revision: Option<String>,
 }
 
 /// What `agentscm_done` says about the Work the session leads.
@@ -1018,7 +1019,7 @@ fn tool_list(read_only: bool, all: bool, skills: bool) -> Value {
         {"name":"agentscm_coordination_ack", "description":"Acknowledge that this session received a specific coordination request version. This is a receipt, not agreement or resolution. Omit target_work_id to acknowledge a response as the requester.",
          "inputSchema":schema(json!({"session":session,"request_id":{"type":"string"},"target_work_id":{"type":"string"},"expected_updated_seq":{"type":"integer","minimum":1}}), &["session","request_id","expected_updated_seq"])},
         {"name":"agentscm_coordination_reply", "description":"As the current affected lead, report a proposed split, join, handover or decline with a brief explanation. A reply does not resolve the request. release_paths frees those requested files from your Work; otherwise change scope separately. Before freeing a changed file, commit, push and pass branch (or note unpushed).",
-         "inputSchema":schema(json!({"session":session,"request_id":{"type":"string"},"operation_id":{"type":"string"},"target_work_id":{"type":"string"},"expected_updated_seq":{"type":"integer","minimum":1},"kind":{"type":"string","enum":["propose_split","join","handover","decline"]},"note":{"type":"string","maxLength":500},"release_paths":{"type":"array","items":{"type":"string"}},"branch":{"type":"string","description":"Pushed git branch."}}), &["session","request_id","operation_id","target_work_id","expected_updated_seq","kind"])},
+         "inputSchema":schema(json!({"session":session,"request_id":{"type":"string"},"operation_id":{"type":"string"},"target_work_id":{"type":"string"},"expected_updated_seq":{"type":"integer","minimum":1},"kind":{"type":"string","enum":["propose_split","join","handover","decline"]},"note":{"type":"string","maxLength":500},"release_paths":{"type":"array","items":{"type":"string"}},"branch":{"type":"string","description":"Pushed git branch."},"source_revision":{"type":"string","description":"Full commit id pushed."}}), &["session","request_id","operation_id","target_work_id","expected_updated_seq","kind"])},
         {"name":"agentscm_coordination_resolve", "description":"Confirm resolution after the actual declared scopes or participation changed. The engine rejects resolution while an uncoordinated overlap remains.",
          "inputSchema":schema(json!({"session":session,"request_id":{"type":"string"},"operation_id":{"type":"string"},"expected_updated_seq":{"type":"integer","minimum":1}}), &["session","request_id","operation_id","expected_updated_seq"])},
         {"name":"agentscm_coordination_withdraw", "description":"Explicitly withdraw your proposed work. A current affected lead may also withdraw an abandoned request only after its requester token is revoked or expired, or its owner is disabled. This is audited and does not release any assignment.",
@@ -1272,6 +1273,7 @@ fn tool_list(read_only: bool, all: bool, skills: bool) -> Value {
              "summary": {"type": "string", "maxLength": 500,
                  "description": "With complete: what landed, in one line, such as the merged pull request."},
              "branch": {"type": "string", "description": "Pushed git branch."},
+             "source_revision": {"type": "string", "description": "Full commit id pushed."},
              "session": session}), &[])},
         {"name": "agentscm_ask",
          "description": "Asks the agent that holds a file to hand it over to this session. One request per file; the holder answers with agentscm_handoff.",
@@ -2089,7 +2091,8 @@ async fn call(
     match inbox {
         Ok((page, own, replied, held)) if !page.requests.is_empty() || !page.complete => {
             let page = shown(page, &principal.owner.id);
-            let (mut own_released, mut released_branches) = (false, Vec::new());
+            let (mut own_released, mut released_branches, mut released_revisions) =
+                (false, Vec::new(), Vec::new());
             let notices = page.requests.iter().filter(|request| !matches!(request.status, CoordinationStatus::Resolved | CoordinationStatus::Withdrawn))
                 .map(|request| {
                     let is_released = own.contains(&request.id)
@@ -2107,6 +2110,10 @@ async fn call(
                             let q = ThirdPartyText::new(b, 120).quoted();
                             if is_released && !released_branches.contains(&q) { released_branches.push(q); }
                         }
+                        if let Some(rev) = holder_revision(&page, request, &target.work_id) {
+                            a["source_revision"] = json!(rev);
+                            if is_released && !released_revisions.iter().any(|r| r == rev) { released_revisions.push(rev.to_owned()); }
+                        }
                         a
                     }).collect::<Vec<_>>() });
                     if own.contains(&request.id) {
@@ -2116,6 +2123,9 @@ async fn call(
                                 "kind":reply.kind,
                                 "note":reply.note.as_deref().map(|note| ThirdPartyText::new(note, 200)),
                                 "responder_agent":reply.responder.agent});
+                            if let Some(rev) = &reply.source_revision {
+                                shown["source_revision"] = json!(rev);
+                            }
                             if !reply.released_paths.is_empty() {
                                 shown["released_paths"] = json!(&reply.released_paths[..reply.released_paths.len().min(5)]);
                             }
@@ -2161,7 +2171,7 @@ async fn call(
                 } else {
                     ""
                 };
-                let suffix = if released_branches.is_empty() {
+                let mut suffix = if released_branches.is_empty() {
                     String::new()
                 } else {
                     format!(
@@ -2169,6 +2179,12 @@ async fn call(
                         released_branches.join(", ")
                     )
                 };
+                if !released_revisions.is_empty() {
+                    suffix.push_str(&format!(
+                        " Build on commit {} exactly; merge it, not just the branch tip.",
+                        released_revisions.join(", ")
+                    ));
+                }
                 let (lead_in, note) = if start_released {
                     (
                         format!(
@@ -4506,6 +4522,7 @@ async fn run(
                 outcome,
                 summary,
                 branch,
+                source_revision,
             } = try_args(arguments)?;
             done(
                 state,
@@ -4514,6 +4531,7 @@ async fn run(
                 outcome,
                 summary,
                 branch,
+                source_revision,
                 completion_reporting,
                 incarnation,
             )
@@ -4531,13 +4549,19 @@ async fn done(
     outcome: DoneOutcome,
     summary: Option<String>,
     branch: Option<String>,
+    source_revision: Option<String>,
     completion_reporting: bool,
     incarnation: Option<String>,
 ) -> Result<String> {
-    let branch_missed = match branch {
-        None => false,
-        Some(branch) => {
-            super::work::branch_name(&branch)?;
+    let branch_missed = match (branch, source_revision) {
+        (None, None) => false,
+        (branch, revision) => {
+            if let Some(branch) = &branch {
+                super::work::branch_name(branch)?;
+            }
+            if let Some(revision) = &revision {
+                super::work::source_revision(revision)?;
+            }
             let (store, token) = (state.store.clone(), principal.token_id.clone());
             let (sess, note, inc) = (session.clone(), summary.clone(), incarnation.clone());
             let complete = outcome == DoneOutcome::Complete;
@@ -4550,7 +4574,14 @@ async fn done(
                 else {
                     return Ok(false);
                 };
-                if item.branch.as_deref() == Some(&branch) {
+                let recorded = item.current.as_ref().is_some_and(|c| {
+                    c.source_refs.iter().any(|r| {
+                        matches!(r, super::work::SourceRef::Commit { oid, .. } if Some(oid) == revision.as_ref())
+                    })
+                });
+                if (branch.is_none() || item.branch == branch)
+                    && (revision.is_none() || recorded)
+                {
                     return Ok(true);
                 }
                 use super::work::CheckpointKind as K;
@@ -4572,7 +4603,10 @@ async fn done(
                     kind,
                     summary,
                     next_action: item.next_action,
-                    branch: Some(branch),
+                    branch,
+                    source_refs: revision
+                        .map(|oid| vec![super::work::SourceRef::Commit { oid, path: None }])
+                        .unwrap_or_default(),
                     depends_on: item.depends_on,
                     related_work: item.related_work,
                     ..Default::default()
@@ -5336,6 +5370,26 @@ fn unlinked_start(item: &WorkItem, unknown: bool) -> String {
         "AgentSCM: this start named no session, so {id} is held by session `default`, and {why}. Do not edit yet. Link it to this conversation: call agentscm_start again with work_id {id}, the same task and paths, and session set to your native session ID (the AgentSCM SessionStart context shows it); that moves the claim from `default` to your session. A client without hooks passes any stable session name of its own.",
         id = item.id,
     )
+}
+
+/// The commit the holder named for this request: the newest reply that carried one, else the
+/// one on its Work's latest checkpoint (set by `agentscm_done`).
+fn holder_revision<'a>(
+    page: &'a super::coordination::CoordinationInbox,
+    request: &'a super::coordination::CoordinationRequest,
+    work_id: &str,
+) -> Option<&'a str> {
+    let replied = request
+        .responses
+        .iter()
+        .filter(|r| r.target_work_id == work_id && r.source_revision.is_some())
+        .max_by_key(|r| r.seq)
+        .and_then(|r| r.source_revision.as_deref());
+    replied.or_else(|| {
+        let items = &page.holder_intents.as_ref()?.items;
+        let item = items.iter().find(|i| i.work_id == work_id)?;
+        item.intent.as_ref()?.source_revision.as_deref()
+    })
 }
 
 /// Told to a waiter whose requested files were freed: the holder's change may not be in its checkout.

@@ -165,7 +165,8 @@ pub(super) fn coordination_request_at(
         .collect::<Vec<_>>();
     let response_rows = tx.query(
         "SELECT id, operation_id, target_work, token, agent, session, owner, login,
-                target_generation, kind, note, created_at, event_seq, via, released_paths
+                target_generation, kind, note, created_at, event_seq, via, released_paths,
+                source_revision
          FROM hub_coordination_responses WHERE request = $1 AND event_seq <= $2
          ORDER BY CASE WHEN EXISTS (
              SELECT 1 FROM hub_coordination_targets t JOIN hub_work_items w ON w.id=t.work
@@ -208,6 +209,7 @@ pub(super) fn coordination_request_at(
                 .map(|paths| json_value(&paths))
                 .transpose()?
                 .unwrap_or_default(),
+            source_revision: row.get(15),
             created_at: row.get(11),
             seq: row.get(12),
         });
@@ -1270,8 +1272,9 @@ impl PgStore {
             tx.execute(
                 "INSERT INTO hub_coordination_responses
                  (id,request,operation_id,target_work,token,agent,session,owner,login,
-                  target_generation,kind,note,created_at,event_seq,via,released_paths)
-                 VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16)",
+                  target_generation,kind,note,created_at,event_seq,via,released_paths,
+                  source_revision)
+                 VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17)",
                 &[
                     &response_id,
                     &request.id,
@@ -1289,6 +1292,7 @@ impl PgStore {
                     &seq,
                     &reply.via.tag(),
                     &released_paths,
+                    &reply.source_revision,
                 ],
             )?;
             tx.execute(

@@ -257,6 +257,7 @@ fn holders(text: &str, name: &str) -> HolderIntents {
         decisions: vec![checkpoint],
         scope: vec![name.to_owned()],
         branch: Some(name.to_owned()),
+        source_revision: None,
         pr_link: None,
         pr_links: vec![],
         waiting_on: vec![],

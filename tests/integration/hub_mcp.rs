@@ -5070,6 +5070,172 @@ async fn a_start_of_folders_only_claims_both_with_no_session_file() {
     );
 }
 
+fn start_text(result: &Value) -> String {
+    result["content"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|c| c["text"].as_str())
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn released_waiter_start_names_the_source_revision_from_reply_or_done() {
+    let hub = Hub::start().await;
+    let alice = hub.secret(1, "alice");
+    let bob = hub.secret(2, "bob");
+    let first = "a".repeat(40);
+    let second = "b".repeat(40);
+    let blocked = |path: &'static str, task: &'static str, session: &'static str| {
+        let (hub, bob) = (&hub, &bob);
+        async move {
+            hub.tool_result(
+                bob,
+                "agentscm_start",
+                json!({"task": task, "session": session, "paths": [path]}),
+            )
+            .await
+        }
+    };
+
+    // Reply route: a bad revision is refused, a good one is delivered, a replay applies once and a
+    // later reply with another revision supersedes it.
+    let started = hub
+        .tool_result(
+            &alice,
+            "agentscm_start",
+            json!({"task": "edit payroll", "session": "a1", "paths": ["payroll.py"]}),
+        )
+        .await;
+    assert_eq!(started["isError"], false, "{started}");
+    let waiting = blocked("payroll.py", "append payroll", "b1").await;
+    let req = &waiting["structuredContent"]["work"]["coordination_request"];
+    let reply = |op: &str, seq: &Value, revision: Value| {
+        json!({"session": "a1", "request_id": req["id"], "operation_id": op,
+               "target_work_id": req["targets"][0]["work_id"], "expected_updated_seq": seq,
+               "kind": "handover", "release_paths": ["payroll.py"], "branch": "fix/payroll-a1",
+               "source_revision": revision})
+    };
+    for bad in [
+        json!("abc123"),
+        json!("g".repeat(40)),
+        json!("fix/payroll-a1"),
+    ] {
+        let refused = hub
+            .tool_result(
+                &alice,
+                "agentscm_coordination_reply",
+                reply("bad", &req["updated_seq"], bad),
+            )
+            .await;
+        assert_eq!(refused["isError"], true, "{refused}");
+    }
+    let args = reply("rev-1", &req["updated_seq"], json!(first));
+    let ok = hub
+        .tool_result(&alice, "agentscm_coordination_reply", args.clone())
+        .await;
+    assert_eq!(ok["isError"], false, "{ok}");
+    let replay = hub
+        .tool_result(&alice, "agentscm_coordination_reply", args)
+        .await;
+    assert_eq!(replay["isError"], false, "{replay}");
+    let retry = blocked("payroll.py", "append payroll", "b1").await;
+    assert_eq!(retry["isError"], false, "{retry}");
+    let text = start_text(&retry);
+    assert_eq!(
+        text.matches(&format!("Build on commit {first} exactly"))
+            .count(),
+        1,
+        "{text}"
+    );
+    let notice = &retry["_meta"]["agentscm"]["coordination_notifications"]["notices"][0];
+    assert_eq!(
+        notice["affected_agents"][0]["source_revision"], first,
+        "{retry}"
+    );
+    let inbox = hub
+        .tool_result(
+            &bob,
+            "agentscm_coordination_inbox",
+            json!({"session": "b1"}),
+        )
+        .await;
+    let replies = inbox["structuredContent"]["requests"][0]["responses"]
+        .as_array()
+        .unwrap();
+    assert_eq!(replies.len(), 1, "a replay stores nothing new: {inbox}");
+    assert_eq!(replies[0]["source_revision"], first, "{inbox}");
+    let newer = inbox["structuredContent"]["requests"][0]["updated_seq"].clone();
+    let again = hub
+        .tool_result(&alice, "agentscm_coordination_reply", {
+            // The files are free already; the later reply only names the newer commit.
+            let mut args = reply("rev-2", &newer, json!(second));
+            args.as_object_mut().unwrap().remove("release_paths");
+            args
+        })
+        .await;
+    assert_eq!(again["isError"], false, "{again}");
+    let text = start_text(&blocked("payroll.py", "append payroll", "b1").await);
+    assert!(
+        text.contains(&format!("Build on commit {second} exactly")),
+        "{text}"
+    );
+    assert!(
+        !text.contains(&format!("Build on commit {first}")),
+        "the older revision is superseded: {text}"
+    );
+
+    // Done route: the revision rides the holder's checkpoint.
+    hub.tool_result(
+        &alice,
+        "agentscm_start",
+        json!({"task": "edit fuel", "session": "a2", "paths": ["fuel.py"]}),
+    )
+    .await;
+    assert_eq!(
+        blocked("fuel.py", "append fuel", "b2").await["isError"],
+        true
+    );
+    let bad = hub
+        .tool_result(
+            &alice,
+            "agentscm_done",
+            json!({"session": "a2", "outcome": "complete", "source_revision": "abc"}),
+        )
+        .await;
+    assert_eq!(bad["isError"], true, "{bad}");
+    let done = hub
+        .tool_result(
+            &alice,
+            "agentscm_done",
+            json!({"session": "a2", "outcome": "complete", "summary": "done", "branch": "fix/fuel-a2", "source_revision": first}),
+        )
+        .await;
+    assert_eq!(done["isError"], false, "{done}");
+    let text = start_text(&blocked("fuel.py", "append fuel", "b2").await);
+    assert!(
+        text.contains(&format!("Build on commit {first} exactly")),
+        "{text}"
+    );
+
+    // An older caller names no revision: the text is what #647 gave.
+    hub.tool_result(
+        &alice,
+        "agentscm_start",
+        json!({"task": "edit tax", "session": "a3", "paths": ["tax.py"]}),
+    )
+    .await;
+    assert_eq!(blocked("tax.py", "append tax", "b3").await["isError"], true);
+    let done = hub
+        .tool_result(&alice, "agentscm_done", json!({"session": "a3", "outcome": "complete", "summary": "done", "branch": "fix/tax-a3"}))
+        .await;
+    assert_eq!(done["isError"], false, "{done}");
+    let text = start_text(&blocked("tax.py", "append tax", "b3").await);
+    assert!(text.contains("records branch \"fix/tax-a3\""), "{text}");
+    assert!(!text.contains("Build on commit"), "{text}");
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn released_waiter_start_names_branch_recorded_by_reply_or_done() {
     let hub = Hub::start().await;

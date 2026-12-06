@@ -100,6 +100,10 @@ pub struct CoordinationResponse {
     /// it released none.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub released_paths: Vec<String>,
+    /// The commit the holder pushed before releasing; absent when the reply named none, which an
+    /// older client's reply never does.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_revision: Option<String>,
     pub created_at: i64,
     pub seq: i64,
 }
@@ -345,6 +349,9 @@ pub struct CoordinationReply {
     /// Git branch carrying the target Work's pushed change; recorded on the target Work when set.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub branch: Option<String>,
+    /// Full commit id of the pushed change, the exact source the waiter should build on.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_revision: Option<String>,
     /// Set only by the person routes, never read from a request body: the person who owns the
     /// lead agent answered for it from the Hub's web pages (`via: "hub"` on the response) or
     /// through a connected app (`via: "slack"`). `Agent` when the agent answered itself.
@@ -490,6 +497,9 @@ impl CoordinationReply {
         }
         if let Some(branch) = &self.branch {
             super::work::branch_name(branch)?;
+        }
+        if let Some(revision) = &self.source_revision {
+            super::work::source_revision(revision)?;
         }
         if !self.release_paths.is_empty() {
             if self.kind == CoordinationResponseKind::Join {

@@ -367,6 +367,7 @@ async fn person_reply(
             note: body.note,
             release_paths: body.release_paths,
             branch: None,
+            source_revision: None,
             via,
         };
         store

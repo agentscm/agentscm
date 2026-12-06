@@ -349,6 +349,7 @@ fn durable_refusal_replays_on_both_stores(db: &Db) {
         kind: CoordinationResponseKind::Join,
         note: Some("Join the incumbent work as a helper".into()),
         branch: None,
+        source_revision: None,
         via: agentscm::hub::handoff::Via::Agent,
     };
     let long_note = CoordinationReply {
@@ -708,6 +709,7 @@ fn response_projection_does_not_change_status(db: &Db) {
                 kind: CoordinationResponseKind::Decline,
                 note: None,
                 branch: None,
+                source_revision: None,
                 via: agentscm::hub::handoff::Via::Agent,
             },
             now + 3,
@@ -727,6 +729,7 @@ fn response_projection_does_not_change_status(db: &Db) {
                     kind: CoordinationResponseKind::ProposeSplit,
                     note: None,
                     branch: None,
+                    source_revision: None,
                     via: agentscm::hub::handoff::Via::Agent,
                 },
                 now + 4 + index,
@@ -1475,6 +1478,7 @@ fn a_person_reply_through_the_hub_is_marked_and_delivered(db: &Db) {
         kind: CoordinationResponseKind::ProposeSplit,
         note: Some("I take tax, you take rounding".into()),
         branch: None,
+        source_revision: None,
         via: if via_hub {
             agentscm::hub::handoff::Via::Hub
         } else {
@@ -1816,6 +1820,7 @@ fn join_reply_outside_the_holders_scope_is_refused(db: &Db) {
         kind,
         note: None,
         branch: None,
+        source_revision: None,
         via: agentscm::hub::handoff::Via::Agent,
     };
     let refusal = store
@@ -2075,6 +2080,7 @@ fn responded_request_does_not_block_checkpoint_once_unheld(db: &Db) {
                 kind: CoordinationResponseKind::Decline,
                 note: None,
                 branch: None,
+                source_revision: None,
                 via: agentscm::hub::handoff::Via::Agent,
             },
             now + 2,
@@ -2329,6 +2335,7 @@ fn maximum_projected_coordination_request_fits_the_json_budget() {
             kind: CoordinationResponseKind::ProposeSplit,
             note: Some("n".repeat(500)),
             via: None,
+            source_revision: None,
             created_at: index,
             seq: index,
         })
@@ -2474,6 +2481,7 @@ fn requester_sees_reply_and_release(db: &Db) {
                 kind: CoordinationResponseKind::Decline,
                 note: Some("Not before the release".into()),
                 branch: None,
+                source_revision: None,
                 via: agentscm::hub::handoff::Via::Agent,
             },
             now + 4,
@@ -3035,6 +3043,7 @@ fn named_overlap_consent_lapses_and_decline_revokes(db: &Db) {
                 kind: CoordinationResponseKind::Decline,
                 note: Some("keep separate".into()),
                 branch: None,
+                source_revision: None,
                 via: agentscm::hub::handoff::Via::Agent,
             },
             now + 3,
@@ -4011,6 +4020,7 @@ fn release_reply(
         kind,
         note: Some("take a".into()),
         branch: None,
+        source_revision: None,
         via: agentscm::hub::handoff::Via::Agent,
     }
 }
@@ -4149,6 +4159,54 @@ fn a_handover_of_every_path_releases_the_work(db: &Db) {
         .unwrap();
     assert!(taken.conflict.is_none() && taken.created);
 }
+
+fn a_reply_stores_its_source_revision_once(db: &Db) {
+    let store = db.open();
+    let (holder, requester, _, request, now) =
+        holder_and_request(&*store, &FILES[..2], &FILES[..2]);
+    let mut reply = release_reply(&request, CoordinationResponseKind::Handover, &FILES[..2]);
+    reply.source_revision = Some("c".repeat(40));
+    let answered = store.coordination_reply(&holder, &reply, now + 2).unwrap();
+    assert_eq!(
+        answered.responses[0].source_revision.as_deref(),
+        Some("cccccccccccccccccccccccccccccccccccccccc")
+    );
+    // A replay of the same operation stores nothing new; another revision under it is refused.
+    let replayed = store.coordination_reply(&holder, &reply, now + 3).unwrap();
+    assert_eq!(replayed.responses.len(), 1);
+    reply.source_revision = Some("d".repeat(40));
+    assert!(store.coordination_reply(&holder, &reply, now + 4).is_err());
+    // A reply that names none, as an older client sends, reads as having no revision.
+    reply.source_revision = None;
+    reply.operation_id = "plain".into();
+    reply.release_paths.clear();
+    reply.expected_updated_seq = replayed.updated_seq;
+    let plain = store.coordination_reply(&holder, &reply, now + 5).unwrap();
+    assert!(plain.responses.iter().any(|r| r.source_revision.is_none()));
+    reply.source_revision = Some("short".into());
+    reply.operation_id = "short".into();
+    assert!(store.coordination_reply(&holder, &reply, now + 5).is_err());
+    let read = store
+        .coordination_inbox(
+            &requester,
+            &CoordinationInboxQuery {
+                session: Some("asker".into()),
+                ..Default::default()
+            },
+            now + 6,
+        )
+        .unwrap();
+    let shown = &read.requests[0].responses;
+    assert_eq!(
+        shown.iter().filter(|r| r.source_revision.is_some()).count(),
+        1
+    );
+}
+
+parity_case!(
+    reply_source_revision,
+    a_reply_stores_its_source_revision_once
+);
 
 fn a_handover_naming_another_holders_path_is_refused(db: &Db) {
     let store = db.open();
@@ -4698,6 +4756,7 @@ fn reply_branch_updates_target_work_before_release(db: &Db) {
         note: Some("pushed to fix/a13-holder".into()),
         release_paths: vec!["src/a.rs".into()],
         branch: Some("fix/a13-holder".into()),
+        source_revision: None,
         via: agentscm::hub::handoff::Via::Agent,
     };
     store.coordination_reply(&holder, &reply, now + 2).unwrap();
