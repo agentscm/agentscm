@@ -1016,7 +1016,7 @@ fn tool_list(read_only: bool, all: bool, skills: bool) -> Value {
     let coordination_mutations = json!([
         {"name":"agentscm_coordination_ack", "description":"Acknowledge that this session received a specific coordination request version. This is a receipt, not agreement or resolution. Omit target_work_id to acknowledge a response as the requester.",
          "inputSchema":schema(json!({"session":session,"request_id":{"type":"string"},"target_work_id":{"type":"string"},"expected_updated_seq":{"type":"integer","minimum":1}}), &["session","request_id","expected_updated_seq"])},
-        {"name":"agentscm_coordination_reply", "description":"As the current affected lead, report a proposed split, join, handover or decline with a brief explanation. A reply does not resolve the request. release_paths frees those requested files from your Work; otherwise change scope separately.",
+        {"name":"agentscm_coordination_reply", "description":"As the current affected lead, report a proposed split, join, handover or decline with a brief explanation. A reply does not resolve the request. release_paths frees those requested files from your Work; otherwise change scope separately. Before a handover or release frees a file you changed, commit and push it and name its branch in the note (or say it is unpushed).",
          "inputSchema":schema(json!({"session":session,"request_id":{"type":"string"},"operation_id":{"type":"string"},"target_work_id":{"type":"string"},"expected_updated_seq":{"type":"integer","minimum":1},"kind":{"type":"string","enum":["propose_split","join","handover","decline"]},"note":{"type":"string","maxLength":500},"release_paths":{"type":"array","items":{"type":"string"}}}), &["session","request_id","operation_id","target_work_id","expected_updated_seq","kind"])},
         {"name":"agentscm_coordination_resolve", "description":"Confirm resolution after the actual declared scopes or participation changed. The engine rejects resolution while an uncoordinated overlap remains.",
          "inputSchema":schema(json!({"session":session,"request_id":{"type":"string"},"operation_id":{"type":"string"},"expected_updated_seq":{"type":"integer","minimum":1}}), &["session","request_id","operation_id","expected_updated_seq"])},
@@ -1264,7 +1264,7 @@ fn tool_list(read_only: bool, all: bool, skills: bool) -> Value {
          "description": "Other agents and open pull requests on this repository.",
          "inputSchema": schema(json!({"session": session}), &[])},
         {"name": "agentscm_done",
-         "description": "Call when you stop work on the task; releases your files. Pass outcome complete and a one-line summary once the change is made and tested and this session has nothing left to do: that completes the Work this session leads, with no work_id or fences. Without it the Work is paused: kept for resumption, but no longer holding its files.",
+         "description": "Call when you stop work on the task; releases your files. Pass outcome complete and a one-line summary once the change is made and tested and this session has nothing left to do: that completes the Work this session leads, with no work_id or fences. Without it the Work is paused: kept for resumption, but no longer holding its files. If another session waits for a file you changed, commit and push it first and name its branch in the summary.",
          "inputSchema": schema(json!({
              "outcome": {"type": "string", "enum": ["complete", "pause"], "default": "pause",
                  "description": "complete when the task is done; pause (the default) when it is unfinished."},
@@ -2145,7 +2145,7 @@ async fn call(
                     ""
                 };
                 let requester = if own_notice {
-                    " For your own requests (yours: true): a reply or requested_paths \"released\" is news. If the paths are released, retry agentscm_start; released_paths are free already, so start on them alone. A join reply admits you only over the holder's declared scope. Resolve or withdraw the request once it is settled."
+                    " For your own requests (yours: true): a reply or requested_paths \"released\" is news. If the paths are released, retry agentscm_start; released_paths are free already, so start on them alone. If the holder works in another checkout, bring in its change first (merge the branch it names) or end your turn and resume once it lands. A join reply admits you only over the holder's declared scope. Resolve or withdraw the request once it is settled."
                 } else {
                     ""
                 };
@@ -5236,6 +5236,11 @@ fn unlinked_start(item: &WorkItem, unknown: bool) -> String {
         id = item.id,
     )
 }
+
+/// Told to a waiter whose requested files were freed: the holder's change may not be in its checkout.
+pub(super) const BRING_IN_HOLDER_CHANGE: &str = "If the holder works in another checkout, bring in its change first (merge the branch it names) or end your turn and resume once it lands.";
+/// Told to a holder asked for a file: the next lead needs its change, not just the hold.
+pub(super) const PUSH_BEFORE_FREEING: &str = "Before a handover or release frees a file you changed, commit and push it and name its branch in the note (or say it is unpushed).";
 
 /// Live sessions read to tell whether a quiet lead can still answer; more than this is unknown.
 const LEAD_SESSION_LIMIT: usize = super::work_http::actionable_status::MAX_STATUS_WORK;

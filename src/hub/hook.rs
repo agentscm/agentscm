@@ -570,7 +570,7 @@ async fn hook(
                             },
                             now,
                         )?;
-                        Ok((session, page))
+                        Ok((session, with_holder_branches(&*store, &id, page)))
                     },
                 )
             })
@@ -690,6 +690,33 @@ async fn hook(
                                         });
                                     format!(" Reply {}{note}.", response_kind_name(reply.kind))
                                 });
+                            // The branch each holder's Work recorded, so the waiter knows what to
+                            // bring in even when the holder's note does not name it.
+                            let branches: Vec<String> = request
+                                .targets
+                                .iter()
+                                .filter_map(|target| {
+                                    page.holder_intents
+                                        .as_ref()?
+                                        .items
+                                        .iter()
+                                        .find(|item| item.work_id == target.work_id)?
+                                        .intent
+                                        .as_ref()?
+                                        .branch
+                                        .as_deref()
+                                        .map(|branch| ThirdPartyText::new(branch, 120).quoted())
+                                })
+                                .collect();
+                            let bring = if branches.is_empty() {
+                                super::mcp::BRING_IN_HOLDER_CHANGE.to_string()
+                            } else {
+                                format!(
+                                    "{} The holder's Work records branch {} ({THIRD_PARTY_TEXT}).",
+                                    super::mcp::BRING_IN_HOLDER_CHANGE,
+                                    branches.join(", ")
+                                )
+                            };
                             let partial_paths = if request.requested_paths
                                 == Some(RequestedPathsHold::Held)
                                 && !request.released_paths.is_empty()
@@ -701,19 +728,21 @@ async fn hook(
                                     " (more may be free)"
                                 };
                                 format!(
-                                    " {listed} from your request are free now{incomplete}; start on them alone with agentscm_start."
+                                    " {listed} from your request are free now{incomplete}; start on them alone with agentscm_start. {bring}"
                                 )
                             } else {
                                 String::new()
                             };
                             let paths = if released {
-                                " The requested paths are released: retry agentscm_start."
+                                format!(
+                                    " The requested paths are released: retry agentscm_start. {bring}"
+                                )
                             } else {
-                                &partial_paths
+                                partial_paths
                             };
                             outcome.text.push_str(&format!("\nAgentSCM your coordination request {}: {} ({THIRD_PARTY_REPORT}).{reply}{paths} Read agentscm_coordination_inbox; acknowledge a reply with agentscm_coordination_ack without target_work_id, and resolve or withdraw the request once settled.", request.id, ThirdPartyText::new(&request.proposal.title, 120)));
                         } else {
-                            outcome.text.push_str(&format!("\nAgentSCM coordination request {}: {} ({THIRD_PARTY_REPORT}). Inspect agentscm_coordination_inbox, acknowledge receipt, then report a split/join/handover/decline (release_paths frees finished files). Reading this hook does not acknowledge receipt.", request.id, ThirdPartyText::new(&request.proposal.title, 120)));
+                            outcome.text.push_str(&format!("\nAgentSCM coordination request {}: {} ({THIRD_PARTY_REPORT}). Inspect agentscm_coordination_inbox, acknowledge receipt, then report a split/join/handover/decline (release_paths frees finished files). {} Reading this hook does not acknowledge receipt.", request.id, ThirdPartyText::new(&request.proposal.title, 120), super::mcp::PUSH_BEFORE_FREEING));
                         }
                         if outcome.status == "clean" {
                             outcome.status = "fyi";
@@ -1080,9 +1109,33 @@ fn read_inbox(
             session: Some(touched.session.clone()),
             ..Default::default()
         };
-        let page = store.coordination_inbox(&token, &query, unix_now());
+        let page = store
+            .coordination_inbox(&token, &query, unix_now())
+            .map(|page| with_holder_branches(store, &token, page));
         (touched.session.clone(), page)
     }
+}
+
+/// Reads the holders' intents for requests whose paths were freed, so the requester's line can
+/// name the branch that holds the change to bring in. Other pages skip the extra reads.
+fn with_holder_branches(
+    store: &dyn Store,
+    token: &str,
+    mut page: CoordinationInbox,
+) -> CoordinationInbox {
+    let ids: Vec<String> = page
+        .requests
+        .iter()
+        .filter(|request| {
+            request.requested_paths == Some(RequestedPathsHold::Released)
+                || !request.released_paths.is_empty()
+        })
+        .flat_map(|request| request.targets.iter().map(|target| target.work_id.clone()))
+        .collect();
+    if !ids.is_empty() {
+        page.holder_intents = Some(super::work_intent::holders(store, token, ids, unix_now()));
+    }
+    page
 }
 
 async fn authenticate(

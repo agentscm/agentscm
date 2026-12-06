@@ -1503,6 +1503,11 @@ async fn requests_reach_the_prompted_session_and_subagents_get_a_pointer() {
         text_at(&first_edit, CLAUDE_CONTEXT).contains(&request),
         "{first_edit}"
     );
+    // The waiter's checkout lacks the holder's change, so the holder pushes it before freeing it.
+    assert!(
+        text_at(&first_edit, CLAUDE_CONTEXT).contains("commit and push it"),
+        "{first_edit}"
+    );
     let second_edit = hub.hook_raw("claude", &lead, &edit);
     assert_eq!(second_edit, json!({}), "{second_edit}");
 
@@ -1617,7 +1622,7 @@ async fn requests_reach_the_prompted_session_and_subagents_get_a_pointer() {
                     summary: "moved off the widget".into(),
                     next_action: None,
                     scope: Some(vec!["src/other.rs".into()]),
-                    branch: None,
+                    branch: Some("fix/widget".into()),
                     branches: None,
                     worktree: None,
                     checkout_id: None,
@@ -1633,6 +1638,16 @@ async fn requests_reach_the_prompted_session_and_subagents_get_a_pointer() {
         let answer = hub.hook("claude", &other, &prompt);
         assert!(
             text_at(&answer, CLAUDE_CONTEXT).contains("requested paths are released"),
+            "{answer}"
+        );
+        // The holder's change is not in the waiter's checkout yet.
+        assert!(
+            text_at(&answer, CLAUDE_CONTEXT).contains("bring in its change first"),
+            "{answer}"
+        );
+        // It names the branch the holder's Work records, although the holder's note did not.
+        assert!(
+            text_at(&answer, CLAUDE_CONTEXT).contains("records branch \"fix/widget\""),
             "{answer}"
         );
     }
