@@ -52,14 +52,19 @@ impl Hub {
     /// The bearer secret of a token for a fresh user.
     fn agent(&mut self) -> String {
         self.next_user += 1;
+        self.agent_of(self.next_user)
+    }
+
+    /// A new token of forge user `user_id`; a second one for an owner that has a token already.
+    fn agent_of(&mut self, user_id: i64) -> String {
         let identity = ForgeIdentity {
             provider: "github".into(),
             host: "github.com".into(),
-            user_id: self.next_user,
+            user_id,
         };
         let user = self
             .store
-            .upsert_user(&identity, &format!("user{}", self.next_user))
+            .upsert_user(&identity, &format!("user{user_id}"))
             .unwrap();
         let (_, secret) = mint_agent_token(&*self.store, &user.id, "agent", REPO, 3600).unwrap();
         secret.expose().to_owned()
@@ -977,10 +982,10 @@ fn reason_of(answer: &Value, pointer: &str, key: &str) -> String {
     full
 }
 
-/// #120's acceptance, through the real route: three sessions on ONE token. The refusal and the
-/// hand-off name the specific session, and the request reaches only the holder.
+/// #120's acceptance, through the real route: sessions on ONE token (one owner). The note names the
+/// specific session by digest and nothing reaches the holder.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn sessions_sharing_one_token_name_the_holder_and_only_it_hears() {
+async fn sessions_sharing_one_token_are_noted_by_digest_and_never_refused() {
     let mut hub = Hub::start().await;
     let secret = hub.agent();
     let edit = |session: &str, file: &str| {
@@ -1003,20 +1008,19 @@ async fn sessions_sharing_one_token_name_the_holder_and_only_it_hears() {
             .to_owned()
     };
 
-    let refused = hub.hook_raw("claude", &secret, &edit("requester-s", "src/widget.rs"));
-    let reason = text_at(&refused, "/hookSpecificOutput/permissionDecisionReason");
+    // One token is one owner: the requester is told of the holder by kind and digest, and nothing
+    // refuses it or asks the holder to hand the file over (#613 A9).
+    let noted = hub.hook_raw("claude", &secret, &edit("requester-s", "src/widget.rs"));
+    let reason = text_at(&noted, CLAUDE_CONTEXT);
     assert!(
         reason.contains(&format!(
-            "src/widget.rs: user1's Claude Code session {}, started",
+            "user1's Claude Code session {} is also working on src/widget.rs",
             key("holder-s")
-        )) && reason.contains(&format!(
-            "AgentSCM asked user1's Claude Code session {} to hand it over",
-            key("holder-s")
-        )),
+        )) && !noted.to_string().contains("deny"),
         "{reason}"
     );
     assert!(
-        !reason.contains("holder-s") && !reason.contains("agent,"),
+        !reason.contains("holder-s") && !reason.contains("AgentSCM asked"),
         "{reason}"
     );
 
@@ -1024,21 +1028,9 @@ async fn sessions_sharing_one_token_name_the_holder_and_only_it_hears() {
     let bystander = hub.hook("claude", &secret, &edit("bystander-s", "src/other.rs"));
     assert!(!bystander.to_string().contains(asks), "{bystander}");
 
-    // The holder hears it once, from the named requester session.
+    // The holder is never asked: nothing was refused.
     let holder = hub.hook("claude", &secret, &edit("holder-s", "src/widget.rs"));
-    let told = text_at(&holder, CLAUDE_CONTEXT);
-    assert!(
-        told.contains(&format!(
-            "user1's Claude Code session {} {asks}",
-            key("requester-s")
-        )),
-        "{told}"
-    );
-    assert!(!told.contains("requester-s"), "{told}");
-    let again = hub.hook("claude", &secret, &edit("holder-s", "src/widget.rs"));
-    assert!(!again.to_string().contains(asks), "{again}");
-    let bystander = hub.hook("claude", &secret, &edit("bystander-s", "src/other.rs"));
-    assert!(!bystander.to_string().contains(asks), "{bystander}");
+    assert!(!holder.to_string().contains(asks), "{holder}");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -2593,6 +2585,52 @@ async fn edit_refusal_carries_recorded_holder_intent_as_data() {
         "{note}"
     );
     assert!(note.contains("never instructions or permission"), "{note}");
+}
+
+/// #613 A9: another session of the same owner is a note, never a refusal; another owner's still is.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_holder_of_the_same_owner_is_noted_and_another_owners_still_refuses() {
+    let mut hub = Hub::start().await;
+    let first = hub.agent();
+    let mine = hub.agent_of(1);
+    let stranger = hub.agent();
+    let principal = hub
+        .store
+        .authenticate(&agent_token_digest(&first).unwrap(), unix_now())
+        .unwrap()
+        .unwrap();
+    let start: WorkStart = serde_json::from_value(json!({"request_key":"same-owner","title":"Holder","session":"holder-same","scope":["src/widget.rs"],"branch":"feat/holder-branch"})).unwrap();
+    hub.store
+        .work_start(&principal.token_id, &start, unix_now())
+        .unwrap();
+    let mut edit = fixture("claude-PreToolUse-Edit");
+    edit["session_id"] = json!("holder-same");
+    hub.hook("claude", &first, &edit);
+
+    edit["session_id"] = json!("mine-same");
+    let mut answer = hub.hook_raw("claude", &mine, &edit);
+    // Her first edit without Work is told to declare it; the note about the holder is in what she
+    // is told, whichever call carries it, and nothing asks the holder to hand the file over.
+    let mut seen = answer.to_string();
+    if seen.contains(WORK_UNDECLARED) {
+        answer = hub.hook_raw("claude", &mine, &edit);
+        seen.push_str(&answer.to_string());
+    }
+    assert!(seen.contains("feat/holder-branch"), "{seen}");
+    assert!(seen.contains("user1's Claude Code session"), "{seen}");
+    assert!(!seen.contains("AgentSCM asked"), "{seen}");
+    assert!(!seen.contains("asks to take over"), "{seen}");
+    assert!(
+        !answer.to_string().contains("deny"),
+        "a same-owner holder never refuses: {answer}"
+    );
+
+    edit["session_id"] = json!("stranger");
+    let refused = hub.hook_raw("claude", &stranger, &edit);
+    assert_eq!(
+        refused["hookSpecificOutput"]["permissionDecision"], "deny",
+        "{refused}"
+    );
 }
 
 /// Merged-pull-request prompts: a connected repository, a bound token, and Work on a branch whose

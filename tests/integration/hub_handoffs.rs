@@ -1156,12 +1156,12 @@ fn shown_key(who: &Agent, session: &str) -> String {
 
 fn two_sessions_of_one_token_are_told_apart_in_the_refusal(db: &Db) {
     let store = db.open();
-    let alice = agent(&*store, 1);
-    // Sessions ha and hb of one token hold different files; hc and hd each want the other's.
+    let (alice, bob) = (agent(&*store, 1), agent(&*store, 2));
+    // Sessions ha and hb of one token hold different files; bob's hc and hd each want one.
     touch(&*store, &alice, "ha-secret", &[A], T0);
     touch(&*store, &alice, "hb-secret", &["src/b.rs"], T0 + 600);
     let reason = |session: &str, path: &str| {
-        let denied = touch(&*store, &alice, session, &[path], T0 + 700);
+        let denied = touch(&*store, &bob, session, &[path], T0 + 700);
         assert_eq!(denied.denied.len(), 1, "{session} {path}");
         agentscm::hub::advice::deny_reason(&denied.denied, (Some(session), true, None), T0 + 700)
     };
@@ -1213,10 +1213,10 @@ fn told(touched: &Touched, now: i64) -> String {
 
 fn a_hand_off_reaches_only_the_session_it_names(db: &Db) {
     let store = db.open();
-    let alice = agent(&*store, 1);
-    // One token, three sessions: s1 holds the file, s2 is refused, s3 is a bystander.
+    let (alice, bob) = (agent(&*store, 1), agent(&*store, 2));
+    // s1 holds the file, bob's s2 is refused, alice's s3 is a bystander.
     touch(&*store, &alice, "s1", &[A], T0);
-    let denied = touch(&*store, &alice, "s2", &[A], T0 + 1);
+    let denied = touch(&*store, &bob, "s2", &[A], T0 + 1);
     assert_eq!(asked_paths(&denied), [A]);
     assert_eq!(denied.requested[0].1.session.as_deref(), Some("s1"));
     assert!(
@@ -1238,12 +1238,12 @@ fn a_hand_off_reaches_only_the_session_it_names(db: &Db) {
     assert_eq!(held.handoffs.len(), 1);
     let note = &held.handoffs[0];
     assert_eq!((note.kind, note.session.as_str()), ("request", "s1"));
-    assert_eq!(note.other, claude(full_key(&alice, "s2")));
-    let (s1, s2) = (shown_key(&alice, "s1"), shown_key(&alice, "s2"));
+    assert_eq!(note.other, claude(full_key(&bob, "s2")));
+    let (s1, s2) = (shown_key(&alice, "s1"), shown_key(&bob, "s2"));
     let text = told(&held, T0 + 4);
     assert!(
         text.contains(&format!(
-            "user1's Claude Code session {s2} asks to take over src/a.rs"
+            "user2's Claude Code session {s2} asks to take over src/a.rs"
         )),
         "{text}"
     );
@@ -1262,8 +1262,8 @@ fn a_hand_off_reaches_only_the_session_it_names(db: &Db) {
     assert_eq!(
         granted,
         Answered::Granted {
-            requester: ("agent1".into(), "user1".into()),
-            session: claude(full_key(&alice, "s2"))
+            requester: ("agent2".into(), "user2".into()),
+            session: claude(full_key(&bob, "s2"))
         }
     );
     assert!(
@@ -1276,7 +1276,7 @@ fn a_hand_off_reaches_only_the_session_it_names(db: &Db) {
             .handoffs
             .is_empty()
     );
-    let heard = touch(&*store, &alice, "s2", &[], T0 + 7);
+    let heard = touch(&*store, &bob, "s2", &[], T0 + 7);
     assert_eq!(heard.handoffs.len(), 1);
     assert_eq!(heard.handoffs[0].kind, "grant");
     assert_eq!(heard.handoffs[0].other, claude(full_key(&alice, "s1")));
@@ -1287,11 +1287,7 @@ fn a_hand_off_reaches_only_the_session_it_names(db: &Db) {
         )),
         "{text}"
     );
-    assert!(
-        touch(&*store, &alice, "s2", &[], T0 + 8)
-            .handoffs
-            .is_empty()
-    );
+    assert!(touch(&*store, &bob, "s2", &[], T0 + 8).handoffs.is_empty());
     assert!(
         touch(&*store, &alice, "s3", &[], T0 + 8)
             .handoffs

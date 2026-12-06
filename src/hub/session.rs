@@ -387,12 +387,20 @@ pub(super) fn same_agent(token: &str, via: &[String], other: &Intent) -> bool {
 }
 
 /// The other agents' intents that hold, as the very same file, one of `keys`: one overlap each,
-/// `their_paths` and `your_paths` being those files. Sorted by intent id.
-fn contested(token: &str, via: &[String], keys: &[String], intents: Vec<Intent>) -> Vec<Overlap> {
+/// `their_paths` and `your_paths` being those files. Sorted by intent id. A hold of the caller's
+/// own owner is not contested: that edit is allowed and `advice::warn` notes the other session.
+fn contested(
+    (token, owner): (&str, &str),
+    via: &[String],
+    keys: &[String],
+    intents: Vec<Intent>,
+) -> Vec<Overlap> {
     let mut found: Vec<Overlap> = intents
         .into_iter()
         // Only session intents refuse; one announced through the intent API stays a note.
-        .filter(|intent| !intent.via.is_empty() && !same_agent(token, via, intent))
+        .filter(|intent| {
+            !intent.via.is_empty() && intent.owner.id != owner && !same_agent(token, via, intent)
+        })
         .filter_map(|intent| {
             let both: Vec<String> = keys
                 .iter()
@@ -497,7 +505,7 @@ fn list<T: DeserializeOwned>(json: &str) -> Result<Vec<T>> {
 /// edit) counts as a first attempt until a refusing call has checked it. `load` returns the live intents of other holders
 /// overlapping the keys it is given.
 pub(super) fn guard(
-    token: &str,
+    (token, owner): (&str, &str),
     row: Option<&Row>,
     held: Option<&Held>,
     step: Step,
@@ -534,7 +542,7 @@ pub(super) fn guard(
         }
     } else if !first.is_empty() {
         // Only holds this session was not refused for count; the others are repeats.
-        let found: Vec<Overlap> = contested(token, &out.step.via, &first, load(&first)?)
+        let found: Vec<Overlap> = contested((token, owner), &out.step.via, &first, load(&first)?)
             .into_iter()
             .filter_map(|mut overlap| {
                 let hold = overlap.intent.id.clone();
@@ -1433,8 +1441,10 @@ mod tests {
             theirs("tok_1", &["mcp"]),
             theirs("tok_2", &["hook:codex"]),
         ];
-        let found = contested("tok_1", &hook, &keys, held);
+        let found = contested(("tok_1", "usr_2"), &hook, &keys, held.clone());
         assert_eq!(found.len(), 1);
         assert_eq!(found[0].your_paths, ["a.rs"]);
+        // The holder's own owner (`usr_1`) is noted, never refused.
+        assert!(contested(("tok_1", "usr_1"), &hook, &keys, held).is_empty());
     }
 }

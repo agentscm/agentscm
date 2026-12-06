@@ -520,7 +520,7 @@ fn touch_in(
     let own = current.as_ref().map_or("", |held| held.id.as_str());
     let mut agreement_rechecks = Vec::new();
     let mut guarded = guard(
-        token,
+        (token, &who.owner.id),
         row.as_ref(),
         current.as_ref(),
         step,

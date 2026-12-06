@@ -162,6 +162,20 @@ fn overlap_line(intent: &Value, their_paths: &Value, now: i64) -> String {
     )
 }
 
+/// A holder that is the caller's own: its session, branch (when known) and task.
+fn own_line(intent: &Intent, their_paths: &[String], now: i64) -> String {
+    let branch = intent.branch.as_deref().map_or(String::new(), |branch| {
+        format!(" on branch {}", ThirdPartyText::name(branch, PATH_CHARS))
+    });
+    format!(
+        "{}{branch} is also working on {} for \"{}\", started {}.",
+        holder_who(intent),
+        specs(&json!(their_paths)),
+        text(&json!(intent.task), TASK_CHARS),
+        age(now, intent.created_at),
+    )
+}
+
 /// `author` is a login string or `{login}`.
 fn pr_line(pr: &Value, author: &Value, tail: &str) -> String {
     let login = if author.is_object() {
@@ -237,8 +251,16 @@ pub fn warn(touched: &Touched, pulls: &[Value], now: i64) -> (String, bool) {
     let mut stop = BTreeSet::new();
     let mut fyi = BTreeSet::new();
     let mut agreed = BTreeSet::new();
+    let mut own = BTreeSet::new();
     let mut lines = Vec::new();
+    let owner = touched.intent.as_ref().map(|intent| &intent.owner.id);
     for overlap in &touched.overlaps {
+        // The caller's own other session: the edit goes ahead and only this note is left.
+        if owner == Some(&overlap.intent.owner.id) {
+            own.extend(overlap.your_paths.iter().cloned());
+            lines.push(own_line(&overlap.intent, &overlap.their_paths, now));
+            continue;
+        }
         for path in &overlap.your_paths {
             if overlap.agreed_paths.contains(path) {
                 agreed.insert(path.clone());
@@ -273,6 +295,12 @@ pub fn warn(touched: &Touched, pulls: &[Value], now: i64) -> (String, bool) {
         .any(|note| !matches!(note.kind, "request" | "grant" | "lapse" | "lapse_held"));
     fyi.retain(|path| !stop.contains(path));
     let mut out = Vec::new();
+    if !own.is_empty() {
+        out.push(format!(
+            "AgentSCM: another session of yours also holds {}. This edit is allowed; keep to your own lines and do not rewrite the whole file.",
+            specs(&json!(own))
+        ));
+    }
     if !agreed.is_empty() {
         out.push(format!(
             "AgentSCM: agreed shared overlap on {}.",
@@ -291,7 +319,9 @@ pub fn warn(touched: &Touched, pulls: &[Value], now: i64) -> (String, bool) {
             ))
         ));
     }
-    if !fyi.is_empty() || (stop.is_empty() && !lines.is_empty() && agreed.is_empty()) {
+    if !fyi.is_empty()
+        || (stop.is_empty() && !lines.is_empty() && agreed.is_empty() && own.is_empty())
+    {
         out.push(format!(
             "AgentSCM: other work overlaps {}.",
             specs(&json!(fyi))

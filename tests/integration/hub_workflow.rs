@@ -1777,9 +1777,9 @@ async fn native_hook_adopts_default_work_and_enforces_its_lifecycle() {
     };
 
     // Another conversation of the token is its own session once the default Work is adopted.
-    // Because `src/native-hook.rs` is already held by another Work, its first edit gets the
-    // ordinary warn-once holder refusal (not `EDIT_UNLINKED`, and without piling `WORK_UNDECLARED`
-    // on top); its repeat passes as its own session's edit.
+    // Because `src/native-hook.rs` is already held by another Work of the same owner, its first
+    // edit gets the once-per-session `WORK_UNDECLARED` refusal (not `EDIT_UNLINKED`) with a note naming
+    // that holder; its repeat passes as its own session's edit.
     let second_unknown_session = "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee";
     let second_edit = edit(
         second_unknown_session,
@@ -1795,12 +1795,10 @@ async fn native_hook_adopts_default_work_and_enforces_its_lifecycle() {
         )
         .await;
     assert_eq!(status, 200, "{undeclared}");
-    let reason = undeclared["hookSpecificOutput"]["permissionDecisionReason"]
-        .as_str()
-        .unwrap_or_default();
+    let text = undeclared.to_string();
     assert!(
-        !reason.contains("WORK_UNDECLARED")
-            && reason.contains("another agent is working on that file")
+        text.contains("WORK_UNDECLARED")
+            && text.contains("another session of yours also holds")
             && !denied(&undeclared),
         "{undeclared}"
     );

@@ -736,9 +736,10 @@ fn the_same_token_is_not_refused_by_its_mcp_only_session(db: &Db) {
     let same = hook_touch(&*store, &alice, "s-1", &["x.rs"], T0 + 1);
     assert!(same.denied.is_empty() && same.overlaps.is_empty());
     assert_eq!(same.added, ["x.rs"]);
-    // Two hook sessions of one token are two agents.
+    // Two hook sessions of one token are two agents, and one owner: noted, not refused (#613 A9).
     let other = hook_touch(&*store, &alice, "s-2", &["x.rs"], T0 + 2);
-    assert_eq!(other.denied.len(), 1);
+    assert!(other.denied.is_empty());
+    assert_eq!(other.overlaps.len(), 1);
     // And the MCP-only session is not warned about the hook sessions either.
     let mcp = store
         .touch_session(&alice.token, &call("mcp", Some("m"), &["y.rs"]), T0 + 3)
