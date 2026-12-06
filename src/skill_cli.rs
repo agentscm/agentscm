@@ -22,6 +22,9 @@ use crate::client_config;
 
 const REPLY_BYTES: usize = 1024 * 1024;
 const HUB_TIMEOUT: Duration = Duration::from_secs(5);
+/// The whole Stop decision, which can make two Hub calls. The installed hook's limit
+/// (`client_plugin::SKILL_STOP_LIMIT`) is above this, so a Hub outage allows the stop in time.
+pub const STOP_BUDGET: Duration = Duration::from_secs(4);
 const DEFAULT_SKILL: &str = "pr-gate";
 const MAX_REASON: usize = 2000;
 
@@ -147,7 +150,7 @@ pub async fn run(data_dir: &Path, command: SkillCommand) -> Result<()> {
                 branch,
                 session,
             };
-            record(data_dir, args).await
+            record(args).await
         }
         SkillCommand::Stop { agent } => {
             let agent = match agent {
@@ -847,7 +850,7 @@ struct EvidenceArgs {
     branch: Option<String>,
 }
 
-async fn record(data_dir: &Path, args: EvidenceArgs) -> Result<()> {
+async fn record(args: EvidenceArgs) -> Result<()> {
     let root = repo_root(&cwd()?)?;
     let branch = args
         .branch
@@ -905,7 +908,7 @@ async fn record(data_dir: &Path, args: EvidenceArgs) -> Result<()> {
     }
     agentscm::hub::reply::print(&body, false, render)?;
     if let (EvidenceKind::IndependentReview, Some(session)) = (kind, &args.session) {
-        mark_reviewer(data_dir, &root, &branch, session);
+        mark_reviewer(&root, &branch, session);
     }
     println!("Evidence recorded as self-reported.");
     Ok(())
@@ -946,7 +949,7 @@ fn stop_skills(root: &Path, lock: &SkillLock) -> Vec<String> {
 /// not hold it. The marker is keyed by that session's native ID, which the Stop hook also
 /// receives, so the author's session in the same checkout is still held. A reviewer that did not
 /// pass `--session` (or records through MCP) is held until the continuation cap.
-fn reviewer_marker(data_dir: &Path, root: &Path, branch: &str, session: &str) -> PathBuf {
+fn reviewer_marker(root: &Path, branch: &str, session: &str) -> Option<PathBuf> {
     use sha2::{Digest, Sha256};
     let mut h = Sha256::new();
     h.update(root.as_os_str().as_encoded_bytes());
@@ -954,13 +957,18 @@ fn reviewer_marker(data_dir: &Path, root: &Path, branch: &str, session: &str) ->
     h.update(branch.as_bytes());
     h.update([0]);
     h.update(session.as_bytes());
-    data_dir
-        .join("skill-reviewer")
-        .join(format!("{:x}", h.finalize()))
+    Some(
+        crate::client_config::skill_stop_dir()
+            .ok()?
+            .join("skill-reviewer")
+            .join(format!("{:x}", h.finalize())),
+    )
 }
 
-fn mark_reviewer(data_dir: &Path, root: &Path, branch: &str, session: &str) {
-    let path = reviewer_marker(data_dir, root, branch, session);
+fn mark_reviewer(root: &Path, branch: &str, session: &str) {
+    let Some(path) = reviewer_marker(root, branch, session) else {
+        return;
+    };
     // Best effort: without the marker the reviewer is only held until the cap.
     if let Some(dir) = path.parent()
         && std::fs::create_dir_all(dir).is_ok()
@@ -1103,7 +1111,8 @@ pub async fn stop(data_dir: &Path, agent: StopAgent, mut stdin: impl Read) -> Va
     };
     let dir = input.cwd.clone().or_else(|| std::env::current_dir().ok());
     let Some(root) = dir.as_deref().and_then(|d| repo_root(d).ok()) else {
-        return allow("not a Git repository");
+        // Silent: the plugin runs this at every turn end, in repositories of every kind.
+        return json!({});
     };
     let skills = match read_lock(&root) {
         Ok(Some(lock)) => stop_skills(&root, &lock),
@@ -1114,7 +1123,7 @@ pub async fn stop(data_dir: &Path, agent: StopAgent, mut stdin: impl Read) -> Va
         return json!({});
     }
     let Some(branch) = current_branch(&root) else {
-        return allow("detached HEAD");
+        return json!({});
     };
     let default = default_branch(&root);
     if branch == default {
@@ -1125,11 +1134,16 @@ pub async fn stop(data_dir: &Path, agent: StopAgent, mut stdin: impl Read) -> Va
         Ok(Prepared::Run(guard)) => guard,
         Err(e) => return allow(e),
     };
-    let reviewer = input
-        .session_id
-        .as_deref()
-        .is_some_and(|session| reviewer_marker(data_dir, &root, &branch, session).exists());
-    let result = match decide(&root, &branch, &default, &skills, reviewer).await {
+    let reviewer = input.session_id.as_deref().is_some_and(|session| {
+        reviewer_marker(&root, &branch, session).is_some_and(|marker| marker.exists())
+    });
+    let decided = tokio::time::timeout(
+        STOP_BUDGET,
+        decide(&root, &branch, &default, &skills, reviewer),
+    )
+    .await
+    .unwrap_or_else(|_| Err("the Hub did not answer in time".into()));
+    let result = match decided {
         Ok(Verdict::Block(reason)) => json!({"failures": [], "next_action": reason}),
         Ok(Verdict::Allow) => json!({"receipt": "allow", "workspace_changed_during_run": false}),
         Err(e) => return allow(e),

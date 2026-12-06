@@ -84,6 +84,13 @@ struct Connections {
     connections: Vec<Connection>,
 }
 
+/// Where the workflow Stop hook keeps its attempt counter and reviewer markers: one folder per
+/// user, absolute, never inside a repository. The installed hook passes it as `--data-dir`, and
+/// reviewer markers use it whatever `--data-dir` the recording command got.
+pub fn skill_stop_dir() -> Result<PathBuf> {
+    Ok(config_dir()?.join("agentscm").join("skill-stop"))
+}
+
 fn path() -> Result<PathBuf> {
     Ok(config_dir()?.join("agentscm").join("connections.json"))
 }

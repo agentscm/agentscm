@@ -818,7 +818,14 @@ fn a_recorded_review_releases_only_the_reviewer_session_from_the_authors_step() 
         "reviewed",
         "--session",
         "reviewer",
+        // An ordinary evidence call's relative data folder must not matter.
+        "--data-dir",
+        ".agentscm",
     ]);
+    assert!(
+        !fx.root.join(".agentscm").exists(),
+        "no marker inside the repository"
+    );
     assert!(
         seen.lock()
             .unwrap()
@@ -862,4 +869,37 @@ fn stop_with_no_lock_makes_no_hub_request_and_says_nothing() {
         String::from_utf8_lossy(&out.stderr)
     );
     assert!(seen.lock().unwrap().is_empty());
+}
+
+#[test]
+fn stop_allows_within_the_hook_limit_when_the_hub_never_answers() {
+    // The listener accepts and says nothing: every Hub call would wait for its own 5 seconds.
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let hub = format!("http://{}", listener.local_addr().unwrap());
+    let held = std::thread::spawn(move || {
+        let mut open = Vec::new();
+        for stream in listener.incoming().take(4) {
+            open.push(stream);
+        }
+        std::thread::sleep(Duration::from_secs(12));
+    });
+    let fx = fixture(&hub);
+    fx.feature_branch();
+    fx.ok(&["add", "pr-gate"]);
+    let started = std::time::Instant::now();
+    let payload = json!({"hook_event_name": "Stop", "session_id": "s1", "cwd": fx.root,
+        "stop_hook_active": false})
+    .to_string();
+    let out = fx.run(&["stop", "--agent", "claude"], &payload);
+    assert!(
+        started.elapsed() < Duration::from_secs(8),
+        "{:?}",
+        started.elapsed()
+    );
+    assert_eq!(
+        serde_json::from_slice::<Value>(&out.stdout).unwrap(),
+        json!({})
+    );
+    assert!(String::from_utf8_lossy(&out.stderr).contains("not blocking"));
+    drop(held);
 }

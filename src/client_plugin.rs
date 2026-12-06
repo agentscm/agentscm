@@ -68,6 +68,27 @@ fn feedback_hook(program: &str, client: &str) -> Value {
         "command":format!("{} --no-telemetry feedback start --client {client}", shell_quote(program))})
 }
 
+/// Seconds the installed workflow Stop hook may run: above `skill_cli::STOP_BUDGET`, so an
+/// unreachable Hub allows the stop with a note before the client cuts the hook off.
+pub(crate) const SKILL_STOP_LIMIT: u64 = 10;
+
+/// The workflow Stop hook, as a group of its own so the coordination Stop hook keeps its place.
+/// Its continuation counter lives in a per-user absolute folder, never inside a repository.
+/// Without a user config folder there is nowhere safe to put it, so no hook is wired.
+fn skill_stop_group(program: &str, agent: &str) -> Vec<Value> {
+    let Ok(data_dir) = crate::client_config::skill_stop_dir() else {
+        return Vec::new();
+    };
+    let Some(data_dir) = data_dir.to_str().filter(|dir| Path::new(dir).is_absolute()) else {
+        return Vec::new();
+    };
+    vec![
+        json!({"hooks":[{"type":"command", "timeout":SKILL_STOP_LIMIT,
+        "command":format!("{} --no-telemetry --data-dir {} skill stop --agent {agent}",
+            shell_quote(program), shell_quote(data_dir))}]}),
+    ]
+}
+
 fn codex_package_files(program: &str) -> Vec<(&'static str, Vec<u8>)> {
     let command = format!(
         "{} --no-telemetry hook codex --client-connection",
@@ -88,6 +109,9 @@ fn codex_package_files(program: &str) -> Vec<(&'static str, Vec<u8>)> {
     let wait_end = json!({"type":"command",
         "command":format!("{} --no-telemetry hook-wait codex --end", shell_quote(program)),
         "timeout":3});
+    let mut stop =
+        vec![json!({"hooks":[hook("AgentSCM: note this chat's turn ended", 3), wait.clone()]})];
+    stop.extend(skill_stop_group(program, "codex"));
     let hooks = json!({"hooks": {
         "SessionStart":[{"hooks":[hook("AgentSCM: connect this chat", 5), wait.clone()]},
             {"hooks":[feedback_hook(program, "codex")]}],
@@ -102,7 +126,7 @@ fn codex_package_files(program: &str) -> Vec<(&'static str, Vec<u8>)> {
             "command":format!("{command} --hold-limit {PERMISSION_LIMIT}"),
             "timeout":PERMISSION_LIMIT,
             "statusMessage":"AgentSCM: your Hub can answer; move the mouse to answer here"}]}],
-        "Stop":[{"hooks":[hook("AgentSCM: note this chat's turn ended", 3), wait]}],
+        "Stop":stop,
         "SessionEnd":[{"hooks":[hook("AgentSCM: release file intents", 3), wait_end]}],
         // Only change capture uses these, for checkouts that capture.
         "UserPromptSubmit":[{"hooks":[hook("AgentSCM: note this prompt", 3)]}],
@@ -182,6 +206,8 @@ fn claude_files_with_version(program: &str, version: &str) -> Vec<(&'static str,
         "type":"command",
         "command":format!("{} --no-telemetry hook-wait claude --end", shell_quote(program)), "timeout":5
     });
+    let mut stop = vec![json!({"hooks":[hook(3), wait.clone()]})];
+    stop.extend(skill_stop_group(program, "claude"));
     let hooks = json!({"hooks": {
         "SessionStart":[{"hooks":[hook(5), wait.clone()]},
             {"hooks":[feedback_hook(program, "claude")]}],
@@ -190,7 +216,7 @@ fn claude_files_with_version(program: &str, version: &str) -> Vec<(&'static str,
         "PostToolUse":[{"hooks":[hook(3)]}],
         "Notification":[{"hooks":[hook(3)]}],
         "PermissionRequest":[{"hooks":[hook(43_200)]}],
-        "Stop":[{"hooks":[hook(3), wait]}],
+        "Stop":stop,
         "SessionEnd":[{"hooks":[hook(3), wait_end]}],
         // A failed shell call also ends its observation of the working tree (PostToolUseFailure).
         // Change capture alone uses the rest, for checkouts whose Hub shares agent conversations.
@@ -1270,6 +1296,9 @@ mod tests {
                     );
                     continue;
                 }
+                if command.contains(" skill stop ") {
+                    continue;
+                }
                 assert_eq!(
                     command.trim_end_matches(" --hold-limit 600"),
                     "'/opt/team'\\''s bin/agentscm' --no-telemetry hook codex --client-connection"
@@ -1332,6 +1361,12 @@ mod tests {
                     == "'/opt/old agentscm' --no-telemetry feedback start --client claude"
                 {
                     assert_eq!(*hook, feedback_hook("/opt/old agentscm", "claude"));
+                    continue;
+                }
+                if hook["command"]
+                    .as_str()
+                    .is_some_and(|c| c.contains(" skill stop "))
+                {
                     continue;
                 }
                 assert_eq!(
@@ -1411,6 +1446,12 @@ mod tests {
                     let output = String::from_utf8(output.stdout).unwrap();
                     let args: Vec<_> = output.lines().collect();
                     assert_eq!(args[0], "--no-telemetry");
+                    if args[1] == "--data-dir" {
+                        // The workflow Stop hook: an absolute folder, then the subcommand.
+                        assert!(Path::new(args[2]).is_absolute());
+                        assert_eq!(args[3..], ["skill", "stop", "--agent", "claude"]);
+                        continue;
+                    }
                     if args[1] == "feedback" {
                         assert_eq!(
                             args,
@@ -1708,6 +1749,55 @@ mod tests {
         #[cfg(unix)]
         for event in agentscm::change_capture::codex::HOOK_EVENTS {
             assert!(codex.iter().any(|wired| wired == event), "{event}");
+        }
+    }
+
+    #[test]
+    fn the_workflow_stop_hook_is_wired_once_in_each_plugin_with_an_absolute_data_dir() {
+        for (engine, agent) in [(Engine::Claude, "claude"), (Engine::Codex, "codex")] {
+            let files = package_files(engine, "/opt/agentscm");
+            let (_, bytes) = files
+                .iter()
+                .find(|(path, _)| *path == "agentscm/hooks/hooks.json")
+                .unwrap();
+            let hooks: Value = serde_json::from_slice(bytes).unwrap();
+            let mut found = Vec::new();
+            for (event, groups) in hooks["hooks"].as_object().unwrap() {
+                for group in groups.as_array().unwrap() {
+                    for hook in group["hooks"].as_array().unwrap() {
+                        if hook["command"]
+                            .as_str()
+                            .is_some_and(|c| c.contains(" skill stop "))
+                        {
+                            found.push((event.clone(), hook.clone()));
+                        }
+                    }
+                }
+            }
+            assert_eq!(found.len(), 1, "{agent}: {found:?}");
+            let (event, hook) = &found[0];
+            assert_eq!(event, "Stop");
+            let command = hook["command"].as_str().unwrap();
+            assert!(
+                command.ends_with(&format!(" skill stop --agent {agent}")),
+                "{command}"
+            );
+            let dir = command
+                .split(" --data-dir ")
+                .nth(1)
+                .and_then(|rest| rest.split(" skill stop").next())
+                .unwrap()
+                .trim_matches('\'');
+            assert!(Path::new(dir).is_absolute(), "{dir}");
+            // Above the Hub's 5 second call and the 4 second decision budget in `skill_cli`.
+            assert!(hook["timeout"].as_u64().unwrap() > 5);
+            // The coordination Stop hook keeps its own group and place.
+            assert!(
+                hooks["hooks"]["Stop"][0]["hooks"][0]["command"]
+                    .as_str()
+                    .unwrap()
+                    .contains(" hook ")
+            );
         }
     }
 

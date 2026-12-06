@@ -438,7 +438,7 @@ async fn hook(
             )
             && let Some(fields) = reply.as_object_mut()
         {
-            let note = "AgentSCM: the installed Claude Code plugin is older than this binary. Run `agentscm client setup --agent claude`, then restart Claude Code.";
+            let note = "AgentSCM: the installed Claude Code plugin is older than this binary. Run `agentscm client setup --agent claude`, then restart Claude Code. This version also holds an agent to the steps of the workflow a repository adopted.";
             let message = match fields.get("systemMessage").and_then(Value::as_str) {
                 Some(existing) if !existing.is_empty() => format!("{note}\n\n{existing}"),
                 _ => note.to_owned(),

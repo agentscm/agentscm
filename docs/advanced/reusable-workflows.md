@@ -246,8 +246,8 @@ what happens at that gate. `agentscm skill show`, the Hub Skills library and the
 `agentscm_skill_list` tool print a "How it works" walkthrough generated from the manifest alone:
 one line per gate, in order, with the `plain` text, who does it (the author agent, a different
 session, or a maintainer), the evidence it needs, the minimum assurance and whether the step blocks
-or only warns. Only the Stop hook blocks today, and only where the opt-in Stop hook is installed
-(`agentscm skill stop --agent claude|codex`). The forge merge check (`forge_status`) and native
+or only warns. Only the Stop hook blocks today, and only where the Stop hook is installed (`agentscm client setup`
+and the Claude Code and Codex plugins install `agentscm skill stop --agent claude|codex`). The forge merge check (`forge_status`) and native
 approval and landing checks (`native`) are planned, and the walkthrough says so. Parameters, such as the CI label, change the wording.
 
 A repository adopts skills by committing `agentscm-skills.lock.json`: `version: 1` and up to 32

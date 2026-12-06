@@ -413,6 +413,7 @@ pub(crate) fn agentscm_hook(value: &Value) -> bool {
                     .iter()
                     .any(|word| matches!(*word, "hook" | "hook-wait"))
                     || words.windows(2).any(|pair| pair == ["feedback", "start"])
+                    || words.windows(2).any(|pair| pair == ["skill", "stop"])
                     || words
                         .windows(2)
                         .any(|pair| pair == ["change-capture", "hook-claude"])
@@ -424,6 +425,22 @@ pub(crate) fn agentscm_hook(value: &Value) -> bool {
                             .any(|word| *word == "--hook" || word.starts_with("--hook=")))
             })
         })
+}
+
+#[cfg(test)]
+mod skill_stop_tests {
+    use serde_json::json;
+
+    #[test]
+    fn a_hand_added_skill_stop_entry_counts_as_an_agentscm_hook() {
+        let command = "agentscm --data-dir ~/.agentscm skill stop --agent claude";
+        assert!(super::agentscm_hook(
+            &json!({"type":"command", "command":command})
+        ));
+        assert!(!super::agentscm_hook(
+            &json!({"type":"command", "command":"other skill stop"})
+        ));
+    }
 }
 
 fn has_foreign_hooks(value: &Value, allow_owned: bool) -> bool {
