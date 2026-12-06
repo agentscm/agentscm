@@ -412,8 +412,16 @@ fn guard_managed_touch(
         }
         return Err(HubError::Invalid("These files are not covered by a current unfinished assignment. Start or explicitly rejoin the work, or checkpoint the scope before editing.".into()));
     }
-    // A lapsed lease no longer holds the scope, so editing under it needs fresh admission first.
+    // A lapsed lease no longer holds the scope. If nobody else holds any of these files, the
+    // session end cut it short and the session only went quiet, so its own edit takes the hold
+    // back; otherwise it needs fresh admission first.
     if let Some((renewed, expired)) = lapsed_at(tx, &eligible[0].id, now)? {
+        let taken = work_holds_on(tx, &work, keys, now)?
+            .iter()
+            .any(|other| other.id != eligible[0].id);
+        if !taken && revive_lease(tx, &eligible[0].id, now)? {
+            return Ok(eligible.pop());
+        }
         return Err(HubError::lease_lapsed(lapsed_unheld_text(
             &eligible[0].id,
             eligible[0].generation,
@@ -1362,13 +1370,14 @@ impl SqliteStore {
         let paused = match &work {
             Some(item) if item.state == WorkState::Active => {
                 // A hook's end may be only the gap between two turns of one session. Work whose
-                // hold is live goes on as it is, its lease running from this call, so a client
-                // that ends its session every turn writes no Work event per turn.
+                // hold is live goes on as it is, its lease cut to a short one from this call: a
+                // session that comes back renews it and loses nothing, one that never does frees
+                // its files soon, and no Work event is written per turn.
                 let between_turns = via.starts_with("hook:")
                     && work_reservation_basis(&tx, &item.id)?.is_some()
                     && !lease_lapsed(&tx, &item.id, now)?;
                 if between_turns {
-                    renew_leases(&tx, token, &name, now)?;
+                    shorten_leases(&tx, token, &name, now)?;
                 } else {
                     let paused = work_checkpoint_in(
                         &tx,

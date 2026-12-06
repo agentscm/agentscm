@@ -20,6 +20,7 @@ use agentscm::hub::store::{
 use agentscm::hub::work::{
     CheckpointKind, WorkCheckpoint, WorkItem, WorkRole, WorkStart, WorkState,
 };
+use agentscm::hub::work_lifecycle::SESSION_END_LEASE_SECONDS;
 use agentscm::hub::work_transition::{
     WorkTransitionActor, WorkTransitionKind, WorkTransitionRequest,
 };
@@ -638,9 +639,9 @@ fn a_hooks_end_leaves_work_with_a_live_hold_as_it_is(db: &Db) {
         .end_session_pausing(&alice.token, Some("s-b"), "hook:claude", now + 60)
         .unwrap();
     assert!(end.ended && !end.paused);
-    let renewed = || {
+    let expires = || {
         db.text(&format!(
-            "SELECT reservation_renewed_at FROM hub_work_items WHERE id = '{}'",
+            "SELECT reservation_expires_at FROM hub_work_items WHERE id = '{}'",
             item.id
         ))
     };
@@ -660,8 +661,11 @@ fn a_hooks_end_leaves_work_with_a_live_hold_as_it_is(db: &Db) {
             (after.state, after.updated_seq),
             (WorkState::Active, item.updated_seq)
         );
-        // Its lease runs from the end.
-        assert_eq!(renewed(), (now + turn).to_string());
+        // Its lease is cut to the short one that runs from the end (#613 A16).
+        assert_eq!(
+            expires(),
+            (now + turn + SESSION_END_LEASE_SECONDS).to_string()
+        );
         // The session comes back and edits on under the same Work.
         let back = touch(&*store, &alice, "s-a", "src/lib.rs", now + turn + 50);
         assert_eq!(back.intent.unwrap().task, item.title);
@@ -703,6 +707,182 @@ fn a_hooks_end_leaves_work_with_a_live_hold_as_it_is(db: &Db) {
         work(&*store, &alice, &gone.id, lapsed).state,
         WorkState::Paused
     );
+}
+
+/// Walks the lease clock to `to` in steps, as a running Hub observes it.
+fn walk(store: &dyn Store, from: i64, to: i64) {
+    let mut at = from;
+    while at < to {
+        at = (at + 60).min(to);
+        store.observe_lease_clock(at).unwrap();
+    }
+}
+
+/// #613 A16: a session that ends with no done call stops holding its files after a short lease.
+/// The waiter's start then takes them and is told whose hold lapsed; that Work shows as paused.
+fn a_session_that_ends_without_done_lets_its_hold_lapse_after_a_short_lease(db: &Db) {
+    let store = db.open();
+    let (alice, bob) = (agent(&*store, 1), agent(&*store, 2));
+    let now = unix_now();
+    store.observe_lease_clock(now).unwrap();
+    let item = leading(&*store, &alice, "s-a", "src", now);
+    let end = store
+        .end_session_pausing(&alice.token, Some("s-a"), "hook:claude", now + 10)
+        .unwrap();
+    assert!(end.ended && !end.paused);
+
+    // Inside the short lease the files are still held.
+    let inside = now + 10 + SESSION_END_LEASE_SECONDS - 1;
+    walk(&*store, now, inside);
+    let early = store
+        .work_start(&bob.token, &start("bob-early", "s-b", "src/**"), inside)
+        .unwrap();
+    assert!(early.conflict.is_some() && !early.created);
+
+    // After it they are free: the waiter's start takes them and is told whose hold lapsed.
+    let late = now + 10 + SESSION_END_LEASE_SECONDS + 1;
+    walk(&*store, inside, late);
+    let next = store
+        .work_start(&bob.token, &start("bob-late", "s-b", "src/**"), late)
+        .unwrap();
+    assert!(next.created && next.conflict.is_none());
+    assert_eq!(next.reclaimed.len(), 1);
+    assert_eq!(next.reclaimed[0].work_id, item.id);
+    assert_eq!(
+        work(&*store, &alice, &item.id, late).state,
+        WorkState::Paused
+    );
+}
+
+/// #613 A16: a holder that resumes inside the short lease loses nothing.
+fn a_holder_that_resumes_inside_the_short_lease_keeps_its_hold(db: &Db) {
+    let store = db.open();
+    let (alice, bob) = (agent(&*store, 1), agent(&*store, 2));
+    let now = unix_now();
+    store.observe_lease_clock(now).unwrap();
+    let item = leading(&*store, &alice, "s-a", "src", now);
+    store
+        .end_session_pausing(&alice.token, Some("s-a"), "hook:claude", now + 10)
+        .unwrap();
+    let back = now + 100;
+    walk(&*store, now, back);
+    touch(&*store, &alice, "s-a", "src/lib.rs", back);
+
+    let late = now + 10 + SESSION_END_LEASE_SECONDS + 60;
+    walk(&*store, back, late);
+    let waiter = store
+        .work_start(&bob.token, &start("bob", "s-b", "src/**"), late)
+        .unwrap();
+    assert!(waiter.conflict.is_some() && waiter.reclaimed.is_empty());
+    assert_eq!(
+        work(&*store, &alice, &item.id, late).state,
+        WorkState::Active
+    );
+}
+
+/// The result of the session's edit of `path`, as the hook makes it.
+fn try_touch(
+    store: &dyn Store,
+    who: &Agent,
+    session: &str,
+    path: &str,
+    now: i64,
+) -> Result<Touched, HubError> {
+    store.touch_session(
+        &who.token,
+        &SessionCall {
+            session: Some(session.into()),
+            via: "hook:claude".into(),
+            task: None,
+            paths: vec![path.into()],
+            deny: false,
+            report: true,
+        },
+        now,
+    )
+}
+
+/// #613 A16: a live session idle past the short lease, with nobody else on its files, takes its
+/// hold back with its next edit instead of being refused.
+fn a_holder_that_returns_after_the_short_lease_with_no_taker_takes_its_hold_back(db: &Db) {
+    let store = db.open();
+    let (alice, bob) = (agent(&*store, 1), agent(&*store, 2));
+    let now = unix_now();
+    store.observe_lease_clock(now).unwrap();
+    let item = leading(&*store, &alice, "s-a", "src", now);
+    store
+        .end_session_pausing(&alice.token, Some("s-a"), "hook:claude", now + 10)
+        .unwrap();
+    let back = now + 10 + SESSION_END_LEASE_SECONDS + 600;
+    walk(&*store, now, back);
+    try_touch(&*store, &alice, "s-a", "src/lib.rs", back).unwrap();
+    assert_eq!(
+        work(&*store, &alice, &item.id, back).state,
+        WorkState::Active
+    );
+    let waiter = store
+        .work_start(&bob.token, &start("bob", "s-b", "src/**"), back + 1)
+        .unwrap();
+    assert!(waiter.conflict.is_some() && waiter.reclaimed.is_empty());
+}
+
+/// #613 A16: once another session took the files, the returning holder is refused and the Work
+/// stays paused.
+fn a_holder_that_returns_after_another_session_took_its_files_is_refused(db: &Db) {
+    let store = db.open();
+    let (alice, bob) = (agent(&*store, 1), agent(&*store, 2));
+    let now = unix_now();
+    store.observe_lease_clock(now).unwrap();
+    let item = leading(&*store, &alice, "s-a", "src", now);
+    store
+        .end_session_pausing(&alice.token, Some("s-a"), "hook:claude", now + 10)
+        .unwrap();
+    let late = now + 10 + SESSION_END_LEASE_SECONDS + 1;
+    walk(&*store, now, late);
+    let next = store
+        .work_start(&bob.token, &start("bob", "s-b", "src/**"), late)
+        .unwrap();
+    assert!(next.created);
+    assert!(try_touch(&*store, &alice, "s-a", "src/lib.rs", late + 5).is_err());
+    assert_eq!(
+        work(&*store, &alice, &item.id, late + 5).state,
+        WorkState::Paused
+    );
+}
+
+/// #613 A16: a pause or a blocker is a deliberate stop, so a session end shortens nothing.
+fn a_pause_or_blocker_keeps_its_hold_through_a_session_end(db: &Db) {
+    let store = db.open();
+    let alice = agent(&*store, 1);
+    let now = unix_now();
+    store.observe_lease_clock(now).unwrap();
+    for (n, kind) in [CheckpointKind::Blocker, CheckpointKind::Pause]
+        .into_iter()
+        .enumerate()
+    {
+        let (session, dir) = (format!("s-{n}"), format!("dir{n}"));
+        let item = leading(&*store, &alice, &session, &dir, now);
+        let held = store
+            .work_checkpoint(
+                &alice.token,
+                &checkpoint(&item, kind, &format!("keep-{n}")),
+                now + 2,
+            )
+            .unwrap()
+            .item;
+        let before = db.text(&format!(
+            "SELECT reservation_expires_at FROM hub_work_items WHERE id = '{}'",
+            held.id
+        ));
+        store
+            .end_session_pausing(&alice.token, Some(&session), "hook:claude", now + 10)
+            .unwrap();
+        let after = db.text(&format!(
+            "SELECT reservation_expires_at FROM hub_work_items WHERE id = '{}'",
+            held.id
+        ));
+        assert_eq!(before, after, "{kind:?}");
+    }
 }
 
 fn observed_exit_failure_rolls_back_work_intent_and_terminal_fence(db: &Db) {
@@ -1958,6 +2138,11 @@ conformance!(
     an_unnamed_end_resolves_the_session_like_end_session,
     a_token_that_can_no_longer_act_on_work_still_ends_its_session,
     a_hooks_end_leaves_work_with_a_live_hold_as_it_is,
+    a_session_that_ends_without_done_lets_its_hold_lapse_after_a_short_lease,
+    a_holder_that_resumes_inside_the_short_lease_keeps_its_hold,
+    a_holder_that_returns_after_the_short_lease_with_no_taker_takes_its_hold_back,
+    a_holder_that_returns_after_another_session_took_its_files_is_refused,
+    a_pause_or_blocker_keeps_its_hold_through_a_session_end,
     observed_exit_pauses_once_and_replay_does_not_renew,
     observed_exit_preserves_blocked_report_and_retained_authority,
     legacy_calls_make_mixed_sticky_and_terminal_cannot_be_resurrected,

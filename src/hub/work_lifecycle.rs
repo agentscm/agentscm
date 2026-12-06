@@ -15,6 +15,9 @@ pub(super) const SCHEMA_VERSION_V1: u16 = 1;
 pub(super) const OPERATIONAL_SCHEMA_VERSION: u16 = 2;
 /// A reservation lapses this long after its lead session last renewed it.
 pub const LEASE_SECONDS: i64 = 1200;
+/// A hook's session end cuts the reservation to this much longer, unless the session comes back:
+/// a client that ends its session every turn keeps its hold, one that never returns frees it.
+pub const SESSION_END_LEASE_SECONDS: i64 = 300;
 /// A `retain` keeps the reservation at most this long without lead activity.
 pub const RETAIN_CAP_SECONDS: i64 = 7200;
 /// The lead session renews its lease at most this often.

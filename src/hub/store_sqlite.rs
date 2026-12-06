@@ -128,8 +128,8 @@ use super::work::{
 };
 use super::work_lifecycle::{
     CallPhase, IN_FLIGHT_CAP_SECONDS, LEASE_SECONDS, Lease, OperationalRow, OutcomeFact,
-    RENEW_INTERVAL_SECONDS, RenewalCoverage, Unheld, lapsed_refusal_text, lapsed_unheld_text,
-    lease_seconds, operational_page, reclaimed_hold,
+    RENEW_INTERVAL_SECONDS, RenewalCoverage, SESSION_END_LEASE_SECONDS, Unheld,
+    lapsed_refusal_text, lapsed_unheld_text, lease_seconds, operational_page, reclaimed_hold,
 };
 use super::work_links::{
     self, WorkPrLink, WorkPrLinkQuery, WorkPrLinkResult, WorkPrLinkUpdate, WorkPrLinkView,
@@ -167,8 +167,9 @@ use self::publications::publication_by_id;
 use self::session_intents::{end_session_in, session_name};
 use self::work_leases::{
     lapse_notice, lapse_reservations, lapsed_at, lapsed_hold_refusal, lapsed_overlapping,
-    lease_lapsed, renew_leases, session_tool_call, set_work_basis, set_work_reservation,
-    work_holds_reservation, work_reservation_basis, work_scope_overlaps,
+    lease_lapsed, renew_leases, revive_lease, session_tool_call, set_work_basis,
+    set_work_reservation, shorten_leases, work_holds_reservation, work_reservation_basis,
+    work_scope_overlaps,
 };
 use self::work_lifecycle::{
     checkpoint_overlap_in, release_work_holds, start_overlap_in, work_checkpoint_in,

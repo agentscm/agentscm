@@ -200,6 +200,39 @@ pub(super) fn renew_leases(
     Ok(())
 }
 
+/// Cuts the live lease of the active Work this lead session holds to `SESSION_END_LEASE_SECONDS`
+/// from `now`, as a hook's session end does; a deliberate `retained` hold keeps its own expiry, and
+/// the session's next call renews the full lease as always. Callers hold the repository's Work lock.
+pub(super) fn shorten_leases(
+    tx: &mut postgres::Transaction<'_>,
+    token: &str,
+    session: &str,
+    now: i64,
+) -> Result<()> {
+    tx.execute(
+        "UPDATE hub_work_items
+         SET reservation_expires_at = LEAST(reservation_expires_at, $3::bigint + $4::bigint)
+         WHERE lead_token = $1 AND lead_session = $2 AND state = 'active'
+           AND reservation_basis IS NOT NULL AND reservation_basis <> 'retained'
+           AND reservation_expires_at > $3",
+        &[&token, &session, &now, &SESSION_END_LEASE_SECONDS],
+    )?;
+    Ok(())
+}
+
+/// Takes back the hold of Work whose lease a session end cut short and that lapsed with nobody
+/// else admitted over it, and says whether it did. Such a lease expires before a full period
+/// after its last renewal; one that ran its full period stays lapsed until a new admission.
+pub(super) fn revive_lease(tx: &mut postgres::Transaction<'_>, id: &str, now: i64) -> Result<bool> {
+    Ok(tx.execute(
+        "UPDATE hub_work_items SET reservation_renewed_at = $2,
+             reservation_expires_at = $2::bigint + $3::bigint, reservation_grace_at = NULL
+         WHERE id = $1 AND reservation_basis IS NOT NULL
+           AND reservation_expires_at < reservation_renewed_at + $3::bigint",
+        &[&id, &now, &LEASE_SECONDS],
+    )? > 0)
+}
+
 /// Records a tool call the session's hook reported: when tool activity was last seen and, for a
 /// shell call, how many are still running. While one runs, the session's live leases last up to
 /// `IN_FLIGHT_CAP_SECONDS`; when the last one ends they fall back to the idle lease. A count older

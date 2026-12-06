@@ -390,8 +390,16 @@ fn guard_managed_touch(
         }
         return Err(HubError::Invalid("These files are not covered by a current unfinished assignment. Start or explicitly rejoin the work, or checkpoint the scope before editing.".into()));
     }
-    // A lapsed lease no longer holds the scope, so editing under it needs fresh admission first.
+    // A lapsed lease no longer holds the scope. If nobody else holds any of these files, the
+    // session end cut it short and the session only went quiet, so its own edit takes the hold
+    // back; otherwise it needs fresh admission first.
     if let Some((renewed, expired)) = lapsed_at(tx, &eligible[0].id, now)? {
+        let taken = work_holds_on(tx, who, keys, now)?
+            .iter()
+            .any(|other| other.id != eligible[0].id);
+        if !taken && revive_lease(tx, &eligible[0].id, now)? {
+            return Ok(eligible.pop());
+        }
         return Err(HubError::lease_lapsed(lapsed_unheld_text(
             &eligible[0].id,
             eligible[0].generation,
@@ -1395,7 +1403,7 @@ impl PgStore {
                         && work_reservation_basis(&mut tx, &item.id)?.is_some()
                         && !lease_lapsed(&mut tx, &item.id, now)?;
                     if between_turns {
-                        renew_leases(&mut tx, token, &name, now)?;
+                        shorten_leases(&mut tx, token, &name, now)?;
                     } else {
                         let paused = work_checkpoint_in(
                             &mut tx,
