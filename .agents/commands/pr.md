@@ -1,41 +1,36 @@
 # Create Pull Request
 
-Prepare and create a pull request for the current branch. Invoking `/pr` is the maintainer's explicit approval to create this pull request; it does not authorize merging or enabling auto-merge.
+Prepare and create a pull request for the current branch. Invoking `/pr` is explicit approval to create the pull request; it does not authorize merging or enabling auto-merge.
 
 ## Instructions
 
 1. Read `README.md`, `CONTRIBUTING.md`, `STYLE.md`, and `.github/pull_request_template.md`.
 2. Run `git fetch origin main`, identify the current branch, and stop if it is `main` or detached.
-3. Inspect the exact PR scope with `git log --oneline origin/main..HEAD`, `git diff --stat origin/main...HEAD`, `git diff origin/main...HEAD`, and `git status --short`. If there are uncommitted changes, stop and report them rather than silently including or discarding them. If there are no branch commits, stop.
-4. If `origin/main` advanced after the branch diverged, report the divergence. Do not rebase, merge, or force-push automatically. Do not merge `main` into the branch unless GitHub reports a conflict: the merge queue tests the pull request against `main`, and each merge of `main` reruns the hosted checks.
-5. Run the [pre-push checks](../../AGENTS.md#pre-push-checks) for the whole branch.
+3. Inspect the scope with `git log --oneline origin/main..HEAD`, `git diff --stat origin/main...HEAD`, `git diff origin/main...HEAD`, and `git status --short`. Stop if there are uncommitted changes or no branch commits.
+4. If `origin/main` advanced after divergence, report it. Do not rebase, merge, or force-push automatically; merge `main` only when GitHub reports a conflict (the merge queue tests against `main`).
+5. Run the [pre-push checks](../../AGENTS.md#pre-push-checks) for the whole branch. Stop if a check fails; keep missing prerequisites and unverified behavior explicit.
+6. Link related issues only from reliable evidence (branch name, commits, issue/PR links), never loose title matches.
+7. Use `$ARGUMENTS` as the title if supplied and compliant; otherwise write a factual Conventional title under 72 characters matching recent commit style.
+8. Draft the body from `.github/pull_request_template.md`:
+   - **What and why**: observable behavior and why it changed.
+   - **How it was tested**: exact commands, results, and what did not run (note hosted checks as remaining validation).
+   - **Limits**: known gaps, unsupported cases, unobtained evidence, and follow-ups.
+   - **Roadmap**: one `Roadmap:` line per affected `docs/roadmap.md` row (row and new status), or `Roadmap: none`. Unless this is a release roadmap update (`docs/releasing.md`), restore any `docs/roadmap.md` edit from `main` in a new commit and carry the note here instead.
+   - **AI assistance**: check the applicable option, name the tool, and state what the author verified.
+   - **Checklist**: retain and check only verified items.
+   - Add `Closes #<issue>` when requested behavior is implemented and automated tests pass (deployment, activation, operator config, and unavailable live qualification alone do not block closure unless they are the primary deliverable).
 
-   Stop if a check fails. Keep missing prerequisites and unverified behavior explicit.
-6. Determine related issues only from reliable evidence such as branch names, commit messages, and issue or PR links. Do not add `Fixes` or `Closes` based on a loose title match.
-7. If `$ARGUMENTS` supplies a title, use it after checking it against the diff and repository writing rules. Otherwise write a factual title, under 72 characters, that describes the primary observable change. Follow the branch's established commit style; do not invent a scope that the repository does not use.
-8. Draft the body from the repository template:
-
-   - **What and why**: describe the behavior and why it changed.
-   - **How it was tested**: list exact commands and results, and state what did not run.
-   - **Limits**: known gaps, unsupported cases, evidence not obtained, and follow-ups.
-   - **Roadmap**: one `Roadmap:` line per affected `docs/roadmap.md` row (the row and its new status), or `Roadmap: none`. Unless this is the release roadmap update in `docs/releasing.md`, a branch that edits `docs/roadmap.md` restores it from `main` in a new commit and carries the change here instead.
-   - **AI assistance**: check the option that applies and name the tool and what the author verified.
-   - **Checklist**: retain it and check only items actually verified. The validation item covers the pre-push checks; say under "How it was tested" that the hosted checks are the remaining validation.
-   - For a development issue, add `Closes #<issue>` when the requested behavior is implemented and appropriate automated tests pass. Deployment, activation, operator configuration and unavailable live qualification alone do not block closure; report these limits and concrete follow-ups separately. If those operational activities are the issue's primary deliverable, keep it open until they are complete. Missing implementation, failing relevant tests or unresolved correctness defects still block resolution. Closing on merge does not waive required checks or imply production readiness.
-
-   Keep fixture, real-transport and live-service evidence distinct. Do not equate a zero exit status with qualified behavior. Do not add generated-by footers, `Co-authored-by` trailers for tools, vendor branding, session links, promotional text, or false human-only authorship claims.
-9. Push normally with `git push -u origin <branch>` if the remote is not current. Never force-push. Verify the remote branch SHA matches local `HEAD`.
-10. Check whether an open PR already exists for the branch. If one exists, report its URL instead of creating a duplicate. Otherwise create the PR against `main`, assigning the authenticated maintainer:
+   Keep fixture, real-transport, and live-service evidence distinct. Never equate exit code zero with qualified behavior, and never add generated-by footers, `Co-authored-by` trailers for tools, vendor branding, session links, promotional text, or false human-only claims.
+9. Push with `git push -u origin <branch>` (never force-push) and verify the remote SHA matches `HEAD`.
+10. If an open PR already exists for the branch, report its URL. Otherwise create it:
 
     ```sh
     gh pr create --base main --assignee @me --title "<title>" --body-file <temporary-file>
     ```
 
-11. Read the hosted checks on the pushed head with `gh pr checks <PR#>`. These and `Merge batch gate` in the merge queue are what gate a merge: the `CI` jobs `static` (formatting, release metadata, Clippy) and `tests` (nextest and doctests with PostgreSQL and S3), `Dependency audit` (job `cargo-deny`), `Workflow lint` (`zizmor`), `Documentation site` (`build`), `Conventional PR title`, and `Installer` when its paths change. `Merge batch gate` is the only required check on `main`, and admission reads only `static`, `tests` and `Conventional PR title`, so a head with a failing or unfinished hosted check is not ready; report it that way.
-
-    - If a hosted check fails, `/pr` authorizes creating the PR, not changing code. Report the failure and why it failed, leave the head not ready, claim no coverage, and point to `/fix-pr`. A failure does not undo the PR. When `/implement` invoked this step, it follows its own correction path instead.
-    - A failure shown to be unrelated to the change, such as a known timing-sensitive test (retries are off), may be rerun on the same head without a push (`gh run rerun <run-id> --failed`). Report that this happened and which test failed. "Shown to be unrelated" needs evidence, for example the same test failing on `origin/main` or a failure that does not involve changed code; never call a failure a flake because it is convenient.
-    - Once the hosted checks are green and the PR's one review is recorded, it is ready to queue; do not wait for anything else. Queue it then only where `AGENTS.md` lets you merge; `/pr` itself does not authorize it.
-    - The signed local attestation (`tools/attest-pr.sh <PR#>`) is optional evidence; only a signed failure refuses admission. Do not run it for every PR. Run it on a release candidate, or for a change to code that behaves differently on macOS, because hosted CI never runs the tests on macOS (its macOS release-target builds run nightly and on dispatch, build and Clippy only). It runs the recipe's full selected commands through the machine-wide queue, so run it in the background, and never post commit statuses yourself.
-
-12. Report the PR URL, title, head SHA, validation results, hosted check results, and known limitations. Do not merge or enable auto-merge.
+11. Read hosted checks with `gh pr checks <PR#>`. Merge gates are: `CI` (`static` and `tests` with PostgreSQL and S3), `Dependency audit` (`cargo-deny`), `Workflow lint` (`zizmor`), `Documentation site` (`build`), `Conventional PR title`, `Installer` when its paths change, and `Merge batch gate` in the merge queue.
+    - `/pr` does not authorize code changes on failure: report the failure and leave the head not ready.
+    - A failure proven unrelated to the change (e.g. same test failing on `origin/main` or untouched code) may be rerun on the same head (`gh run rerun <run-id> --failed`); report that you did and which test failed. Never call a failure a flake without evidence.
+    - Once hosted checks are green and one review is recorded, it is ready to queue (merge only where `AGENTS.md` allows; `/pr` does not authorize merging).
+    - Signed local attestation (`tools/attest-pr.sh <PR#>`) is optional: run it only on release candidates or macOS-specific changes (in the background; never post commit statuses yourself).
+12. Report the PR URL, title, head SHA, local and hosted check results, and limitations. Do not merge or enable auto-merge.

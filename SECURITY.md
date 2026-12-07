@@ -21,7 +21,7 @@ Out of scope: vulnerabilities in third-party dependencies with no AgentSCM-speci
 
 ## Instruction files are security-sensitive
 
-`AGENTS.md`, `CLAUDE.md` and the CI workflows steer automated tools that read this repository. Changes to them get the same review as code, and an agent should not edit them without a maintainer's sign-off.
+`AGENTS.md`, `.agents/` and the CI workflows steer automated tools that read this repository. Changes to them get the same review as code, and an agent should not edit them without a maintainer's sign-off.
 
 ## Verifying images
 

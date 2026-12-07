@@ -36,9 +36,10 @@ Count added plus deleted lines outside tests, lockfiles and generated snapshots.
 
 If a change grows past its tier, stop and ask: split the work, move it up a tier, or drop it.
 
-## Commands
+## Commands and model levels
 
-Workflow commands live in `.agents/commands/`: `implement` (issue to reviewed PR), `commit`, `review`, `pr`, `fix-pr` and `handoff`. `.claude/commands` is a symlink to that directory and `CLAUDE.md` is a symlink to this file, so Claude Code and other agents read the same instructions. Follow the matching file when asked to run one of these workflows.
+- **Slash commands:** When the user types `/<name>` and `.agents/commands/<name>.md` exists, read that file and follow it verbatim (`commit`, `implement`, `pr`, `review`). If a name matches both a built-in skill and `.agents/commands/<name>.md`, the project command file wins.
+- **Model levels:** Subagent prompts use abstract levels mapped to the active harness's latest model family (defaulting to the session model when levels aren't configurable): `standard` (implementation phases, test fixes), `strong` (independent review, retrying a failed phase), `frontier` (`/implement` reconnaissance or a problem `strong` could not resolve).
 
 ## Rules
 
@@ -47,7 +48,7 @@ Workflow commands live in `.agents/commands/`: `implement` (issue to reviewed PR
 - What gates a merge: the hosted pull request checks (`CI` jobs `static` and `tests`, `Dependency audit` (job `cargo-deny`), `Workflow lint` (`zizmor`), `Documentation site` (`build`), `Conventional PR title`, and `Installer` when its paths change) and, in the merge queue, `Merge batch gate`, the only required check on `main`. Admission to the queue reads only the PR's own `static`, `tests` and `Conventional PR title` checks, so read the others yourself (`gh pr checks <PR#>`) and fix any failure before queueing. Queue the PR as soon as they are green and its one review is recorded; do not wait for anything else, such as an attestation.
 - Do not merge `main` into a PR branch unless GitHub reports a conflict. The merge queue already tests each PR against `main` and the entries ahead of it, and every merge of `main` reruns the hosted checks.
 - A 500 or a timeout on a push or a merge means the outcome is unknown. Re-read the remote ref (`git ls-remote origin <branch>`) or the PR (`gh pr view <PR#>`) before retrying, and never force-push to recover.
-- Do not edit `.github/workflows/`, release or packaging files, `AGENTS.md`, `CLAUDE.md` or `.agents/` unless the task is about them and a maintainer has agreed.
+- Do not edit `.github/workflows/`, release or packaging files, `AGENTS.md` or `.agents/` unless the task is about them and a maintainer has agreed.
 - Keep changes focused. Preserve other contributors' work and check `git status` before writing. Run only the checks that fit the change, and report exactly what ran and what did not. Never present an incomplete check as passing.
 - Use synthetic fixtures. Never commit credentials, personal data, machine-specific paths, transcripts, session links or raw review evidence.
 - Commit and PR text is factual: behavior, reason, validation, limits. An `Assisted-by:` trailer is optional; never use `Co-authored-by` for a tool. Disclose assistance in the PR template.

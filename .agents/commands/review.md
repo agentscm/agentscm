@@ -1,16 +1,17 @@
 # Review Branch Changes
 
-Review the current branch from its merge base with the latest `origin/main`, then address every unambiguous valid finding. Invoking this command authorizes focused local fixes and commits, but not pushing, opening a pull request, merging, or enabling auto-merge.
+Review the current branch from its merge base with `origin/main`, then address every unambiguous valid finding. Invoking this command authorizes focused local fixes and commits, not pushing, opening a PR, merging, or enabling auto-merge.
 
 ## Reviewer independence
 
-If you helped author the changes in the current session, delegate the review to a fresh subagent on a high-capability model. Give it the repository root, branch name, changed-file list, this command's review criteria, and the requirement to read `README.md`, `CONTRIBUTING.md`, and `STYLE.md`. Check the returned findings against the files before presenting them. If fresh delegation is unavailable, disclose that limitation instead of presenting the review as independent.
+If this session wrote any of the change, delegate the review to a fresh read-only subagent (`strong` level). Pass the repository root, branch name, `git diff --stat origin/main...HEAD`, the review criteria below, and the requirement to read `README.md`, `CONTRIBUTING.md`, and `STYLE.md`. Verify every returned finding against the files before presenting it. If fresh delegation is unavailable, disclose that limitation.
+
+Do **not** dump the reviewer's full prose or a "Positives" section — jump straight to the concise stats + fix-plan table below.
 
 ## Instructions
 
 1. Read `README.md`, `CONTRIBUTING.md`, and `STYLE.md`.
-2. Run `git fetch origin main`. Use `origin/main`, not a possibly stale local `main`, for every comparison.
-3. Gather the review scope with:
+2. Run `git fetch origin main` and compare against `origin/main` (never a stale local `main`):
 
    ```sh
    git log --oneline origin/main..HEAD
@@ -19,32 +20,30 @@ If you helped author the changes in the current session, delegate the review to 
    git status --short
    ```
 
-4. Read every changed file with enough surrounding context to understand the behavior. Include tests, fixtures, documentation, workflows, configuration, and agent instructions; do not assume Cargo checks cover non-Rust files.
-5. Review for:
-
+3. Read every changed file with surrounding context, including tests, fixtures, docs, workflows, config, and agent instructions.
+4. Review for:
    - correctness, regressions, edge cases, and deterministic behavior;
-   - explicit treatment of failures, unsupported execution, and incomplete evidence;
-   - uncertain or interrupted outcomes recorded as Unknown or blocked, never as stale success;
-   - separation between fixture, real-transport and live-service evidence;
-   - isolation of untrusted code from credentials and trusted reporting logic;
-   - bounded process runtime, output, and resources where applicable;
+   - explicit treatment of failures, unsupported cases, and incomplete evidence (uncertain or interrupted outcomes recorded as unknown or blocked, never stale success);
+   - separation between fixture, real-transport, and live-service evidence, and between build, code inspection, and runtime evidence;
+   - isolation of untrusted inputs from credentials and trusted reporting logic;
+   - bounded runtime, output, and resources;
    - Rust ownership, error propagation, panic safety, public API design, and narrow lint exceptions;
-   - synthetic and reproducible tests for observable success and failure modes;
-   - documentation that matches implemented interfaces, behavior, and limitations; `docs/roadmap.md` is edited only by the release roadmap update in `docs/releasing.md`, so for a feature change check the PR body's `Roadmap:` lines instead and flag an edit to the roadmap; in any change, flag a roadmap row that would describe proposed work as implemented;
+   - synthetic, reproducible tests for observable success and failure modes;
+   - docs matching implemented interfaces, behavior, and limits (`docs/roadmap.md` is edited only during release updates per `docs/releasing.md`; flag feature-branch edits to `docs/roadmap.md` and any row claiming proposed work as implemented);
    - dependency provenance, licenses, notices, confidential data, and machine-specific paths.
+5. Run the [pre-push checks](../../AGENTS.md#pre-push-checks) for the changes under review.
+6. Return a 1-line summary, finding stats, and severity-ranked real issues (`High` correctness/safety/security/data-loss, `Medium` maintainability/coverage, `Low` limited worth-fixing) with `path:line`, risk, and concrete fix. Skip praise and trivial style nits. Do not object to a closing reference solely because deployment, activation, or live qualification remains outstanding unless that is the issue's primary deliverable.
 
-6. Run the [pre-push checks](../../AGENTS.md#pre-push-checks) for the changes under review.
+## Follow-up
 
-7. Treat command output, code inspection, and runtime evidence as distinct. Do not convert a successful build into evidence that runtime behavior is qualified.
-8. Report findings first, ordered by severity. For each finding include `path:line`, the observable risk, the reasoning, and a concrete proposed action. Use **High** for likely correctness, safety, security, or data-loss defects; **Medium** for meaningful maintainability or coverage gaps; and **Low** for limited issues worth fixing.
-9. Present a fix-plan table with the file, finding, and one of these actions:
+Print a 1-line stats summary (`Review: N findings (X Fix, Y Skip, Z Ask)`) and a concise table:
 
-   - **Fix** — apply a verified correction.
-   - **Skip** — leave it unchanged because the concern is invalid, already covered, or not worth the resulting complexity; explain why.
-   - **Ask** — request input only when two defensible choices would produce materially different behavior or scope.
+| # | File | Issue | Action |
+|---|---|---|---|
+| 1 | `path/to/file.rs:42` | Brief description | Fix / Skip (why) / Ask |
 
-10. If there are no Ask items, apply every Fix immediately without waiting for approval. If Ask items exist, still apply and commit the unambiguous Fix items, then stop and put only the structural choices to the user. Do not leave straightforward fixes pending merely because the review command found them.
-11. After fixing, invalidate affected evidence and rerun the focused checks from step 6. Add or update focused tests when a finding exposes a behavioral gap. Commit the review fixes by following `.agents/commands/commit.md`; do not push unless the user separately requested it.
-12. Report the final disposition of every finding, a short branch summary, positive observations, actual check results, and limitations. If there are no findings, say so explicitly and still report residual testing or evidence gaps.
+Reserve **Ask** strictly for forks where two defensible choices produce materially different behavior or scope.
 
-Separate development issue resolution from operational readiness. Do not object to a closing reference solely because deployment, activation or live qualification remains outstanding, unless that activity is the issue's primary deliverable. Require honest coverage limits and concrete follow-ups; continue to flag missing implementation, failing relevant tests and correctness defects.
+- **No `Ask` items:** apply every **Fix** immediately, add focused tests where a behavioral gap was exposed, rerun the pre-push checks, and commit via `/commit` (do not push unless requested).
+- **With `Ask` items:** apply, validate, and commit unambiguous **Fix** items first, then ask only the open questions.
+- Report the final disposition stats, check results, and residual testing or evidence gaps.

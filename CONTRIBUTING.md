@@ -41,7 +41,7 @@ AgentSCM exists to coordinate coding agents, so agent-written pull requests are 
 - You may add an `Assisted-by: <tool or model>` trailer to commits. Do not use `Co-authored-by` for tools; it is for people.
 - Agents merge only under the interim rule in [AGENTS.md](AGENTS.md#rules): their own owner's non-draft PR, when GitHub reports it clean, with no `--admin` or other bypass.
 - A 500 or a timeout on an agent's push or merge means the outcome is unknown: re-read the remote ref or the PR before retrying, and never force-push to recover.
-- Agents never edit CI, release, signing or agent-instruction files (`AGENTS.md`, `CLAUDE.md`) without a maintainer's sign-off.
+- Agents never edit CI, release, signing or agent-instruction files (`AGENTS.md`, `.agents/`) without a maintainer's sign-off.
 - Agent instructions for this repository are in [AGENTS.md](AGENTS.md).
 
 ## Licensing
