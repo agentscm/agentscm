@@ -145,7 +145,41 @@ the claim is stale. A helper or reviewer joining finished Work is still allowed 
 Ordinary takeover permissions are unchanged; tightening stale takeover belongs to #311.
 
 The pure decision function and the sorted remedies are implemented in `work_lifecycle.rs` and
-tested against an independent expected table for every kind, actor, state and reservation.
+verified exhaustively in `work_lifecycle_test.rs` across all 720
+`(state × transition × actor × via × reservation)` combinations (with a golden snapshot at
+`engine/tests/fixtures/work_lifecycle_matrix.snap`). The table and state diagram below are
+generated from `decide_transition` and `work_transition::apply` and checked against this file by
+unit tests (starts, checkpoints, and lease lapses are outside `work_transition`):
+
+<!-- BEGIN GENERATED: work-transition-matrix -->
+| Transition | Allowed from | Lead (agent) | Owner (agent) | Owner (person) | Owner (policy) | Admin (person) | Next state | Reservation |
+|---|---|---|---|---|---|---|---|---|
+| `release` | `active`, `blocked`, `paused`, `handover` (held) | yes | yes | yes | yes | yes | `active` -> `paused`; others kept | cleared |
+| `retain` | `active`, `blocked`, `paused`, `handover` (held) | yes | yes | yes | no | no | unchanged | held |
+| `complete` | `active`, `blocked`, `paused`, `handover` | yes | yes | yes | yes | no | `finished` | cleared |
+| `abandon` | `active`, `blocked`, `paused`, `handover` | yes | yes | yes | yes | yes | `finished` | cleared |
+| `supersede` | `active`, `blocked`, `paused`, `handover` | yes | yes | yes | no | yes | `finished` | cleared |
+| `reopen` | `finished` | yes | yes | no | no | no | `active` | held |
+| `prune_participants` | any state | no | yes | yes | no | yes | unchanged | unchanged |
+| `release_paths` | `active`, `blocked`, `paused`, `handover` (held) | yes | yes | yes | no | no | unchanged | held |
+<!-- END GENERATED: work-transition-matrix -->
+
+<!-- BEGIN GENERATED: work-transition-diagram -->
+```mermaid
+stateDiagram-v2
+    active --> active : retain, release_paths (held, keeps hold) / prune_participants
+    active --> paused : release (held, clears hold)
+    active --> finished : complete, abandon, supersede (clears hold)
+    blocked --> blocked : release (held, clears hold) / retain, release_paths (held, keeps hold) / prune_participants
+    blocked --> finished : complete, abandon, supersede (clears hold)
+    paused --> paused : release (held, clears hold) / retain, release_paths (held, keeps hold) / prune_participants
+    paused --> finished : complete, abandon, supersede (clears hold)
+    handover --> handover : release (held, clears hold) / retain, release_paths (held, keeps hold) / prune_participants
+    handover --> finished : complete, abandon, supersede (clears hold)
+    finished --> active : reopen (acquires hold)
+    finished --> finished : prune_participants
+```
+<!-- END GENERATED: work-transition-diagram -->
 
 ## 4. Retention and release semantics
 

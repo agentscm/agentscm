@@ -177,6 +177,14 @@ pub enum WorkState {
 }
 
 impl WorkState {
+    pub const ALL: [Self; 5] = [
+        Self::Active,
+        Self::Blocked,
+        Self::Paused,
+        Self::Handover,
+        Self::Finished,
+    ];
+
     /// Change capture continues while the Work is still the session's own. A session end
     /// pauses the Work and a resumed session keeps capturing, so Paused and Blocked count;
     /// Finished and Handover end the session's claim.

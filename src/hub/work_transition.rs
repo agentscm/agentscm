@@ -39,8 +39,9 @@ pub enum WorkTransitionActor<'a> {
         is_admin: bool,
     },
     /// The Hub acting on provider facts for the Work's owner, who is not asked: a repository's
-    /// opted-in release, or the completion of Work whose pull request merged. It has the owner's
-    /// standing, may only release or complete, and the event records no login.
+    /// opted-in release, the completion of Work whose pull request merged, or abandoning quiet
+    /// Work. It has the owner's standing, may only release, complete or abandon, and the event
+    /// records no login.
     Policy {
         owner: &'a User,
         repository: &'a str,

@@ -338,16 +338,24 @@ pub enum WorkActorKind {
     Admin,
 }
 
+impl WorkActorKind {
+    pub const ALL: [Self; 3] = [Self::Lead, Self::Owner, Self::Admin];
+}
+
 /// How the actor authenticated. Only an agent session can become the lead of reopened Work.
 #[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum ActorVia {
     Agent,
     Person,
-    /// The Hub acting on provider facts for the Work's owner: a repository's opted-in release, or
-    /// the completion of Work whose pull request it observed merge. It has no login and may only
-    /// release or complete.
+    /// The Hub acting on provider facts for the Work's owner: a repository's opted-in release,
+    /// the completion of Work whose pull request it observed merge, or abandoning quiet Work. It
+    /// has no login and may only release, complete or abandon.
     Policy,
+}
+
+impl ActorVia {
+    pub const ALL: [Self; 3] = [Self::Agent, Self::Person, Self::Policy];
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -909,80 +917,13 @@ pub(super) fn attach_operational(
 }
 
 #[cfg(test)]
+#[path = "work_lifecycle_test.rs"]
+mod matrix_tests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use crate::hub::work::{Checkpoint, WorkSource};
-
-    const STATES: [WorkState; 5] = [
-        WorkState::Active,
-        WorkState::Blocked,
-        WorkState::Paused,
-        WorkState::Handover,
-        WorkState::Finished,
-    ];
-    const ACTORS: [(WorkActorKind, ActorVia); 4] = [
-        (WorkActorKind::Lead, ActorVia::Agent),
-        (WorkActorKind::Owner, ActorVia::Agent),
-        (WorkActorKind::Owner, ActorVia::Person),
-        (WorkActorKind::Admin, ActorVia::Person),
-    ];
-
-    /// The matrix written out independently of `decide_transition`. Columns: lead, owner agent,
-    /// owner person, admin, each for an unfinished state, then for Finished.
-    /// `Y` allowed, `.` not authorized, `s` wrong state, `r` no reservation.
-    fn expected(
-        kind: WorkTransitionKind,
-        actor: usize,
-        finished: bool,
-        held: bool,
-    ) -> Result<(), Refusal> {
-        let row = match kind {
-            WorkTransitionKind::Release => "YYYY",
-            WorkTransitionKind::Retain => "YYY.",
-            WorkTransitionKind::Complete => "YYY.",
-            WorkTransitionKind::Abandon => "YYYY",
-            WorkTransitionKind::Supersede => "YYYY",
-            WorkTransitionKind::Reopen => "YY..",
-            WorkTransitionKind::PruneParticipants => ".YYY",
-            WorkTransitionKind::ReleasePaths => "YYY.",
-        };
-        if row.as_bytes()[actor] == b'.' {
-            return Err(Refusal::NotAuthorized);
-        }
-        match (kind, finished) {
-            (WorkTransitionKind::Reopen | WorkTransitionKind::PruneParticipants, true) => Ok(()),
-            (WorkTransitionKind::Reopen, false) => Err(Refusal::WrongState),
-            (_, true) => Err(Refusal::WrongState),
-            (
-                WorkTransitionKind::Release
-                | WorkTransitionKind::Retain
-                | WorkTransitionKind::ReleasePaths,
-                false,
-            ) if !held => Err(Refusal::NoReservation),
-            _ => Ok(()),
-        }
-    }
-
-    #[test]
-    fn matrix_matches_the_table_exhaustively() {
-        let mut checked = 0;
-        for kind in WorkTransitionKind::ALL {
-            for (index, (actor, via)) in ACTORS.into_iter().enumerate() {
-                for state in STATES {
-                    for held in [false, true] {
-                        let want = expected(kind, index, state == WorkState::Finished, held);
-                        assert_eq!(
-                            decide_transition(kind, actor, via, state, held),
-                            want,
-                            "{kind:?} {actor:?} {via:?} {state:?} held={held}"
-                        );
-                        checked += 1;
-                    }
-                }
-            }
-        }
-        assert_eq!(checked, 8 * 4 * 5 * 2);
-    }
 
     #[test]
     fn inconsistent_actor_and_via_is_refused() {
@@ -1046,7 +987,7 @@ mod tests {
     #[test]
     fn admin_may_not_complete_or_retain() {
         for kind in [WorkTransitionKind::Complete, WorkTransitionKind::Retain] {
-            for state in STATES {
+            for state in WorkState::ALL {
                 for held in [false, true] {
                     assert_eq!(
                         decide_transition(
@@ -1374,7 +1315,7 @@ mod tests {
 
     #[test]
     fn activity_is_always_unknown_and_listed() {
-        for state in STATES {
+        for state in WorkState::ALL {
             let item = item(state);
             let view = work_operational(&facts(&item, Some(ReservationBasis::Retained)));
             assert_eq!(view.activity.status, ActivityStatus::Unknown);
@@ -1507,7 +1448,7 @@ mod tests {
             work_operational(&input).actionable
         };
         let held = Some(ReservationBasis::Admitted);
-        for state in STATES {
+        for state in WorkState::ALL {
             for hidden in [false, true] {
                 let none = recipient(state, None, hidden);
                 assert_eq!(none.recipient, Recipient::None, "{state:?} unheld");

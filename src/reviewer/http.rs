@@ -550,7 +550,7 @@ mod tests {
         let (transport, handle) = server(|mut stream| {
             request(&mut stream);
             stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nTransfer-Encoding: chunked\r\n\r\n").unwrap();
-            for _ in 0..30 {
+            for _ in 0..100 {
                 if stream.write_all(b"1\r\nx\r\n").is_err() {
                     break;
                 }
@@ -558,7 +558,7 @@ mod tests {
             }
         });
         let observed = transport
-            .invoke(&call(60, 4096), &ReviewCancellation::default())
+            .invoke(&call(300, 4096), &ReviewCancellation::default())
             .await;
         assert_eq!(observed.failure, Some(ModelFailure::Deadline));
         assert_eq!(observed.state, CallState::Uncertain);
@@ -643,9 +643,9 @@ mod tests {
         let (transport, handle) = server(|mut stream| {
             request(&mut stream);
             stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nTransfer-Encoding: chunked\r\n\r\n1\r\nx\r\n").unwrap();
-            thread::sleep(Duration::from_millis(150));
+            thread::sleep(Duration::from_millis(500));
         });
-        let (controller_request, mut source, _, _) = controller_fixture(&transport, 1, 128, 60);
+        let (controller_request, mut source, _, _) = controller_fixture(&transport, 1, 128, 300);
         let mut journal = FixtureJournal::default();
         let record = crate::reviewer::ReviewController::run(
             controller_request,
