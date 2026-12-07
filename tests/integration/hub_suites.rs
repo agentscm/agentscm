@@ -74,6 +74,7 @@ mod hub_skill_workflow;
 mod hub_skills;
 #[cfg(unix)]
 mod hub_store_conformance;
+mod hub_store_model;
 #[cfg(unix)]
 mod hub_work;
 #[cfg(unix)]
