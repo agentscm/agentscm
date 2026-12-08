@@ -1461,6 +1461,50 @@ pub(super) fn work_transition_payload_bytes(snapshot: &str, event: &Event) -> Re
         .ok_or_else(|| invalid("work payload size is too large"))
 }
 
+pub(super) fn work_checkpoint_payload_delta(
+    snapshot: &str,
+    event: &Event,
+    previous_item_bytes: i64,
+    request_len: usize,
+) -> Result<i64> {
+    let request_bytes = work_payload_row_bytes(request_len)?;
+    work_transition_payload_bytes(snapshot, event)?
+        .checked_sub(previous_item_bytes)
+        .and_then(|bytes| bytes.checked_add(request_bytes))
+        .ok_or_else(|| invalid("work payload size is too large"))
+}
+
+pub(super) fn state_name(state: WorkState) -> &'static str {
+    match state {
+        WorkState::Active => "active",
+        WorkState::Blocked => "blocked",
+        WorkState::Paused => "paused",
+        WorkState::Finished => "finished",
+        WorkState::Handover => "handover",
+    }
+}
+
+pub(super) fn work_event(kind: &'static str, item: &WorkItem) -> Result<Event> {
+    let mut event = Event::new(
+        kind,
+        &item.id,
+        serde_json::json!({
+            "generation": item.generation,
+            "owner": item.owner,
+            "repository": item.repository,
+            "state": state_name(item.state),
+        }),
+    )?;
+    if kind == "work_started" {
+        let mut data: serde_json::Value = decode_json(&event.data)?;
+        data["initial_issue_choice"] = serde_json::json!(&item.initial_issue_choice);
+        data["issue_choice_provenance"] = serde_json::json!("caller_asserted");
+        event.data = encode_json(&data)?;
+    }
+    event.at = item.updated_at;
+    Ok(event)
+}
+
 /// Stored idempotency receipt row joined with the committed Work snapshot.
 #[derive(Clone, Debug)]
 pub(super) struct StoredWorkOp {

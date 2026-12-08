@@ -1,21 +1,6 @@
 use super::*;
 
-pub(super) fn work_event(kind: &'static str, item: &WorkItem) -> Result<Event> {
-    let mut event = Event::new(
-        kind,
-        &item.id,
-        json!({"generation": item.generation, "owner": item.owner,
-            "repository": item.repository, "state": state_name(item.state)}),
-    )?;
-    if kind == "work_started" {
-        let mut data: serde_json::Value = json_value(&event.data)?;
-        data["initial_issue_choice"] = json!(&item.initial_issue_choice);
-        data["issue_choice_provenance"] = json!("caller_asserted");
-        event.data = json_string(&data)?;
-    }
-    event.at = item.updated_at;
-    Ok(event)
-}
+pub(super) use crate::hub::work::work_event;
 
 /// Keeps `item`'s current decision checkpoint for `why` and search, and at most the newest
 /// [`why::MAX_WORK_DECISIONS`] of its Work.

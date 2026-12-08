@@ -793,19 +793,7 @@ impl PgStore {
                 .build_transaction()
                 .isolation_level(IsolationLevel::RepeatableRead)
                 .start()?;
-            let who = match reader {
-                WorkLifecycleReader::Token(token) => work_who(&mut tx, token, now)?,
-                WorkLifecycleReader::Person {
-                    owner,
-                    repository,
-                    repository_id,
-                } => {
-                    if owner.disabled {
-                        return Err(HubError::Unauthorized);
-                    }
-                    work_transition::person_who(owner, repository, *repository_id)
-                }
-            };
+            let who = reader.who(|token| work_who(&mut tx, token, now))?;
             let (page, more) = match &read.work_id {
                 Some(id) => (vec![id.clone()], false),
                 None => {
@@ -932,19 +920,7 @@ impl PgStore {
     ) -> Result<Option<WorkItem>> {
         self.run(true, |client| {
             let mut tx = client.transaction()?;
-            let who = match reader {
-                WorkLifecycleReader::Token(token) => work_who(&mut tx, token, now)?,
-                WorkLifecycleReader::Person {
-                    owner,
-                    repository,
-                    repository_id,
-                } => {
-                    if owner.disabled {
-                        return Err(HubError::Unauthorized);
-                    }
-                    work_transition::person_who(owner, repository, *repository_id)
-                }
-            };
+            let who = reader.who(|token| work_who(&mut tx, token, now))?;
             let item = scoped_work(&mut tx, &who, id, now, false)?;
             tx.commit()?;
             Ok(item)
@@ -974,19 +950,7 @@ impl PgStore {
                 .isolation_level(IsolationLevel::RepeatableRead)
                 .start()?;
 
-            let who = match reader {
-                WorkLifecycleReader::Token(token) => work_who(&mut tx, token, now)?,
-                WorkLifecycleReader::Person {
-                    owner,
-                    repository,
-                    repository_id,
-                } => {
-                    if owner.disabled {
-                        return Err(HubError::Unauthorized);
-                    }
-                    work_transition::person_who(owner, repository, *repository_id)
-                }
-            };
+            let who = reader.who(|token| work_who(&mut tx, token, now))?;
 
             let Some(item) = scoped_work(&mut tx, &who, id, now, false)? else {
                 return Ok(None);

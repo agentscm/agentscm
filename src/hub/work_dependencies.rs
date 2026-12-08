@@ -4,7 +4,9 @@ use std::collections::BTreeMap;
 use serde::{Deserialize, Serialize};
 
 use super::store::Event;
-use super::work::{WorkItem, WorkState, work_event_payload_bytes, work_payload_row_bytes};
+use super::work::{
+    WorkItem, WorkState, decode_json, encode_json, work_event_payload_bytes, work_payload_row_bytes,
+};
 use super::work_reconciliation::{
     self as declarations, ConditionDisposition, PrerequisiteCondition, PrerequisiteRequirement,
     ReconciliationEvidence, WorkDeclarations, WorkDeclarationsView,
@@ -127,14 +129,6 @@ pub struct WorkDependencyNoticePage {
     /// Pages are current transactional reads, not a retained immutable delivery.
     pub atomic_snapshot: bool,
     pub coverage_complete: bool,
-}
-
-fn encode_json<T: Serialize>(value: &T) -> Result<String> {
-    serde_json::to_string(value).map_err(|error| HubError::Unavailable(error.to_string()))
-}
-
-fn decode_json<T: serde::de::DeserializeOwned>(raw: &str) -> Result<T> {
-    serde_json::from_str(raw).map_err(|error| HubError::Unavailable(error.to_string()))
 }
 
 pub(super) fn project(

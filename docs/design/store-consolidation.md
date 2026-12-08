@@ -4,9 +4,11 @@ title: "Design: Hub store consolidation"
 
 # Design: Hub store consolidation
 
-Status: in progress. Step 1 (settings) is done: `src/hub/store_sql.rs` holds the shared statements and
-`settings_read_write_and_create_once` checks them on both stores. Step 2 has started: the usage-summary row mapping is
-shared in `src/hub/insights.rs`. The inventory below was measured before either and still cites the old single files.
+Status: in progress. Steps 1–4 are underway across the core domains: `src/hub/store_sql.rs` holds the shared SQL
+constants plus the minimal `SqlDialect` enum (`Sqlite` / `Postgres`) with word-for-word parity tests, and pure
+Sans-I/O cores + shared SQL have landed for `settings`, `insights`, `work_links`, `work_dependencies`, `work_issues`,
+`work_declarations`, `skills`, `accounts`, `change_records`, and `work_checkpoint` / `work_transition`. The inventory
+below was measured before consolidation began and still cites the old single files.
 
 The Hub keeps its state in SQLite or PostgreSQL through one `Store` trait (`src/hub/store.rs:206`, 213 methods). Two
 hand-written implementations sit behind it: `src/hub/store_sqlite.rs` (16,848 lines) and `src/hub/store_pg.rs` (15,325

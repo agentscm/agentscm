@@ -1,14 +1,14 @@
 use super::super::store::{ForgeIdentity, User};
 use super::super::work::{
-    ClaimStatus, WorkItem, WorkSource, WorkState, WorkWho, work_payload_row_bytes,
+    ClaimStatus, StoredWorkOp, WorkItem, WorkSource, WorkState, WorkWho, work_payload_row_bytes,
     work_transition_payload_bytes,
 };
 use super::super::work_issues::WorkIssueChoice;
 use super::super::work_reconciliation::{DeclaredPrLink, WorkDeclarations};
 use super::{
-    HubError, PrLinkDecision, StoredPrLinkOp, WorkPrHeadStatus, WorkPrLink, WorkPrLinkTarget,
-    WorkPrLinkUpdate, WorkPrSnapshotStatus, decide_pr_link_set, decode_declared_links,
-    decode_pr_link, decode_pr_target, request_envelope,
+    HubError, PrLinkDecision, WorkPrHeadStatus, WorkPrLink, WorkPrLinkTarget, WorkPrLinkUpdate,
+    WorkPrSnapshotStatus, decide_pr_link_set, decode_declared_links, decode_pr_link,
+    decode_pr_target, request_envelope,
 };
 
 const WORK_ID: &str = "wrk_00000000000000000000000000000001";
@@ -321,7 +321,7 @@ fn decide_replays_exact_operation_even_after_takeover_and_later_changes() {
 
     let update = sample_update("op-1", 1, 5, Some(sample_target(12, "a")));
     let req = request_envelope(&update).unwrap();
-    let op = StoredPrLinkOp {
+    let op = StoredWorkOp {
         request: req.clone(),
         committed_snapshot: serde_json::to_string(&committed_item).unwrap(),
         event_seq: 6,
@@ -367,7 +367,7 @@ fn decide_refuses_collisions_fences_noops_and_unauthorized_callers() {
     let req = request_envelope(&update).unwrap();
 
     // Operation ID collision with different request payload.
-    let colliding = StoredPrLinkOp {
+    let colliding = StoredWorkOp {
         request: "{\"operation\":\"different\"}".into(),
         committed_snapshot: serde_json::to_string(&item).unwrap(),
         event_seq: 4,
@@ -462,7 +462,7 @@ fn decide_refuses_collisions_fences_noops_and_unauthorized_callers() {
     ));
 
     // Corrupt stored committed_snapshot JSON on replay.
-    let corrupt_op = StoredPrLinkOp {
+    let corrupt_op = StoredWorkOp {
         request: req.clone(),
         committed_snapshot: "{bad".into(),
         event_seq: 5,

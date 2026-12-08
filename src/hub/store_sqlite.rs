@@ -116,16 +116,16 @@ use super::store::{
 };
 use super::why::{self, WhyAnswer, WhyPullRequest, WhyRelation, WhySubject};
 use super::work::{
-    AUTO_PAUSE_SUMMARY, Briefing, BriefingAck, BriefingQuery, Checkpoint, CheckpointReceipt,
-    ClaimStatus, MAX_BRIEFING_BYTES, ReclaimedHold, SourceRef, WORK_DELIVERY_RESERVATION_BYTES,
+    AUTO_PAUSE_SUMMARY, Briefing, BriefingAck, BriefingQuery, CheckpointReceipt, ClaimStatus,
+    MAX_BRIEFING_BYTES, ReclaimedHold, SourceRef, WORK_DELIVERY_RESERVATION_BYTES,
     WORK_PAYLOAD_CAPACITY_BYTES, WorkCheckpoint, WorkCheckpointResult, WorkCompaction,
     WorkConflictKind, WorkEnded, WorkEvent, WorkItem, WorkOutcome, WorkOutcomeKind, WorkOverview,
     WorkOverviewQuery, WorkParticipant, WorkReader, WorkRepositoryScope, WorkRole, WorkScopeCheck,
     WorkScopeOverlap, WorkSearchItem, WorkSearchPage, WorkSource, WorkStart, WorkStartConflict,
     WorkStartResult, WorkState, WorkWho, check_work_delivery_page, check_work_payload_capacity,
     claim_status, delivery_cuts, fit_json_budget, normalized_scope, scope_overlap_reasons,
-    uncovered_scope, work_event_payload_bytes, work_overlap_pairs, work_payload_row_bytes,
-    work_transition_payload_bytes,
+    state_name, uncovered_scope, work_event_payload_bytes, work_overlap_pairs,
+    work_payload_row_bytes, work_transition_payload_bytes,
 };
 use super::work_lifecycle::{
     CallPhase, IN_FLIGHT_CAP_SECONDS, LEASE_SECONDS, Lease, OperationalRow, OutcomeFact,
@@ -490,16 +490,6 @@ fn role_name(role: WorkRole) -> &'static str {
         WorkRole::Lead => "lead",
         WorkRole::Helper => "helper",
         WorkRole::Reviewer => "reviewer",
-    }
-}
-
-fn state_name(state: WorkState) -> &'static str {
-    match state {
-        WorkState::Active => "active",
-        WorkState::Blocked => "blocked",
-        WorkState::Paused => "paused",
-        WorkState::Finished => "finished",
-        WorkState::Handover => "handover",
     }
 }
 

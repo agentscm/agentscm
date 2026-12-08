@@ -6,8 +6,8 @@ use serde::{Deserialize, Serialize};
 
 use super::store::Event;
 use super::work::{
-    CheckpointReceipt, WorkItem, WorkWho, validate_id, work_payload_row_bytes,
-    work_transition_payload_bytes,
+    CheckpointReceipt, StoredWorkOp, WorkItem, WorkWho, decode_json, encode_json, validate_id,
+    work_payload_row_bytes, work_transition_payload_bytes,
 };
 use super::work_reconciliation::WorkDeclarations;
 use super::{HubError, Result};
@@ -253,14 +253,6 @@ pub(super) fn asserted_link(
     })
 }
 
-fn encode_json<T: Serialize>(value: &T) -> Result<String> {
-    serde_json::to_string(value).map_err(|error| HubError::Unavailable(error.to_string()))
-}
-
-fn decode_json<T: serde::de::DeserializeOwned>(raw: &str) -> Result<T> {
-    serde_json::from_str(raw).map_err(|error| HubError::Unavailable(error.to_string()))
-}
-
 pub(super) fn decode_pr_link(snapshot: Option<&str>) -> Result<Option<WorkPrLink>> {
     snapshot.map(decode_json).transpose()
 }
@@ -279,14 +271,6 @@ pub(super) fn decode_declared_links(snapshot: Option<&str>) -> Result<Vec<WorkPr
         .into_iter()
         .map(|link| link.target)
         .collect())
-}
-
-/// Stored idempotency receipt row joined with the committed Work snapshot.
-#[derive(Clone, Debug)]
-pub(super) struct StoredPrLinkOp {
-    pub request: String,
-    pub committed_snapshot: String,
-    pub event_seq: i64,
 }
 
 /// Pure decision returned by [`decide_pr_link_set`] for a single repository-scoped Work item.
@@ -331,7 +315,7 @@ pub(super) fn decide_pr_link_set(
     who: &WorkWho,
     item: WorkItem,
     old_link: Option<&str>,
-    existing_op: Option<&StoredPrLinkOp>,
+    existing_op: Option<&StoredWorkOp>,
     update: &WorkPrLinkUpdate,
     request: &str,
     now: i64,

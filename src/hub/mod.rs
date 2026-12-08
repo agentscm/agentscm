@@ -84,6 +84,7 @@ pub mod value_metrics;
 pub mod viewer;
 pub mod why;
 pub mod work;
+pub(crate) mod work_checkpoint;
 pub(crate) mod work_declarations;
 pub mod work_dependencies;
 pub mod work_http;

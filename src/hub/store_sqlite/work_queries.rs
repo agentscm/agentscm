@@ -882,19 +882,7 @@ impl SqliteStore {
     ) -> Result<RecoveryFacts> {
         let mut conn = self.conn();
         let tx = conn.transaction()?;
-        let who = match reader {
-            WorkLifecycleReader::Token(token) => work_who(&tx, token, now)?,
-            WorkLifecycleReader::Person {
-                owner,
-                repository,
-                repository_id,
-            } => {
-                if owner.disabled {
-                    return Err(HubError::Unauthorized);
-                }
-                work_transition::person_who(owner, repository, *repository_id)
-            }
-        };
+        let who = reader.who(|token| work_who(&tx, token, now))?;
         let (page, more) = match &read.work_id {
             Some(id) => (vec![id.clone()], false),
             None => {
@@ -1023,19 +1011,7 @@ impl SqliteStore {
     ) -> Result<Option<WorkItem>> {
         let mut conn = self.conn();
         let tx = conn.transaction()?;
-        let who = match reader {
-            WorkLifecycleReader::Token(token) => work_who(&tx, token, now)?,
-            WorkLifecycleReader::Person {
-                owner,
-                repository,
-                repository_id,
-            } => {
-                if owner.disabled {
-                    return Err(HubError::Unauthorized);
-                }
-                work_transition::person_who(owner, repository, *repository_id)
-            }
-        };
+        let who = reader.who(|token| work_who(&tx, token, now))?;
         let item = scoped_work(&tx, &who, id, now)?;
         tx.commit()?;
         Ok(item)
@@ -1062,19 +1038,7 @@ impl SqliteStore {
 
         let tx = conn.transaction()?;
 
-        let who = match reader {
-            WorkLifecycleReader::Token(token) => work_who(&tx, token, now)?,
-            WorkLifecycleReader::Person {
-                owner,
-                repository,
-                repository_id,
-            } => {
-                if owner.disabled {
-                    return Err(HubError::Unauthorized);
-                }
-                work_transition::person_who(owner, repository, *repository_id)
-            }
-        };
+        let who = reader.who(|token| work_who(&tx, token, now))?;
 
         let Some(item) = scoped_work(&tx, &who, id, now)? else {
             return Ok(None);

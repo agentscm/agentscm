@@ -762,33 +762,9 @@ pub(super) fn work_transition_in(
     request: &WorkTransitionRequest,
     now: i64,
 ) -> Result<WorkTransitionResult> {
-    let who = match actor {
-        WorkTransitionActor::Agent { token } => work_who(tx, token, now)?,
-        WorkTransitionActor::Person {
-            user,
-            repository,
-            repository_id,
-            ..
-        }
-        | WorkTransitionActor::Policy {
-            owner: user,
-            repository,
-            repository_id,
-        } => {
-            if user.disabled {
-                return Err(HubError::Unauthorized);
-            }
-            work_transition::person_who(user, repository, *repository_id)
-        }
-    };
-    if who.read_only {
-        return Err(HubError::Unauthorized);
-    }
-    let via = match actor {
-        WorkTransitionActor::Agent { .. } => work_transition::ActorVia::Agent,
-        WorkTransitionActor::Person { .. } => work_transition::ActorVia::Person,
-        WorkTransitionActor::Policy { .. } => work_transition::ActorVia::Policy,
-    };
+    let (who, via) = crate::hub::work_checkpoint::resolve_transition_actor(actor, |token| {
+        work_who(tx, token, now)
+    })?;
     lock_work_capacity(tx, &who)?;
     let scope = resolved_scope(
         tx,
@@ -800,67 +776,44 @@ pub(super) fn work_transition_in(
     let mut item = scoped_work(tx, &who, &request.work_id, now, true)?
         .ok_or_else(|| HubError::Invalid("unknown work item".into()))?;
     let envelope = request.envelope(via, &who.owner.id)?;
-    if let Some(row) = tx.query_opt(
-        "SELECT o.request, v.snapshot, o.event_seq FROM hub_work_checkpoint_ops o
-                 JOIN hub_work_versions v ON v.work = o.work AND v.event_seq = o.event_seq
-                 WHERE o.work = $1 AND o.operation_id = $2",
-        &[&item.id, &request.operation_id],
-    )? {
-        let previous: String = row.get(0);
-        if previous != envelope {
-            return Err(HubError::Invalid(
-                "operation_id was already used for another request".into(),
-            ));
-        }
-        let snapshot: String = row.get(1);
-        let committed: WorkItem = json_value(&snapshot)?;
-        let event_seq: i64 = row.get(2);
-        return Ok(WorkTransitionResult {
-            holder_intents: None,
-            reclaimed: Vec::new(),
-            item,
-            receipt: Some(CheckpointReceipt {
-                work_id: request.work_id.clone(),
-                operation_id: request.operation_id.clone(),
-                generation: committed.generation,
-                event_seq,
-                replayed: true,
-            }),
-            conflict: None,
-        });
+    if let Some(op) = tx
+        .query_opt(
+            store_sql::WORK_OP_SELECT,
+            &[&item.id, &request.operation_id],
+        )?
+        .map(|row| crate::hub::work::StoredWorkOp {
+            request: row.get(0),
+            committed_snapshot: row.get(1),
+            event_seq: row.get(2),
+        })
+    {
+        return crate::hub::work_checkpoint::replay_transition(&op, item, request, &envelope);
     }
     let acting = work_transition::classify(&item, &who, actor, request.session.as_deref())?
         .ok_or(HubError::Unauthorized)?;
     if matches!(actor, WorkTransitionActor::Policy { .. })
         && let Some((marker, done)) = crate::hub::merged_holds::hub_end_marker(request.transition)
         && tx.execute(
-            "INSERT INTO hub_work_merge_prompts (work, audience, delivered_at) VALUES ($1, $2, $3) ON CONFLICT DO NOTHING",
+            store_sql::WORK_MERGE_PROMPT_INSERT,
             &[&item.id, &marker, &now],
         )? == 0
     {
-        return Err(HubError::invalid_or_changed(format!("The Hub already {done} this Work once.")));
+        return Err(HubError::invalid_or_changed(format!(
+            "The Hub already {done} this Work once."
+        )));
     }
-    let columns_row = tx.query_one(
-        "SELECT terminal_outcome, reservation_basis FROM hub_work_items WHERE id = $1",
-        &[&item.id],
-    )?;
+    let columns_row = tx.query_one(store_sql::WORK_RESERVATION_COLUMNS_SELECT, &[&item.id])?;
     let outcome_column: Option<String> = columns_row.get(0);
     let basis_column: Option<String> = columns_row.get(1);
     let held = basis_column.is_some();
     let only_joins_since = item.updated_seq != request.expected_updated_seq
-                && !request.transition.needs_exact_seq()
-                && tx
-                    .query_one(
-                        "SELECT EXISTS(SELECT 1 FROM hub_events WHERE subject = $1 AND seq = $2 AND seq < $3)
-                            AND NOT EXISTS(SELECT 1 FROM hub_events WHERE subject = $1
-                                AND seq > $2 AND seq <= $3 AND kind <> 'work_joined')
-                    AND $2 >= COALESCE((SELECT MAX(r.event_floor_seq) FROM hub_work_retention r
-                        JOIN hub_work_items w ON w.id = $1 AND r.provider = w.provider
-                        AND r.host = w.host AND r.repository = w.repository
-                        AND r.repository_id IS NOT DISTINCT FROM w.repository_id), 0)",
-                        &[&item.id, &request.expected_updated_seq, &item.updated_seq],
-                    )?
-                    .get::<_, bool>(0);
+        && !request.transition.needs_exact_seq()
+        && tx
+            .query_one(
+                &store_sql::work_only_joins_since(store_sql::SqlDialect::Postgres),
+                &[&item.id, &request.expected_updated_seq, &item.updated_seq],
+            )?
+            .get::<_, bool>(0);
     work_transition::check(&item, held, &acting, request, only_joins_since)?;
     if request.transition == work_transition::WorkTransitionKind::Retain
         && let Some((renewed, expired)) = lapsed_at(tx, &item.id, now)?
@@ -904,19 +857,11 @@ pub(super) fn work_transition_in(
             });
         }
     }
-    let prior = work_transition::Prior {
-        state: item.state,
-        basis: basis_column
-            .as_deref()
-            .and_then(work_transition::ReservationBasis::from_column),
-        outcome: outcome_column
-            .as_deref()
-            .and_then(work_transition::TerminalOutcome::from_column),
-        generation: item.generation,
-        lead_token: item.lead_token.clone(),
-        lead_agent: item.lead_agent.clone(),
-        lead_session: item.lead_session.clone(),
-    };
+    let prior = crate::hub::work_checkpoint::prior_from_columns(
+        &item,
+        outcome_column.as_deref(),
+        basis_column.as_deref(),
+    );
     let previous_item_bytes = stored_work_item_bytes(tx, &item.id)?;
     let columns = work_transition::apply(&mut item, request, &acting, &prior, now)?;
     let event = work_transition::event(&item, request, &acting, &prior, &columns)?;
@@ -946,33 +891,24 @@ pub(super) fn work_transition_in(
     }
     for removed in &columns.removed {
         tx.execute(
-            "DELETE FROM hub_work_participants WHERE work = $1 AND token = $2 AND session = $3",
+            store_sql::WORK_PARTICIPANT_DELETE,
             &[&item.id, &removed.token, &removed.session],
         )?;
     }
     if request.transition == work_transition::WorkTransitionKind::Reopen {
+        tx.execute(store_sql::WORK_PARTICIPANT_DEMOTE_LEAD, &[&item.id, &now])?;
         tx.execute(
-            "UPDATE hub_work_participants SET role = 'helper', updated_at = $2
-                     WHERE work = $1 AND role = 'lead'",
-            &[&item.id, &now],
+            store_sql::WORK_PARTICIPANT_UPSERT_LEAD,
+            &[
+                &item.id,
+                &item.lead_token,
+                &acting.user_id,
+                &item.lead_agent,
+                &item.lead_session,
+                &item.generation,
+                &now,
+            ],
         )?;
-        tx.execute(
-                    "INSERT INTO hub_work_participants
-                        (work, token, owner, agent, session, role, generation, created_at, updated_at)
-                     VALUES ($1, $2, $3, $4, $5, 'lead', $6, $7, $7)
-                     ON CONFLICT (work, token, session) DO UPDATE SET role = 'lead',
-                        owner = excluded.owner, agent = excluded.agent,
-                        generation = excluded.generation, updated_at = excluded.updated_at",
-                    &[
-                        &item.id,
-                        &item.lead_token,
-                        &acting.user_id,
-                        &item.lead_agent,
-                        &item.lead_session,
-                        &item.generation,
-                        &now,
-                    ],
-                )?;
     }
     if request.transition == work_transition::WorkTransitionKind::Reopen
         && prior.lead_changed(&item)
@@ -988,14 +924,15 @@ pub(super) fn work_transition_in(
         )?;
     }
     tx.execute(
-        "INSERT INTO hub_work_checkpoint_ops (work, operation_id, request, event_seq)
-                 VALUES ($1, $2, $3, $4)",
+        store_sql::WORK_OP_INSERT,
         &[&item.id, &request.operation_id, &envelope, &seq],
     )?;
-    let mut delta = work_transition_payload_bytes(&snapshot, &event)?
-        .checked_sub(previous_item_bytes)
-        .and_then(|bytes| bytes.checked_add(work_payload_row_bytes(envelope.len()).ok()?))
-        .ok_or_else(|| HubError::Invalid("work payload size is too large".into()))?;
+    let mut delta = crate::hub::work::work_checkpoint_payload_delta(
+        &snapshot,
+        &event,
+        previous_item_bytes,
+        envelope.len(),
+    )?;
     if work_transition::releases_claims(request.transition) {
         let cause = work_transition::ReleaseCause::transition(request, &acting);
         delta = delta
@@ -1159,14 +1096,7 @@ pub(super) fn checkpoint_overlap_in(
     consents: &[crate::hub::work_overlap::WorkOverlapConsent],
     now: i64,
 ) -> Result<WorkCheckpointResult> {
-    checkpoint.validate()?;
-    let request = if consents.is_empty() {
-        json_string(checkpoint)?
-    } else {
-        let mut ids: Vec<_> = consents.iter().map(|c| c.id.as_str()).collect();
-        ids.sort();
-        json_string(&json!({"checkpoint":checkpoint,"consent_ids":ids}))?
-    };
+    let request = crate::hub::work_checkpoint::prepare_request(checkpoint, consents)?;
     let who = work_who(tx, token, now)?;
     if who.read_only {
         return Err(HubError::Unauthorized);
@@ -1183,92 +1113,31 @@ pub(super) fn checkpoint_overlap_in(
     }
     let mut item = scoped_work(tx, &who, &checkpoint.work_id, now, true)?
         .ok_or_else(|| HubError::Invalid("unknown work item".into()))?;
-    if let Some(row) = tx.query_opt(
-        "SELECT o.request, v.snapshot, o.event_seq FROM hub_work_checkpoint_ops o
-         JOIN hub_work_versions v ON v.work = o.work AND v.event_seq = o.event_seq
-         WHERE o.work = $1 AND o.operation_id = $2",
-        &[&checkpoint.work_id, &checkpoint.operation_id],
-    )? {
-        let previous: String = row.get(0);
-        if previous != request {
-            return Err(HubError::Invalid(
-                "checkpoint operation_id was already used for another request".into(),
-            ));
-        }
-        let snapshot: String = row.get(1);
-        let committed: WorkItem = json_value(&snapshot)?;
-        if committed.lead_token != token
-            || committed.lead_session != checkpoint.session
-            || committed.generation != checkpoint.generation
-        {
-            return Err(HubError::Invalid(
-                "checkpoint operation belongs to another lead session".into(),
-            ));
-        }
-        // The transport binding is outside the idempotency payload. A receipt from the
-        // original root cannot authorize writing in a different checkout.
-        if checkpoint
-            .scope
-            .as_ref()
-            .is_some_and(|scope| !scope.is_empty())
-        {
-            committed.check_writing_checkout(checkpoint.checkout_id.as_deref())?;
-            item.check_writing_checkout(checkpoint.checkout_id.as_deref())?;
-        }
-        let event_seq: i64 = row.get(2);
-        return Ok(WorkCheckpointResult {
-            reclaimed: Vec::new(),
-            item,
-            receipt: CheckpointReceipt {
-                work_id: checkpoint.work_id.clone(),
-                operation_id: checkpoint.operation_id.clone(),
-                generation: committed.generation,
-                event_seq,
-                replayed: true,
-            },
-        });
+    if let Some(op) = tx
+        .query_opt(
+            store_sql::WORK_OP_SELECT,
+            &[&checkpoint.work_id, &checkpoint.operation_id],
+        )?
+        .map(|row| crate::hub::work::StoredWorkOp {
+            request: row.get(0),
+            committed_snapshot: row.get(1),
+            event_seq: row.get(2),
+        })
+    {
+        return crate::hub::work_checkpoint::replay_checkpoint(
+            &op, item, token, checkpoint, &request,
+        );
     }
-    if item.state == WorkState::Finished {
-        return Err(HubError::Invalid(
-            "finished work accepts no checkpoint; reopen it first".into(),
-        ));
-    }
-    if item.generation != checkpoint.generation {
-        return Err(HubError::Invalid(format!(
-            "checkpoint generation is fenced; current generation is {}",
-            item.generation
-        )));
-    }
-    let carry = match lead_access(&item, &who.owner.id, token, &who.agent, &checkpoint.session) {
-        LeadAccess::Current => false,
-        LeadAccess::Carry => true,
-        LeadAccess::Refuse { message } => return Err(HubError::lead_session_mismatch(message)),
-    };
+    let carry = crate::hub::work_checkpoint::check_state_and_lead(&item, &who, token, checkpoint)?;
     let prior_basis = work_reservation_basis(tx, &item.id)?;
     let held = prior_basis.is_some();
-    if !held {
-        // Reporting work on Work that holds nothing would flip it to active with nothing held.
-        work_transition::needs_resume(checkpoint.kind)?;
-    }
-    let expected = checkpoint.expected_updated_seq.ok_or_else(|| {
-        HubError::Input(
-            crate::hub::error_envelope::InputProblem::new(
-                "expected_updated_seq",
-                crate::hub::error_envelope::FieldProblem::Missing,
-                "Send the Work's current updated_seq as expected_updated_seq for a new checkpoint.",
-            )
-            .into_iter()
-            .collect(),
-        )
-    })?;
+    let expected = crate::hub::work_checkpoint::require_expected_seq(checkpoint, held)?;
     if expected != item.updated_seq {
         // See SQLite parity: receipt absence is definitive only when
         // neither removed events nor a retained baseline can hide it.
         let event_floor: i64 = tx
             .query_one(
-                "SELECT COALESCE(MAX(event_floor_seq),0) FROM hub_work_retention
-             WHERE provider=$1 AND host=$2 AND repository=$3
-               AND repository_id IS NOT DISTINCT FROM $4",
+                &store_sql::work_retention_event_floor(store_sql::SqlDialect::Postgres),
                 &[
                     &who.owner.identity.provider,
                     &who.owner.identity.host,
@@ -1279,54 +1148,32 @@ pub(super) fn checkpoint_overlap_in(
             .get(0);
         let missing_receipt: bool = tx
             .query_one(
-                "SELECT EXISTS(SELECT 1 FROM hub_work_versions v
-             JOIN hub_events e ON e.seq=v.event_seq
-             WHERE v.work=$1 AND v.event_seq>$2 AND e.kind='work_checkpoint'
-             AND NOT EXISTS(SELECT 1 FROM hub_work_checkpoint_ops o
-                 WHERE o.work=v.work AND o.event_seq=v.event_seq))",
+                store_sql::WORK_MISSING_CHECKPOINT_RECEIPT,
                 &[&item.id, &expected],
             )?
             .get(0);
-        if expected >= event_floor && !missing_receipt {
-            return Err(HubError::WorkCheckpointSequenceConflict {
-                current_seq: item.updated_seq,
-            });
-        }
-        return Err(HubError::Invalid(format!(
-            "checkpoint receipt expired or work changed; current updated_seq is {}",
-            item.updated_seq
-        )));
+        return Err(crate::hub::work_checkpoint::sequence_conflict_error(
+            expected,
+            item.updated_seq,
+            event_floor,
+            missing_receipt,
+        ));
     }
-    for source in &checkpoint.source_refs {
-        if let SourceRef::PriorWorkVersion { work_id, event_seq } = source {
-            if work_id != &checkpoint.work_id {
-                return Err(HubError::Invalid(
-                    "prior work version must reference the checkpoint work".into(),
-                ));
-            }
-            let retained = tx
-                .query_opt(
-                    "SELECT 1 FROM hub_work_versions
-                     WHERE work = $1 AND event_seq = $2 AND event_seq <= $3",
-                    &[work_id, event_seq, &item.updated_seq],
-                )?
-                .is_some();
-            if !retained {
-                return Err(HubError::Invalid(
-                    "prior work version is unavailable".into(),
-                ));
-            }
-        }
-    }
+    crate::hub::work_checkpoint::validate_prior_version_refs(checkpoint, |work_id, event_seq| {
+        Ok(tx
+            .query_opt(
+                store_sql::WORK_VERSION_EXISTS_UP_TO,
+                &[&work_id, &event_seq, &item.updated_seq],
+            )?
+            .is_some())
+    })?;
+    let normalized_scope = checkpoint.normalized_scope()?;
     let finished = checkpoint.finished_after(
         &item.finished_paths,
-        checkpoint
-            .normalized_scope()?
-            .as_ref()
-            .unwrap_or(&item.scope),
+        normalized_scope.as_ref().unwrap_or(&item.scope),
     )?;
     let mut lapsed = Vec::new();
-    if let Some(scope) = checkpoint.normalized_scope()? {
+    if let Some(scope) = normalized_scope.clone() {
         if held && !scope.is_empty() {
             if item.checkout_id.is_some()
                 && (!item.scope.is_empty() || checkpoint.checkout_id.is_none())
@@ -1382,14 +1229,7 @@ pub(super) fn checkpoint_overlap_in(
     // After a carry the lead token is the caller's, so the renewal follows the credential.
     renew_leases(tx, token, &checkpoint.session, now)?;
     let previous_item_bytes = stored_work_item_bytes(tx, &item.id)?;
-    let referenced = checkpoint
-        .source_refs
-        .iter()
-        .filter_map(|source| match source {
-            SourceRef::Work { work_id } => Some(work_id.clone()),
-            _ => None,
-        })
-        .collect::<Vec<_>>();
+    let referenced = crate::hub::work_checkpoint::referenced_work_ids(checkpoint);
     relation_targets(tx, &who, &referenced)?;
     replace_relations(
         tx,
@@ -1398,54 +1238,17 @@ pub(super) fn checkpoint_overlap_in(
         &checkpoint.depends_on,
         &checkpoint.related_work,
     )?;
-    item.state = checkpoint.state();
-    item.claim_status = ClaimStatus::Active;
-    item.reported_at = if checkpoint.kind == crate::hub::work::CheckpointKind::Pause
-        && checkpoint.summary == AUTO_PAUSE_SUMMARY
-    {
-        item.reported_at.or(Some(item.last_checkin_at))
-    } else {
-        None
-    };
-    item.last_checkin_at = now;
-    item.next_action = checkpoint.next_action.clone();
-    let previous_scope = item.scope.clone();
-    if let Some(scope) = checkpoint.normalized_scope()? {
-        item.scope = scope;
-    }
-    item.finished_paths = finished;
-    checkpoint.apply_branches(&mut item);
-    if checkpoint.worktree.is_some() {
-        item.worktree = checkpoint.worktree.clone();
-    }
-    let current = Checkpoint {
-        kind: checkpoint.kind,
-        summary: checkpoint.summary.clone(),
-        next_action: checkpoint.next_action.clone(),
-        source_refs: checkpoint.source_refs.clone(),
-        at: now,
-        token: token.to_owned(),
-        agent: who.agent.clone(),
-        session: checkpoint.session.clone(),
-        generation: checkpoint.generation,
-    };
-    if checkpoint.kind == crate::hub::work::CheckpointKind::Blocker {
-        item.blocker = Some(current.clone());
-    } else if checkpoint.resolve_blocker {
-        item.blocker = None;
-    }
-    item.current = Some(current);
-    let added_legacy: Vec<String> = checkpoint
-        .depends_on
-        .iter()
-        .filter(|id| !item.depends_on.contains(id))
-        .cloned()
-        .collect();
-    item.depends_on = checkpoint.depends_on.clone();
-    item.related_work = checkpoint.related_work.clone();
-    item.updated_at = now;
-    let event = work_event("work_checkpoint", &item)?;
-    let seq = append(tx, &event)?;
+    let applied = crate::hub::work_checkpoint::apply_checkpoint(
+        &mut item,
+        &who,
+        token,
+        checkpoint,
+        finished,
+        normalized_scope,
+        held,
+        now,
+    )?;
+    let seq = append(tx, &applied.event)?;
     item.updated_seq = seq;
     if matches!(
         checkpoint.kind,
@@ -1453,7 +1256,7 @@ pub(super) fn checkpoint_overlap_in(
             | crate::hub::work::CheckpointKind::Decision
             | crate::hub::work::CheckpointKind::Blocker
     ) {
-        work_dependencies::add_legacy(tx, &who, &item, &added_legacy, seq, now)?;
+        work_dependencies::add_legacy(tx, &who, &item, &applied.added_legacy, seq, now)?;
     }
     let snapshot = save_work_version(tx, &item, seq)?;
     if checkpoint.kind == crate::hub::work::CheckpointKind::Decision {
@@ -1481,33 +1284,21 @@ pub(super) fn checkpoint_overlap_in(
         Vec::new()
     };
     tx.execute(
-        "INSERT INTO hub_work_checkpoint_ops
-            (work, operation_id, request, event_seq)
-         VALUES ($1, $2, $3, $4)",
+        store_sql::WORK_OP_INSERT,
         &[&item.id, &checkpoint.operation_id, &request, &seq],
     )?;
-    let request_bytes = work_payload_row_bytes(request.len())?;
-    let delta = work_transition_payload_bytes(&snapshot, &event)?
-        .checked_sub(previous_item_bytes)
-        .and_then(|bytes| bytes.checked_add(request_bytes))
-        .ok_or_else(|| HubError::Invalid("work payload size is too large".into()))?;
+    let delta = crate::hub::work::work_checkpoint_payload_delta(
+        &snapshot,
+        &applied.event,
+        previous_item_bytes,
+        request.len(),
+    )?;
     adjust_work_payload_capacity(tx, &who, delta, now)?;
     work_dependencies::changed(tx, &who, &item, now)?;
-    if held
-        && checkpoint.kind != crate::hub::work::CheckpointKind::Finish
-        && item.scope != previous_scope
-    {
-        // A requester is told which of the files it asked for the narrowing dropped.
-        let dropped: Vec<String> = previous_scope
-            .iter()
-            .filter(|key| !item.scope.contains(key))
-            .cloned()
-            .collect();
-        if !dropped.is_empty() {
-            let cause = work_transition::ReleaseCause::narrowing(&who.owner.id, &dropped);
-            let noted = note_released_requests(tx, &item, &dropped, &cause, now)?;
-            record_work_payload_delta(tx, &who, noted, now)?;
-        }
+    if !applied.dropped_scope.is_empty() {
+        let cause = work_transition::ReleaseCause::narrowing(&who.owner.id, &applied.dropped_scope);
+        let noted = note_released_requests(tx, &item, &applied.dropped_scope, &cause, now)?;
+        record_work_payload_delta(tx, &who, noted, now)?;
     }
     if checkpoint.kind == crate::hub::work::CheckpointKind::Finish {
         // The same cleanup as a terminal transition. It follows the quota check above and
@@ -2027,7 +1818,7 @@ impl PgStore {
                 .map(|row| row.get(0));
             let existing_op = tx
                 .query_opt(store_sql::WORK_OP_SELECT, &[&item.id, &update.operation_id])?
-                .map(|row| work_links::StoredPrLinkOp {
+                .map(|row| crate::hub::work::StoredWorkOp {
                     request: row.get(0),
                     committed_snapshot: row.get(1),
                     event_seq: row.get(2),

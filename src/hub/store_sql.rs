@@ -26,6 +26,27 @@ pub const WORK_OP_SELECT: &str = "SELECT o.request,v.snapshot,o.event_seq \
      WHERE o.work=$1 AND o.operation_id=$2";
 pub const WORK_OP_INSERT: &str = "INSERT INTO hub_work_checkpoint_ops \
      (work,operation_id,request,event_seq) VALUES ($1,$2,$3,$4)";
+pub const WORK_MERGE_PROMPT_INSERT: &str = "INSERT INTO hub_work_merge_prompts \
+     (work, audience, delivered_at) VALUES ($1, $2, $3) ON CONFLICT DO NOTHING";
+pub const WORK_RESERVATION_COLUMNS_SELECT: &str =
+    "SELECT terminal_outcome, reservation_basis FROM hub_work_items WHERE id = $1";
+pub const WORK_PARTICIPANT_DELETE: &str =
+    "DELETE FROM hub_work_participants WHERE work = $1 AND token = $2 AND session = $3";
+pub const WORK_PARTICIPANT_DEMOTE_LEAD: &str = "UPDATE hub_work_participants \
+     SET role = 'helper', updated_at = $2 WHERE work = $1 AND role = 'lead'";
+pub const WORK_PARTICIPANT_UPSERT_LEAD: &str = "INSERT INTO hub_work_participants \
+     (work, token, owner, agent, session, role, generation, created_at, updated_at) \
+     VALUES ($1, $2, $3, $4, $5, 'lead', $6, $7, $7) \
+     ON CONFLICT (work, token, session) DO UPDATE SET role = 'lead', \
+     owner = excluded.owner, agent = excluded.agent, \
+     generation = excluded.generation, updated_at = excluded.updated_at";
+pub const WORK_MISSING_CHECKPOINT_RECEIPT: &str = "SELECT EXISTS(SELECT 1 FROM hub_work_versions v \
+     JOIN hub_events e ON e.seq=v.event_seq \
+     WHERE v.work=$1 AND v.event_seq>$2 AND e.kind='work_checkpoint' \
+     AND NOT EXISTS(SELECT 1 FROM hub_work_checkpoint_ops o \
+         WHERE o.work=v.work AND o.event_seq=v.event_seq))";
+pub const WORK_VERSION_EXISTS_UP_TO: &str =
+    "SELECT 1 FROM hub_work_versions WHERE work = $1 AND event_seq = $2 AND event_seq <= $3";
 
 pub const WORK_DECLARATIONS_EXISTS: &str =
     "SELECT EXISTS(SELECT 1 FROM hub_work_declarations WHERE work=$1)";
@@ -582,6 +603,29 @@ pub fn change_record_latest_decision(dialect: SqlDialect) -> String {
     dialect.render(sql).into_owned()
 }
 
+pub fn work_only_joins_since(dialect: SqlDialect) -> String {
+    let sql = format!(
+        "SELECT EXISTS(SELECT 1 FROM hub_events WHERE subject = $1 AND seq = $2 AND seq < $3) \
+         AND NOT EXISTS(SELECT 1 FROM hub_events WHERE subject = $1 \
+             AND seq > $2 AND seq <= $3 AND kind <> 'work_joined') \
+         AND $2 >= COALESCE((SELECT MAX(r.event_floor_seq) FROM hub_work_retention r \
+             JOIN hub_work_items w ON w.id = $1 AND r.provider = w.provider \
+             AND r.host = w.host AND r.repository = w.repository \
+             AND r.repository_id {} w.repository_id), 0)",
+        dialect.is_eq()
+    );
+    dialect.render(&sql).into_owned()
+}
+
+pub fn work_retention_event_floor(dialect: SqlDialect) -> String {
+    let sql = format!(
+        "SELECT COALESCE(MAX(event_floor_seq),0) FROM hub_work_retention \
+         WHERE provider=$1 AND host=$2 AND repository=$3 AND repository_id {} $4",
+        dialect.is_eq()
+    );
+    dialect.render(&sql).into_owned()
+}
+
 /// The statement for SQLite: each `$N` placeholder outside a string literal becomes `?N`.
 pub fn sqlite(sql: &str) -> Cow<'_, str> {
     if !sql.contains('$') {
@@ -671,6 +715,43 @@ mod tests {
                 WORK_OP_INSERT,
                 "INSERT INTO hub_work_checkpoint_ops (work,operation_id,request,event_seq)
                         VALUES (?1,?2,?3,?4)",
+            ),
+            (
+                WORK_MERGE_PROMPT_INSERT,
+                "INSERT INTO hub_work_merge_prompts (work, audience, delivered_at) VALUES (?1, ?2, ?3) ON CONFLICT DO NOTHING",
+            ),
+            (
+                WORK_RESERVATION_COLUMNS_SELECT,
+                "SELECT terminal_outcome, reservation_basis FROM hub_work_items WHERE id = ?1",
+            ),
+            (
+                WORK_PARTICIPANT_DELETE,
+                "DELETE FROM hub_work_participants WHERE work = ?1 AND token = ?2 AND session = ?3",
+            ),
+            (
+                WORK_PARTICIPANT_DEMOTE_LEAD,
+                "UPDATE hub_work_participants SET role = 'helper', updated_at = ?2 WHERE work = ?1 AND role = 'lead'",
+            ),
+            (
+                WORK_PARTICIPANT_UPSERT_LEAD,
+                "INSERT INTO hub_work_participants
+                    (work, token, owner, agent, session, role, generation, created_at, updated_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, 'lead', ?6, ?7, ?7)
+                 ON CONFLICT (work, token, session) DO UPDATE SET role = 'lead',
+                    owner = excluded.owner, agent = excluded.agent,
+                    generation = excluded.generation, updated_at = excluded.updated_at",
+            ),
+            (
+                WORK_MISSING_CHECKPOINT_RECEIPT,
+                "SELECT EXISTS(SELECT 1 FROM hub_work_versions v
+                 JOIN hub_events e ON e.seq=v.event_seq
+                 WHERE v.work=?1 AND v.event_seq>?2 AND e.kind='work_checkpoint'
+                 AND NOT EXISTS(SELECT 1 FROM hub_work_checkpoint_ops o
+                     WHERE o.work=v.work AND o.event_seq=v.event_seq))",
+            ),
+            (
+                WORK_VERSION_EXISTS_UP_TO,
+                "SELECT 1 FROM hub_work_versions WHERE work = ?1 AND event_seq = ?2 AND event_seq <= ?3",
             ),
             (
                 WORK_DECLARATIONS_EXISTS,
@@ -1092,6 +1173,32 @@ mod tests {
                 "SELECT event_seq,snapshot FROM hub_work_versions WHERE work=?1 AND json_extract(snapshot,'$.current.kind')='decision' ORDER BY event_seq DESC LIMIT 1",
                 change_record_latest_decision(SqlDialect::Postgres),
                 "SELECT event_seq,snapshot::text FROM hub_work_versions WHERE work=$1 AND snapshot::jsonb #>> '{current,kind}'='decision' ORDER BY event_seq DESC LIMIT 1",
+            ),
+            (
+                work_only_joins_since(SqlDialect::Sqlite),
+                "SELECT EXISTS(SELECT 1 FROM hub_events WHERE subject = ?1 AND seq = ?2 AND seq < ?3)
+                 AND NOT EXISTS(SELECT 1 FROM hub_events WHERE subject = ?1
+                     AND seq > ?2 AND seq <= ?3 AND kind <> 'work_joined')
+                 AND ?2 >= COALESCE((SELECT MAX(r.event_floor_seq) FROM hub_work_retention r
+                     JOIN hub_work_items w ON w.id = ?1 AND r.provider = w.provider
+                     AND r.host = w.host AND r.repository = w.repository
+                     AND r.repository_id IS w.repository_id), 0)",
+                work_only_joins_since(SqlDialect::Postgres),
+                "SELECT EXISTS(SELECT 1 FROM hub_events WHERE subject = $1 AND seq = $2 AND seq < $3)
+                 AND NOT EXISTS(SELECT 1 FROM hub_events WHERE subject = $1
+                     AND seq > $2 AND seq <= $3 AND kind <> 'work_joined')
+                 AND $2 >= COALESCE((SELECT MAX(r.event_floor_seq) FROM hub_work_retention r
+                     JOIN hub_work_items w ON w.id = $1 AND r.provider = w.provider
+                     AND r.host = w.host AND r.repository = w.repository
+                     AND r.repository_id IS NOT DISTINCT FROM w.repository_id), 0)",
+            ),
+            (
+                work_retention_event_floor(SqlDialect::Sqlite),
+                "SELECT COALESCE(MAX(event_floor_seq),0) FROM hub_work_retention
+                 WHERE provider=?1 AND host=?2 AND repository=?3 AND repository_id IS ?4",
+                work_retention_event_floor(SqlDialect::Postgres),
+                "SELECT COALESCE(MAX(event_floor_seq),0) FROM hub_work_retention
+                 WHERE provider=$1 AND host=$2 AND repository=$3 AND repository_id IS NOT DISTINCT FROM $4",
             ),
         ] {
             assert_eq!(words(&rendered_sqlite), words(old_sqlite));
