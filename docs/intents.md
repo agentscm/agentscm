@@ -7,7 +7,8 @@ title: "Who holds a file: warn agents before they collide"
 > APIs, CLI, storage and schemas may change between releases. See the [README](../README.md) for status and the [changelog](../CHANGELOG.md) for known limits.
 
 The Hub tells your agent, by name, when another agent is already working on a file it is about
-to edit, and refuses that edit once. Nothing is locked: a repeat of the edit goes through.
+to edit, and lets the edit through with a one-time note carrying their task, branch and latest
+checkpoint. Nothing is locked.
 
 A **hold** is how the Hub knows who is working on a file. There is one kind of hold, kept two ways:
 
@@ -41,16 +42,20 @@ which always answers in that agent's own format.
 
 How an edit to a file someone else holds is handled:
 
-- **The first edit is refused once**, with a factual reason, where the agent's hook can refuse:
-  Claude Code, Codex and Copilot. The Hub asks the holder to hand the file over.
-- **A repeat of the edit goes through** while that holder keeps the file. A new holder is
-  refused once again.
-- **After three refusals in ten minutes, edits go through** with the usual warning.
-- **A file covered only by a folder in someone's Work** (`src/**`) is advice, never a refusal.
-  A file the Work names is refused like any other.
+- **The edit goes through with a one-time advisory note**, naming the holder, their task, their
+  branch (when known), their latest checkpoint (when recorded), and merge-conflict guidance
+  (bring in their branch or keep to other lines).
+- **Once per session per holder and held path or folder:** editing multiple files under a
+  holder's folder hold (`src/**`) shows one note for `src/**`; a new holder or a different
+  matched path warns once again.
+- **The holder hears about it once**, on its next reporting hook or MCP reply, as a plain factual
+  `intent_notice` rather than a request it must answer.
+- **No automatic handoff request is filed**, and no `agentscm_ask` or `agentscm_coordination_*`
+  call is needed to proceed.
 
-Elsewhere the Hub adds a note instead. AgentSCM wires Cursor's hook to run after the edit, so
-Cursor gets the note just after it. An agent with only MCP gets advice. See [Agent
+AgentSCM wires Cursor's hook to run after the edit, so Cursor gets the note just after it.
+Copilot CLI `preToolUse` has no non-blocking note field, so the edit passes through without text.
+An agent with only MCP gets advice. See [Agent
 sessions](hub.md#agent-sessions-mcp-and-hook-endpoints) for the routes and per-agent behaviour.
 
 ## Independent writers in one Git checkout
@@ -63,7 +68,7 @@ The Hub receives an opaque checkout ID from supporting clients. A lead with pre-
 
 ## Handing a file over
 
-The refused agent, or the Hub on its behalf, asks the holder with `agentscm_ask`. The holder
+An agent can explicitly ask the holder to hand a file over with `agentscm_ask`. The holder
 answers with `agentscm_handoff` ([Handoff](hub.md#handoff), experimental).
 
 A grant moves the file:
@@ -86,7 +91,7 @@ route](hub.md#intents-and-notices). A Work hold whose lead session has not calle
 that agent's Work.
 
 The key is a digest of a session name the client chose under a shared token. It tells
-cooperating sessions apart and is not an authorization boundary. The wording of refusals and
+cooperating sessions apart and is not an authorization boundary. The wording of overlap
 notes is in [warn once](hub.md#warn-once).
 
 ## Retired: plain intents and `agentscm intent`
@@ -103,8 +108,8 @@ Announcing intents over HTTP was retired (#353). `POST` and `GET /v1/hub/repos/{
 ## Limits
 
 - Nothing is locked. On Copilot a `preToolUse` hook that runs past its timeout lets the tool
-  call go ahead, so a Hub slower than the 5-second timeout `agentscm client setup` sets lets a
-  contested edit through without a refusal.
+  call go ahead without the Hub check (and Copilot CLI `preToolUse` has no non-blocking note
+  field).
 - Only files the agent edits through its edit tools are checked before the edit. For Claude
   Code and Codex the hook client also observes a shell call's file changes and reports them
   after the call ([shell-call observation](agents.md#shell-call-observation)).

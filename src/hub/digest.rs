@@ -1,7 +1,8 @@
 //! The digest: what one person's agents left unfinished, and where agents in a repository keep
 //! colliding, over a period of days. It is a read-only projection of records the Hub already
-//! keeps: the reader owner's unfinished Work, the `edit_denied` and `edit_repeated` events, the
-//! `intent_announced` and `handoff_request` events that say who held a path, and live intents.
+//! keeps: the reader owner's unfinished Work, `hub_contested_edits` overlap notice rows, legacy
+//! `edit_denied` and `edit_repeated` events, the `intent_announced` and `handoff_request` events
+//! that say who held a path, and live intents.
 //!
 //! Nothing is written. A count covers only the history that was read: a period that starts
 //! before the oldest retained event, or holds more events than one digest reads, is reported
@@ -13,7 +14,8 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use super::intent::{Intent, key_of, overlaps};
-use super::store::{ActivityEvent, Principal, Store};
+use super::refusal_outcomes::RETAIN_SECONDS as NOTICE_RETAIN_SECONDS;
+use super::store::{ActivityEvent, ContestedNoticeRow, Principal, Store};
 use super::viewer::Viewer;
 use super::work::{AUTO_PAUSE_SUMMARY, WorkItem, WorkState};
 use super::work_lifecycle::{
@@ -39,6 +41,8 @@ const DAY: i64 = 86_400;
 const EVENT_PAGE: usize = 1000;
 /// Event pages one digest reads, newest first; a busier period is reported as truncated.
 const MAX_EVENT_PAGES: usize = 10;
+/// `hub_contested_edits` overlap notice rows one digest reads; more is reported as truncated.
+const MAX_NOTICE_ROWS: usize = 10_000;
 /// Pages of the owner's unfinished Work one digest reads.
 const MAX_WORK_PAGES: usize = 4;
 const MAX_LIVE_INTENTS: usize = 1000;
@@ -109,7 +113,7 @@ pub struct StaleItem {
     pub can_complete: bool,
 }
 
-/// Refused and repeated edits in the period, for the whole repository.
+/// Overlapping edits (and legacy refused/repeated edits) in the period, for the whole repository.
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
 pub struct Collisions {
     /// True when the counts cover the whole period.
@@ -119,6 +123,9 @@ pub struct Collisions {
     pub known_from: Option<i64>,
     /// Why the counts are incomplete, as stable words.
     pub limits: Vec<String>,
+    /// Live-hold and other overlap notices recorded in `hub_contested_edits`.
+    #[serde(default)]
+    pub overlaps: u64,
     pub refused: u64,
     pub repeated: u64,
     /// Most collisions first, at most [`MAX_LISTED`].
@@ -135,6 +142,8 @@ pub struct Collisions {
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
 pub struct HotPath {
     pub path: String,
+    #[serde(default)]
+    pub overlaps: u64,
     pub refused: u64,
     pub repeated: u64,
     /// The median time between the holder taking the path and the other agent's edit, over
@@ -173,7 +182,28 @@ pub fn read(
         return Err(HubError::Invalid(format!("days must be 1 to {MAX_DAYS}")));
     }
     let since = now - i64::from(query.days) * DAY;
-    let (events, coverage) = events(store, who, since)?;
+    let (events, mut coverage) = events(store, who, since)?;
+    let (mut notices, pruned) = store.digest_contested_notices(who, since, now, MAX_NOTICE_ROWS)?;
+    let truncated_notices = notices.len() > MAX_NOTICE_ROWS;
+    if truncated_notices {
+        notices.truncate(MAX_NOTICE_ROWS);
+        if let Some(oldest) = notices.last().map(|row| row.observed_at) {
+            coverage.known_from = Some(coverage.known_from.map_or(oldest, |from| from.max(oldest)));
+        }
+        coverage.limits.insert("collision_history_truncated".into());
+    }
+    if pruned {
+        coverage.limits.insert("collision_history_truncated".into());
+    }
+    let retention_cutoff = now - NOTICE_RETAIN_SECONDS;
+    if since < retention_cutoff {
+        coverage.known_from = Some(
+            coverage
+                .known_from
+                .map_or(retention_cutoff, |from| from.max(retention_cutoff)),
+        );
+        coverage.limits.insert("collision_history_truncated".into());
+    }
     let live = store.live_intents_scoped(who, now, MAX_LIVE_INTENTS)?;
     Ok(WorkDigestV1 {
         schema_version: DIGEST_SCHEMA_VERSION,
@@ -182,7 +212,14 @@ pub fn read(
         since,
         until: now,
         stale: stale(store, who, now)?,
-        collisions: collisions(&events, &live, (since, now), coverage, &who.owner.login),
+        collisions: collisions(
+            &events,
+            &notices,
+            &live,
+            (since, now),
+            coverage,
+            &who.owner.login,
+        ),
     })
 }
 
@@ -360,6 +397,7 @@ type Refused<'a> = (&'a [String], Vec<Holder>);
 
 #[derive(Default)]
 struct Hot {
+    overlaps: u64,
     refused: u64,
     repeated: u64,
     gaps: Vec<i64>,
@@ -375,14 +413,17 @@ fn strings(value: &Value, max_chars: usize) -> Vec<String> {
         .collect()
 }
 
-/// Counts the refused and repeated edits of `events` (newest first) inside `window`.
+/// Counts the overlap notices (`hub_contested_edits`) and legacy refused/repeated edits of
+/// `events` (newest first) inside `window`.
 ///
-/// The editing side is the event's own token. The holding side of a refusal is whoever announced
-/// the intents it names, found among the announcements read and the live intents; a repeat has the
-/// holders of the same session's latest earlier refusal over one of its paths. Where neither
-/// names anyone, the hand-over request filed for the refused file does.
+/// The editing side is the notice or event's own token. For overlap notices, the holding side is
+/// resolved from the held intent or Work row. For legacy refusals, the holding side is whoever
+/// announced the intents it names, found among the announcements read and the live intents; a
+/// repeat has the holders of the same session's latest earlier refusal over one of its paths.
+/// Where neither names anyone, the hand-over request filed for the refused file does.
 pub(super) fn collisions(
     events: &[ActivityEvent],
+    notices: &[ContestedNoticeRow],
     live: &[Intent],
     window: (i64, i64),
     coverage: Coverage,
@@ -456,7 +497,37 @@ pub(super) fn collisions(
     let mut refusals: BTreeMap<(&str, &str), Vec<Refused<'_>>> = BTreeMap::new();
     let mut hot: BTreeMap<String, Hot> = BTreeMap::new();
     let mut pairs: BTreeMap<(String, String, String), u64> = BTreeMap::new();
-    let (mut refused, mut repeated, mut unattributed) = (0, 0, 0);
+    let (mut overlaps_count, mut refused, mut repeated, mut unattributed) = (0, 0, 0, 0);
+    for notice in notices {
+        if notice.observed_at < since || notice.observed_at > until {
+            continue;
+        }
+        let editor = ThirdPartyText::name(&notice.editor_owner, NAME_CHARS).to_string();
+        let path = ThirdPartyText::name(&notice.path, PATH_CHARS).to_string();
+        overlaps_count += 1;
+        let entry = hot.entry(group(&path)).or_default();
+        entry.overlaps += 1;
+        if let Some(start) = notice.holder_started_at {
+            let gap = notice.observed_at - start;
+            if gap >= 0 {
+                entry.gaps.push(gap);
+            }
+        }
+        match notice.holder_owner.as_deref() {
+            Some(holder) => {
+                let holder = ThirdPartyText::name(holder, NAME_CHARS).to_string();
+                if holder != editor {
+                    let (first, second) = if holder < editor {
+                        (holder, editor)
+                    } else {
+                        (editor, holder)
+                    };
+                    *pairs.entry((first, second, path)).or_default() += 1;
+                }
+            }
+            None => unattributed += 1,
+        }
+    }
     for edit in &edits {
         let same = (edit.token, edit.session.as_str());
         let touches = |paths: &[String]| {
@@ -544,6 +615,7 @@ pub(super) fn collisions(
             entry.gaps.sort_unstable();
             HotPath {
                 path,
+                overlaps: entry.overlaps,
                 refused: entry.refused,
                 repeated: entry.repeated,
                 typical_gap_seconds: entry
@@ -554,8 +626,10 @@ pub(super) fn collisions(
             }
         })
         .collect();
-    hot_paths
-        .sort_by(|a, b| (b.refused + b.repeated, &a.path).cmp(&(a.refused + a.repeated, &b.path)));
+    hot_paths.sort_by(|a, b| {
+        (b.overlaps + b.refused + b.repeated, &a.path)
+            .cmp(&(a.overlaps + a.refused + a.repeated, &b.path))
+    });
     let hot_paths_complete = hot_paths.len() <= MAX_LISTED;
     hot_paths.truncate(MAX_LISTED);
     let you = ThirdPartyText::name(you, NAME_CHARS).to_string();
@@ -578,6 +652,7 @@ pub(super) fn collisions(
         complete: limits.is_empty(),
         known_from,
         limits: limits.into_iter().collect(),
+        overlaps: overlaps_count,
         refused,
         repeated,
         hot_paths,
@@ -638,16 +713,22 @@ pub fn stale_detail(item: &StaleItem, now: i64) -> String {
     )
 }
 
-/// `src/hub: 4 refused, 2 repeated; typically 40 minutes after the holder took the path`.
+/// `src/hub: 3 overlaps; typically 40 minutes after the holder took the path` (or, for legacy
+/// refused/repeated events, `4 refused, 2 repeated`).
 pub fn hot_path_line(path: &HotPath) -> String {
     let gap = path.typical_gap_seconds.map_or_else(
         || "how long the holder had held the path is unknown".to_owned(),
         |gap| format!("typically {} after the holder took the path", span(gap)),
     );
-    format!(
-        "{}: {} refused, {} repeated; {gap}",
-        path.path, path.refused, path.repeated
-    )
+    let counts = match (path.overlaps, path.refused, path.repeated) {
+        (overlaps, 0, 0) => count(overlaps as i64, "overlap"),
+        (0, refused, repeated) => format!("{refused} refused, {repeated} repeated"),
+        (overlaps, refused, repeated) => format!(
+            "{}, {refused} refused, {repeated} repeated",
+            count(overlaps as i64, "overlap")
+        ),
+    };
+    format!("{}: {counts}; {gap}", path.path)
 }
 
 /// `alice and bob: src/hub/slack.rs, 4 times`.
@@ -722,12 +803,22 @@ pub fn render_text(digest: &WorkDigestV1) -> String {
     let collisions = &digest.collisions;
     out.push(String::new());
     if collisions.hot_paths.is_empty() {
-        out.push("No refused or repeated edits are recorded.".into());
+        out.push("No collisions are recorded.".into());
     } else {
-        out.push(format!(
-            "Paths with the most refused or repeated edits ({} refused, {} repeated in all):",
-            collisions.refused, collisions.repeated
-        ));
+        let heading = match (collisions.overlaps, collisions.refused, collisions.repeated) {
+            (overlaps, 0, 0) => format!(
+                "Paths with the most overlapping edits ({} in all):",
+                count(overlaps as i64, "overlap")
+            ),
+            (0, refused, repeated) => format!(
+                "Paths with the most refused or repeated edits ({refused} refused, {repeated} repeated in all):"
+            ),
+            (overlaps, refused, repeated) => format!(
+                "Paths with the most collisions ({}, {refused} refused, {repeated} repeated in all):",
+                count(overlaps as i64, "overlap")
+            ),
+        };
+        out.push(heading);
         out.extend(
             collisions
                 .hot_paths
@@ -809,8 +900,16 @@ mod tests {
         }
 
         fn read(&self, coverage: Coverage) -> Collisions {
+            self.read_with_notices(&[], coverage)
+        }
+
+        fn read_with_notices(
+            &self,
+            notices: &[ContestedNoticeRow],
+            coverage: Coverage,
+        ) -> Collisions {
             let newest_first: Vec<ActivityEvent> = self.0.iter().rev().cloned().collect();
-            collisions(&newest_first, &[], (SINCE, UNTIL), coverage, "bob")
+            collisions(&newest_first, notices, &[], (SINCE, UNTIL), coverage, "bob")
         }
     }
 
@@ -1043,9 +1142,91 @@ mod tests {
             text.contains("more unfinished Work than one digest reads"),
             "{text}"
         );
-        assert!(
-            text.contains("No refused or repeated edits are recorded."),
-            "{text}"
+        assert!(text.contains("No collisions are recorded."), "{text}");
+    }
+
+    #[test]
+    fn contested_notice_rows_populate_overlaps_gaps_and_pairs() {
+        let notice =
+            |at: i64, editor: &str, path: &str, holder: Option<&str>, start: Option<i64>| {
+                ContestedNoticeRow {
+                    observed_at: at,
+                    editor_owner: editor.into(),
+                    path: path.into(),
+                    holder_owner: holder.map(str::to_owned),
+                    holder_started_at: start,
+                }
+            };
+        let notices = vec![
+            notice(
+                SINCE + 700,
+                "bob",
+                "src/hub/slack.rs",
+                Some("alice"),
+                Some(SINCE + 100),
+            ),
+            notice(
+                SINCE + 900,
+                "bob",
+                "src/hub/slack.rs",
+                Some("alice"),
+                Some(SINCE + 100),
+            ),
+            notice(
+                SINCE + 1100,
+                "bob",
+                "src/hub/slack.rs",
+                Some("alice"),
+                Some(SINCE + 100),
+            ),
+            // Same-owner overlap counts in hot_paths, not in pairs.
+            notice(
+                SINCE + 1200,
+                "alice",
+                "src/hub/mod.rs",
+                Some("alice"),
+                Some(SINCE + 100),
+            ),
+            // Unknown holder counts as unattributed.
+            notice(SINCE + 1300, "bob", "README.md", None, None),
+            // Outside window is ignored.
+            notice(
+                SINCE - 10,
+                "bob",
+                "src/old.rs",
+                Some("alice"),
+                Some(SINCE - 100),
+            ),
+        ];
+        let read = Log::default().read_with_notices(&notices, whole());
+        assert_eq!(
+            (
+                read.overlaps,
+                read.refused,
+                read.repeated,
+                read.unattributed
+            ),
+            (5, 0, 0, 1)
+        );
+        let hub = &read.hot_paths[0];
+        assert_eq!(
+            (hub.path.as_str(), hub.overlaps, hub.refused, hub.repeated),
+            ("src/hub", 4, 0, 0)
+        );
+        // Gaps: 600, 800, 1000, 1100 -> median index (4 - 1) / 2 = 1 -> 800s (13 minutes).
+        assert_eq!((hub.typical_gap_seconds, hub.gap_samples), (Some(800), 4));
+        assert_eq!(
+            hot_path_line(hub),
+            "src/hub: 4 overlaps; typically 13 minutes after the holder took the path"
+        );
+        assert_eq!(
+            read.pairs,
+            [CollidingPair {
+                owners: ["alice".into(), "bob".into()],
+                path: "src/hub/slack.rs".into(),
+                collisions: 3,
+                includes_you: true,
+            }]
         );
     }
 }

@@ -757,12 +757,12 @@ async fn person_ask(
         if !owns_agent(&*store, access.as_deref(), &owner, &body.token, now)? {
             return Err(HubError::Unauthorized);
         }
-        store.ask_handoff_via(
+        store.ask_handoff_with_transport(
             &body.token,
             body.session.as_deref(),
             &body.path,
             body.note.as_deref(),
-            Via::Hub,
+            (Via::Hub, None),
             now,
         )
     })

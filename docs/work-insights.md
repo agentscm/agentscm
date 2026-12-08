@@ -526,18 +526,21 @@ At most 10 items are listed; `total` counts all that were found, and `complete: 
 person has more unfinished Work than one digest reads (200 items). Other people's Work is never
 in this list, so the digest shows no Work title the reader does not own.
 
-**Collisions** (`collisions`) cover the whole repository. A collision is one refused edit
-(`edit_denied`) or one repeated edit (`edit_repeated`). The editing side is the agent that made
-the edit. The holding side of a refusal is whoever announced the intents the refusal named; a
-repeat has the holders of the same session's latest earlier refusal over one of its paths. When
-neither names anyone, the hand-over request the refusal filed does.
+**Collisions** (`collisions`) cover the whole repository. A collision is an overlapping edit
+recorded in `hub_contested_edits` (`kind = 'notice'`, counted in `overlaps`), or a historical
+refused (`edit_denied`, `refused`) or repeated (`edit_repeated`, `repeated`) edit from earlier
+versions. The editing side is the agent that made the edit. For overlap notices, the holding side
+and its start time are resolved from the held intent or Work row. For legacy refusals, the holding
+side is whoever announced the intents the refusal named; a repeat has the holders of the same
+session's latest earlier refusal over one of its paths, or the hand-over request the refusal filed.
 
 - `hot_paths`: paths grouped by their first two segments (`src/hub/slack.rs` counts under
-  `src/hub`), with how many edits were refused and how many repeated, most first, at most 10.
-  `typical_gap_seconds` is the median time between the holder taking the path and the other
-  agent's edit, over the collisions where the Hub knows when the holder took it (`gap_samples`
-  of them); it is absent when it knows none. A short gap means two agents started on the same
-  files at about the same time; a long one means an old hold was still in the way.
+  `src/hub`), with `overlaps` (and legacy `refused` and `repeated`) counts, most first, at most 10.
+  `typical_gap_seconds` is the median time between the holder taking the path (or, for a Work
+  hold, the Work's creation time) and the other agent's edit, over the collisions where the Hub
+  knows that start time (`gap_samples` of them); it is absent when it knows none. A short gap
+  means two agents started on the same files at about the same time; a long one means an old hold
+  was still in the way.
 - `pairs`: two people whose agents collided on one exact path three or more times, with the path
   and the count, most first, at most 10. `includes_you` marks the pairs the reader is in. One
   person's own two agents colliding is counted in `hot_paths` and is not a pair.
@@ -550,7 +553,9 @@ activity route.
 cover the whole period. Otherwise `known_from` is the time the counts start at and `limits` says
 why: `event_history_starts_in_period` (the Hub's oldest retained event is inside the period, as
 on a new or restored Hub), `collision_history_truncated` (the period holds more than the 10,000
-activity events one digest reads), `event_history_empty`, `collision_event_unreadable` or
+activity events or 10,000 overlap notices one digest reads, extends past `hub_contested_edits`'s
+30-day retention, or a token hit its 1,000-row per-token notice cap inside the period),
+`event_history_empty`, `collision_event_unreadable` or
 `collision_event_paths_truncated` (an event named more than 32 paths). The text form says the
 same in a sentence.
 

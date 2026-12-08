@@ -133,7 +133,7 @@ fn a_session_with_work_holds_through_it(db: &Db) {
         T0 + 1,
     );
     let touched = touch(&*store, &alice, "w", &["src/a.rs"], T0 + 2);
-    assert!(touched.denied.is_empty());
+    assert!(touched.live_holds.is_empty());
     assert_eq!(
         touched.intent.as_ref().map(|hold| hold.id.as_str()),
         Some(work.id.as_str())
@@ -157,46 +157,46 @@ fn a_session_with_work_holds_through_it(db: &Db) {
     );
 }
 
-/// A file another session's Work holds is refused once, its holder is asked, and a repeat goes
-/// through; the holder hears of it once, under its Work.
-fn a_work_hold_refuses_once_and_asks_its_lead(db: &Db) {
+/// A file another session's Work holds goes through with a one-time live-hold note, no automatic
+/// handoff request is filed, and the holder hears of the overlap once, under its Work.
+fn a_work_hold_notes_once_without_refusal_or_auto_ask(db: &Db) {
     let store = db.open();
     let alice = agent(&*store, 1, "a");
     let bob = agent(&*store, 2, "b");
     let work = start(&*store, &alice, "w", &["src/a.rs", "src/b.rs"], T0);
-    let refused = touch(&*store, &bob, "b", &["src/a.rs"], T0 + 1);
-    assert_eq!(refused.denied.len(), 1);
-    assert_eq!(refused.denied[0].intent.id, work.id);
-    assert_eq!(refused.denied[0].intent.session.as_deref(), Some("w"));
-    assert_eq!(refused.requested.len(), 1);
-    assert_eq!(refused.requested[0].1.id, work.id);
+    let noted = touch(&*store, &bob, "b", &["src/a.rs"], T0 + 1);
+    assert_eq!(noted.live_holds.len(), 1);
+    assert_eq!(noted.live_holds[0].intent.id, work.id);
+    assert_eq!(noted.live_holds[0].intent.session.as_deref(), Some("w"));
+    assert!(noted.live_hold_ids.contains(&work.id));
     let repeat = touch(&*store, &bob, "b", &["src/a.rs"], T0 + 2);
-    assert!(repeat.denied.is_empty());
-    assert_eq!(repeat.repeated, ["src/a.rs"]);
-    // A file the Work covers only by a folder is not refused: a folder hold stays advisory.
+    assert!(repeat.live_holds.is_empty());
+    assert!(repeat.live_hold_ids.contains(&work.id));
+    // A file the Work covers by a folder also produces a one-time live-hold note.
     start(&*store, &alice, "x", &["lib/**"], T0 + 3);
     let folder = touch(&*store, &bob, "b", &["lib/c.rs"], T0 + 4);
-    assert!(folder.denied.is_empty());
-    assert_eq!(folder.overlaps.len(), 1);
-    assert_eq!(folder.overlaps[0].their_paths, ["lib/**"]);
-    // The holder's lead session is told of the request on its next touch.
+    assert_eq!(folder.live_holds.len(), 1);
+    assert_eq!(folder.live_holds[0].their_paths, ["lib/**"]);
+    let folder_second = touch(&*store, &bob, "b", &["lib/d.rs"], T0 + 4);
+    assert!(folder_second.live_holds.is_empty());
+    // The holder's lead session is told of the overlap as a notice, with no automatic handoff ask.
     let told = touch(&*store, &alice, "w", &[], T0 + 5);
-    assert!(
-        told.handoffs
-            .iter()
-            .any(|note| note.kind == "request" && note.path == "src/a.rs")
-    );
+    assert!(told.handoffs.is_empty(), "{:?}", told.handoffs);
+    assert_eq!(told.notices.len(), 1, "{:?}", told.notices);
     assert!(!notices(&*store, &alice).is_empty());
 }
 
-/// Granting a request to a Work hold releases the file from the Work's scope, and the requester
-/// with no Work then holds it.
+/// Granting an explicit handoff request to a Work hold releases the file from the Work's scope,
+/// and the requester with no Work then holds it.
 fn a_work_holder_grant_releases_the_file_from_its_scope(db: &Db) {
     let store = db.open();
     let alice = agent(&*store, 1, "a");
     let bob = agent(&*store, 2, "b");
     let work = start(&*store, &alice, "w", &["src/a.rs", "src/b.rs"], T0);
-    touch(&*store, &bob, "b", &["src/a.rs"], T0 + 1);
+    touch(&*store, &bob, "b", &[], T0 + 1);
+    store
+        .ask_handoff(&bob.token, Some("b"), "src/a.rs", None, T0 + 1)
+        .unwrap();
     let granted = store
         .answer_handoff(&alice.token, Some("w"), "src/a.rs", true, None, T0 + 2)
         .unwrap();
@@ -213,7 +213,9 @@ fn a_work_holder_grant_releases_the_file_from_its_scope(db: &Db) {
         "{held:?}"
     );
     // The file was all the Work had left: a second grant releases the whole reservation.
-    touch(&*store, &bob, "b", &["src/b.rs"], T0 + 3);
+    store
+        .ask_handoff(&bob.token, Some("b"), "src/b.rs", None, T0 + 3)
+        .unwrap();
     store
         .answer_handoff(&alice.token, Some("w"), "src/b.rs", true, None, T0 + 4)
         .unwrap();
@@ -258,12 +260,12 @@ fn racing_touches_see_each_other(db: &Db) {
             let a = scope.spawn(|| {
                 barrier.wait();
                 let touched = touch(&*first, &alice, &format!("a{round}"), &[&path], T0);
-                touched.overlaps.len() + touched.denied.len()
+                touched.overlaps.len() + touched.live_holds.len()
             });
             let b = scope.spawn(|| {
                 barrier.wait();
                 let touched = touch(&*second, &bob, &format!("b{round}"), &[&path], T0);
-                touched.overlaps.len() + touched.denied.len()
+                touched.overlaps.len() + touched.live_holds.len()
             });
             a.join().unwrap() + b.join().unwrap()
         });
@@ -286,7 +288,7 @@ macro_rules! conformance {
 
 conformance!(
     a_session_with_work_holds_through_it,
-    a_work_hold_refuses_once_and_asks_its_lead,
+    a_work_hold_notes_once_without_refusal_or_auto_ask,
     a_work_holder_grant_releases_the_file_from_its_scope,
     racing_touches_see_each_other,
     live_holds_list_only_the_repositorys_work,
@@ -439,10 +441,10 @@ async fn long_poll_delivers_a_notice_to_a_work_hold() {
     };
     tokio::time::sleep(Duration::from_millis(300)).await;
     let touched = touch(&*hub.store, &bob_agent, "b", &["src/a.rs"], unix_now());
-    // A folder hold is advisory: the edit is not refused, and the overlap names the Work.
-    assert!(touched.denied.is_empty());
-    assert_eq!(touched.overlaps[0].intent.id, work.id);
-    assert_eq!(touched.overlaps[0].their_paths, ["src/**"]);
+    // A folder hold is advisory: the edit is not refused, and the live-hold note names the Work.
+    assert_eq!(touched.live_holds.len(), 1);
+    assert_eq!(touched.live_holds[0].intent.id, work.id);
+    assert_eq!(touched.live_holds[0].their_paths, ["src/**"]);
 
     let reply = waiting.await.unwrap();
     assert!(
@@ -633,11 +635,15 @@ async fn activity_hand_off_events_carry_session_keys_and_no_session_ids() {
     hub.store
         .touch_session(&alice_token, &call("raw-holder-id", &["src/a.rs"]), now)
         .unwrap();
-    let denied = hub
-        .store
-        .touch_session(&bob_token, &call("raw-requester-id", &["src/a.rs"]), now)
+    hub.store
+        .touch_session(&bob_token, &call("raw-requester-id", &[]), now)
         .unwrap();
-    assert_eq!(denied.requested.len(), 1);
+    assert!(matches!(
+        hub.store
+            .ask_handoff(&bob_token, Some("raw-requester-id"), "src/a.rs", None, now)
+            .unwrap(),
+        agentscm::hub::handoff::Asked::Requested { .. }
+    ));
     hub.store
         .answer_handoff(
             &alice_token,

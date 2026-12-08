@@ -67,7 +67,7 @@ edit a1 | agent a
 edit b1 | agent b
 ```
 
-B's first edit is refused once, with a reason naming A's session. The Hub also asks A's session to hand the file over. If B repeats the edit, it goes through, and nothing is locked (see [warn once](hub.md#warn-once)). Only work the Hub has been told about is visible.
+B's edit goes through with a one-time note naming A's session, task and branch, and A hears about the overlap once on its next call; nothing is locked (see [warn once](hub.md#warn-once)). Only work the Hub has been told about is visible.
 
 ## 5. Use it for real
 

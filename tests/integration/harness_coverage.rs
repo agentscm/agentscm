@@ -371,15 +371,14 @@ fn claude_code_gets_what_its_row_says() {
         &bench.hook("claude", &pascal(&bench.root, "SessionStart")),
         HOOK_CONTEXT,
     );
-    // The edit check runs before the write and can refuse it.
+    // The edit check runs before the write and lets edits through with a one-time live-hold note.
     bench.other_holds("src/held.rs");
-    let refused = bench.hook("claude", &edit(&bench, "src/held.rs"));
-    assert_eq!(
-        refused.pointer("/hookSpecificOutput/permissionDecision"),
-        Some(&json!("deny")),
-        "{refused}"
+    let noted = bench.hook("claude", &edit(&bench, "src/held.rs"));
+    cannot_refuse(&noted);
+    assert!(
+        text(&noted, HOOK_CONTEXT).contains("src/held.rs"),
+        "{noted}"
     );
-    assert!(text(&refused, "/hookSpecificOutput/permissionDecisionReason").contains("src/held.rs"));
     // Waiting is reported for a permission prompt and for the end of a turn.
     let mut prompt = pascal(&bench.root, "Notification");
     prompt["notification_type"] = json!("permission_prompt");
@@ -426,15 +425,14 @@ fn codex_gets_what_its_row_says() {
         &bench.hook("codex", &pascal(&bench.root, "SessionStart")),
         HOOK_CONTEXT,
     );
-    // The edit check runs before the patch is applied and can refuse it.
+    // The edit check runs before the patch is applied and lets it through with a live-hold note.
     bench.other_holds("src/held.rs");
-    let refused = bench.hook("codex", &edit(&bench, "src/held.rs"));
-    assert_eq!(
-        refused.pointer("/hookSpecificOutput/permissionDecision"),
-        Some(&json!("deny")),
-        "{refused}"
+    let noted = bench.hook("codex", &edit(&bench, "src/held.rs"));
+    cannot_refuse(&noted);
+    assert!(
+        text(&noted, HOOK_CONTEXT).contains("src/held.rs"),
+        "{noted}"
     );
-    assert!(text(&refused, "/hookSpecificOutput/permissionDecisionReason").contains("src/held.rs"));
     // Waiting is reported for an approval request and for the end of a turn.
     says_nothing(&bench.hook("codex", &pascal(&bench.root, "PermissionRequest")));
     says_nothing(&bench.hook("codex", &pascal(&bench.root, "Stop")));
@@ -535,11 +533,11 @@ fn github_copilot_gets_what_its_row_says() {
     let mut start = event(&bench);
     start["source"] = json!("new");
     carries_rules(&bench.hook("copilot", &start), "/additionalContext");
-    // The edit check runs before the write and can refuse it.
+    // Copilot CLI's preToolUse has no non-denying note field, so a live hold lets the edit through
+    // cleanly without refusing.
     bench.other_holds("src/held.rs");
-    let refused = bench.hook("copilot", &edit(&bench, "src/held.rs"));
-    assert_eq!(refused["permissionDecision"], "deny", "{refused}");
-    assert!(text(&refused, "/permissionDecisionReason").contains("src/held.rs"));
+    let reply = bench.hook("copilot", &edit(&bench, "src/held.rs"));
+    cannot_refuse(&reply);
     // Waiting is reported for a permission prompt and for the end of a turn.
     let mut prompt = event(&bench);
     prompt["notification_type"] = json!("permission_prompt");
@@ -586,13 +584,13 @@ fn gemini_cli_gets_what_its_row_says() {
         &bench.hook("gemini", &pascal(&bench.root, "SessionStart")),
         HOOK_CONTEXT,
     );
-    // The edit check runs before the write and can refuse it.
+    // The edit check runs before the write and lets edits through with a one-time live-hold note.
     bench.other_holds("src/held.rs");
-    let refused = bench.hook("gemini", &edit(&bench, "src/held.rs"));
-    assert_eq!(refused["decision"], "deny", "{refused}");
+    let noted = bench.hook("gemini", &edit(&bench, "src/held.rs"));
+    cannot_refuse(&noted);
     assert!(
-        text(&refused, "/reason").contains("src/held.rs"),
-        "{refused}"
+        text(&noted, "/systemMessage").contains("src/held.rs"),
+        "{noted}"
     );
     // Waiting is reported for a tool permission prompt and for the end of a turn.
     let mut prompt = pascal(&bench.root, "Notification");
@@ -711,23 +709,15 @@ fn table_agent_gets_what_its_row_says(agent: &str, note: Option<&str>, start: Op
         Some(pointer) => carries_rules(&started, pointer),
         None => says_nothing(&started),
     }
-    // The edit check runs before the write and can refuse it.
+    // The edit check runs before the write and lets live holds through with a note where the host
+    // supports one, never refusing.
     bench.other_holds("src/held.rs");
-    let refused = bench.hook_in(agent, &edit(&bench, "src/held.rs"), &bench.root);
-    let reason = match table.refusal {
-        agentscm::clients::Refusal::PermissionDecision => {
-            assert_eq!(
-                refused["hookSpecificOutput"]["permissionDecision"], "deny",
-                "{refused}"
-            );
-            "/hookSpecificOutput/permissionDecisionReason"
-        }
-        agentscm::clients::Refusal::Decision => {
-            assert_eq!(refused["decision"], "deny", "{refused}");
-            "/reason"
-        }
-    };
-    assert!(text(&refused, reason).contains("src/held.rs"), "{refused}");
+    let reply = bench.hook_in(agent, &edit(&bench, "src/held.rs"), &bench.root);
+    cannot_refuse(&reply);
+    match note {
+        Some(pointer) => assert!(text(&reply, pointer).contains("src/held.rs"), "{reply}"),
+        None => says_nothing(&reply),
+    }
     // Waiting is reported for the end of a turn and never answered.
     let mut stop = payload(&bench, Event::Stop);
     stop["last_assistant_message"] = json!("Done. Shall I push it?");

@@ -328,7 +328,7 @@ fn alias_hook_session(
 fn session_row(tx: &Transaction<'_>, token: &str, session: &str) -> Result<Option<Row>> {
     Ok(tx
         .query_row(
-            "SELECT intent, task, via, notice_cursor, denied, deny_times, unchecked, touched
+            "SELECT intent, task, via, notice_cursor, denied, touched
              FROM hub_sessions WHERE token = ?1 AND session = ?2",
             params![token, session],
             |row| {
@@ -338,9 +338,7 @@ fn session_row(tx: &Transaction<'_>, token: &str, session: &str) -> Result<Optio
                     via: row.get(2)?,
                     cursor: row.get(3)?,
                     denied: row.get(4)?,
-                    deny_times: row.get(5)?,
-                    unchecked: row.get(6)?,
-                    touched: row.get(7)?,
+                    touched: row.get(5)?,
                 })
             },
         )
@@ -537,38 +535,19 @@ fn touch_in(
     };
     let step = plan_touch(row.as_ref(), current.as_ref(), call, now)?;
     let own = current.as_ref().map_or("", |held| held.id.as_str());
-    let mut agreement_rechecks = Vec::new();
-    let mut guarded = guard(
-        (token, &who.owner.id),
-        row.as_ref(),
-        current.as_ref(),
-        step,
-        call,
-        now,
-        |keys| {
-            let mut intents = holders(tx, who, &name, own, keys, waiting, now)?;
-            let work = work_who(tx, token, now)?;
-            for intent in &mut intents {
-                let agreed = work_overlap::agreed_intent_paths(tx, &work, &name, intent, now)?;
-                agreement_rechecks.extend(keys.iter().filter(|key| agreed.contains(key)).cloned());
-                intent.paths.retain(|path| !agreed.contains(path));
-            }
-            Ok(intents)
-        },
-    )?;
-    // Agreed edits must revalidate consent on their next call, even while this intent holds the file.
-    if !agreement_rechecks.is_empty() && !guarded.refused() {
-        let mut unchecked: Vec<String> = json_value(&guarded.unchecked_json)?;
-        unchecked.extend(agreement_rechecks);
-        unchecked.sort();
-        unchecked.dedup();
-        guarded.unchecked_json = json_string(&unchecked)?;
-    }
+    let guarded = guard(token, row.as_ref(), step, call, |keys| {
+        let mut intents = holders(tx, who, &name, own, keys, waiting, now)?;
+        let work = work_who(tx, token, now)?;
+        for intent in &mut intents {
+            let agreed = work_overlap::agreed_intent_paths(tx, &work, &name, intent, now)?;
+            intent.paths.retain(|path| !agreed.contains(path));
+        }
+        Ok(intents)
+    })?;
     let step = &guarded.step;
     let cursor = row.as_ref().map_or(0, |row| row.cursor);
-    // A refused call reports nothing else, so the notices wait for the next one.
     let notices = match &current {
-        Some(held) if call.report && !guarded.refused() => {
+        Some(held) if call.report => {
             let mut statement = tx.prepare(
                 "SELECT seq, id, at, kind, subject, data FROM hub_events
                  WHERE seq > ?1 AND subject = ?2 AND kind IN ('intent_notice', 'pr_notice')
@@ -629,8 +608,7 @@ fn touch_in(
         (Some(new), None) => (Some(new.id.as_str()), "[]".to_owned()),
         (None, _) => (None, "[]".to_owned()),
     };
-    // Not told behind a refusal, which reports nothing else.
-    let handoffs = if call.report && !guarded.refused() {
+    let handoffs = if call.report {
         handoffs_in(tx, token, &name, now)?
     } else {
         Vec::new()
@@ -654,8 +632,8 @@ fn touch_in(
             cursor,
             now,
             guarded.denied_json,
-            guarded.times_json,
-            guarded.unchecked_json,
+            "[]",
+            "[]",
             touched_column
         ],
     )?;
@@ -667,26 +645,20 @@ fn touch_in(
     if let Some((intent, cause)) = &lapsed {
         append(tx, &Event::hold_expired(token, &name, intent, cause)?)?;
     }
-    for event in guarded.events(token, &name)? {
-        append(tx, &event)?;
-    }
-    let requested = auto_ask(tx, who, &name, &guarded.denied_keys(), waiting, now);
     let lead_notes = identified_lead_notes(tx, token, call, named, &name, now)?;
     // After the carry above, so a session whose token changed renews in the same touch. Only a
     // named call renews: an unnamed one resolves to whichever session the token used last.
     if named {
         renew_leases(tx, token, &name, now)?;
     }
-    let edited: &[String] = if call.via.starts_with("hook:") && !guarded.refused() {
-        &call.keys
-    } else {
-        &[]
-    };
-    let refused = guarded.refused_holds();
-    let touched = guarded.touched(
-        token, &name, announced, notices, handoffs, requested, lead_notes,
-    );
-    contested_in(tx, who, &name, edited, &refused, &touched.overlaps, now)?;
+    let touched = guarded.touched(token, &name, announced, notices, handoffs, lead_notes);
+    let noticed: Vec<Overlap> = touched
+        .overlaps
+        .iter()
+        .chain(&touched.live_holds)
+        .cloned()
+        .collect();
+    contested_in(tx, who, &name, &noticed, now)?;
     Ok(touched)
 }
 
@@ -699,7 +671,7 @@ fn ask_in(
     row: &Row,
     key: &str,
     note: Option<&str>,
-    (auto, via): (bool, Via),
+    via: Via,
     waiting: &crate::hub::session_waiting::WaitingLeads,
     now: i64,
 ) -> Result<Asked> {
@@ -723,11 +695,7 @@ fn ask_in(
         if eligible_on(tx, &item.id, token, name)? {
             own = Some(item.id.clone());
         }
-        let hold = work_hold(tx, &item, &item.scope, now, waiting)?;
-        if auto && hold.is_stale_work_hold() {
-            continue;
-        }
-        holders.push(hold);
+        holders.push(work_hold(tx, &item, &item.scope, now, waiting)?);
     }
     let open = tx
         .prepare_cached(
@@ -757,9 +725,7 @@ fn ask_in(
         own.as_deref(),
         (&asked, open.len(), &queued),
     );
-    // A request the session made itself counts as asking; the Hub's own ask after a refusal
-    // does not, until the holder grants it.
-    if !auto && matches!(verdict, Verdict::Request(_) | Verdict::AlreadyAsked(_)) {
+    if matches!(verdict, Verdict::Request(_) | Verdict::AlreadyAsked(_)) {
         contested_settle(tx, token, name, key, false, now)?;
     }
     let holder = match verdict {
@@ -807,7 +773,7 @@ fn ask_in(
             who.scope
         ],
     )?;
-    let event = Event::handoff_request(token, &id, name, key, note, &holder, (auto, via))?;
+    let event = Event::handoff_request(token, &id, name, key, note, &holder, via)?;
     append(tx, &event)?;
     Ok(Asked::Requested { holder })
 }
@@ -1084,13 +1050,7 @@ fn holders(
         if item.id == own || eligible_on(tx, &item.id, &who.token, name)? {
             continue;
         }
-        let hold = work_hold(tx, &item, &item.scope, now, waiting)?;
-        // Fresh paused+retained holds remain handled by `waiter_overlap`; stale ones pass through
-        // with the one-time stale note.
-        if item.state == WorkState::Paused && !hold.is_stale_work_hold() {
-            continue;
-        }
-        found.push(hold);
+        found.push(work_hold(tx, &item, &item.scope, now, waiting)?);
     }
     found.sort_by(|a, b| a.id.cmp(&b.id));
     Ok(found)
@@ -1152,50 +1112,6 @@ fn unheld(tx: &Transaction<'_>, token: &str, name: &str, key: &str, now: i64) ->
         }
     }
     Ok(Asked::NotHeld)
-}
-
-/// A refused call asks the holder of each contested file to hand it over, as `agentscm_ask`
-/// would. Best effort: a failure is logged and rolled back to its savepoint, and the touch and
-/// its refusal stand. Returns the files a request was filed for.
-fn auto_ask(
-    tx: &Transaction<'_>,
-    who: &Who,
-    name: &str,
-    keys: &[String],
-    waiting: &crate::hub::session_waiting::WaitingLeads,
-    now: i64,
-) -> Vec<(String, Intent)> {
-    let mut requested = Vec::new();
-    for key in keys.iter().take(MAX_OPEN) {
-        let ask = || -> Result<Asked> {
-            tx.execute_batch("SAVEPOINT auto_ask")?;
-            let row = session_row(tx, &who.token, name)?
-                .ok_or_else(|| HubError::Invalid("unknown session".into()))?;
-            let note = clean_note(row.task.as_deref());
-            let asked = ask_in(
-                tx,
-                who,
-                name,
-                &row,
-                key,
-                note.as_deref(),
-                (true, Via::Agent),
-                waiting,
-                now,
-            )?;
-            tx.execute_batch("RELEASE auto_ask")?;
-            Ok(asked)
-        };
-        match ask() {
-            Ok(Asked::Requested { holder }) => requested.push((key.clone(), holder)),
-            Ok(_) => {}
-            Err(error) => {
-                crate::hub::error_envelope::log_internal(&error);
-                let _ = tx.execute_batch("ROLLBACK TO auto_ask; RELEASE auto_ask");
-            }
-        }
-    }
-    requested
 }
 
 /// The session's open requests and unseen answers, marked told.
@@ -1526,7 +1442,7 @@ impl SqliteStore {
             &row,
             &key,
             note.as_deref(),
-            (false, via),
+            via,
             &crate::hub::session_waiting::WaitingLeads::default(),
             now,
         )?;

@@ -318,6 +318,9 @@ pub(super) fn read(
     let own_tokens = store.list_agent_tokens(&who.owner.id)?;
     let mut unknown_recipients = BTreeSet::new();
     let mut live_repeated = BTreeSet::new();
+    // Live overlaps after #715 are caught directly by the live-intents pair scan above (since
+    // edits now apply and hold immediately). This scan is retained only for pre-upgrade
+    // `edit_denied`/`edit_repeated` events already in the log.
     'event_paths: for (event, data) in &parsed {
         if event.event.kind != "edit_repeated" {
             continue;

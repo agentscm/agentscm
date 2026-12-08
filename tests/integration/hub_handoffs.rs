@@ -7,9 +7,7 @@ use std::sync::{Arc, Barrier};
 use agentscm::hub::HubError;
 use agentscm::hub::handoff::{Answered, Asked, HandoffView, SessionRef, Via};
 use agentscm::hub::intent::Intent;
-use agentscm::hub::session::{
-    HOLD_CAP_SECONDS, SESSION_REQUIRED, SessionCall, Touched, asked_holder,
-};
+use agentscm::hub::session::{HOLD_CAP_SECONDS, SESSION_REQUIRED, SessionCall, Touched};
 use agentscm::hub::store::{
     self, ForgeIdentity, Store, agent_token_digest, mint_agent_token, unix_now,
 };
@@ -146,11 +144,6 @@ fn events(store: &dyn Store, kind: &str) -> Vec<(String, Value)> {
         .collect()
 }
 
-/// The files a touch asked the holder for.
-fn asked_paths(touched: &Touched) -> Vec<&str> {
-    touched.requested.iter().map(|(p, _)| p.as_str()).collect()
-}
-
 /// The 16-hex key of session `session` of `who`, from the documented digest.
 fn full_key(who: &Agent, session: &str) -> String {
     let input = format!("agentscm.hub.session-view.v1\0{}\0{session}", who.token);
@@ -179,13 +172,16 @@ fn touch_silent(store: &dyn Store, who: &Agent, session: &str, now: i64) -> Touc
     store.touch_session(&who.token, &call, now).unwrap()
 }
 
-/// Alice's session `ha` holds `paths`; bob's session `hb` was refused `A`.
+/// Alice's session `ha` holds `paths`; bob's session `hb` explicitly asks for `A`.
 fn refused(store: &dyn Store, paths: &[&str]) -> (Agent, Agent) {
     let alice = agent(store, 1);
     let bob = agent(store, 2);
     touch(store, &alice, "ha", paths, T0);
-    let denied = touch(store, &bob, "hb", &[A], T0 + 1);
-    assert_eq!(denied.denied.len(), 1);
+    touch(store, &bob, "hb", &[], T0 + 1);
+    assert!(matches!(
+        ask(store, &bob, "hb", A, T0 + 1),
+        Asked::Requested { .. }
+    ));
     (alice, bob)
 }
 
@@ -194,14 +190,14 @@ fn a_grant_moves_the_file_and_is_told_once(db: &Db) {
     let alice = agent(&*store, 1);
     let bob = agent(&*store, 2);
     touch(&*store, &alice, "ha", &[A, "src/b.rs"], T0);
-    // The refusal files the request, with the session's task as its note.
-    let call = SessionCall {
-        task: Some("need it now".into()),
-        ..touch_call("hb", &[A])
-    };
-    assert_eq!(
-        asked_paths(&store.touch_session(&bob.token, &call, T0 + 1).unwrap()),
-        [A]
+    // Bob explicitly asks for the file with a note.
+    touch(&*store, &bob, "hb", &[], T0 + 1);
+    let requested = store
+        .ask_handoff(&bob.token, Some("hb"), A, Some("need it now"), T0 + 1)
+        .unwrap();
+    assert!(
+        matches!(requested, Asked::Requested { .. }),
+        "{requested:?}"
     );
     let asked = ask(&*store, &bob, "hb", A, T0 + 2);
     let Asked::AlreadyAsked { holder } = asked else {
@@ -217,7 +213,7 @@ fn a_grant_moves_the_file_and_is_told_once(db: &Db) {
     assert_eq!(
         requests[0].1,
         json!({"request": requests[0].1["request"], "paths": [A], "note": "need it now",
-            "session": "hb", "auto": true,
+            "session": "hb", "auto": false,
             "to": {"agent": "agent1", "login": "user1",
                 "session": {"key": full_key(&alice, "ha"), "kind": "Claude Code"}}})
     );
@@ -272,9 +268,9 @@ fn a_grant_moves_the_file_and_is_told_once(db: &Db) {
         Answered::NoRequest
     );
 
-    // The requester's retry passes without a refusal; it hears the grant once.
+    // The requester's edit passes cleanly; it hears the grant once.
     let retry = touch(&*store, &bob, "hb", &[A], T0 + 8);
-    assert!(retry.denied.is_empty() && retry.added.is_empty() && retry.overlaps.is_empty());
+    assert!(retry.live_holds.is_empty() && retry.added.is_empty() && retry.overlaps.is_empty());
     assert_eq!(retry.handoffs.len(), 1);
     let note = &retry.handoffs[0];
     assert_eq!(
@@ -283,9 +279,9 @@ fn a_grant_moves_the_file_and_is_told_once(db: &Db) {
     );
     assert_eq!(note.session, "hb");
     assert!(touch(&*store, &bob, "hb", &[A], T0 + 9).handoffs.is_empty());
-    // The holder is told nothing about it, and now it is the holder's file that is contested.
+    // The holder is told nothing about the grant, and now editing A notes bob's hold once.
     let back = touch(&*store, &alice, "ha", &[A], T0 + 10);
-    assert_eq!(back.denied.len(), 1);
+    assert_eq!(back.live_holds.len(), 1);
 
     let grants = events(&*store, "handoff_grant");
     assert_eq!(grants.len(), 1);
@@ -328,8 +324,7 @@ fn a_decline_is_told_once_and_the_retry_passes(db: &Db) {
     assert!(held_by(&*store, &bob, T0 + 3).is_empty());
 
     let retry = touch(&*store, &bob, "hb", &[A], T0 + 4);
-    assert!(retry.denied.is_empty());
-    assert_eq!(retry.repeated, [A]);
+    assert_eq!(retry.live_holds.len(), 1);
     assert_eq!(retry.handoffs.len(), 1);
     assert_eq!(retry.handoffs[0].kind, "decline");
     assert_eq!(retry.handoffs[0].agent, "agent1");
@@ -518,7 +513,11 @@ fn a_holder_that_dropped_the_file_cannot_grant_it(db: &Db) {
     ));
     // The holder's intent loses the file another way: a grant to someone else.
     let carol = agent(&*store, 3);
-    assert_eq!(touch(&*store, &carol, "hc", &[A], T0 + 3).denied.len(), 1);
+    touch(&*store, &carol, "hc", &[], T0 + 3);
+    assert!(matches!(
+        ask(&*store, &carol, "hc", A, T0 + 3),
+        Asked::Requested { .. }
+    ));
     assert!(matches!(
         ask(&*store, &carol, "hc", A, T0 + 4),
         Asked::AlreadyAsked { .. }
@@ -562,32 +561,6 @@ fn granting_the_last_path_releases_the_intent(db: &Db) {
     assert_eq!(next.intent.unwrap().paths, ["src/c.rs"]);
 }
 
-fn a_refused_touch_keeps_the_deliveries(db: &Db) {
-    let store = db.open();
-    let (alice, bob) = refused(&*store, &[A]);
-    let carol = agent(&*store, 3);
-    touch(&*store, &carol, "hc", &["src/x.rs", "src/y.rs"], T0 + 1);
-    assert!(matches!(
-        ask(&*store, &bob, "hb", A, T0 + 2),
-        Asked::AlreadyAsked { .. }
-    ));
-
-    // The holder's refused touch tells nothing; the next one does.
-    let blocked = touch(&*store, &alice, "ha", &["src/x.rs"], T0 + 3);
-    assert_eq!(blocked.denied.len(), 1);
-    assert!(blocked.handoffs.is_empty());
-    assert_eq!(touch(&*store, &alice, "ha", &[], T0 + 4).handoffs.len(), 1);
-
-    // So does the requester's.
-    answer(&*store, &alice, None, A, false, T0 + 5);
-    let blocked = touch(&*store, &bob, "hb", &["src/y.rs"], T0 + 6);
-    assert_eq!(blocked.denied.len(), 1);
-    assert!(blocked.handoffs.is_empty());
-    let next = touch(&*store, &bob, "hb", &[], T0 + 7);
-    assert_eq!(next.handoffs.len(), 1);
-    assert_eq!(next.handoffs[0].kind, "decline");
-}
-
 fn concurrent_grants_and_touches_leave_one_owner(db: &Db) {
     let store = db.open();
     let (alice, bob) = refused(&*store, &[A, "src/b.rs"]);
@@ -629,9 +602,8 @@ fn concurrent_grants_and_touches_leave_one_owner(db: &Db) {
     assert_eq!(held_by(&*store, &alice, T0 + 4), ["src/b.rs"]);
     assert_eq!(held_by(&*store, &bob, T0 + 4), [A]);
     assert_eq!(events(&*store, "handoff_grant").len(), 1);
-    // The requester's hook retry still passes, and it was told of the grant exactly once.
+    // The requester's hook edit passes, and it was told of the grant exactly once.
     let told = [T0 + 4, T0 + 5].map(|now| touch(&*store, &bob, "hb", &[A], now));
-    assert!(told.iter().all(|t| t.denied.is_empty()));
     let heard: usize =
         told.iter().map(|t| t.handoffs.len()).sum::<usize>() + touched.handoffs.len();
     assert_eq!(heard, 1);
@@ -929,47 +901,6 @@ fn a_renewed_holder_intent_can_still_grant(db: &Db) {
     assert_eq!(held_by(&*store, &bob, later + 11), [A]);
 }
 
-fn a_refusal_asks_the_holder_once(db: &Db) {
-    let store = db.open();
-    let alice = agent(&*store, 1);
-    let bob = agent(&*store, 2);
-    touch(&*store, &alice, "ha", &[A], T0);
-    let denied = touch(&*store, &bob, "hb", &[A], T0 + 1);
-    assert_eq!((denied.denied.len(), asked_paths(&denied)), (1, vec![A]));
-    // No task, so no note; the event says the hub asked.
-    let requests = events(&*store, "handoff_request");
-    assert_eq!(requests.len(), 1);
-    assert_eq!(requests[0].1["auto"], true);
-    assert_eq!(requests[0].1["note"], Value::Null);
-    let told = touch(&*store, &alice, "ha", &[], T0 + 2);
-    assert_eq!(told.handoffs.len(), 1);
-    assert_eq!(told.handoffs[0].note, None);
-    // The agent's own ask finds the request there, and a repeat of the edit files nothing.
-    assert!(matches!(
-        ask(&*store, &bob, "hb", A, T0 + 3),
-        Asked::AlreadyAsked { .. }
-    ));
-    let repeat = touch(&*store, &bob, "hb", &[A], T0 + 4);
-    assert!(repeat.denied.is_empty() && repeat.requested.is_empty());
-    assert_eq!(events(&*store, "handoff_request").len(), 1);
-    // A grant moves the file and the retry passes.
-    answer(&*store, &alice, Some("ha"), A, true, T0 + 5);
-    assert_eq!(held_by(&*store, &bob, T0 + 5), [A]);
-}
-
-fn a_refused_call_asks_for_three_files_at_most(db: &Db) {
-    let store = db.open();
-    let alice = agent(&*store, 1);
-    let bob = agent(&*store, 2);
-    let files = ["f0.rs", "f1.rs", "f2.rs", "f3.rs", "f4.rs"];
-    touch(&*store, &alice, "ha", &files, T0);
-    let denied = touch(&*store, &bob, "hb", &files, T0 + 1);
-    assert_eq!(denied.denied.len(), 1);
-    assert_eq!(asked_paths(&denied), ["f0.rs", "f1.rs", "f2.rs"]);
-    assert_eq!(events(&*store, "handoff_request").len(), 3);
-    assert_eq!(touch(&*store, &alice, "ha", &[], T0 + 2).handoffs.len(), 3);
-}
-
 /// The id of user `n`, who owns agent `n`.
 fn owner_of(store: &dyn Store, n: i64) -> String {
     let identity = ForgeIdentity {
@@ -1000,7 +931,14 @@ fn a_person_acting_through_the_hub_is_recorded_and_the_agents_are_told(db: &Db) 
 
     // Bob asks from the Hub's page for his agent: the request says so, and is not auto.
     let asked = store
-        .ask_handoff_via(&bob.token, Some("hb"), A, Some("need it"), Via::Hub, T0 + 2)
+        .ask_handoff_with_transport(
+            &bob.token,
+            Some("hb"),
+            A,
+            Some("need it"),
+            (Via::Hub, None),
+            T0 + 2,
+        )
         .unwrap();
     assert!(matches!(asked, Asked::Requested { .. }), "{asked:?}");
     let requests = events(&*store, "handoff_request");
@@ -1079,7 +1017,14 @@ fn a_person_acting_through_the_hub_is_recorded_and_the_agents_are_told(db: &Db) 
 
     // A pending request past the hold cap reads as lapsed.
     let again = store
-        .ask_handoff_via(&bob.token, Some("hb"), "src/b.rs", None, Via::Hub, T0 + 9)
+        .ask_handoff_with_transport(
+            &bob.token,
+            Some("hb"),
+            "src/b.rs",
+            None,
+            (Via::Hub, None),
+            T0 + 9,
+        )
         .unwrap();
     assert!(matches!(again, Asked::Requested { .. }), "{again:?}");
     let late = store
@@ -1149,34 +1094,34 @@ fn a_person_answering_from_slack_is_recorded_as_slack_and_the_agent_is_told(db: 
     );
 }
 
-/// The 8 hex the refusal shows for session `session` of `who`, derived here from the documented digest.
+/// The 8 hex the note shows for session `session` of `who`, derived here from the documented digest.
 fn shown_key(who: &Agent, session: &str) -> String {
     full_key(who, session)[..8].to_owned()
 }
 
-fn two_sessions_of_one_token_are_told_apart_in_the_refusal(db: &Db) {
+fn two_sessions_of_one_token_are_told_apart_in_live_hold_notes(db: &Db) {
     let store = db.open();
     let (alice, bob) = (agent(&*store, 1), agent(&*store, 2));
-    // Sessions ha and hb of one token hold different files; bob's hc and hd each want one.
+    // Sessions ha and hb of one token hold different files; bob's hc and hd each touch one.
     touch(&*store, &alice, "ha-secret", &[A], T0);
     touch(&*store, &alice, "hb-secret", &["src/b.rs"], T0 + 600);
-    let reason = |session: &str, path: &str| {
-        let denied = touch(&*store, &bob, session, &[path], T0 + 700);
-        assert_eq!(denied.denied.len(), 1, "{session} {path}");
-        agentscm::hub::advice::deny_reason(&denied.denied, (Some(session), true, None), T0 + 700)
+    let note = |session: &str, path: &str| {
+        let touched = touch(&*store, &bob, session, &[path], T0 + 700);
+        assert_eq!(touched.live_holds.len(), 1, "{session} {path}");
+        agentscm::hub::advice::warn(&touched, &[], T0 + 700)
     };
-    let first = reason("hc", A);
-    let second = reason("hd", "src/b.rs");
+    let first = note("hc", A);
+    let second = note("hd", "src/b.rs");
     assert!(
         first.contains(&format!(
-            "user1's Claude Code session {}, started 11 min ago",
+            "user1's Claude Code session {}",
             shown_key(&alice, "ha-secret")
         )),
         "{first}"
     );
     assert!(
         second.contains(&format!(
-            "user1's Claude Code session {}, started 1 min ago",
+            "user1's Claude Code session {}",
             shown_key(&alice, "hb-secret")
         )),
         "{second}"
@@ -1191,9 +1136,17 @@ fn two_sessions_of_one_token_are_told_apart_in_the_refusal(db: &Db) {
         shown_key(&alice, "ha-secret"),
         shown_key(&alice, "hb-secret")
     );
-    // The same session alone, with nobody contesting, is not told anything.
+    // Alice's session does not see its own other session when editing A (only bob's hc, which also
+    // holds A now).
     let alone = touch(&*store, &alice, "ha-secret", &[A], T0 + 701);
-    assert!(alone.denied.is_empty() && alone.overlaps.is_empty());
+    assert!(
+        alone
+            .live_holds
+            .iter()
+            .all(|overlap| overlap.intent.token == bob.token),
+        "{:?}",
+        alone.live_holds
+    );
     // Every live session intent has the hub's first sight of its session.
     let held = live(&*store, T0 + 701);
     assert!(held.iter().all(|intent| intent.started_at.is_some()));
@@ -1208,17 +1161,19 @@ fn claude(key: String) -> SessionRef {
 
 /// The warning text a touch's hand-off notes render to.
 fn told(touched: &Touched, now: i64) -> String {
-    agentscm::hub::advice::warn(touched, &[], now).0
+    agentscm::hub::advice::warn(touched, &[], now)
 }
 
 fn a_hand_off_reaches_only_the_session_it_names(db: &Db) {
     let store = db.open();
     let (alice, bob) = (agent(&*store, 1), agent(&*store, 2));
-    // s1 holds the file, bob's s2 is refused, alice's s3 is a bystander.
+    // s1 holds the file, bob's s2 asks for it, alice's s3 is a bystander.
     touch(&*store, &alice, "s1", &[A], T0);
-    let denied = touch(&*store, &bob, "s2", &[A], T0 + 1);
-    assert_eq!(asked_paths(&denied), [A]);
-    assert_eq!(denied.requested[0].1.session.as_deref(), Some("s1"));
+    touch(&*store, &bob, "s2", &[], T0 + 1);
+    let Asked::Requested { holder } = ask(&*store, &bob, "s2", A, T0 + 1) else {
+        panic!("expected requested");
+    };
+    assert_eq!(holder.session.as_deref(), Some("s1"));
     assert!(
         touch(&*store, &alice, "s3", &[], T0 + 2)
             .handoffs
@@ -1292,44 +1247,6 @@ fn a_hand_off_reaches_only_the_session_it_names(db: &Db) {
         touch(&*store, &alice, "s3", &[], T0 + 8)
             .handoffs
             .is_empty()
-    );
-}
-
-fn the_refusal_names_the_session_asked_only_when_it_was_one(db: &Db) {
-    let store = db.open();
-    let alice = agent(&*store, 1);
-    let bob = agent(&*store, 2);
-    touch(&*store, &alice, "s1", &[A], T0);
-    touch(&*store, &alice, "s4", &["src/b.rs"], T0 + 1);
-    // One holder: named.
-    let one = touch(&*store, &bob, "hb", &[A], T0 + 2);
-    let holder = asked_holder(&one.requested).expect("one holder asked");
-    let reason = |denied: &Touched| {
-        let named = asked_holder(&denied.requested);
-        agentscm::hub::advice::deny_reason(&denied.denied, (Some("hb"), true, named), T0 + 9)
-    };
-    let named = reason(&one);
-    assert!(
-        named.contains(&format!(
-            "AgentSCM asked user1's Claude Code session {} to hand it over",
-            shown_key(&alice, "s1")
-        )),
-        "{named}"
-    );
-    assert_eq!(holder.session.as_deref(), Some("s1"));
-    assert!(
-        !named.contains("\"s1\"") && !named.contains("agent1"),
-        "{named}"
-    );
-    // Two holders on two files: the generic wording.
-    let carol = agent(&*store, 3);
-    let two = touch(&*store, &carol, "hc", &[A, "src/b.rs"], T0 + 3);
-    assert_eq!(asked_paths(&two).len(), 2);
-    assert!(asked_holder(&two.requested).is_none());
-    let generic = reason(&two);
-    assert!(
-        generic.contains("AgentSCM asked the holder to hand them over"),
-        "{generic}"
     );
 }
 
@@ -1455,7 +1372,7 @@ macro_rules! conformance {
 }
 
 conformance!(
-    two_sessions_of_one_token_are_told_apart_in_the_refusal,
+    two_sessions_of_one_token_are_told_apart_in_live_hold_notes,
     a_person_acting_through_the_hub_is_recorded_and_the_agents_are_told,
     a_person_answering_from_slack_is_recorded_as_slack_and_the_agent_is_told,
     a_grant_moves_the_file_and_is_told_once,
@@ -1466,7 +1383,6 @@ conformance!(
     only_the_holder_can_answer,
     a_holder_that_dropped_the_file_cannot_grant_it,
     granting_the_last_path_releases_the_intent,
-    a_refused_touch_keeps_the_deliveries,
     concurrent_grants_and_touches_leave_one_owner,
     asking_needs_a_session_and_a_free_queue,
     a_request_whose_requester_ended_lapses,
@@ -1481,37 +1397,9 @@ conformance!(
     an_omitted_answer_session_resolves_like_the_other_tools,
     an_announced_file_can_still_be_asked_for,
     a_renewed_holder_intent_can_still_grant,
-    a_refusal_asks_the_holder_once,
-    a_refused_call_asks_for_three_files_at_most,
     a_hand_off_reaches_only_the_session_it_names,
-    the_refusal_names_the_session_asked_only_when_it_was_one,
     tool_replies_name_the_sessions,
     a_requester_whose_session_ended_has_an_unknown_kind,
     hand_offs_between_two_tokens_name_each_session,
     a_second_token_of_the_owner_does_not_inherit_hand_offs,
 );
-
-/// The request is best effort: when filing it fails, the touch is still refused, not failed.
-#[test]
-fn a_failed_request_does_not_break_the_refusal() {
-    let db = Db::sqlite();
-    let store = db.open();
-    let alice = agent(&*store, 1);
-    let bob = agent(&*store, 2);
-    touch(&*store, &alice, "ha", &[A], T0);
-    let path = db.url.strip_prefix("sqlite://").unwrap();
-    rusqlite::Connection::open(path)
-        .unwrap()
-        .execute_batch("ALTER TABLE hub_handoffs RENAME TO hub_handoffs_gone")
-        .unwrap();
-    let denied = touch(&*store, &bob, "hb", &[A], T0 + 1);
-    assert_eq!(denied.denied.len(), 1);
-    assert!(denied.requested.is_empty());
-    // The session and the refusal were stored: the repeat passes.
-    let quiet = SessionCall {
-        report: false,
-        ..touch_call("hb", &[A])
-    };
-    let repeat = store.touch_session(&bob.token, &quiet, T0 + 2).unwrap();
-    assert!(repeat.denied.is_empty());
-}

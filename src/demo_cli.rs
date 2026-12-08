@@ -260,13 +260,14 @@ impl Driver {
         }
     }
 
-    /// Experimental handoff: `asker` is refused `file` (the refusal asks `holder` for it), `holder`
-    /// hands it over, and the asker's retry passes.
+    /// Experimental handoff: `asker` explicitly asks `holder` for `file`, `holder` hands it over,
+    /// and `asker`'s edit passes cleanly.
     async fn handoff(&mut self, holder: &Agent, asker: &Agent, file: &str) -> Result<()> {
-        let refusal = self.hook(asker, Event::Edit(file)).await?;
-        if !is_denied(&refusal) {
+        let asked = json!({"path": file, "session": asker.session});
+        let ask_text = self.tool(asker, "agentscm_ask", asked).await?;
+        if !ask_text.starts_with("AgentSCM: asked ") {
             return Err(Error::Invalid(format!(
-                "the demo hub did not refuse the edit: {refusal}"
+                "unexpected agentscm_ask reply: {ask_text}"
             )));
         }
         let handed = json!({"path": file, "accept": true, "session": holder.session});
@@ -276,10 +277,10 @@ impl Driver {
                 "unexpected agentscm_handoff reply: {text}"
             )));
         }
-        let retry = self.hook(asker, Event::Edit(file)).await?;
-        if is_denied(&retry) {
+        let edit = self.hook(asker, Event::Edit(file)).await?;
+        if is_denied(&edit) {
             return Err(Error::Invalid(format!(
-                "the demo hub refused the retry after a handoff: {retry}"
+                "the demo hub refused the edit after a handoff: {edit}"
             )));
         }
         Ok(())
@@ -403,24 +404,20 @@ async fn scenario(
     driver.begin(&alex).await?;
     driver.begin(&riley).await?;
     driver.hook(&sam, Event::Start).await?;
-    let refusal = driver.hook(&sam, Event::Edit(&files[0])).await?;
-    let reason = refusal
-        .pointer("/hookSpecificOutput/permissionDecisionReason")
+    let first_edit = driver.hook(&sam, Event::Edit(&files[0])).await?;
+    if is_denied(&first_edit) {
+        return Err(Error::Invalid(format!(
+            "the demo hub refused an edit to a held file: {first_edit}"
+        )));
+    }
+    let note = first_edit
+        .pointer("/hookSpecificOutput/additionalContext")
         .and_then(Value::as_str)
-        .filter(|_| is_denied(&refusal))
         .ok_or_else(|| {
-            Error::Invalid(format!("the demo hub did not refuse the edit: {refusal}"))
+            Error::Invalid(format!(
+                "the demo hub did not return a live-hold note: {first_edit}"
+            ))
         })?;
-    // The simulated agents declare no Work, so the refusal leads with the one-time request to
-    // declare it; the demo shows the part about the file another agent holds.
-    let undeclared = format!(
-        "AgentSCM: {}: ",
-        agentscm::hub::work_lifecycle::WORK_UNDECLARED
-    );
-    let reason = match reason.split_once('\n') {
-        Some((head, rest)) if head.starts_with(&undeclared) => rest,
-        _ => reason,
-    };
     let repeat = driver.hook(&sam, Event::Edit(&files[0])).await?;
     if is_denied(&repeat) {
         return Err(Error::Invalid(format!(
@@ -462,18 +459,18 @@ async fn scenario(
         riley.user, riley.tool, riley.task
     );
     println!(
-        "3. {} ({}) starts \"{}\" and tries {}. The hub refuses:",
+        "3. {} ({}) starts \"{}\" and edits {}. The hub lets it through with a one-time note:",
         sam.user, sam.tool, sam.task, files[0]
     );
-    println!("     \"{}\"", clean(reason));
+    println!("     \"{}\"", clean(note));
     println!(
-        "4. {} repeats the same edit. Repeated: let through.",
+        "4. {} edits the same file again. Already noted: silent, let through.",
         sam.user
     );
     if handoff {
         println!(
-            "5. {} ({}) is refused on {}, asks {}'s agent to hand it over (experimental), and {} hands it over; {}'s retry passes.",
-            riley.user, riley.tool, files[1], alex.user, alex.user, riley.user
+            "5. {} ({}) asks {}'s agent to hand over {} (experimental), and {} hands it over; {}'s edit passes.",
+            riley.user, riley.tool, alex.user, files[1], alex.user, riley.user
         );
     }
     println!("{}", latency_line(&mut latencies, &health));

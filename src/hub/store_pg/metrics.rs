@@ -224,65 +224,39 @@ fn pg_insight_input(
     })
 }
 
-/// Settles the session's earlier refusals and notices for files this hook call edited while the
-/// hold that caused them still kept the file, then records this touch's refusals and notices
-/// (see `refusal_outcomes`). Rows are kept 30 days and at most 1,000 per token.
+/// Records this touch's overlap notices in `hub_contested_edits` (see `refusal_outcomes`).
+/// Rows are kept 30 days and at most 1,000 per token.
 pub(super) fn contested_in(
     tx: &mut postgres::Transaction<'_>,
     who: &Who,
     session: &str,
-    edited: &[String],
-    refused: &[(String, String)],
     noticed: &[Overlap],
     now: i64,
 ) -> Result<()> {
     use crate::hub::refusal_outcomes::{MAX_ROWS_PER_TOKEN, RETAIN_SECONDS};
     let token = who.token.as_str();
-    for key in edited {
-        tx.execute(
-            "UPDATE hub_contested_edits SET outcome = 'pushed_through', resolved_at = $4
-             WHERE token = $1 AND session = $2 AND path = $3 AND kind = 'refusal'
-               AND outcome IN ('pending', 'asked')
-               AND EXISTS (SELECT 1 FROM hub_intent_paths p JOIN hub_intents i ON i.id = p.intent
-                   WHERE p.key = $3 AND p.expires_at > $4 AND i.token =
-                       (SELECT h.token FROM hub_intents h WHERE h.id = hub_contested_edits.hold)
-                     AND i.id NOT IN (SELECT s.intent FROM hub_sessions s
-                       WHERE s.token = $1 AND s.session = $2 AND s.intent IS NOT NULL))",
-            &[&token, &session, key, &now],
-        )?;
-    }
-    let rows = refused
-        .iter()
-        .map(|(key, hold)| (key.as_str(), hold.as_str(), "refusal"))
-        .chain(noticed.iter().flat_map(|overlap| {
-            overlap
-                .your_paths
-                .iter()
-                .map(|key| (key.as_str(), overlap.intent.id.as_str(), "notice"))
-        }));
+    let rows = noticed.iter().flat_map(|overlap| {
+        overlap
+            .your_paths
+            .iter()
+            .map(|key| (key.as_str(), overlap.intent.id.as_str()))
+    });
     let mut wrote = false;
-    for (key, hold, kind) in rows {
+    for (key, hold) in rows {
         // The call that drew a notice took the file: its hook edit went ahead, or it claimed it.
-        let (outcome, resolved_at) = if kind == "notice" {
-            ("proceeded", Some(now))
-        } else {
-            ("pending", None)
-        };
         wrote |= tx.execute(
             "INSERT INTO hub_contested_edits
                  (repository, token, session, path, hold, kind, outcome, observed_at,
                   resolved_at, repository_scope)
-             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10) ON CONFLICT DO NOTHING",
+             VALUES ($1, $2, $3, $4, $5, 'notice', 'proceeded', $6, $6, $7)
+             ON CONFLICT DO NOTHING",
             &[
                 &who.repository,
                 &token,
                 &session,
                 &key,
                 &hold,
-                &kind,
-                &outcome,
                 &now,
-                &resolved_at,
                 &who.scope,
             ],
         )? > 0;
@@ -902,6 +876,67 @@ impl PgStore {
             }
             tx.commit()?;
             Ok(())
+        })
+    }
+
+    pub(super) fn digest_contested_notices(
+        &self,
+        who: &Principal,
+        since: i64,
+        until: i64,
+        limit: usize,
+    ) -> Result<(Vec<ContestedNoticeRow>, bool)> {
+        use crate::hub::refusal_outcomes::MAX_ROWS_PER_TOKEN;
+        let cap = i64::try_from(limit.saturating_add(1)).unwrap_or(i64::MAX);
+        self.run(true, |client| {
+            let mut tx = client.transaction()?;
+            let scope = resolved_scope(
+                &mut tx,
+                &who.owner.identity.host,
+                &who.repository,
+                who.repository_id,
+            )?;
+            let rows = tx
+                .query(
+                    "SELECT c.observed_at,
+                            eu.login,
+                            c.path,
+                            COALESCE(hu.login, wu.login),
+                            COALESCE(hi.created_at, hw.created_at)
+                       FROM hub_contested_edits c
+                       JOIN hub_agent_tokens et ON et.id = c.token
+                       JOIN hub_users eu ON eu.id = et.owner
+                       LEFT JOIN hub_intents hi ON hi.id = c.hold
+                       LEFT JOIN hub_agent_tokens ht ON ht.id = hi.token
+                       LEFT JOIN hub_users hu ON hu.id = ht.owner
+                       LEFT JOIN hub_work_items hw ON hw.id = c.hold
+                       LEFT JOIN hub_users wu ON wu.id = hw.owner
+                      WHERE c.repository_scope = $1
+                        AND c.kind = 'notice'
+                        AND c.observed_at >= $2
+                        AND c.observed_at <= $3
+                      ORDER BY c.observed_at DESC, c.token, c.session, c.path, c.hold
+                      LIMIT $4",
+                    &[&scope, &since, &until, &cap],
+                )?
+                .into_iter()
+                .map(|row| ContestedNoticeRow {
+                    observed_at: row.get(0),
+                    editor_owner: row.get(1),
+                    path: row.get(2),
+                    holder_owner: row.get(3),
+                    holder_started_at: row.get(4),
+                })
+                .collect();
+            let pruned: bool = tx
+                .query_one(
+                    "SELECT EXISTS (SELECT 1 FROM hub_contested_edits WHERE repository_scope = $1
+                         GROUP BY token HAVING COUNT(*) >= $2 AND MIN(observed_at) > $3)",
+                    &[&scope, &MAX_ROWS_PER_TOKEN, &since],
+                )?
+                .get(0);
+            tx.commit()?;
+            Ok((rows, pruned))
         })
     }
 

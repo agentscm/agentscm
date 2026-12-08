@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# End-to-end test of the hub containers: two agents on two "machines" and one refused edit.
+# End-to-end test of the hub containers: two agents on two "machines" and a one-time live-hold note.
 # Usage: .github/hub-e2e.sh default|postgres|local-release EVIDENCE_DIR
 # local-release qualifies locally built images, not published release artifacts.
 # Needs Docker, curl and Python 3; builds the images, starts a uniquely named compose project and
@@ -209,9 +209,9 @@ edit() {
 check_b() { edit laptop-b b "$1"; }
 denied() { grep -q '"permissionDecision":"deny"' <<<"$1"; }
 allowed() { if denied "$1"; then return 1; fi; }
-assert_refused() {
-  denied "$1"
-  grep -q 'this edit to src/billing.rs was not applied, because another agent is working on' <<<"$1"
+assert_live_noted() {
+  allowed "$1"
+  grep -q 'another session is working on src/billing.rs; this edit is allowed' <<<"$1"
   grep -q "alice's Claude Code session" <<<"$1"
   grep -q 'Fix invoice rounding' <<<"$1"
 }
@@ -241,17 +241,21 @@ fi
 pass "agent A started Work on src/billing.rs and edited it unrefused"
 
 out=$(check_b sb1)
-assert_refused "$out"
+assert_live_noted "$out"
 out=$(check_b sb1)
 allowed "$out"
-pass "agent B was refused once about agent A, then let through"
+if grep -q 'another session is working on' <<<"$out"; then
+  printf 'Repeat edit emitted a second live-hold note: %s\n' "$out" >&2
+  exit 1
+fi
+pass "agent B got a one-time live-hold note about agent A, then went silent on repeat"
 
 dc restart "${up[@]}"
 refresh_endpoint
 wait_healthy
 out=$(check_b sb2)
-assert_refused "$out"
-pass "refusal survived a hub restart"
+assert_live_noted "$out"
+pass "live hold note survived a hub restart"
 
 if [ "$profile" = default ]; then
   # Cold backup: stop the hub so SQLite is quiescent, then copy /data as a tarball.
@@ -264,7 +268,7 @@ if [ "$profile" = default ]; then
   refresh_endpoint
   wait_healthy
   out=$(check_b sb3)
-  assert_refused "$out"
+  assert_live_noted "$out"
   pass "backup restored into a fresh volume still serves the hold"
 fi
 echo "PASS [$profile ${SECONDS}s] all steps"

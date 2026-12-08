@@ -152,6 +152,7 @@ mod tests {
             started_at: None,
             claim_status: None,
             last_checkin_at: None,
+            latest_checkpoint: None,
         }
     }
 

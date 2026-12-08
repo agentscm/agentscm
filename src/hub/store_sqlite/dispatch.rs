@@ -1646,6 +1646,16 @@ impl Store for SqliteStore {
         SqliteStore::repository_value_facts(self, who, query, now)
     }
 
+    fn digest_contested_notices(
+        &self,
+        who: &Principal,
+        since: i64,
+        until: i64,
+        limit: usize,
+    ) -> Result<(Vec<ContestedNoticeRow>, bool)> {
+        SqliteStore::digest_contested_notices(self, who, since, until, limit)
+    }
+
     fn value_observe(
         &self,
         token: &str,

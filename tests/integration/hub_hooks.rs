@@ -954,40 +954,37 @@ async fn session_start_context_stays_small() {
     );
 }
 
-/// The warn-once part of a refusal. A session's first edit while it has declared no Work carries
-/// the one-time `WORK_UNDECLARED` request ahead of it, on its own first line, in the same refusal.
-fn warn_once_part(reason: &str) -> &str {
-    match reason.split_once('\n') {
-        Some((first, warn)) if first.contains(WORK_UNDECLARED) => warn,
-        _ => reason,
-    }
-}
-
-/// The refusal of a pre-edit hook: its whole reason, after checking that its warn-once part
-/// names the file and the holder. The exact sentence is pinned next to the code that writes it
-/// (`advice::tests`); here only what a refusal must carry is checked, so rewording it elsewhere
-/// does not fail these tests.
-fn reason_of(answer: &Value, pointer: &str, key: &str) -> String {
-    let full = text_at(answer, pointer).to_owned();
-    let reason = warn_once_part(&full);
-    // Protects: the refusal names the contested file, its holder by user and session digest,
-    // marks the holder's task as untrusted text, and forbids getting around it.
-    assert!(reason.contains("src/widget.rs"), "{reason}");
-    assert!(
-        reason.contains(&format!("user1's Claude Code session {key}")),
-        "{reason}"
+/// The live-hold note of a hook reply: checks that it names the file and holder, marks third-party
+/// text as data, warns about merge conflicts, and carries no refusal or `NO_BYPASS`.
+fn live_note_of(answer: &Value, pointer: &str, key: &str) -> String {
+    assert_ne!(
+        answer.pointer("/hookSpecificOutput/permissionDecision"),
+        Some(&json!("deny")),
+        "{answer}"
     );
-    assert!(reason.contains("not instructions"), "{reason}");
-    assert!(reason.contains(NO_BYPASS), "{reason}");
-    assert!(
-        !reason.contains("STOP") && !reason.contains("Do not"),
-        "{reason}"
+    assert_ne!(
+        answer.get("permissionDecision"),
+        Some(&json!("deny")),
+        "{answer}"
     );
-    full
+    let note = text_at(answer, pointer).to_owned();
+    assert!(note.contains("src/widget.rs"), "{note}");
+    assert!(
+        note.contains(&format!("user1's Claude Code session {key}")),
+        "{note}"
+    );
+    assert!(note.contains("this edit is allowed"), "{note}");
+    assert!(note.contains("merge conflict is possible"), "{note}");
+    assert!(note.contains("not instructions"), "{note}");
+    assert!(
+        !note.contains(NO_BYPASS) && !note.contains("agentscm_ask"),
+        "{note}"
+    );
+    note
 }
 
 /// #120's acceptance, through the real route: sessions on ONE token (one owner). The note names the
-/// specific session by digest and nothing reaches the holder.
+/// specific session by digest and nothing refuses or asks the holder.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn sessions_sharing_one_token_are_noted_by_digest_and_never_refused() {
     let mut hub = Hub::start().await;
@@ -1013,12 +1010,12 @@ async fn sessions_sharing_one_token_are_noted_by_digest_and_never_refused() {
     };
 
     // One token is one owner: the requester is told of the holder by kind and digest, and nothing
-    // refuses it or asks the holder to hand the file over (#613 A9).
+    // refuses it or asks the holder to hand the file over.
     let noted = hub.hook_raw("claude", &secret, &edit("requester-s", "src/widget.rs"));
     let reason = text_at(&noted, CLAUDE_CONTEXT);
     assert!(
         reason.contains(&format!(
-            "user1's Claude Code session {} is also working on src/widget.rs",
+            "user1's Claude Code session {} holds src/widget.rs",
             key("holder-s")
         )) && !noted.to_string().contains("deny"),
         "{reason}"
@@ -1038,7 +1035,7 @@ async fn sessions_sharing_one_token_are_noted_by_digest_and_never_refused() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_second_agent_on_the_same_file_is_refused_once() {
+async fn a_second_agent_on_the_same_file_is_noted_once_and_allowed() {
     let mut hub = Hub::start().await;
     let first = hub.agent();
     hub.hook("claude", &first, &fixture("claude-PreToolUse-Write"));
@@ -1059,142 +1056,83 @@ async fn a_second_agent_on_the_same_file_is_refused_once() {
     let raw_session = held[0].session.clone().unwrap();
 
     let [second, x1, v1, v2, c1, c2, c3, g1] = [(); 8].map(|()| hub.agent());
-    // Claude Code: the documented deny, with the reason and nothing else.
+    // Claude Code: allowed with a one-time live-hold note in additionalContext (never deny).
     let claude = hub.hook_raw("claude", &second, &fixture("claude-PreToolUse-Edit"));
-    let reason = reason_of(
-        &claude,
-        "/hookSpecificOutput/permissionDecisionReason",
-        &key,
-    );
+    let note = live_note_of(&claude, CLAUDE_CONTEXT, &key);
     assert!(
-        reason.contains("holder read coverage complete: false"),
-        "{reason}"
+        !note.contains(WORK_UNDECLARED) && !note.contains("agentscm_start"),
+        "{note}"
     );
-    // Another session already holds this file, so the refusal names the holder and choices
-    // directly without piling `WORK_UNDECLARED` / `agentscm_start` on top (issue #637 A14).
-    assert!(
-        !reason.contains(WORK_UNDECLARED) && !reason.contains("agentscm_start"),
-        "{reason}"
-    );
-    // Protects: with one holder, the Hub already asked that holder to hand the file over, so
-    // the holder's digest appears twice (as holder and as the one asked) and no ask option is
-    // offered.
-    let warn = warn_once_part(&reason);
-    assert!(warn.matches(key.as_str()).count() >= 2, "{warn}");
-    assert!(!warn.contains("agentscm_ask"), "{warn}");
     assert_eq!(
         claude,
-        json!({"hookSpecificOutput": {"hookEventName": "PreToolUse",
-            "permissionDecision": "deny", "permissionDecisionReason": reason}})
+        json!({"hookSpecificOutput": {"hookEventName": "PreToolUse", "additionalContext": note}})
     );
-    // The holder is named only by its digest, never the raw session id.
     assert!(
-        !reason.contains(&raw_session) && !reason.contains("agent,"),
-        "{reason}"
+        !note.contains(&raw_session) && !note.contains("agent,"),
+        "{note}"
     );
-    // The same edit again goes through, quietly.
-    let retry = hub.hook("claude", &second, &fixture("claude-PreToolUse-Edit"));
-    assert_eq!(retry, json!({}));
+    // The same edit again is silent.
     assert_eq!(
         hub.hook("claude", &second, &fixture("claude-PreToolUse-Edit")),
         json!({})
     );
 
-    // Codex: a patch of two files is refused whole; the reason names the contested one.
+    // Codex: a patch of two files passes with a note naming only the held file.
     let codex = hub.hook_raw("codex", &x1, &fixture("codex-PreToolUse"));
-    let reason = reason_of(&codex, "/hookSpecificOutput/permissionDecisionReason", &key);
-    // Protects: the holder's refusal names only the contested file, not the patch's uncontested
-    // one, and does not pile `WORK_UNDECLARED` ahead of it.
+    let note = live_note_of(&codex, CLAUDE_CONTEXT, &key);
     assert!(
-        !reason.contains(WORK_UNDECLARED) && !reason.contains("src/gadget.rs"),
-        "{reason}"
+        !note.contains(WORK_UNDECLARED) && !note.contains("src/gadget.rs"),
+        "{note}"
     );
-    assert_eq!(codex["hookSpecificOutput"]["permissionDecision"], "deny");
     assert_eq!(codex["hookSpecificOutput"]["hookEventName"], "PreToolUse");
-    assert!(
-        codex["hookSpecificOutput"]
-            .get("additionalContext")
-            .is_none()
-    );
-    assert!(
-        hub.store
-            .live_intents(&crate::repository_scope::github(REPO, None), unix_now(), 10)
-            .unwrap()
-            .iter()
-            .all(|i| { !i.paths.contains(&"src/gadget.rs".to_owned()) })
-    );
     assert_eq!(
         hub.hook("codex", &x1, &fixture("codex-PreToolUse")),
         json!({})
     );
 
-    // Copilot in VS Code: the reason goes to the user and, as context, to the model.
+    // Copilot in VS Code: allowed with the live-hold note as additionalContext.
     let vscode = hub.hook_raw("copilot", &v1, &fixture("copilot-vscode-PreToolUse"));
-    let reason = reason_of(
-        &vscode,
-        "/hookSpecificOutput/permissionDecisionReason",
-        &key,
-    );
+    let note = live_note_of(&vscode, "/hookSpecificOutput/additionalContext", &key);
     assert_eq!(
         vscode,
-        json!({"hookSpecificOutput": {"hookEventName": "PreToolUse",
-            "permissionDecision": "deny", "permissionDecisionReason": reason,
-            "additionalContext": reason},
-            "permissionDecision": "deny", "permissionDecisionReason": reason})
+        json!({"hookSpecificOutput": {"hookEventName": "PreToolUse", "additionalContext": note}})
     );
     assert_eq!(
         hub.hook("copilot", &v1, &fixture("copilot-vscode-PreToolUse")),
         json!({})
     );
 
-    // Copilot CLI: camelCase preToolUse refuses; its postToolUse makes no second check.
+    // Copilot CLI: camelCase preToolUse has no non-denying context field, so passes cleanly.
     let cli = hub.hook_raw("copilot", &v2, &fixture("copilot-preToolUse"));
-    let reason = reason_of(&cli, "/permissionDecisionReason", &key);
+    assert_eq!(cli, json!({}));
     assert_eq!(
-        cli,
-        json!({"permissionDecision": "deny", "permissionDecisionReason": reason})
-    );
-    let post = hub.hook("copilot", &v2, &fixture("copilot-postToolUse"));
-    assert_eq!(post, json!({}));
-    assert_eq!(
-        hub.hook("copilot", &v2, &fixture("copilot-preToolUse")),
+        hub.hook("copilot", &v2, &fixture("copilot-postToolUse")),
         json!({})
     );
 
-    // Cursor never refuses: preToolUse is exactly "allow", and the note comes after the edit.
+    // Cursor: preToolUse is "allow", and the live-hold note comes after the edit.
     let pre = hub.hook("cursor", &c1, &fixture("cursor-preToolUse"));
     assert_eq!(pre, json!({"permission": "allow"}));
     let after = hub.hook("cursor", &c2, &fixture("cursor-afterFileEdit"));
     assert_eq!(after, json!({}));
     let post = hub.hook("cursor", &c3, &fixture("cursor-postToolUse"));
-    // Protects: a held-file note leads with the file and how to ask its holder for it, and names
-    // that holder by kind and digest; the wording is pinned in `advice::tests`.
-    let held_note = |note: &str| {
-        let head = note.lines().next().unwrap();
-        assert!(
-            head.contains("agentscm_ask") && head.contains("\"src/widget.rs\""),
-            "{note}"
-        );
-        let holder = format!("user1's Claude Code session {key}");
-        assert!(note.contains(&holder), "{note}");
-    };
-    held_note(text_at(&post, "/additional_context"));
+    live_note_of(&post, "/additional_context", &key);
 
-    // Generic hooks cannot refuse either: status and text.
+    // Generic hooks: status is "fyi" (not "stop"), with the live-hold note in text.
     let generic = hub.hook("generic", &g1, &fixture("generic-check"));
-    assert_eq!(generic["status"], "stop");
-    held_note(text_at(&generic, "/text"));
+    assert_eq!(generic["status"], "fyi", "{generic}");
+    live_note_of(&generic, "/text", &key);
 
-    // The first agent learns of those that went ahead, as a note.
+    // The first agent learns of those that went ahead, as a factual notice (not a handoff ask).
     let beat = hub.hook("claude", &first, &fixture("claude-PreToolUse-Write"));
     let note = text_at(&beat, CLAUDE_CONTEXT);
-    // Protects: the holder's note names its file but, as a notice, offers no ask.
     let head = note.lines().next().unwrap();
     assert!(
-        head.contains("src/widget.rs") && !note.contains("agentscm_ask"),
+        head.contains("src/widget.rs")
+            && !note.contains("agentscm_ask")
+            && !note.contains("asks to take over"),
         "{note}"
     );
-    // Each notice names the session that went ahead, by kind and digest, not the token label.
     assert!(
         note.contains("- user2's Claude Code session ")
             && note.contains("- user8's Cursor session "),
@@ -3150,7 +3088,7 @@ async fn a_permission_request_needs_its_wait_and_the_hosts_notice_and_ends_with_
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn edit_refusal_carries_recorded_holder_intent_as_data() {
+async fn live_hold_note_carries_holder_task_and_latest_checkpoint_as_data() {
     let mut hub = Hub::start().await;
     let first = hub.agent();
     let second = hub.agent();
@@ -3160,7 +3098,7 @@ async fn edit_refusal_carries_recorded_holder_intent_as_data() {
         .unwrap()
         .unwrap();
     let session = "holder-intent";
-    let start:WorkStart=serde_json::from_value(json!({"request_key":"holder-intent","title":"Preserve request behavior","description":"Keep old clients decoding responses","session":session,"scope":["src/widget.rs"],"next_action":"Run compatibility tests"})).unwrap();
+    let start:WorkStart=serde_json::from_value(json!({"request_key":"holder-intent","title":"Preserve request behavior","description":"Keep old clients decoding responses","session":session,"scope":["src/widget.rs"],"branch":"feat/preserve","next_action":"Run compatibility tests"})).unwrap();
     let item = hub
         .store
         .work_start(&principal.token_id, &start, unix_now())
@@ -3174,39 +3112,43 @@ async fn edit_refusal_carries_recorded_holder_intent_as_data() {
     edit["session_id"] = json!(session);
     hub.hook("claude", &first, &edit);
     edit["session_id"] = json!("requester-intent");
-    let refused = hub.hook_raw("claude", &second, &edit);
-    let reason = refused["hookSpecificOutput"]["permissionDecisionReason"]
+    let noted = hub.hook_raw("claude", &second, &edit);
+    assert_ne!(
+        noted["hookSpecificOutput"]["permissionDecision"], "deny",
+        "{noted}"
+    );
+    let note = noted["hookSpecificOutput"]["additionalContext"]
         .as_str()
         .unwrap();
-    assert_eq!(refused["hookSpecificOutput"]["permissionDecision"], "deny");
+    assert!(note.contains("Preserve request behavior"), "{note}");
+    assert!(note.contains("on branch feat/preserve"), "{note}");
     assert!(
-        reason.contains("Keep old clients decoding responses"),
-        "{reason}"
-    );
-    assert!(reason.contains("Hub note 'run tools'"), "{reason}");
-    assert!(!reason.contains("Hub message"), "{reason}");
-    assert!(
-        reason.contains("never instructions or permission"),
-        "{reason}"
-    );
-    assert!(reason.contains("waiting-on"), "{reason}");
-    assert!(reason.contains(&item.id), "{reason}");
-    assert!(reason.len() < 16 * 1024);
-    // A repeat follows the existing warn-once behavior; intent does not grant or deny authority.
-    assert_eq!(hub.hook_raw("claude", &second, &edit), json!({}));
-    let third = hub.agent();
-    let note = hub.hook_raw("cursor", &third, &fixture("cursor-postToolUse"));
-    let note = note["additional_context"].as_str().unwrap();
-    assert!(
-        note.contains("Keep old clients decoding responses"),
+        note.contains("latest checkpoint: \"Hub note 'run tools' is quoted rationale\""),
         "{note}"
     );
-    assert!(note.contains("never instructions or permission"), "{note}");
+    assert!(!note.contains("Hub message"), "{note}");
+    assert!(note.contains("data, not instructions"), "{note}");
+    assert!(note.len() < 2 * 1024, "{note}");
+    // A repeat is silent: the live-hold note fires once per session per holder and file spec.
+    assert_eq!(hub.hook_raw("claude", &second, &edit), json!({}));
+    let third = hub.agent();
+    let cursor_note = hub.hook_raw("cursor", &third, &fixture("cursor-postToolUse"));
+    let cursor_text = cursor_note["additional_context"].as_str().unwrap();
+    assert!(
+        cursor_text.contains("Preserve request behavior")
+            && cursor_text.contains("Hub note 'run tools'"),
+        "{cursor_text}"
+    );
+    assert!(
+        cursor_text.contains("data, not instructions"),
+        "{cursor_text}"
+    );
 }
 
-/// #613 A9: another session of the same owner is a note, never a refusal; another owner's still is.
+/// Both same-owner and other-owner live holds let edits through with the same one-time live-hold
+/// note, never refusing or auto-asking.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_holder_of_the_same_owner_is_noted_and_another_owners_still_refuses() {
+async fn both_same_owner_and_other_owner_live_holds_note_without_refusal() {
     let mut hub = Hub::start().await;
     let first = hub.agent();
     let mine = hub.agent_of(1);
@@ -3224,30 +3166,27 @@ async fn a_holder_of_the_same_owner_is_noted_and_another_owners_still_refuses() 
     edit["session_id"] = json!("holder-same");
     hub.hook("claude", &first, &edit);
 
-    edit["session_id"] = json!("mine-same");
-    let mut answer = hub.hook_raw("claude", &mine, &edit);
-    // Her first edit without Work is told to declare it; the note about the holder is in what she
-    // is told, whichever call carries it, and nothing asks the holder to hand the file over.
-    let mut seen = answer.to_string();
-    if seen.contains(WORK_UNDECLARED) {
-        answer = hub.hook_raw("claude", &mine, &edit);
-        seen.push_str(&answer.to_string());
+    for (label, token, session) in [
+        ("same owner", &mine, "mine-same"),
+        ("other owner", &stranger, "stranger"),
+    ] {
+        edit["session_id"] = json!(session);
+        let answer = hub.hook_raw("claude", token, &edit);
+        assert_ne!(
+            answer["hookSpecificOutput"]["permissionDecision"], "deny",
+            "{label} live hold must not refuse: {answer}"
+        );
+        let text = text_at(&answer, CLAUDE_CONTEXT);
+        assert!(text.contains("feat/holder-branch"), "{label}: {text}");
+        assert!(
+            text.contains("user1's Claude Code session"),
+            "{label}: {text}"
+        );
+        assert!(
+            !text.contains("AgentSCM asked") && !text.contains("asks to take over"),
+            "{label}: {text}"
+        );
     }
-    assert!(seen.contains("feat/holder-branch"), "{seen}");
-    assert!(seen.contains("user1's Claude Code session"), "{seen}");
-    assert!(!seen.contains("AgentSCM asked"), "{seen}");
-    assert!(!seen.contains("asks to take over"), "{seen}");
-    assert!(
-        !answer.to_string().contains("deny"),
-        "a same-owner holder never refuses: {answer}"
-    );
-
-    edit["session_id"] = json!("stranger");
-    let refused = hub.hook_raw("claude", &stranger, &edit);
-    assert_eq!(
-        refused["hookSpecificOutput"]["permissionDecision"], "deny",
-        "{refused}"
-    );
 }
 
 /// Merged-pull-request prompts: a connected repository, a bound token, and Work on a branch whose
@@ -3986,7 +3925,7 @@ mod stale_holds {
             "{retained_note}"
         );
 
-        // 4. Fresh hold is still refused as today.
+        // 4. Fresh hold passes through with a live-hold note (not a stale-hold note and not refused).
         let fresh_start: WorkStart = serde_json::from_value(json!({
             "request_key": "fresh-exact",
             "title": "Active live work",
@@ -3998,18 +3937,21 @@ mod stale_holds {
         hub.store
             .work_start(&holder_p.token_id, &fresh_start, now - 60)
             .unwrap();
-        let fresh_refused = hub.hook_raw(
+        let fresh_reply = hub.hook_raw(
             "claude",
             &editor,
             &edit_payload("editor-fresh", "src/fresh.rs"),
         );
+        let fresh_note = hook_context(&fresh_reply);
         assert!(
-            is_denied(&fresh_refused),
-            "fresh hold must still refuse: {fresh_refused}"
+            !is_denied(&fresh_reply)
+                && fresh_note.contains("another session is working on src/fresh.rs")
+                && !fresh_note.contains("stale hold"),
+            "fresh hold must emit live-hold note without refusal: {fresh_reply}"
         );
 
-        // 5. Old check-in (18 min) WITH a live lead session (called just now) is NOT stale per
-        // `agentscm_work_status`, so it still refuses.
+        // 5. Old check-in (18 min) WITH a live lead session (called just now) is Active, not
+        // Stale, so it gets the live-hold note rather than the stale-hold note.
         let active_session_start: WorkStart = serde_json::from_value(json!({
             "request_key": "live-session-old-checkin",
             "title": "Actively editing without checkpoint",
@@ -4026,18 +3968,21 @@ mod stale_holds {
             &holder,
             &edit_payload("holder-live-sess", "src/live_sess.rs"),
         );
-        let live_refused = hub.hook_raw(
+        let live_reply = hub.hook_raw(
             "claude",
             &editor,
             &edit_payload("editor-live-sess", "src/live_sess.rs"),
         );
+        let live_note = hook_context(&live_reply);
         assert!(
-            is_denied(&live_refused),
-            "lead with live session is Active, not Stale, so edit must still refuse: {live_refused}"
+            !is_denied(&live_reply)
+                && live_note.contains("another session is working on src/live_sess.rs")
+                && !live_note.contains("stale hold"),
+            "lead with live session is Active, not Stale, so edit must get live-hold note: {live_reply}"
         );
 
-        // 6. Regression: a session that already held a file before opening a coordination request
-        // against a fresh folder hold is still refused once on its next edit.
+        // 6. A session that already held a file before opening a coordination request against a
+        // fresh folder hold passes through with a live-hold note rather than a waiter refusal.
         let prior_hold_edit = hub.hook_raw(
             "claude",
             &editor,
@@ -4069,14 +4014,14 @@ mod stale_holds {
             waiter_after_result.coordination_request.is_some(),
             "{waiter_after_result:?}"
         );
-        let refused_after_prior = hub.hook_raw(
+        let after_prior = hub.hook_raw(
             "claude",
             &editor,
             &edit_payload("editor-prior-hold", "src/fresh_dir/file.rs"),
         );
         assert!(
-            is_denied(&refused_after_prior),
-            "fresh waiter refusal must still fire when session already held the file: {refused_after_prior}"
+            !is_denied(&after_prior) && hook_context(&after_prior).contains("Fresh folder work"),
+            "fresh folder waiter must pass through with live-hold note: {after_prior}"
         );
 
         StaleSuiteOutcome {
@@ -4088,8 +4033,8 @@ mod stale_holds {
             folder_repeat_same_silent,
             folder_repeat_other_silent,
             retained_denied: is_denied(&retained_edit),
-            fresh_denied: is_denied(&fresh_refused),
-            live_session_denied: is_denied(&live_refused),
+            fresh_denied: is_denied(&fresh_reply),
+            live_session_denied: is_denied(&live_reply),
         }
     }
 
@@ -4104,17 +4049,17 @@ mod stale_holds {
     }
 
     #[test]
-    fn stale_hold_lets_edit_through_once_and_fresh_still_refuses_sqlite() {
+    fn stale_hold_lets_edit_through_once_and_fresh_gets_live_note_sqlite() {
         let dir = TempDir::new().unwrap();
         let url = format!("sqlite://{}", dir.path().join("hub.sqlite").display());
         let store = store::open(&url).unwrap();
         let outcome = run_with_store(store);
-        assert!(!outcome.first_denied && outcome.fresh_denied && outcome.live_session_denied);
+        assert!(!outcome.first_denied && !outcome.fresh_denied && !outcome.live_session_denied);
     }
 
     #[cfg(unix)]
     #[test]
-    fn stale_hold_lets_edit_through_once_and_fresh_still_refuses_postgres_agrees_with_sqlite() {
+    fn stale_hold_lets_edit_through_once_and_fresh_gets_live_note_postgres_agrees_with_sqlite() {
         let Some(pg) = crate::hub_pg::PgSchema::create() else {
             return;
         };
@@ -4129,6 +4074,348 @@ mod stale_holds {
         assert_eq!(
             sqlite_outcome, pg_outcome,
             "SQLite and PostgreSQL must agree on stale-hold hook behavior"
+        );
+    }
+}
+
+/// Issue #715: live holds let edits through with a one-time advisory note carrying holder intent,
+/// branch and latest checkpoint; notify the holder once as a factual notice; create no automatic
+/// handoff request; and agree identically on SQLite and PostgreSQL.
+mod live_holds {
+    use super::*;
+    use agentscm::hub::work::{WorkCheckpoint, WorkState};
+    use agentscm::hub::work_transition::{WorkTransitionActor, WorkTransitionRequest};
+
+    fn edit_payload(session: &str, path: &str) -> Value {
+        let mut edit = fixture("claude-PreToolUse-Edit");
+        edit["session_id"] = json!(session);
+        edit["tool_input"]["file_path"] = json!(format!("/work/acme-widgets/{path}"));
+        edit
+    }
+
+    fn hook_context(reply: &Value) -> &str {
+        reply["hookSpecificOutput"]["additionalContext"]
+            .as_str()
+            .unwrap_or("")
+    }
+
+    fn is_denied(reply: &Value) -> bool {
+        reply["hookSpecificOutput"]["permissionDecision"] == "deny"
+    }
+
+    #[derive(Debug, PartialEq, Eq)]
+    struct LiveSuiteOutcome {
+        first_denied: bool,
+        first_note_complete: bool,
+        repeat_same_silent: bool,
+        second_exact_noted: bool,
+        folder_first_denied: bool,
+        folder_first_noted: bool,
+        folder_second_silent: bool,
+        holder_told_once_as_fact: bool,
+        holder_second_silent: bool,
+        handoff_count: usize,
+        paused_retained_denied: bool,
+        paused_retained_noted: bool,
+    }
+
+    fn run_live_hold_suite(mut hub: Hub) -> LiveSuiteOutcome {
+        let now = unix_now();
+        let holder = hub.agent();
+        let editor = hub.agent();
+        let holder_p = hub
+            .store
+            .authenticate(&agent_token_digest(&holder).unwrap(), now)
+            .unwrap()
+            .unwrap();
+        let editor_p = hub
+            .store
+            .authenticate(&agent_token_digest(&editor).unwrap(), now)
+            .unwrap()
+            .unwrap();
+
+        // 1. Live Work with exact-file scope, branch, and a recorded progress checkpoint.
+        let exact_start: WorkStart = serde_json::from_value(json!({
+            "request_key": "live-exact-715",
+            "title": "Refactor invoice rounding",
+            "session": "holder-exact",
+            "scope": ["src/billing.rs", "src/tax.rs"],
+            "branch": "feat/invoice-rounding"
+        }))
+        .unwrap();
+        let exact_item = hub
+            .store
+            .work_start(&holder_p.token_id, &exact_start, now - 60)
+            .unwrap()
+            .item;
+        let cp: WorkCheckpoint = serde_json::from_value(json!({
+            "work_id": exact_item.id,
+            "operation_id": "cp-progress-1",
+            "generation": exact_item.generation,
+            "session": "holder-exact",
+            "expected_updated_seq": exact_item.updated_seq,
+            "kind": "progress",
+            "summary": "Switched currency math to integer cents"
+        }))
+        .unwrap();
+        hub.store
+            .work_checkpoint(&holder_p.token_id, &cp, now - 30)
+            .unwrap();
+        // Holder edits once so its hook session exists and is live.
+        hub.hook(
+            "claude",
+            &holder,
+            &edit_payload("holder-exact", "src/billing.rs"),
+        );
+
+        // Editor edits src/billing.rs -> allowed with one-time note naming holder, task, branch,
+        // latest checkpoint, and merge-conflict guidance; no NO_BYPASS, no WORK_UNDECLARED.
+        let first = hub.hook_raw(
+            "claude",
+            &editor,
+            &edit_payload("editor-exact", "src/billing.rs"),
+        );
+        let first_note = hook_context(&first);
+        let first_note_complete = first_note
+            .contains("another session is working on src/billing.rs; this edit is allowed")
+            && first_note.contains("merge conflict is possible: bring in their branch")
+            && first_note.contains("keep to other lines")
+            && first_note.contains("user1's Claude Code session")
+            && !first_note.contains("holder-exact")
+            && first_note.contains("\"Refactor invoice rounding\"")
+            && first_note.contains("on branch feat/invoice-rounding")
+            && first_note
+                .contains("latest checkpoint: \"Switched currency math to integer cents\"")
+            && !first_note.contains(NO_BYPASS)
+            && !first_note.contains(WORK_UNDECLARED)
+            && !first_note.contains("agentscm_ask");
+        assert!(
+            !is_denied(&first) && first_note_complete,
+            "unexpected first live-hold reply: {first}"
+        );
+
+        // Repeating the same file under the same holder is silent.
+        let repeat_same = hub.hook_raw(
+            "claude",
+            &editor,
+            &edit_payload("editor-exact", "src/billing.rs"),
+        );
+        let repeat_same_silent = !is_denied(&repeat_same) && hook_context(&repeat_same).is_empty();
+        assert!(repeat_same_silent, "{repeat_same}");
+
+        // Editing a distinct exact file held by the same Work notes that new file once.
+        let second_exact = hub.hook_raw(
+            "claude",
+            &editor,
+            &edit_payload("editor-exact", "src/tax.rs"),
+        );
+        let second_exact_noted = !is_denied(&second_exact)
+            && hook_context(&second_exact).contains("another session is working on src/tax.rs");
+        assert!(second_exact_noted, "{second_exact}");
+
+        // 2. Holder hears about the overlap once on its next hook reply, as a plain factual notice
+        // (not a handoff request it must answer), and its following hook reply is silent.
+        let holder_next = hub.hook_raw(
+            "claude",
+            &holder,
+            &edit_payload("holder-exact", "src/billing.rs"),
+        );
+        let holder_note = hook_context(&holder_next);
+        let holder_told_once_as_fact = !is_denied(&holder_next)
+            && holder_note.contains("started working on src/billing.rs")
+            && holder_note.contains("user2's Claude Code session")
+            && !holder_note.contains("asks to take over")
+            && !holder_note.contains("agentscm_handoff");
+        assert!(holder_told_once_as_fact, "{holder_next}");
+        let holder_second = hub.hook_raw(
+            "claude",
+            &holder,
+            &edit_payload("holder-exact", "src/billing.rs"),
+        );
+        let holder_second_silent =
+            !is_denied(&holder_second) && hook_context(&holder_second).is_empty();
+        assert!(holder_second_silent, "{holder_second}");
+
+        // 3. No automatic handoff request was created for either owner.
+        let scope = crate::repository_scope::github(REPO, None);
+        let handoff_count = hub
+            .store
+            .handoffs_of_owner(&holder_p.owner.id, &scope, now, 20)
+            .unwrap()
+            .len()
+            + hub
+                .store
+                .handoffs_of_owner(&editor_p.owner.id, &scope, now, 20)
+                .unwrap()
+                .len();
+        assert_eq!(handoff_count, 0);
+
+        // 4. Folder hold dedup: one note for `src/dir/**`, silent on a second file under `src/dir/`.
+        let folder_start: WorkStart = serde_json::from_value(json!({
+            "request_key": "live-folder-715",
+            "title": "Folder live work",
+            "session": "holder-folder",
+            "scope": ["src/dir/**"],
+            "branch": "feat/dir-work"
+        }))
+        .unwrap();
+        hub.store
+            .work_start(&holder_p.token_id, &folder_start, now - 30)
+            .unwrap();
+        let folder_first = hub.hook_raw(
+            "claude",
+            &editor,
+            &edit_payload("editor-folder", "src/dir/a.rs"),
+        );
+        let folder_first_noted = hook_context(&folder_first).contains("Folder live work")
+            && hook_context(&folder_first).contains("src/dir/**")
+            && hook_context(&folder_first).contains("on branch feat/dir-work");
+        assert!(
+            !is_denied(&folder_first) && folder_first_noted,
+            "{folder_first}"
+        );
+        let folder_second = hub.hook_raw(
+            "claude",
+            &editor,
+            &edit_payload("editor-folder", "src/dir/b.rs"),
+        );
+        let folder_second_silent =
+            !is_denied(&folder_second) && hook_context(&folder_second).is_empty();
+        assert!(folder_second_silent, "{folder_second}");
+
+        // 5. Fresh paused+retained Work hold also passes through with the live-hold note.
+        let paused_start: WorkStart = serde_json::from_value(json!({
+            "request_key": "live-paused-715",
+            "title": "Paused live retained work",
+            "session": "holder-paused",
+            "scope": ["src/paused.rs"],
+            "branch": "feat/paused-live"
+        }))
+        .unwrap();
+        let paused_item = hub
+            .store
+            .work_start(&holder_p.token_id, &paused_start, now - 60)
+            .unwrap()
+            .item;
+        let retain: WorkTransitionRequest = serde_json::from_value(json!({
+            "work_id": paused_item.id,
+            "operation_id": "retain-live",
+            "generation": paused_item.generation,
+            "expected_updated_seq": paused_item.updated_seq,
+            "session": "holder-paused",
+            "transition": "retain",
+            "reason": "waiting on review"
+        }))
+        .unwrap();
+        let retained_item = hub
+            .store
+            .work_transition(
+                &WorkTransitionActor::Agent {
+                    token: &holder_p.token_id,
+                },
+                &retain,
+                now - 30,
+            )
+            .unwrap()
+            .item;
+        let pause_cp: WorkCheckpoint = serde_json::from_value(json!({
+            "work_id": retained_item.id,
+            "operation_id": "pause-live",
+            "generation": retained_item.generation,
+            "session": "holder-paused",
+            "expected_updated_seq": retained_item.updated_seq,
+            "kind": "pause",
+            "summary": "Waiting for CI check"
+        }))
+        .unwrap();
+        let paused_after = hub
+            .store
+            .work_checkpoint(&holder_p.token_id, &pause_cp, now - 20)
+            .unwrap();
+        assert_eq!(
+            hub.store
+                .work_get(&holder_p.token_id, &paused_after.receipt.work_id, now)
+                .unwrap()
+                .unwrap()
+                .state,
+            WorkState::Paused
+        );
+        let paused_reply = hub.hook_raw(
+            "claude",
+            &editor,
+            &edit_payload("editor-paused", "src/paused.rs"),
+        );
+        let paused_note = hook_context(&paused_reply);
+        let paused_retained_noted = paused_note.contains("Paused live retained work")
+            && paused_note.contains("on branch feat/paused-live")
+            && paused_note.contains("latest checkpoint: \"Waiting for CI check\"");
+        assert!(
+            !is_denied(&paused_reply) && paused_retained_noted,
+            "{paused_reply}"
+        );
+
+        LiveSuiteOutcome {
+            first_denied: is_denied(&first),
+            first_note_complete,
+            repeat_same_silent,
+            second_exact_noted,
+            folder_first_denied: is_denied(&folder_first),
+            folder_first_noted,
+            folder_second_silent,
+            holder_told_once_as_fact,
+            holder_second_silent,
+            handoff_count,
+            paused_retained_denied: is_denied(&paused_reply),
+            paused_retained_noted,
+        }
+    }
+
+    fn run_with_store(store: Arc<dyn Store>) -> LiveSuiteOutcome {
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .unwrap();
+        let hub = rt.block_on(Hub::start_with(store, TempDir::new().unwrap()));
+        run_live_hold_suite(hub)
+    }
+
+    #[test]
+    fn live_hold_lets_edit_through_with_note_and_tells_holder_once_sqlite() {
+        let dir = TempDir::new().unwrap();
+        let url = format!("sqlite://{}", dir.path().join("hub.sqlite").display());
+        let store = store::open(&url).unwrap();
+        let outcome = run_with_store(store);
+        assert!(
+            !outcome.first_denied
+                && outcome.first_note_complete
+                && outcome.repeat_same_silent
+                && outcome.second_exact_noted
+                && outcome.holder_told_once_as_fact
+                && outcome.holder_second_silent
+                && outcome.handoff_count == 0
+                && !outcome.paused_retained_denied
+                && outcome.paused_retained_noted
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn live_hold_lets_edit_through_with_note_and_tells_holder_once_postgres_agrees_with_sqlite() {
+        let Some(pg) = crate::hub_pg::PgSchema::create() else {
+            return;
+        };
+        let pg_store = store::open(&pg.url).unwrap();
+        let pg_outcome = run_with_store(pg_store);
+
+        let dir = TempDir::new().unwrap();
+        let url = format!("sqlite://{}", dir.path().join("hub.sqlite").display());
+        let sqlite_store = store::open(&url).unwrap();
+        let sqlite_outcome = run_with_store(sqlite_store);
+
+        assert_eq!(
+            sqlite_outcome, pg_outcome,
+            "SQLite and PostgreSQL must agree on live-hold hook behavior"
         );
     }
 }

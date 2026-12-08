@@ -60,11 +60,11 @@ fn check_demo(busiest: &str) {
         stdout.lines().next(),
         Some("Simulated agents, real hub, your file names.")
     );
-    let refusal = stdout
+    let note = stdout
         .lines()
         .find(|line| line.starts_with("     \"AgentSCM: "))
-        .unwrap_or_else(|| panic!("no refusal in {stdout}"));
-    assert!(refusal.contains(busiest), "{refusal}");
+        .unwrap_or_else(|| panic!("no live-hold note in {stdout}"));
+    assert!(note.contains(busiest), "{note}");
     assert!(stdout.contains("let through"), "{stdout}");
     assert!(!stdout.contains("Status page:"), "{stdout}");
     assert!(!stdout.contains("/ui/"), "{stdout}");
@@ -77,9 +77,10 @@ fn check_demo(busiest: &str) {
     );
     // The repository has three files, so the handoff beat runs.
     assert!(
-        stdout.lines().any(|line| line.starts_with("5. demo-riley (codex) is refused on ")
+        stdout.lines().any(|line| line
+            .starts_with("5. demo-riley (codex) asks demo-alex's agent to hand over ")
             && line.ends_with(
-                ", asks demo-alex's agent to hand it over (experimental), and demo-alex hands it over; demo-riley's retry passes."
+                " (experimental), and demo-alex hands it over; demo-riley's edit passes."
             )),
         "{stdout}"
     );
@@ -96,12 +97,12 @@ fn check_demo(busiest: &str) {
 }
 
 #[test]
-fn demo_refuses_then_lets_a_repeat_through_without_writing() {
+fn demo_notes_once_then_lets_a_repeat_through_without_writing() {
     check_demo("alpha.txt");
 }
 
 #[test]
-fn a_file_named_deny_does_not_confuse_the_refusal_check() {
+fn a_file_named_deny_does_not_confuse_the_hook_check() {
     check_demo("deny.toml");
 }
 

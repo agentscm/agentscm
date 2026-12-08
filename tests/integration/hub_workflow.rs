@@ -1777,16 +1777,15 @@ async fn native_hook_adopts_default_work_and_enforces_its_lifecycle() {
     };
 
     // Another conversation of the token is its own session once the default Work is adopted.
-    // Because `src/native-hook.rs` is already held by another Work of the same owner, its first
-    // edit gets the once-per-session `WORK_UNDECLARED` refusal (not `EDIT_UNLINKED`) with a note naming
-    // that holder; its repeat passes as its own session's edit.
+    // Because `src/native-hook.rs` is already held by another Work, its first edit is allowed
+    // with the one-time live-hold note (neither `EDIT_UNLINKED` nor `WORK_UNDECLARED`).
     let second_unknown_session = "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee";
     let second_edit = edit(
         second_unknown_session,
         "src/native-hook.rs",
         "second-unknown-session",
     );
-    let (status, undeclared) = hub
+    let (status, noted) = hub
         .call(
             Method::POST,
             hook_path,
@@ -1794,13 +1793,14 @@ async fn native_hook_adopts_default_work_and_enforces_its_lifecycle() {
             Some(second_edit.clone()),
         )
         .await;
-    assert_eq!(status, 200, "{undeclared}");
-    let text = undeclared.to_string();
+    assert_eq!(status, 200, "{noted}");
+    let text = noted.to_string();
     assert!(
-        text.contains("WORK_UNDECLARED")
-            && text.contains("another session of yours also holds")
-            && !denied(&undeclared),
-        "{undeclared}"
+        text.contains("another session is working on src/native-hook.rs; this edit is allowed")
+            && !text.contains("WORK_UNDECLARED")
+            && !denied(&noted)
+            && noted["hookSpecificOutput"]["permissionDecision"] != "deny",
+        "{noted}"
     );
     let (status, second_repeat) = hub
         .call(Method::POST, hook_path, &original, Some(second_edit))
@@ -3125,7 +3125,11 @@ async fn a_stopped_holder_frees_its_files_for_a_waiter() {
             started["structuredContent"]["claim_acquired"], free,
             "{ending}: {started}"
         );
-        assert_eq!(refusal(&edit).is_none(), free, "{ending}: {edit}");
+        assert_eq!(refusal(&edit), None, "{ending}: {edit}");
+        let has_live_note = edit["hookSpecificOutput"]["additionalContext"]
+            .as_str()
+            .is_some_and(|text| text.contains("another session is working on cart.py"));
+        assert_eq!(!has_live_note, free, "{ending}: {edit}");
     }
 }
 
@@ -3310,7 +3314,8 @@ async fn a_waiters_edit_refusal_names_the_holder_not_work_undeclared() {
             .unwrap()
             .to_owned();
 
-        // Waiter's first edit is refused once naming the holder/choices, NEVER `WORK_UNDECLARED`.
+        // Waiter's first edit is allowed with a one-time live-hold note, NEVER `WORK_UNDECLARED`
+        // and NEVER refused.
         let (status, first_edit) = hub
             .call(
                 Method::POST,
@@ -3320,26 +3325,27 @@ async fn a_waiters_edit_refusal_names_the_holder_not_work_undeclared() {
             )
             .await;
         assert_eq!(status, 200, "{mode}: {first_edit}");
-        let reason = refusal(&first_edit)
-            .unwrap_or_else(|| panic!("{mode}: expected edit refusal, got {first_edit}"));
+        assert_eq!(refusal(&first_edit), None, "{mode}: {first_edit}");
+        let context = first_edit["hookSpecificOutput"]["additionalContext"]
+            .as_str()
+            .unwrap_or_else(|| panic!("{mode}: expected live-hold note, got {first_edit}"));
         assert!(
-            !reason.contains("WORK_UNDECLARED") && !reason.contains("agentscm_start"),
-            "{mode}: refusal must not send waiter back to agentscm_start: {reason}"
+            !context.contains("WORK_UNDECLARED") && !context.contains("agentscm_start"),
+            "{mode}: note must not send waiter back to agentscm_start: {context}"
         );
         assert!(
-            reason.contains("src/target.rs")
-                && (reason.contains("Options, in order:")
-                    || reason.contains("Options meanwhile, in order:")),
-            "{mode}: refusal must name file and choices: {reason}"
+            context.contains("src/target.rs")
+                && context.contains("this edit is allowed")
+                && context.contains("Holder task"),
+            "{mode}: note must name file and holder task: {context}"
         );
-        if mode != "live-file" {
-            assert!(
-                reason.contains(&request_id) && reason.contains(&work_id),
-                "{mode}: fallback waiter refusal should name request and target Work: {reason}"
-            );
-        }
+        assert!(
+            context.contains(&request_id),
+            "{mode}: coordination request notice should still accompany the note: {context}"
+        );
+        let _ = work_id;
 
-        // Repeating the edit passes cleanly under stop-once (no second refusal, no WORK_UNDECLARED).
+        // Repeating the edit is silent (no second live-hold note, no refusal, no WORK_UNDECLARED).
         let (status, repeat_edit) = hub
             .call(
                 Method::POST,
@@ -3350,6 +3356,12 @@ async fn a_waiters_edit_refusal_names_the_holder_not_work_undeclared() {
             .await;
         assert_eq!(status, 200, "{mode}: {repeat_edit}");
         assert_eq!(refusal(&repeat_edit), None, "{mode}: {repeat_edit}");
+        assert!(
+            !repeat_edit
+                .to_string()
+                .contains("another session is working on src/target.rs"),
+            "{mode}: {repeat_edit}"
+        );
     }
 }
 
@@ -3400,7 +3412,7 @@ async fn hook_only_sessions_are_never_refused_for_undeclared_work() {
         "{begun}"
     );
 
-    let (status, held_refusal) = hub
+    let (status, held_reply) = hub
         .call(
             Method::POST,
             hook,
@@ -3408,12 +3420,15 @@ async fn hook_only_sessions_are_never_refused_for_undeclared_work() {
             Some(claude_edit(s_hook, "src/held.rs", None)),
         )
         .await;
-    assert_eq!(status, 200, "{held_refusal}");
-    let reason = refusal(&held_refusal).expect("held file should still be refused once");
+    assert_eq!(status, 200, "{held_reply}");
+    assert_eq!(refusal(&held_reply), None, "{held_reply}");
+    let context = held_reply["hookSpecificOutput"]["additionalContext"]
+        .as_str()
+        .expect("held file should carry one-time live-hold note");
     assert!(
-        !reason.contains("WORK_UNDECLARED")
-            && reason.contains("another agent is working on that file"),
-        "{reason}"
+        !context.contains("WORK_UNDECLARED")
+            && context.contains("another session is working on src/held.rs; this edit is allowed"),
+        "{context}"
     );
     let (status, held_repeat) = hub
         .call(
@@ -3425,6 +3440,7 @@ async fn hook_only_sessions_are_never_refused_for_undeclared_work() {
         .await;
     assert_eq!(status, 200, "{held_repeat}");
     assert_eq!(refusal(&held_repeat), None, "{held_repeat}");
+    assert_eq!(held_repeat, json!({}));
 
     // 3. MCP-connected session (initialized, no Work declared) edits an unheld file -> gets
     //    `WORK_UNDECLARED` once, and repeat passes.

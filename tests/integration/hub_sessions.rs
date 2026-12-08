@@ -234,15 +234,15 @@ fn only_new_specs_are_added_and_reported_once(db: &Db) {
     touch(&*store, &alice, &["src/a.rs", "src/other.rs"], T0);
     let first = touch(&*store, &bob, &["src/a.rs", "lib/free.rs"], T0 + 1);
     assert_eq!(first.added, ["lib/free.rs", "src/a.rs"]);
-    assert_eq!(first.overlaps.len(), 1);
-    assert_eq!(first.overlaps[0].your_paths, ["src/a.rs"]);
-    assert_eq!(first.overlaps[0].their_paths, ["src/a.rs"]);
+    assert_eq!(first.live_holds.len(), 1);
+    assert_eq!(first.live_holds[0].your_paths, ["src/a.rs"]);
+    assert_eq!(first.live_holds[0].their_paths, ["src/a.rs"]);
     let again = touch(&*store, &bob, &["src/a.rs"], T0 + 2);
-    assert!(again.added.is_empty() && again.overlaps.is_empty());
+    assert!(again.added.is_empty() && again.live_holds.is_empty() && again.overlaps.is_empty());
     // Adding a different overlapping file reports only that one.
     let more = touch(&*store, &bob, &["src/other.rs"], T0 + 3);
-    assert_eq!(more.overlaps.len(), 1);
-    assert_eq!(more.overlaps[0].your_paths, ["src/other.rs"]);
+    assert_eq!(more.live_holds.len(), 1);
+    assert_eq!(more.live_holds[0].your_paths, ["src/other.rs"]);
 }
 
 fn heartbeat_renews_the_expiry(db: &Db) {
@@ -535,89 +535,78 @@ fn sessions_hold_files_and_never_the_defaults(db: &Db) {
     held.push("src/a.rs");
     touch(&*store, &alice, &held, T0 + 1);
     let edit = hook_touch(&*store, &bob, "s", &dropped, T0 + 2);
-    assert!(edit.denied.is_empty() && edit.added.is_empty() && edit.intent.is_none());
+    assert!(edit.live_holds.is_empty() && edit.added.is_empty() && edit.intent.is_none());
 }
 
-fn the_first_contested_edit_is_refused_and_a_repeat_passes(db: &Db) {
+fn the_first_contested_edit_is_noted_once_and_passes_through(db: &Db) {
     let store = db.open();
     let alice = agent(&*store, 1, "a");
     let bob = agent(&*store, 2, "b");
     touch(&*store, &alice, &["src/a.rs"], T0);
 
-    let refused = hook_touch(&*store, &bob, "s", &["src/a.rs", "src/b.rs"], T0 + 1);
-    assert_eq!(refused.denied.len(), 1);
-    assert_eq!(refused.denied[0].your_paths, ["src/a.rs"]);
-    assert_eq!(refused.denied[0].their_paths, ["src/a.rs"]);
-    assert_eq!(refused.denied[0].intent.token, alice.token);
-    // Nothing is held for a refused call, not even the file nobody else holds.
-    assert!(refused.added.is_empty() && refused.intent.is_none() && refused.overlaps.is_empty());
+    let first = hook_touch(&*store, &bob, "s", &["src/a.rs", "src/b.rs"], T0 + 1);
+    assert_eq!(first.live_holds.len(), 1);
+    assert_eq!(first.live_holds[0].your_paths, ["src/a.rs"]);
+    assert_eq!(first.live_holds[0].their_paths, ["src/a.rs"]);
+    assert_eq!(first.live_holds[0].intent.token, alice.token);
+    // The edit goes through immediately and holds both files.
+    assert_eq!(first.added, ["src/a.rs", "src/b.rs"]);
+    assert_eq!(first.intent.unwrap().paths, ["src/a.rs", "src/b.rs"]);
+    assert!(first.overlaps.is_empty());
     assert_eq!(
         store
             .live_intents(&crate::repository_scope::github(REPO, None), T0 + 1, 10)
             .unwrap()
             .len(),
-        1
+        2
     );
-    // The holder is not told: bob never started on the file.
-    assert!(touch(&*store, &alice, &[], T0 + 2).notices.is_empty());
-    let denied = event_data(&*store, "edit_denied");
-    assert_eq!(denied.len(), 1);
-    assert_eq!(denied[0]["paths"], serde_json::json!(["src/a.rs"]));
-    assert_eq!(denied[0]["holders"].as_array().unwrap().len(), 1);
-    assert_eq!(denied[0]["session"], "s");
+    // The holder is told once as an intent_notice, and no edit_denied event is emitted.
+    assert_eq!(touch(&*store, &alice, &[], T0 + 2).notices.len(), 1);
+    assert!(touch(&*store, &alice, &[], T0 + 3).notices.is_empty());
+    assert!(event_data(&*store, "edit_denied").is_empty());
+    assert!(event_data(&*store, "edit_repeated").is_empty());
 
-    // The same edit again goes through: held, and no overlap is reported a second time.
-    let again = hook_touch(&*store, &bob, "s", &["src/a.rs", "src/b.rs"], T0 + 3);
-    assert!(again.denied.is_empty() && again.overlaps.is_empty());
-    assert_eq!(again.repeated, ["src/a.rs"]);
-    assert_eq!(again.added, ["src/a.rs", "src/b.rs"]);
-    assert_eq!(again.intent.unwrap().paths, ["src/a.rs", "src/b.rs"]);
-    assert_eq!(event_data(&*store, "edit_repeated").len(), 1);
-    assert_eq!(touch(&*store, &alice, &[], T0 + 4).notices.len(), 1);
-    // It left the refused set: nothing is repeated any more.
-    let third = hook_touch(&*store, &bob, "s", &["src/a.rs"], T0 + 5);
-    assert!(third.repeated.is_empty() && third.added.is_empty());
+    // Repeating the same file under the same holder is silent.
+    let again = hook_touch(&*store, &bob, "s", &["src/a.rs", "src/b.rs"], T0 + 4);
+    assert!(again.live_holds.is_empty() && again.overlaps.is_empty());
+    assert!(again.added.is_empty());
 
-    // A refused call still heartbeats the intent the session holds.
+    // Editing another held file renews the session's intent and notes the new file once.
     touch(&*store, &alice, &["src/c.rs"], T0 + 6);
     let beat = hook_touch(&*store, &bob, "s", &["src/c.rs"], T0 + 600);
-    assert_eq!(beat.denied.len(), 1);
+    assert_eq!(beat.live_holds.len(), 1);
+    assert_eq!(beat.live_holds[0].your_paths, ["src/c.rs"]);
     assert_eq!(
         beat.intent.unwrap().expires_at,
         T0 + 600 + SESSION_TTL_SECONDS
     );
-    // Calls that cannot be refused (MCP) are warned, as before.
+    // MCP calls also receive the one-time live-hold note without refusal.
     let carol = agent(&*store, 3, "c");
     let warned = touch(&*store, &carol, &["src/c.rs"], T0 + 601);
-    assert!(warned.denied.is_empty() && warned.overlaps.len() == 1);
+    assert_eq!(warned.live_holds.len(), 2);
 }
 
-fn a_refused_file_stays_acknowledged_after_its_hold_lapses(db: &Db) {
+fn a_noted_file_stays_acknowledged_after_its_own_hold_lapses(db: &Db) {
     let store = db.open();
     let alice = agent(&*store, 1, "a");
     let bob = agent(&*store, 2, "b");
     touch(&*store, &alice, &["a.rs"], T0);
     assert_eq!(
         hook_touch(&*store, &bob, "s", &["a.rs"], T0 + 1)
-            .denied
+            .live_holds
             .len(),
         1
-    );
-    assert_eq!(
-        hook_touch(&*store, &bob, "s", &["a.rs"], T0 + 2).repeated,
-        ["a.rs"]
     );
     // Bob goes idle and his hold lapses while alice keeps hers.
     touch(&*store, &alice, &[], T0 + 1000);
     let back = hook_touch(&*store, &bob, "s", &["a.rs"], T0 + 1500);
-    assert!(back.denied.is_empty(), "refused twice");
+    assert!(back.live_holds.is_empty(), "noted twice for same holder");
     assert_eq!(back.added, ["a.rs"]);
-    assert_eq!(event_data(&*store, "edit_denied").len(), 1);
 }
 
-/// The repeat allowance belongs to the hold that was refused: once another session holds the
-/// file, the first attempt is refused again and names the new holder.
-fn a_repeat_passes_only_while_the_same_hold_keeps_the_file(db: &Db) {
+/// The one-time note belongs to the holder that was noted: once another session holds the file,
+/// the first edit under the new holder notes the new holder once.
+fn a_live_hold_note_fires_again_for_a_new_holder(db: &Db) {
     let store = db.open();
     let alice = agent(&*store, 1, "a");
     let bob = agent(&*store, 2, "b");
@@ -625,23 +614,18 @@ fn a_repeat_passes_only_while_the_same_hold_keeps_the_file(db: &Db) {
     touch(&*store, &alice, &["a.rs"], T0);
     assert_eq!(
         hook_touch(&*store, &bob, "s", &["a.rs"], T0 + 1)
-            .denied
+            .live_holds
             .len(),
         1
     );
     // Alice's hold lapses unrenewed and carol takes the file.
     touch(&*store, &carol, &["a.rs"], T0 + 1300);
     let again = hook_touch(&*store, &bob, "s", &["a.rs"], T0 + 1301);
-    assert_eq!(again.denied.len(), 1, "{again:?}");
-    assert_eq!(again.denied[0].intent.token, carol.token);
-    assert!(again.repeated.is_empty());
-    // Under carol's hold the repeat passes once refused.
+    assert_eq!(again.live_holds.len(), 1, "{again:?}");
+    assert_eq!(again.live_holds[0].intent.token, carol.token);
+    // Under carol's hold a repeat is silent.
     let repeat = hook_touch(&*store, &bob, "s", &["a.rs"], T0 + 1302);
-    assert!(
-        repeat.denied.is_empty() && repeat.repeated == ["a.rs"],
-        "{repeat:?}"
-    );
-    assert_eq!(event_data(&*store, "edit_denied").len(), 2);
+    assert!(repeat.live_holds.is_empty(), "{repeat:?}");
 }
 
 fn every_touch_keeps_last_active_fresh(db: &Db) {
@@ -658,15 +642,15 @@ fn every_touch_keeps_last_active_fresh(db: &Db) {
     assert_eq!(live[0].updated_at, T0 + 1500);
 }
 
-/// A Work hold refuses a file it names even before its lead session has called.
-fn work_holds_refuse_like_session_holds(db: &Db) {
+/// A Work hold produces a live-hold note even before its lead session has called.
+fn work_holds_note_like_session_holds(db: &Db) {
     let store = db.open();
     let alice = agent(&*store, 1, "a");
     let bob = agent(&*store, 2, "b");
     let held = work(&*store, &alice, "rest", &["a.rs"], T0);
     let edit = hook_touch(&*store, &bob, "s", &["a.rs"], T0 + 1);
-    assert_eq!(edit.denied.len(), 1);
-    assert_eq!(edit.denied[0].intent.id, held.id);
+    assert_eq!(edit.live_holds.len(), 1);
+    assert_eq!(edit.live_holds[0].intent.id, held.id);
 }
 
 fn no_notice_to_ones_own_other_connection(db: &Db) {
@@ -692,41 +676,24 @@ fn no_notice_to_ones_own_other_connection(db: &Db) {
     );
 }
 
-fn directories_and_other_sessions_files_are_never_refused(db: &Db) {
+fn directories_and_exact_files_both_note_once_per_matched_spec(db: &Db) {
     let store = db.open();
     let alice = agent(&*store, 1, "a");
     let bob = agent(&*store, 2, "b");
     work(&*store, &alice, "wide", &["src/**", "lib/b.rs"], T0);
-    // A directory spec overlapping the file is advice, never a refusal; the exact file is.
+    // A directory hold is noted once for `src/**`, even across multiple files under `src/`.
     let edit = hook_touch(&*store, &bob, "s", &["src/a.rs"], T0 + 1);
-    assert!(edit.denied.is_empty() && edit.overlaps.len() == 1);
-    let exact = hook_touch(&*store, &bob, "s", &["lib/b.rs"], T0 + 2);
-    assert_eq!(exact.denied.len(), 1);
+    assert_eq!(edit.live_holds.len(), 1);
+    assert_eq!(edit.live_holds[0].their_paths, ["src/**"]);
+    let second_in_dir = hook_touch(&*store, &bob, "s", &["src/other.rs"], T0 + 2);
+    assert!(second_in_dir.live_holds.is_empty());
+    // A distinct exact-file spec under the same holder is still noted once.
+    let exact = hook_touch(&*store, &bob, "s", &["lib/b.rs"], T0 + 3);
+    assert_eq!(exact.live_holds.len(), 1);
+    assert_eq!(exact.live_holds[0].their_paths, ["lib/b.rs"]);
 }
 
-fn refusals_are_rate_limited(db: &Db) {
-    let store = db.open();
-    let alice = agent(&*store, 1, "a");
-    let bob = agent(&*store, 2, "b");
-    let files = ["f1.rs", "f2.rs", "f3.rs", "f4.rs", "f5.rs"];
-    touch(&*store, &alice, &files, T0);
-    for (i, file) in files[..3].iter().enumerate() {
-        let refused = hook_touch(&*store, &bob, "s", &[file], T0 + 1 + i as i64);
-        assert_eq!(refused.denied.len(), 1, "{file}");
-    }
-    // The fourth in ten minutes passes, with the normal warning.
-    let limited = hook_touch(&*store, &bob, "s", &["f4.rs"], T0 + 10);
-    assert!(limited.denied.is_empty() && limited.rate_limited);
-    assert_eq!(limited.added, ["f4.rs"]);
-    assert_eq!(limited.overlaps.len(), 1);
-    assert_eq!(event_data(&*store, "edit_denied").len(), 3);
-    // Later the window has slid past the first refusals.
-    let later = hook_touch(&*store, &bob, "s", &["f5.rs"], T0 + 603);
-    assert_eq!(later.denied.len(), 1);
-    assert!(!later.rate_limited);
-}
-
-fn the_same_token_is_not_refused_by_its_mcp_only_session(db: &Db) {
+fn the_same_token_is_not_warned_by_its_mcp_only_session(db: &Db) {
     let store = db.open();
     let alice = agent(&*store, 1, "a");
     // MCP calls carry no session id, so a named MCP session may be the hook session's agent.
@@ -734,19 +701,18 @@ fn the_same_token_is_not_refused_by_its_mcp_only_session(db: &Db) {
         .touch_session(&alice.token, &call("mcp", Some("m"), &["x.rs"]), T0)
         .unwrap();
     let same = hook_touch(&*store, &alice, "s-1", &["x.rs"], T0 + 1);
-    assert!(same.denied.is_empty() && same.overlaps.is_empty());
+    assert!(same.live_holds.is_empty() && same.overlaps.is_empty());
     assert_eq!(same.added, ["x.rs"]);
-    // Two hook sessions of one token are two agents, and one owner: noted, not refused (#613 A9).
+    // Two hook sessions of one token are two sessions: the second gets the one-time live-hold note.
     let other = hook_touch(&*store, &alice, "s-2", &["x.rs"], T0 + 2);
-    assert!(other.denied.is_empty());
-    assert_eq!(other.overlaps.len(), 1);
+    assert_eq!(other.live_holds.len(), 1);
     // And the MCP-only session is not warned about the hook sessions either.
     let mcp = store
         .touch_session(&alice.token, &call("mcp", Some("m"), &["y.rs"]), T0 + 3)
         .unwrap();
-    assert!(mcp.overlaps.is_empty());
+    assert!(mcp.live_holds.is_empty() && mcp.overlaps.is_empty());
     let hook = hook_touch(&*store, &alice, "s-1", &["y.rs"], T0 + 4);
-    assert!(hook.denied.is_empty() && hook.overlaps.is_empty());
+    assert!(hook.live_holds.is_empty() && hook.overlaps.is_empty());
 }
 
 fn a_hold_ends_at_the_cap_or_when_idle(db: &Db) {
@@ -835,7 +801,7 @@ fn activity_is_scoped_newest_first_and_limited(db: &Db) {
             .iter()
             .any(|e| e.event.kind == kind && e.token == token)
     };
-    assert!(has("session_started", &bob.token) && has("edit_denied", &bob.token));
+    assert!(has("session_started", &bob.token) && has("intent_announced", &bob.token));
     // Intent events are attributed to the intent's token, a notice to its recipient.
     assert!(has("intent_announced", &alice.token) && has("intent_notice", &alice.token));
     let notice = events
@@ -1063,49 +1029,36 @@ fn invalid_calls_are_rejected_without_events(db: &Db) {
     );
 }
 
-fn a_file_held_through_mcp_is_still_refused_on_the_first_hook_edit(db: &Db) {
+fn a_file_noted_through_mcp_is_not_noted_again_on_the_first_hook_edit(db: &Db) {
     let store = db.open();
     let alice = agent(&*store, 1, "a");
     let bob = agent(&*store, 2, "b");
     let carol = agent(&*store, 3, "c");
     hook_touch(&*store, &alice, "s", &["src/a.rs"], T0);
-    // The hook joins first, then the agent's MCP start names alice's file: held, with the note.
+    // The hook joins first, then the agent's MCP call names alice's file: held, with the note once.
     hook_touch(&*store, &bob, "s", &["src/b.rs"], T0 + 1);
     let claim = store
         .touch_session(&bob.token, &call("mcp", Some("s"), &["src/a.rs"]), T0 + 2)
         .unwrap();
     assert_eq!(claim.added, ["src/a.rs"]);
-    assert_eq!(claim.overlaps.len(), 1);
-    // The first hook edit of it is still refused once; the repeat passes.
+    assert_eq!(claim.live_holds.len(), 1);
+    // The first hook edit of it in the same session does not repeat the live-hold note.
     let edit = hook_touch(&*store, &bob, "s", &["src/a.rs"], T0 + 3);
-    assert_eq!(edit.denied.len(), 1);
-    let again = hook_touch(&*store, &bob, "s", &["src/a.rs"], T0 + 4);
-    assert!(again.denied.is_empty());
-    assert_eq!(again.repeated, ["src/a.rs"]);
-    assert!(
-        hook_touch(&*store, &bob, "s", &["src/a.rs"], T0 + 5)
-            .repeated
-            .is_empty()
-    );
+    assert!(edit.live_holds.is_empty());
+    assert!(!edit.live_hold_ids.is_empty());
 
-    // MCP before the first hook: the hook adopts the MCP session, and is still refused once.
-    touch(&*store, &carol, &["src/a.rs"], T0 + 6);
+    // MCP before the first hook: MCP already noted alice and bob; the hook adopts the session and
+    // stays silent for those same holds.
+    let carol_mcp = touch(&*store, &carol, &["src/a.rs"], T0 + 6);
+    assert_eq!(carol_mcp.live_holds.len(), 2);
+    assert!(
+        carol_mcp
+            .live_holds
+            .iter()
+            .all(|o| o.your_paths == ["src/a.rs"])
+    );
     let adopted = hook_touch(&*store, &carol, "t", &["src/a.rs"], T0 + 7);
-    // One overlap per holder: alice and bob both hold it by now.
-    assert_eq!(adopted.denied.len(), 2);
-    assert!(adopted.denied.iter().all(|o| o.your_paths == ["src/a.rs"]));
-
-    // A file a refusing edit checked while nobody else held it is never refused later.
-    let dave = agent(&*store, 4, "d");
-    hook_touch(&*store, &alice, "s", &["src/z.rs"], T0 + 8);
-    let late = hook_touch(&*store, &dave, "u", &["src/z.rs"], T0 + 9);
-    assert_eq!(late.denied.len(), 1);
-    hook_touch(&*store, &dave, "u", &["src/z.rs"], T0 + 10);
-    assert!(
-        hook_touch(&*store, &alice, "s", &["src/z.rs"], T0 + 11)
-            .denied
-            .is_empty()
-    );
+    assert!(adopted.live_holds.is_empty());
 }
 
 macro_rules! conformance {
@@ -1136,16 +1089,15 @@ conformance!(
     inactive_tokens_are_refused,
     the_path_cap_keeps_the_call_paths,
     sessions_hold_files_and_never_the_defaults,
-    the_first_contested_edit_is_refused_and_a_repeat_passes,
-    a_file_held_through_mcp_is_still_refused_on_the_first_hook_edit,
-    a_refused_file_stays_acknowledged_after_its_hold_lapses,
-    a_repeat_passes_only_while_the_same_hold_keeps_the_file,
+    the_first_contested_edit_is_noted_once_and_passes_through,
+    a_file_noted_through_mcp_is_not_noted_again_on_the_first_hook_edit,
+    a_noted_file_stays_acknowledged_after_its_own_hold_lapses,
+    a_live_hold_note_fires_again_for_a_new_holder,
     every_touch_keeps_last_active_fresh,
-    work_holds_refuse_like_session_holds,
+    work_holds_note_like_session_holds,
     no_notice_to_ones_own_other_connection,
-    directories_and_other_sessions_files_are_never_refused,
-    refusals_are_rate_limited,
-    the_same_token_is_not_refused_by_its_mcp_only_session,
+    directories_and_exact_files_both_note_once_per_matched_spec,
+    the_same_token_is_not_warned_by_its_mcp_only_session,
     a_hold_ends_at_the_cap_or_when_idle,
     other_repositories_stay_apart,
     activity_is_scoped_newest_first_and_limited,
@@ -1166,30 +1118,31 @@ async fn advice_flow(state: &HubState, [alice, bob, carol]: [Principal; 3]) {
     let clean = announce_for(state, &alice, hook("s", &["src/a.rs"]))
         .await
         .unwrap();
-    assert_eq!((clean.text.as_str(), clean.stop), ("", false));
+    assert_eq!(clean.text, "");
 
-    // The same exact file: STOP, once.
-    let stop = announce_for(state, &bob, call("mcp", None, &["src/a.rs"]))
+    // The same exact file: one-time live-hold note, never STOP.
+    let noted = announce_for(state, &bob, call("mcp", None, &["src/a.rs"]))
         .await
         .unwrap();
-    assert!(stop.stop);
     assert!(
-        stop.text
-            .starts_with("AgentSCM: another agent is already working on src/a.rs.")
+        noted
+            .text
+            .starts_with("AgentSCM: another session is working on src/a.rs; this edit is allowed."),
+        "{}",
+        noted.text
     );
     assert!(
-        stop.text.contains("user1's Claude Code session ") && !stop.text.contains("alice-agent"),
+        noted.text.contains("user1's Claude Code session ") && !noted.text.contains("alice-agent"),
         "{}",
-        stop.text
+        noted.text
     );
     let repeat = announce_for(state, &bob, call("mcp", None, &["src/a.rs"]))
         .await
         .unwrap();
-    assert_eq!((repeat.text.as_str(), repeat.stop), ("", false));
+    assert_eq!(repeat.text, "");
 
     // Alice learns of bob at her next call: FYI only.
     let beat = announce_for(state, &alice, hook("s", &[])).await.unwrap();
-    assert!(!beat.stop);
     assert!(
         beat.text
             .starts_with("AgentSCM: other work overlaps src/a.rs."),
@@ -1223,13 +1176,13 @@ async fn advice_flow(state: &HubState, [alice, bob, carol]: [Principal; 3]) {
         .await
         .unwrap();
     assert!(
-        !inside.stop && inside.text.contains("src/c/d.rs") && inside.text.contains("src/**"),
+        inside.text.contains("src/c/d.rs") && inside.text.contains("src/**"),
         "{}",
         inside.text
     );
 
-    // A hook call before an edit gets the refusal reason, not advice, and holds nothing.
-    let refused = announce_for(
+    // A hook call before an edit goes through with a live-hold note, never a refusal.
+    let allowed = announce_for(
         state,
         &carol,
         SessionCall {
@@ -1239,33 +1192,33 @@ async fn advice_flow(state: &HubState, [alice, bob, carol]: [Principal; 3]) {
     )
     .await
     .unwrap();
-    let reason = refused.deny.unwrap();
     assert!(
-        reason.starts_with("AgentSCM: this edit to src/a.rs was not applied"),
-        "{reason}"
+        allowed
+            .text
+            .starts_with("AgentSCM: another session is working on src/a.rs; this edit is allowed."),
+        "{}",
+        allowed.text
     );
     assert!(
-        reason.contains("user1's Claude Code session ")
-            && reason.contains(", last active")
-            && !reason.contains("alice-agent"),
-        "{reason}"
+        allowed.text.contains("user1's Claude Code session ")
+            && !allowed.text.contains("alice-agent"),
+        "{}",
+        allowed.text
     );
-    assert!(reason.contains("AgentSCM holder intent"), "{reason}");
-    assert!(refused.text.is_empty() && !refused.stop);
-    assert!(refused.touched.intent.is_none());
+    assert!(allowed.touched.intent.is_some());
 
-    // Status: others and pull requests, without bob's own intent.
+    // Status: others and pull requests, without bob's own intent (alice, carol's Work, carol's hook session).
     let own = bob_intent(state, &bob).await;
     let others = others_for(state, &bob, Some(&own), false).await.unwrap();
     assert!(
-        others.starts_with("AgentSCM: 2 other agents working in acme/widgets"),
+        others.starts_with("AgentSCM: 3 other agents working in acme/widgets"),
         "{others}"
     );
     let status = status_for(state, &bob, call("mcp", None, &[]))
         .await
         .unwrap();
     assert!(
-        status.contains("2 other agents") && status.ends_with("AgentSCM: no open pull requests.")
+        status.contains("3 other agents") && status.ends_with("AgentSCM: no open pull requests.")
     );
 
     // Done releases; a second done finds nothing.
@@ -1273,11 +1226,11 @@ async fn advice_flow(state: &HubState, [alice, bob, carol]: [Principal; 3]) {
     assert!(!done_for(state, &alice, Some("s".into())).await.unwrap());
     let after = others_for(state, &bob, Some(&own), false).await.unwrap();
     assert!(
-        after.starts_with("AgentSCM: 1 other agent working"),
+        after.starts_with("AgentSCM: 2 other agents working"),
         "{after}"
     );
     let empty = others_for(state, &alice, None, false).await.unwrap();
-    assert!(empty.starts_with("AgentSCM: 2 other agents"), "{empty}");
+    assert!(empty.starts_with("AgentSCM: 3 other agents"), "{empty}");
 }
 
 async fn bob_intent(state: &HubState, bob: &Principal) -> String {

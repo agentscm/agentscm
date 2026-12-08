@@ -60,9 +60,9 @@ use super::external_runs::{
     ExternalSource, supersedes,
 };
 use super::handoff::{
-    Answered, Asked, HandoffNote, HandoffParty, HandoffView, MAX_OPEN, PER_TOUCH, Request,
-    SessionRef, Verdict, Via, answer_kind, clean_note, cutoff, file_key, grant_call, grant_release,
-    judge, remaining, still_holds, view_state,
+    Answered, Asked, HandoffNote, HandoffParty, HandoffView, PER_TOUCH, Request, SessionRef,
+    Verdict, Via, answer_kind, clean_note, cutoff, file_key, grant_call, grant_release, judge,
+    remaining, still_holds, view_state,
 };
 use super::insights::{
     CostGroup, HistoryPoint, InsightCursor, InsightInput, InsightPage, InsightQuery, MAX_HISTORY,
@@ -105,14 +105,15 @@ use super::session_lifecycle::{
 };
 use super::skills::{EvidenceRow, RunHead, SkillAdoption};
 use super::store::{
-    ACTIVITY_KINDS, ActivityEvent, AgentToken, BROWSER_SESSION_MAX_SECONDS, Event, ForgeIdentity,
-    HubEvent, LIST_LIMIT, LOCAL_CI_SELECT, LocalCiDevice, LocalCiDeviceWrite, LocalCiPlan,
-    LocalCiRefusal, LocalCiRequest, LocalCiRow, MAX_BROWSER_SESSIONS, NAMED_MIGRATIONS,
-    NewAgentToken, Principal, PromiseInputScope, RenameRepair, SESSION_START_RETAIN_SECONDS,
-    SESSION_STARTS_MAX, SLIDE_STEP_SECONDS, SessionView, Store, TokenDigest, User,
-    check_session_start, event_limit, like_pattern, local_ci_label, lower_hex_of, new_id,
-    owner_session, pending, plan_local_ci_change, plan_local_ci_enroll, plan_named,
-    repository_scope, search_number, session_key, unix_now, validate_display_name, validate_login,
+    ACTIVITY_KINDS, ActivityEvent, AgentToken, BROWSER_SESSION_MAX_SECONDS, ContestedNoticeRow,
+    Event, ForgeIdentity, HubEvent, LIST_LIMIT, LOCAL_CI_SELECT, LocalCiDevice, LocalCiDeviceWrite,
+    LocalCiPlan, LocalCiRefusal, LocalCiRequest, LocalCiRow, MAX_BROWSER_SESSIONS,
+    NAMED_MIGRATIONS, NewAgentToken, Principal, PromiseInputScope, RenameRepair,
+    SESSION_START_RETAIN_SECONDS, SESSION_STARTS_MAX, SLIDE_STEP_SECONDS, SessionView, Store,
+    TokenDigest, User, check_session_start, event_limit, like_pattern, local_ci_label,
+    lower_hex_of, new_id, owner_session, pending, plan_local_ci_change, plan_local_ci_enroll,
+    plan_named, repository_scope, search_number, session_key, unix_now, validate_display_name,
+    validate_login,
 };
 use super::why::{self, WhyAnswer, WhyPullRequest, WhyRelation, WhySubject};
 use super::work::{
@@ -688,6 +689,7 @@ fn intent_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<(Intent, String, Opti
             started_at: row.get(19)?,
             claim_status: None,
             last_checkin_at: None,
+            latest_checkpoint: None,
         },
         row.get(16)?,
         row.get(17)?,

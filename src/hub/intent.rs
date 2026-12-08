@@ -84,6 +84,8 @@ pub struct Intent {
     /// Last check-in time for a Work hold (`reported_at.unwrap_or(last_checkin_at)`), `None` for
     /// session and REST intents.
     pub last_checkin_at: Option<i64>,
+    /// Summary of the Work's latest checkpoint (`None` for session/REST intents or Work with none).
+    pub latest_checkpoint: Option<String>,
 }
 
 /// A live intent of someone else that overlaps an announce; paths are display specs.
@@ -532,10 +534,10 @@ pub(super) fn is_work_hold(id: &str) -> bool {
     id.starts_with("wrk_")
 }
 
-/// A Work's held reservation as the hold refusals, asks and notices read (#353): its id, lead
-/// token and session, title as the task and `scope` (index keys) as its paths. `session` is the
-/// lead session's stored modes (JSON) and first-seen time; a lead with no live session reads as
-/// `work`, so the hold still refuses.
+/// A Work's held reservation as hold notices and asks read (#353): its id, lead token and
+/// session, title as the task, `scope` (index keys) as its paths and latest checkpoint summary.
+/// `session` is the lead session's stored modes (JSON) and first-seen time; a lead with no live
+/// session reads as `work`.
 pub(super) fn work_hold_intent(
     item: &super::work::WorkItem,
     scope: &[String],
@@ -570,6 +572,7 @@ pub(super) fn work_hold_intent(
         started_at,
         claim_status: Some(claim_status),
         last_checkin_at: Some(item.reported_at.unwrap_or(item.last_checkin_at)),
+        latest_checkpoint: item.current.as_ref().map(|c| c.summary.clone()),
     })
 }
 
@@ -577,6 +580,12 @@ impl Intent {
     /// Whether this hold represents a Work whose effective claim is stale.
     pub(super) fn is_stale_work_hold(&self) -> bool {
         is_work_hold(&self.id) && self.claim_status == Some(super::work::ClaimStatus::Stale)
+    }
+
+    /// Whether this intent is a live session or Work hold (as opposed to a stale Work hold or a
+    /// REST-only intent).
+    pub(super) fn is_live_hold(&self) -> bool {
+        !self.via.is_empty() && !self.is_stale_work_hold()
     }
     /// `{key, name, kind, started_at}` naming the holding session, never its id; null for REST.
     fn session_json(&self) -> Value {

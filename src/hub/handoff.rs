@@ -365,14 +365,14 @@ impl Event {
         path: &str,
         note: Option<&str>,
         holder: &Intent,
-        (auto, via): (bool, Via),
+        via: Via,
     ) -> Result<Self> {
         let to_session = holder
             .session
             .as_deref()
             .map(|session| SessionRef::new(&holder.token, session, &holder.via).json());
         let mut data = json!({"request": request, "paths": [path], "note": note, "session": session,
-            "auto": auto,
+            "auto": false,
             "to": {"agent": holder.agent, "login": holder.owner.login, "session": to_session}});
         if let Some(via) = via.tag() {
             data["via"] = json!(via);

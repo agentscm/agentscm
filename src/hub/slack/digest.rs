@@ -132,7 +132,7 @@ impl Slack {
                 .map(digest::hot_path_line)
                 .collect();
             blocks.push(section(&format!(
-                "Paths with the most refused or repeated edits\n{}",
+                "Paths with the most collisions\n{}",
                 listed(&lines)
             )));
         }

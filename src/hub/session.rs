@@ -32,10 +32,7 @@ pub(super) const DEFAULT_TASK: &str = "task unknown";
 pub const MAX_SESSION_PATHS: usize = 50;
 /// An intent never outlives this since it was created, however often its session is touched.
 pub const HOLD_CAP_SECONDS: i64 = 1800;
-/// Refusals per session within `DENY_WINDOW_SECONDS`; past it edits pass with the normal advice.
-const DENY_LIMIT: usize = 3;
-const DENY_WINDOW_SECONDS: i64 = 600;
-/// Bounds the stored refused paths of a session.
+/// Bounds the stored hold-note dedup markers of a session.
 const MAX_DENIED: usize = 200;
 const MAX_VIA_AGENT_BYTES: usize = 32;
 pub(super) const NOTICES_PER_TOUCH: usize = 100;
@@ -53,8 +50,8 @@ pub struct SessionCall {
     pub task: Option<String>,
     /// Files to add (repo-relative; no `dir/**`). May be empty: a pure heartbeat.
     pub paths: Vec<String>,
-    /// The caller can refuse the edit (a hook before the edit): a contested file's first
-    /// attempt is refused instead of held.
+    /// The caller runs before an edit and can refuse it (used for `WORK_UNDECLARED`,
+    /// `LEASE_LAPSED`, `EDIT_UNLINKED`, and checkout conflicts; live and stale holds never refuse).
     pub deny: bool,
     /// The caller can show the reply's text to the agent; handoffs are delivered only then.
     pub report: bool,
@@ -68,33 +65,30 @@ pub struct Touched {
     pub intent: Option<Intent>,
     /// Display specs this call added that the session's intent did not already hold (live or expired).
     pub added: Vec<String>,
-    /// Overlaps from the announce whose `your_paths` intersect `added`, with `your_paths` cut to `added`.
+    /// Overlaps from the announce whose `your_paths` intersect `added`, with `your_paths` cut to `added`
+    /// (REST intents and agreed shared overlaps; live and stale holds are reported in `live_holds`
+    /// and `stale_holds`).
     pub overlaps: Vec<Overlap>,
     /// `intent_notice` / `pr_notice` events addressed to the session's intent after its cursor
     /// (oldest first, at most 100); the cursor moves past them.
     pub notices: Vec<HubEvent>,
-    /// Overlaps (their exact file is one of `your_paths`) that made this call refuse its paths;
-    /// they were neither held nor added. Empty when the call was not refused.
-    pub denied: Vec<Overlap>,
-    /// Files refused earlier that this call repeats: let through, held, no overlap reported.
-    pub repeated: Vec<String>,
-    /// Contested files passed because the session was refused `DENY_LIMIT` times recently.
-    pub rate_limited: bool,
-    /// Handoff requests to this session and answers to its requests, each told once; none
-    /// while the call was refused.
+    /// Handoff requests to this session and answers to its requests, each told once.
     pub handoffs: Vec<HandoffNote>,
-    /// Refused files this call asked the holder to hand over (best effort), each with the holder
-    /// it asked.
-    pub requested: Vec<(String, Intent)>,
     /// Same-owner notice that this touch kept a lead whose recorded token or
     /// agent label did not match the caller. Empty when nothing was carried.
     pub lead_notes: Vec<String>,
     /// Stale Work holds whose one-time note is due on this touch (at most once per session per
-    /// holder, never spent when the touch was refused).
+    /// holder).
     pub stale_holds: Vec<Overlap>,
     /// Every stale Work id overlapping this touch's files (whether noted now or earlier in this
-    /// session), so `waiter_overlap` and `WORK_UNDECLARED` stay out of the way.
+    /// session), so `WORK_UNDECLARED` stays out of the way.
     pub stale_work_ids: BTreeSet<String>,
+    /// Live holds whose one-time note is due on this touch (at most once per session per holder
+    /// and matched path spec).
+    pub live_holds: Vec<Overlap>,
+    /// Every live hold id overlapping this touch's files (whether noted now or earlier in this
+    /// session), so `WORK_UNDECLARED` stays out of the way.
+    pub live_hold_ids: BTreeSet<String>,
 }
 
 /// What ending a session did, all in one transaction.
@@ -110,12 +104,8 @@ pub struct SessionEnd {
 
 pub struct Advice {
     pub touched: Touched,
-    /// Hub-rendered warning text; empty when nothing overlaps.
+    /// Hub-rendered advisory text; empty when nothing overlaps.
     pub text: String,
-    /// Some overlap is an exact file another agent is already editing.
-    pub stop: bool,
-    /// The refusal reason when the call's edit was refused (then `text` is empty).
-    pub deny: Option<String>,
 }
 
 /// A call after validation: `keys` are the sorted, deduplicated index keys of its paths.
@@ -136,12 +126,8 @@ pub(super) struct Row {
     /// Canonical JSON array.
     pub via: String,
     pub cursor: i64,
-    /// JSON array of the paths whose first contested edit was refused.
+    /// JSON array of remembered hold-note dedup markers.
     pub denied: String,
-    /// JSON array of unix seconds of recent refusals.
-    pub deny_times: String,
-    /// JSON array of held paths that no refusing pre-edit check has seen yet.
-    pub unchecked: String,
     /// JSON array of the display specs a session with Work has touched; `[]` without Work,
     /// whose files are in its intent instead.
     pub touched: String,
@@ -392,53 +378,17 @@ pub(super) fn same_agent(token: &str, via: &[String], other: &Intent) -> bool {
     other.token == token && (mcp_only(via) || mcp_only(&other.via))
 }
 
-/// The other agents' intents that hold, as the very same file, one of `keys`: one overlap each,
-/// `their_paths` and `your_paths` being those files. Sorted by intent id. A hold of the caller's
-/// own owner is not contested: that edit is allowed and `advice::warn` notes the other session.
-fn contested(
-    (token, owner): (&str, &str),
-    via: &[String],
-    keys: &[String],
-    intents: Vec<Intent>,
-) -> Vec<Overlap> {
-    let mut found: Vec<Overlap> = intents
-        .into_iter()
-        // Only live session/Work holds of another owner refuse; stale Work holds pass through with
-        // a one-time note, and REST intents stay notes.
-        .filter(|intent| {
-            !intent.via.is_empty()
-                && intent.owner.id != owner
-                && !same_agent(token, via, intent)
-                && !intent.is_stale_work_hold()
-        })
-        .filter_map(|intent| {
-            let both: Vec<String> = keys
-                .iter()
-                .filter(|key| intent.paths.contains(key))
-                .cloned()
-                .collect();
-            (!both.is_empty()).then(|| Overlap {
-                agreed_paths: Vec::new(),
-                intent,
-                their_paths: both.clone(),
-                your_paths: both,
-            })
-        })
-        .collect();
-    found.sort_by(|a, b| a.intent.id.cmp(&b.intent.id));
-    found
-}
-
-/// Stale Work holds (exact file or folder) overlapping any of `keys`, sorted by Work id.
-fn stale_overlaps(
+/// Matching holds (exact file or folder) overlapping any of `keys`, sorted by intent/Work id.
+fn matching_overlaps(
     token: &str,
     via: &[String],
     keys: &[String],
     intents: &[Intent],
+    predicate: impl Fn(&Intent) -> bool,
 ) -> Vec<Overlap> {
     let mut found: Vec<Overlap> = intents
         .iter()
-        .filter(|intent| intent.is_stale_work_hold() && !same_agent(token, via, intent))
+        .filter(|intent| predicate(intent) && !same_agent(token, via, intent))
         .filter_map(|intent| {
             let your: Vec<String> = keys
                 .iter()
@@ -471,144 +421,72 @@ fn stale_overlaps(
     found
 }
 
-/// The one session a refused call asked, to be named in its refusal; `None` when it asked
-/// several (the wording stays generic) or none.
-pub fn asked_holder(requested: &[(String, Intent)]) -> Option<&Intent> {
-    let (_, first) = requested.first()?;
-    requested
-        .iter()
-        .all(|(_, holder)| holder.id == first.id)
-        .then_some(first)
+/// Stale Work holds (exact file or folder) overlapping any of `keys`, sorted by Work id.
+fn stale_overlaps(
+    token: &str,
+    via: &[String],
+    keys: &[String],
+    intents: &[Intent],
+) -> Vec<Overlap> {
+    matching_overlaps(token, via, keys, intents, Intent::is_stale_work_hold)
 }
 
-/// What to do with the files a call edits for the first time, given the session's refusals so far.
-#[derive(Debug, PartialEq, Eq)]
-pub(super) struct Decision {
-    /// Contested files to refuse now; when non-empty the whole call is refused.
-    pub deny: Vec<String>,
-    /// Files refused before that this call repeats.
-    pub repeat: Vec<String>,
-    /// Contested files that pass because the session was refused too often recently.
-    pub rate_limited: bool,
+/// Live session or Work holds (exact file or folder) overlapping any of `keys`, sorted by id.
+fn live_overlaps(token: &str, via: &[String], keys: &[String], intents: &[Intent]) -> Vec<Overlap> {
+    matching_overlaps(token, via, keys, intents, Intent::is_live_hold)
 }
 
-/// `first` are the call's files no refusing call has checked yet, `denied` the files refused before,
-/// `contested` those of `first` held by a hold this session was not refused for (the others are
-/// repeats).
-pub(super) fn decide(
-    denied: &[String],
-    times: &[i64],
-    first: &[String],
-    contested: &[String],
-    now: i64,
-) -> Decision {
-    let repeat: Vec<String> = first
-        .iter()
-        .filter(|key| denied.contains(key))
-        .cloned()
-        .collect();
-    let recent = times.iter().filter(|at| **at > now - DENY_WINDOW_SECONDS);
-    let limited = recent.count() >= DENY_LIMIT;
-    if contested.is_empty() || limited {
-        return Decision {
-            deny: Vec::new(),
-            repeat,
-            rate_limited: limited && !contested.is_empty(),
-        };
-    }
-    // A refused call applies nothing, so its repeats stay refused.
-    Decision {
-        deny: contested.to_vec(),
-        repeat: Vec::new(),
-        rate_limited: false,
-    }
-}
-
-/// A touch's plan after the warn-once check.
+/// A touch's plan after checking stale and live holds.
 pub(super) struct Guarded {
     pub step: Step,
-    denied: Vec<Overlap>,
-    repeated: Vec<String>,
-    rate_limited: bool,
     stale_holds: Vec<Overlap>,
     stale_work_ids: BTreeSet<String>,
-    /// The session row's new `denied`, `deny_times` and `unchecked`.
+    live_holds: Vec<Overlap>,
+    live_hold_ids: BTreeSet<String>,
+    /// The session row's new `denied` (remembered stale/live hold notes).
     pub denied_json: String,
-    pub times_json: String,
-    pub unchecked_json: String,
 }
 
 /// Sentinel prefix for a remembered stale-hold note in `hub_sessions.denied`. Leading NUL cannot
-/// appear in any repository path, so it never collides with file refusals.
+/// appear in any repository path, so it never collides with older entries.
 const STALE_NOTE_PREFIX: &str = "\0stale\0";
+
+/// Sentinel prefix for a remembered live-hold note in `hub_sessions.denied`, keyed per
+/// `(holder_id, matched_spec)`.
+const LIVE_NOTE_PREFIX: &str = "\0live\0";
 
 fn stale_note_entry(work_id: &str) -> String {
     format!("{STALE_NOTE_PREFIX}{work_id}")
 }
 
-fn is_stale_note_entry(entry: &str) -> bool {
-    entry.starts_with(STALE_NOTE_PREFIX)
-}
-
-/// A remembered refusal: the file and the hold (intent) it was refused for. A repeat passes only
-/// while that hold keeps the file, so a new holder or a fresh hold is refused once again.
-fn refusal(key: &str, hold: &str) -> String {
-    format!("{key}\n{hold}")
-}
-
-/// The file of a remembered refusal; one stored before holds were recorded is the bare file.
-fn refused_file(entry: &str) -> &str {
-    entry.split('\n').next().unwrap_or(entry)
+fn live_note_entry(hold_id: &str, spec: &str) -> String {
+    format!("{LIVE_NOTE_PREFIX}{hold_id}\0{spec}")
 }
 
 fn list<T: DeserializeOwned>(json: &str) -> Result<Vec<T>> {
     serde_json::from_str(json).map_err(|error| HubError::Unavailable(error.to_string()))
 }
 
-/// Warn-once for a deny-capable call: a contested file's first attempt under each hold is refused
-/// (the call then only heartbeats the held intent), a repeat passes while the same hold keeps it.
-/// A file the session already holds through a call that cannot refuse (MCP, a hook after the
-/// edit) counts as a first attempt until a refusing call has checked it. `load` returns the live intents of other holders
-/// overlapping the keys it is given.
+/// Warn-once hold check: neither stale nor live holds refuse edits. Each stale Work hold is noted
+/// at most once per session per holder; each live hold is noted at most once per session per
+/// `(holder_id, matched_spec)` on a reporting call. `load` returns the holds of other sessions
+/// overlapping the keys it is given (with agreed shared-overlap paths already removed).
 pub(super) fn guard(
-    (token, owner): (&str, &str),
+    token: &str,
     row: Option<&Row>,
-    held: Option<&Held>,
     step: Step,
     call: &Checked,
-    now: i64,
     load: impl FnOnce(&[String]) -> Result<Vec<Intent>>,
 ) -> Result<Guarded> {
     let mut denied: Vec<String> = row.map_or(Ok(Vec::new()), |row| list(&row.denied))?;
-    let mut times: Vec<i64> = row.map_or(Ok(Vec::new()), |row| list(&row.deny_times))?;
-    times.retain(|at| *at > now - DENY_WINDOW_SECONDS);
-    let mut unchecked: Vec<String> = row.map_or(Ok(Vec::new()), |row| list(&row.unchecked))?;
     let mut out = Guarded {
         step,
-        denied: Vec::new(),
-        repeated: Vec::new(),
-        rate_limited: false,
         stale_holds: Vec::new(),
         stale_work_ids: BTreeSet::new(),
+        live_holds: Vec::new(),
+        live_hold_ids: BTreeSet::new(),
         denied_json: String::new(),
-        times_json: String::new(),
-        unchecked_json: String::new(),
     };
-    // Files hold no directories, so a display spec is its key.
-    let first: Vec<String> = call
-        .keys
-        .iter()
-        .filter(|key| out.step.added.contains(key) || unchecked.contains(key))
-        .cloned()
-        .collect();
-    if !call.deny {
-        // Left for the first refusing edit to check.
-        for key in &out.step.added {
-            if !unchecked.contains(key) {
-                unchecked.push(key.clone());
-            }
-        }
-    }
     if !call.keys.is_empty() && (call.deny || call.report) {
         let loaded = load(&call.keys)?;
         let stale = stale_overlaps(token, &out.step.via, &call.keys, &loaded);
@@ -616,58 +494,12 @@ pub(super) fn guard(
             .iter()
             .map(|overlap| overlap.intent.id.clone())
             .collect();
-        if call.deny && !first.is_empty() {
-            // Only holds this session was not refused for count; the others are repeats.
-            let found: Vec<Overlap> = contested((token, owner), &out.step.via, &first, loaded)
-                .into_iter()
-                .filter_map(|mut overlap| {
-                    let hold = overlap.intent.id.clone();
-                    overlap
-                        .your_paths
-                        .retain(|key| !denied.contains(&refusal(key, &hold)));
-                    overlap.their_paths.clone_from(&overlap.your_paths);
-                    (!overlap.your_paths.is_empty()).then_some(overlap)
-                })
-                .collect();
-            let keys: BTreeSet<String> = found
-                .iter()
-                .flat_map(|overlap| overlap.your_paths.clone())
-                .collect();
-            let keys: Vec<String> = keys.into_iter().collect();
-            let earlier: Vec<String> = denied
-                .iter()
-                .filter(|entry| !is_stale_note_entry(entry))
-                .map(|entry| refused_file(entry).to_owned())
-                .collect();
-            let decision = decide(&earlier, &times, &first, &keys, now);
-            if decision.deny.is_empty() {
-                out.repeated = decision.repeat;
-                out.rate_limited = decision.rate_limited;
-                unchecked.retain(|key| !first.contains(key));
-            } else {
-                out.step = plan(
-                    row,
-                    held,
-                    &Checked {
-                        keys: Vec::new(),
-                        ..call.clone()
-                    },
-                    now,
-                )?;
-                denied.extend(found.iter().flat_map(|overlap| {
-                    overlap
-                        .your_paths
-                        .iter()
-                        .map(|key| refusal(key, &overlap.intent.id))
-                }));
-                out.denied = found;
-                if denied.len() > MAX_DENIED {
-                    denied.drain(..denied.len() - MAX_DENIED);
-                }
-                times.push(now);
-            }
-        }
-        if !out.refused() && call.report && !stale.is_empty() {
+        let live = live_overlaps(token, &out.step.via, &call.keys, &loaded);
+        out.live_hold_ids = live
+            .iter()
+            .map(|overlap| overlap.intent.id.clone())
+            .collect();
+        if call.report {
             for overlap in stale {
                 let entry = stale_note_entry(&overlap.intent.id);
                 if !denied.contains(&entry) {
@@ -675,57 +507,48 @@ pub(super) fn guard(
                     out.stale_holds.push(overlap);
                 }
             }
-            // ponytail: stale-note markers share `hub_sessions.denied`'s 200-entry cap with file
-            // refusals to avoid a schema migration; >200 distinct stale Work holds in one session
-            // can evict older entries.
+            for overlap in live {
+                let mut unseen_their = Vec::new();
+                for spec in overlap.their_paths {
+                    let entry = live_note_entry(&overlap.intent.id, &spec);
+                    if !denied.contains(&entry) {
+                        denied.push(entry);
+                        unseen_their.push(spec);
+                    }
+                }
+                if !unseen_their.is_empty() {
+                    let your: Vec<String> = overlap
+                        .your_paths
+                        .into_iter()
+                        .filter(|key| {
+                            unseen_their
+                                .iter()
+                                .any(|spec| super::intent::overlaps(key_of(spec), key))
+                        })
+                        .collect();
+                    if !your.is_empty() {
+                        out.live_holds.push(Overlap {
+                            agreed_paths: Vec::new(),
+                            intent: overlap.intent,
+                            their_paths: unseen_their,
+                            your_paths: your,
+                        });
+                    }
+                }
+            }
+            // ponytail: stale- and live-note markers share `hub_sessions.denied`'s 200-entry cap
+            // to avoid a schema migration; >200 distinct (holder, spec) pairs in one session can
+            // evict older entries.
             if denied.len() > MAX_DENIED {
                 denied.drain(..denied.len() - MAX_DENIED);
             }
         }
     }
-    unchecked.retain(|key| out.step.keys.contains(key));
     out.denied_json = json!(denied).to_string();
-    out.times_json = json!(times).to_string();
-    out.unchecked_json = json!(unchecked).to_string();
     Ok(out)
 }
 
 impl Guarded {
-    /// The call's paths were refused.
-    pub(super) fn refused(&self) -> bool {
-        !self.denied.is_empty()
-    }
-
-    /// The files the refused call was refused for, in key order.
-    pub(super) fn denied_keys(&self) -> Vec<String> {
-        let keys: BTreeSet<&String> = self.denied.iter().flat_map(|o| &o.your_paths).collect();
-        keys.into_iter().cloned().collect()
-    }
-
-    /// Each refused file with the hold (intent) it was refused for.
-    pub(super) fn refused_holds(&self) -> Vec<(String, String)> {
-        self.denied
-            .iter()
-            .flat_map(|o| {
-                o.your_paths
-                    .iter()
-                    .map(|k| (k.clone(), o.intent.id.clone()))
-            })
-            .collect()
-    }
-
-    /// The events of the check, to append in the touch's transaction.
-    pub(super) fn events(&self, token: &str, session: &str) -> Result<Vec<Event>> {
-        let mut events = Vec::new();
-        if !self.denied.is_empty() {
-            events.push(Event::edit_denied(token, session, &self.denied)?);
-        }
-        if !self.repeated.is_empty() {
-            events.push(Event::edit_repeated(token, session, &self.repeated)?);
-        }
-        Ok(events)
-    }
-
     /// The result of the call; `announced` is the announce of `step.new`, if one was made.
     #[allow(clippy::too_many_arguments)]
     pub(super) fn touched(
@@ -735,16 +558,14 @@ impl Guarded {
         announced: Option<Announced>,
         notices: Vec<HubEvent>,
         handoffs: Vec<HandoffNote>,
-        requested: Vec<(String, Intent)>,
         lead_notes: Vec<String>,
     ) -> Touched {
         let Self {
             step,
-            denied,
-            repeated,
-            rate_limited,
             stale_holds,
             stale_work_ids,
+            live_holds,
+            live_hold_ids,
             ..
         } = self;
         let (intent, overlaps) = match announced {
@@ -752,17 +573,27 @@ impl Guarded {
                 let mut intent = announced.intent;
                 // Read before the session row was written, so it cannot show this call's modes.
                 intent.via.clone_from(&step.via);
-                let reported: Vec<String> = step
-                    .added
-                    .iter()
-                    .filter(|spec| !repeated.contains(spec))
-                    .cloned()
+                let overlaps = only_added(announced.overlaps, &step.added)
+                    .into_iter()
+                    .filter_map(|mut overlap| {
+                        if same_agent(token, &step.via, &overlap.intent)
+                            || overlap.intent.is_stale_work_hold()
+                        {
+                            return None;
+                        }
+                        // Non-agreed live holds are surfaced once through `live_holds`; keep only
+                        // agreed shared-overlap paths here so they still render as agreed.
+                        if overlap.intent.is_live_hold() {
+                            overlap
+                                .your_paths
+                                .retain(|path| overlap.agreed_paths.contains(path));
+                            if overlap.your_paths.is_empty() {
+                                return None;
+                            }
+                        }
+                        Some(overlap)
+                    })
                     .collect();
-                let mut overlaps = only_added(announced.overlaps, &reported);
-                overlaps.retain(|overlap| {
-                    !same_agent(token, &step.via, &overlap.intent)
-                        && !overlap.intent.is_stale_work_hold()
-                });
                 (Some(intent), overlaps)
             }
             None => (None, Vec::new()),
@@ -774,14 +605,12 @@ impl Guarded {
             added: step.added,
             overlaps,
             notices,
-            denied,
-            repeated,
-            rate_limited,
             handoffs,
-            requested,
             lead_notes,
             stale_holds,
             stale_work_ids,
+            live_holds,
+            live_hold_ids,
         }
     }
 }
@@ -803,18 +632,6 @@ impl Event {
     pub(super) fn session_ended(token: &str, session: &str) -> Result<Self> {
         let data = json!({"token": token, "session": session});
         Self::new("session_ended", token, data)
-    }
-
-    fn edit_denied(token: &str, session: &str, denied: &[Overlap]) -> Result<Self> {
-        let paths: BTreeSet<&String> = denied.iter().flat_map(|o| &o.your_paths).collect();
-        let holders: Vec<&String> = denied.iter().map(|o| &o.intent.id).collect();
-        let data = json!({"token": token, "session": session, "paths": paths, "holders": holders});
-        Self::new("edit_denied", token, data)
-    }
-
-    fn edit_repeated(token: &str, session: &str, paths: &[String]) -> Result<Self> {
-        let data = json!({"token": token, "session": session, "paths": paths});
-        Self::new("edit_repeated", token, data)
     }
 
     pub(super) fn hold_expired(
@@ -1003,7 +820,7 @@ async fn announce_with<T: Send + 'static>(
     let token = principal.token_id.clone();
     let caller = principal.clone();
     let waiting = state.onboarding.waiting().waiting_leads(unix_now());
-    let (touched, read, holder_intents, prior) = blocking(state, move || {
+    let (touched, read, prior) = blocking(state, move || {
         let now = unix_now();
         let touched = store.touch_session_named_with_transport(
             &token,
@@ -1015,27 +832,10 @@ async fn announce_with<T: Send + 'static>(
         )?;
         let read = read(&*store, &touched);
         let prior = prior_changes(&*store, &caller, &touched, unix_now());
-        let holder_intents = if touched.denied.is_empty() && touched.overlaps.is_empty() {
-            None
-        } else {
-            Some(super::work_intent::for_overlaps(
-                &*store,
-                &token,
-                touched
-                    .denied
-                    .iter()
-                    .chain(&touched.overlaps)
-                    .map(|overlap| overlap.intent.clone()),
-                unix_now(),
-            ))
-        };
-        Ok((touched, read, holder_intents, prior))
+        Ok((touched, read, prior))
     })
     .await?;
     wake_notice_waiters(&NOTICES, &touched);
-    count(&DENIED, !touched.denied.is_empty());
-    count(&REPEATED, !touched.repeated.is_empty());
-    count(&RATE_LIMITED, touched.rate_limited);
     let mut pulls = Vec::new();
     let mut unknown = None;
     if !touched.added.is_empty() {
@@ -1056,7 +856,7 @@ async fn announce_with<T: Send + 'static>(
             }
         }
     }
-    let (mut text, stop) = advice::warn(&touched, &pulls, unix_now());
+    let mut text = advice::warn(&touched, &pulls, unix_now());
     if let Some(unknown) = unknown {
         if !text.is_empty() {
             text.push('\n');
@@ -1069,50 +869,9 @@ async fn announce_with<T: Send + 'static>(
         }
         text.push_str(note);
     }
-    let mut deny = (!touched.denied.is_empty()).then(|| {
-        // Say the holder was asked only when every refused file was.
-        let requested = !touched.requested.is_empty()
-            && touched
-                .denied
-                .iter()
-                .flat_map(|overlap| &overlap.your_paths)
-                .all(|path| touched.requested.iter().any(|(asked, _)| asked == path));
-        advice::deny_reason(
-            &touched.denied,
-            (
-                Some(&touched.session),
-                requested,
-                asked_holder(&touched.requested),
-            ),
-            unix_now(),
-        )
-    });
-    if let Some(holders) = holder_intents {
-        let data = super::work_intent::render_holders(&holders);
-        if let Some(deny) = &mut deny {
-            deny.push('\n');
-            deny.push_str(&data);
-        } else {
-            if !text.is_empty() {
-                text.push('\n');
-            }
-            text.push_str(&data);
-        }
-    }
-    Ok((
-        Advice {
-            touched,
-            text,
-            stop,
-            deny,
-        },
-        read,
-    ))
+    Ok((Advice { touched, text }, read))
 }
 
-static DENIED: AtomicU64 = AtomicU64::new(0);
-static REPEATED: AtomicU64 = AtomicU64::new(0);
-static RATE_LIMITED: AtomicU64 = AtomicU64::new(0);
 static FAIL_OPEN: AtomicU64 = AtomicU64::new(0);
 static UNDECLARED: AtomicU64 = AtomicU64::new(0);
 const LATENCIES: usize = 1024;
@@ -1164,8 +923,7 @@ pub(super) fn coordination() -> Value {
     times.sort_unstable();
     let p95 = times.len().saturating_mul(95).div_ceil(100).checked_sub(1);
     let load = |counter: &AtomicU64| counter.load(Ordering::Relaxed);
-    json!({"denied": load(&DENIED), "repeated": load(&REPEATED),
-        "rate_limited": load(&RATE_LIMITED), "fail_open": load(&FAIL_OPEN),
+    json!({"denied": 0, "repeated": 0, "rate_limited": 0, "fail_open": load(&FAIL_OPEN),
         "undeclared": load(&UNDECLARED),
         "hook_p95_ms": p95.map_or(0, |index| times[index])})
 }
@@ -1441,14 +1199,12 @@ mod tests {
             added: Vec::new(),
             overlaps: Vec::new(),
             notices: Vec::new(),
-            denied: Vec::new(),
-            repeated: Vec::new(),
-            rate_limited: false,
             handoffs: Vec::new(),
-            requested: Vec::new(),
             lead_notes: Vec::new(),
             stale_holds: Vec::new(),
             stale_work_ids: BTreeSet::new(),
+            live_holds: Vec::new(),
+            live_hold_ids: BTreeSet::new(),
         };
         let woken = |touched: &Touched| {
             let notified = waiters.notified();
@@ -1527,8 +1283,6 @@ mod tests {
             via: r#"["hook:claude"]"#.into(),
             cursor: 0,
             denied: "[]".into(),
-            deny_times: "[]".into(),
-            unchecked: "[]".into(),
             touched: "[]".into(),
         };
         let step = plan(Some(&row), None, &check(&call("mcp", &[])).unwrap(), 0).unwrap();
@@ -1609,26 +1363,6 @@ mod tests {
     }
 
     #[test]
-    fn decisions_refuse_once_repeat_and_rate_limit() {
-        let (a, b) = (strings(&["a.rs"]), strings(&["a.rs", "b.rs"]));
-        // Nothing contested: nothing refused, a refused file in the call is a repeat.
-        let free = decide(&[], &[], &b, &[], 1000);
-        assert_eq!((free.deny.is_empty(), free.repeat.is_empty()), (true, true));
-        let again = decide(&a, &[900], &b, &[], 1000);
-        assert_eq!((again.deny.is_empty(), again.repeat), (true, a.clone()));
-        // A contested file is refused, and then its repeats do not pass in the same call.
-        let first = decide(&a, &[], &b, &strings(&["b.rs"]), 1000);
-        assert_eq!((first.deny, first.repeat), (strings(&["b.rs"]), vec![]));
-        // Three refusals in ten minutes: the fourth passes, the window slides.
-        let times = [100, 200, 300];
-        let limited = decide(&[], &times, &a, &a, 400);
-        assert!(limited.deny.is_empty() && limited.rate_limited);
-        let later = decide(&[], &times, &a, &a, 100 + DENY_WINDOW_SECONDS);
-        assert_eq!(later.deny, a);
-        assert!(!decide(&[], &times, &a, &[], 400).rate_limited);
-    }
-
-    #[test]
     fn the_same_agent_is_an_mcp_only_session_of_the_same_token() {
         let theirs = |token: &str, via: &[&str]| {
             let mut intent = crate::hub::advice::test_intent("int_a", "t", &["a.rs"]);
@@ -1656,21 +1390,19 @@ mod tests {
         assert!(!same_agent("tok_1", &hook, &theirs("tok_2", &["mcp"])));
         assert!(!same_agent("tok_1", &hook, &theirs("tok_1", &[])));
         let keys = strings(&["a.rs", "b.rs"]);
-        // An intent without a session (the intent API) never refuses.
+        // An intent without a session (the REST intent API) is not a live hold; same-agent MCP is excluded.
         let held = vec![
             theirs("tok_2", &[]),
             theirs("tok_1", &["mcp"]),
             theirs("tok_2", &["hook:codex"]),
         ];
-        let found = contested(("tok_1", "usr_2"), &hook, &keys, held.clone());
+        let found = live_overlaps("tok_1", &hook, &keys, &held);
         assert_eq!(found.len(), 1);
         assert_eq!(found[0].your_paths, ["a.rs"]);
-        // The holder's own owner (`usr_1`) is noted, never refused.
-        assert!(contested(("tok_1", "usr_1"), &hook, &keys, held).is_empty());
     }
 
     #[test]
-    fn guard_lets_stale_work_holds_through_once_and_never_spends_them_on_a_refusal() {
+    fn guard_notes_stale_and_live_holds_once_without_refusal() {
         use crate::hub::work::ClaimStatus;
         let stale_work = |id: &str, paths: &[&str]| {
             let mut intent = crate::hub::advice::test_intent(id, "Stale task", paths);
@@ -1682,13 +1414,15 @@ mod tests {
             intent.last_checkin_at = Some(100);
             intent
         };
-        let fresh_work = |id: &str, paths: &[&str]| {
-            let mut intent = crate::hub::advice::test_intent(id, "Fresh task", paths);
+        let live_work = |id: &str, paths: &[&str]| {
+            let mut intent = crate::hub::advice::test_intent(id, "Live task", paths);
             intent.token = "tok_3".into();
             intent.owner.id = "usr_3".into();
             intent.via = vec!["hook:claude".into()];
+            intent.branch = Some("feat/live".into());
             intent.claim_status = Some(ClaimStatus::Active);
             intent.last_checkin_at = Some(1_900);
+            intent.latest_checkpoint = Some("Added parser".into());
             intent
         };
         let call_for = |paths: &[&str]| Checked {
@@ -1701,17 +1435,17 @@ mod tests {
         };
         let now = 2_000;
 
-        // 1. Stale hold alone (folder hold): allowed, noted once, never refused.
+        // 1. Stale hold alone (folder hold): allowed, noted once.
         let call = call_for(&["src/a.rs"]);
         let step = plan(None, None, &call, now).unwrap();
-        let first = guard(("tok_1", "usr_1"), None, None, step, &call, now, |_| {
+        let first = guard("tok_1", None, step, &call, |_| {
             Ok(vec![stale_work("wrk_stale1", &["src/**"])])
         })
         .unwrap();
-        assert!(!first.refused());
         assert_eq!(first.stale_holds.len(), 1);
         assert_eq!(first.stale_holds[0].intent.id, "wrk_stale1");
         assert!(first.stale_work_ids.contains("wrk_stale1"));
+        assert!(first.live_holds.is_empty());
 
         // 2. Second file under the same stale holder: no repeat note, still tracked in stale_work_ids.
         let row_after_first = Row {
@@ -1720,8 +1454,6 @@ mod tests {
             via: "[\"hook:claude\"]".into(),
             cursor: 0,
             denied: first.denied_json.clone(),
-            deny_times: first.times_json.clone(),
-            unchecked: first.unchecked_json.clone(),
             touched: "[]".into(),
         };
         let held_after_first = Held {
@@ -1731,75 +1463,105 @@ mod tests {
         };
         let call2 = call_for(&["src/b.rs"]);
         let step2 = plan(Some(&row_after_first), Some(&held_after_first), &call2, now).unwrap();
-        let second = guard(
-            ("tok_1", "usr_1"),
-            Some(&row_after_first),
-            Some(&held_after_first),
-            step2,
-            &call2,
-            now,
-            |_| Ok(vec![stale_work("wrk_stale1", &["src/**"])]),
-        )
+        let second = guard("tok_1", Some(&row_after_first), step2, &call2, |_| {
+            Ok(vec![stale_work("wrk_stale1", &["src/**"])])
+        })
         .unwrap();
-        assert!(!second.refused());
         assert!(
             second.stale_holds.is_empty(),
             "same stale holder must not repeat"
         );
         assert!(second.stale_work_ids.contains("wrk_stale1"));
-        assert!(
-            second.repeated.is_empty(),
-            "stale sentinel must not trigger repeat"
-        );
 
-        // 3. Mixed fresh + stale hold: fresh refuses, stale note is NOT spent yet; repeat passes
-        // and carries the stale note then.
+        // 3. Mixed live + stale hold: both pass through on attempt 1 and emit their own notes once.
         let call3 = call_for(&["src/shared.rs"]);
         let step3 = plan(None, None, &call3, now).unwrap();
-        let mixed_first = guard(("tok_1", "usr_1"), None, None, step3, &call3, now, |_| {
+        let mixed_first = guard("tok_1", None, step3, &call3, |_| {
             Ok(vec![
-                fresh_work("wrk_fresh1", &["src/shared.rs"]),
+                live_work("wrk_live1", &["src/shared.rs", "src/other.rs"]),
                 stale_work("wrk_stale2", &["src/shared.rs"]),
             ])
         })
         .unwrap();
-        assert!(mixed_first.refused());
-        assert_eq!(mixed_first.denied.len(), 1);
-        assert_eq!(mixed_first.denied[0].intent.id, "wrk_fresh1");
-        assert!(
-            mixed_first.stale_holds.is_empty(),
-            "refused edit must not spend stale hold note"
-        );
-        assert!(!mixed_first.denied_json.contains("wrk_stale2"));
+        assert_eq!(mixed_first.live_holds.len(), 1);
+        assert_eq!(mixed_first.live_holds[0].intent.id, "wrk_live1");
+        assert_eq!(mixed_first.live_holds[0].their_paths, ["src/shared.rs"]);
+        assert!(mixed_first.live_hold_ids.contains("wrk_live1"));
+        assert_eq!(mixed_first.stale_holds.len(), 1);
+        assert_eq!(mixed_first.stale_holds[0].intent.id, "wrk_stale2");
 
-        let row_after_refusal = Row {
-            intent: None,
+        // 4. Repeat same file under same live holder: silent; editing a second exact file under
+        // that holder notes the new file once; folder holds dedup per matched spec.
+        let row_after_mixed = Row {
+            intent: Some("int_s2".into()),
             task: None,
             via: "[\"hook:claude\"]".into(),
             cursor: 0,
             denied: mixed_first.denied_json.clone(),
-            deny_times: mixed_first.times_json.clone(),
-            unchecked: mixed_first.unchecked_json.clone(),
             touched: "[]".into(),
         };
-        let step4 = plan(Some(&row_after_refusal), None, &call3, now).unwrap();
-        let mixed_repeat = guard(
-            ("tok_1", "usr_1"),
-            Some(&row_after_refusal),
-            None,
-            step4,
-            &call3,
+        let held_after_mixed = Held {
+            id: "int_s2".into(),
+            keys: vec!["src/shared.rs".into()],
+            created_at: now,
+        };
+        let step4 = plan(Some(&row_after_mixed), Some(&held_after_mixed), &call3, now).unwrap();
+        let repeat_same = guard("tok_1", Some(&row_after_mixed), step4, &call3, |_| {
+            Ok(vec![
+                live_work("wrk_live1", &["src/shared.rs", "src/other.rs"]),
+                stale_work("wrk_stale2", &["src/shared.rs"]),
+            ])
+        })
+        .unwrap();
+        assert!(repeat_same.live_holds.is_empty());
+        assert!(repeat_same.live_hold_ids.contains("wrk_live1"));
+        assert!(repeat_same.stale_holds.is_empty());
+
+        let call_other = call_for(&["src/other.rs"]);
+        let step5 = plan(
+            Some(&row_after_mixed),
+            Some(&held_after_mixed),
+            &call_other,
             now,
-            |_| {
-                Ok(vec![
-                    fresh_work("wrk_fresh1", &["src/shared.rs"]),
-                    stale_work("wrk_stale2", &["src/shared.rs"]),
-                ])
-            },
         )
         .unwrap();
-        assert!(!mixed_repeat.refused());
-        assert_eq!(mixed_repeat.stale_holds.len(), 1);
-        assert_eq!(mixed_repeat.stale_holds[0].intent.id, "wrk_stale2");
+        let second_file = guard("tok_1", Some(&row_after_mixed), step5, &call_other, |_| {
+            Ok(vec![live_work(
+                "wrk_live1",
+                &["src/shared.rs", "src/other.rs"],
+            )])
+        })
+        .unwrap();
+        assert_eq!(second_file.live_holds.len(), 1);
+        assert_eq!(second_file.live_holds[0].their_paths, ["src/other.rs"]);
+
+        // Folder hold dedup: two different files under `lib/**` produce one note for `lib/**`.
+        let call_lib_a = call_for(&["lib/a.rs"]);
+        let step_lib_a = plan(None, None, &call_lib_a, now).unwrap();
+        let lib_a = guard("tok_1", None, step_lib_a, &call_lib_a, |_| {
+            Ok(vec![live_work("wrk_folder", &["lib/**"])])
+        })
+        .unwrap();
+        assert_eq!(lib_a.live_holds.len(), 1);
+        assert_eq!(lib_a.live_holds[0].their_paths, ["lib/**"]);
+        let row_lib = Row {
+            intent: Some("int_lib".into()),
+            task: None,
+            via: "[\"hook:claude\"]".into(),
+            cursor: 0,
+            denied: lib_a.denied_json.clone(),
+            touched: "[]".into(),
+        };
+        let call_lib_b = call_for(&["lib/b.rs"]);
+        let step_lib_b = plan(Some(&row_lib), None, &call_lib_b, now).unwrap();
+        let lib_b = guard("tok_1", Some(&row_lib), step_lib_b, &call_lib_b, |_| {
+            Ok(vec![live_work("wrk_folder", &["lib/**"])])
+        })
+        .unwrap();
+        assert!(
+            lib_b.live_holds.is_empty(),
+            "second file under same folder spec must not repeat"
+        );
+        assert!(lib_b.live_hold_ids.contains("wrk_folder"));
     }
 }

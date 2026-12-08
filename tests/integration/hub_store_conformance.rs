@@ -4363,7 +4363,12 @@ fn same_name_repositories_stay_apart(db: &Db) {
     let mut held = Vec::new();
     for (n, token) in (1..).zip(&tokens) {
         let touched = hold(&*store, token, "s", "src/a.rs", now);
-        assert!(touched.overlaps.is_empty(), "{n}: {:?}", touched.overlaps);
+        assert!(
+            touched.overlaps.is_empty() && touched.live_holds.is_empty(),
+            "{n}: {:?} {:?}",
+            touched.overlaps,
+            touched.live_holds
+        );
         held.push(touched.intent.unwrap().id);
     }
     for (id, scope) in held.iter().zip(&scopes) {
@@ -4499,7 +4504,7 @@ fn same_name_repositories_stay_apart(db: &Db) {
     let shared = hold(&*store, &principal.token_id, "s4", "src/a.rs", now);
     assert_eq!(
         shared
-            .overlaps
+            .live_holds
             .iter()
             .map(|o| o.intent.id.clone())
             .collect::<Vec<_>>(),
@@ -5486,7 +5491,7 @@ fn hold(
                 task: Some("t".into()),
                 paths: vec![path.into()],
                 deny: false,
-                report: false,
+                report: true,
             },
             now,
         )

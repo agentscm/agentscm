@@ -223,9 +223,10 @@ reservation.
 Since #353 a session holds its files one way at a time. While it is eligible on Work, the Work's
 reservation is its hold: it writes no intent, and the files it has touched are kept on its session row
 only so each is checked against other holders and pull requests once. A session with no Work holds the
-files its hooks report in a session intent. Other sessions read both kinds as holds: a file a Work
-names is refused once like a file an intent holds, and a file a Work covers only by a folder is a
-note. A handoff granted by a Work's lead releases the file through `release_paths`, or the whole
+files its hooks report in a session intent. Other sessions read both kinds as holds: an edit
+overlapping either a Work hold (exact file or folder) or a session intent passes through with a
+one-time advisory note carrying the holder's intent, branch and latest checkpoint, and is never
+refused. A handoff granted by a Work's lead releases the file through `release_paths`, or the whole
 reservation when the file was all it held. Releasing or ending Work therefore frees its files with its
 reservation; there is no intent to release. The plain intent routes were retired and answer `410 gone`.
 

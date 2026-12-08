@@ -104,7 +104,7 @@ fn scope() -> CatchupRepositoryScope {
     }
 }
 
-/// A hook-style edit of `CONTESTED`, which the Hub may refuse.
+/// A hook-style edit of `CONTESTED`, reporting live-hold overlap notes.
 fn edit(store: &dyn Store, who: &Person, session: &str) -> agentscm::hub::session::Touched {
     let call = SessionCall {
         session: Some(session.into()),
@@ -112,7 +112,7 @@ fn edit(store: &dyn Store, who: &Person, session: &str) -> agentscm::hub::sessio
         task: None,
         paths: vec![CONTESTED.into()],
         deny: true,
-        report: false,
+        report: true,
     };
     store.touch_session(&who.agent, &call, unix_now()).unwrap()
 }
@@ -238,9 +238,15 @@ fn collisions_count_only_retained_history(db: &Db) {
     let alice = person(store, 1, "alice");
     let bob = person(store, 2, "bob");
     let carol = person(store, 3, "carol");
-    assert!(edit(store, &alice, "a").denied.is_empty());
+    let _held = edit(store, &alice, "a").intent.unwrap();
+    // Three distinct sessions of bob edit alice's live-held file: each records a live-hold
+    // overlap notice in `hub_contested_edits` without refusing the edit.
     for session in ["b1", "b2", "b3"] {
-        assert!(!edit(store, &bob, session).denied.is_empty(), "{session}");
+        let touched = edit(store, &bob, session);
+        assert_eq!(touched.live_holds.len(), 1, "{session}");
+        store
+            .end_session(&bob.agent, Some(session), unix_now())
+            .unwrap();
     }
     let now = unix_now();
     let retained_from = store.events_after(0, 1).unwrap()[0].at;
@@ -251,10 +257,16 @@ fn collisions_count_only_retained_history(db: &Db) {
     assert!(!collisions.complete);
     assert_eq!(collisions.known_from, Some(retained_from));
     assert_eq!(collisions.limits, ["event_history_starts_in_period"]);
-    assert_eq!((collisions.refused, collisions.repeated), (3, 0));
+    assert_eq!(
+        (collisions.overlaps, collisions.refused, collisions.repeated),
+        (3, 0, 0)
+    );
     assert_eq!(collisions.unattributed, 0);
     let hot = &collisions.hot_paths[0];
-    assert_eq!((hot.path.as_str(), hot.refused), ("src/hub", 3));
+    assert_eq!(
+        (hot.path.as_str(), hot.overlaps, hot.refused, hot.repeated),
+        ("src/hub", 3, 0, 0)
+    );
     assert_eq!(hot.gap_samples, 3);
     assert!(
         hot.typical_gap_seconds
@@ -271,6 +283,7 @@ fn collisions_count_only_retained_history(db: &Db) {
     assert!(!read(store, &carol, now).collisions.pairs[0].includes_you);
     let text = digest::render_text(&digest);
     assert!(text.contains("unknown, not zero"), "{text}");
+    assert!(text.contains("src/hub: 3 overlaps;"), "{text}");
     assert!(
         text.contains("alice and bob: src/hub/contested.rs, 3 times"),
         "{text}"
@@ -281,16 +294,47 @@ fn collisions_count_only_retained_history(db: &Db) {
     assert!(later.collisions.complete && later.collisions.limits.is_empty());
     assert_eq!(later.collisions.known_from, Some(later.since));
     assert_eq!(
-        (later.collisions.refused, later.collisions.repeated),
-        (0, 0)
+        (
+            later.collisions.overlaps,
+            later.collisions.refused,
+            later.collisions.repeated
+        ),
+        (0, 0, 0)
     );
     assert!(later.is_empty(), "{later:?}");
     let text = digest::render_text(&later);
-    assert!(
-        text.contains("No refused or repeated edits are recorded."),
-        "{text}"
-    );
+    assert!(text.contains("No collisions are recorded."), "{text}");
     assert!(!text.contains("unknown"), "{text}");
+
+    // Work holds attribute overlaps to the Work owner too (not only session intents).
+    let work_path = "src/work/owned.rs";
+    let start: WorkStart = serde_json::from_value(json!({
+        "request_key": "digest-work-hold",
+        "title": "Digest Work hold",
+        "session": "alice-work-sess",
+        "scope": [work_path],
+    }))
+    .unwrap();
+    let work_now = now + 10 * DAY;
+    store.work_start(&alice.agent, &start, work_now).unwrap();
+    let bob_work_edit = SessionCall {
+        session: Some("bob-work-edit".into()),
+        via: "hook:claude".into(),
+        task: None,
+        paths: vec![work_path.into()],
+        deny: true,
+        report: true,
+    };
+    let touched = store
+        .touch_session(&bob.agent, &bob_work_edit, work_now + 120)
+        .unwrap();
+    assert_eq!(touched.live_holds.len(), 1);
+    let after_work = read(store, &alice, work_now + 120);
+    assert_eq!(after_work.collisions.overlaps, 1);
+    assert_eq!(after_work.collisions.unattributed, 0);
+    let work_hot = &after_work.collisions.hot_paths[0];
+    assert_eq!(work_hot.path, "src/work");
+    assert_eq!(work_hot.typical_gap_seconds, Some(120));
 }
 
 fn delivery_switches_are_per_repository_and_per_person(db: &Db) {

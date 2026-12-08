@@ -6203,8 +6203,7 @@ mod tests {
                 .unwrap()
         };
         touch(&a, "first", false);
-        assert!(!touch(&b, "second", true).denied.is_empty());
-        touch(&b, "second", true);
+        assert!(!touch(&b, "second", true).live_holds.is_empty());
         let before = read(store, &a, now).unwrap();
         assert!(before.actions.iter().any(|a| a.kind == "file_conflict"));
         let proposal = start("second");

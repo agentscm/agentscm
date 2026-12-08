@@ -1,9 +1,8 @@
 //! `POST /v1/hub/hook/{agent}`: the endpoint an agent's hooks call. Agent hosts get HTTP 200
-//! with JSON in that agent's own output format. The only refusal is the first attempt, per
-//! session and file, to edit a file another agent holds (before the edit, for the agents whose
-//! hooks can refuse); it never asks or blocks otherwise. Failures (bad token, wrong repository,
-//! bad or oversized body, busy store, timeout) never refuse: they say that coordination is
-//! unknown, once per session.
+//! with JSON in that agent's own output format. Edits to files held by other sessions are allowed
+//! with a one-time advisory note carrying the holder's intent; holds never refuse edits. Failures
+//! (bad token, wrong repository, bad or oversized body, busy store, timeout) never refuse: they
+//! say that coordination is unknown, once per session.
 use std::collections::hash_map::DefaultHasher;
 use std::collections::{BTreeSet, HashMap};
 use std::hash::{Hash, Hasher};
@@ -353,12 +352,8 @@ impl Outcome {
         }
     }
 
-    fn advice(text: String, stop: bool) -> Self {
-        let status = match (stop, text.is_empty()) {
-            (true, _) => "stop",
-            (false, true) => "clean",
-            (false, false) => "fyi",
-        };
+    fn advice(text: String) -> Self {
+        let status = if text.is_empty() { "clean" } else { "fyi" };
         Self {
             text,
             status,
@@ -1036,44 +1031,11 @@ fn drop_line(text: &mut String, line: &str) {
     *text = text.replacen(&format!("{line}\n"), "", 1);
 }
 
-/// Whether every target of `request` that covers `matched` is in `stale_work_ids`.
-fn all_waiter_targets_stale(
-    request: &CoordinationRequest,
-    matched: &[String],
-    stale_work_ids: &std::collections::BTreeSet<String>,
-) -> bool {
-    let covering: Vec<_> = request
-        .targets
-        .iter()
-        .filter(|target| {
-            !target.reasons_complete
-                || target.reasons.is_empty()
-                || target.reasons.iter().any(|reason| {
-                    matched.iter().any(|path| {
-                        let key = super::intent::key_of(path);
-                        super::intent::overlaps(key, super::intent::key_of(&reason.your_path))
-                            || super::intent::overlaps(
-                                key,
-                                super::intent::key_of(&reason.their_path),
-                            )
-                    })
-                })
-        })
-        .collect();
-    !covering.is_empty()
-        && covering
-            .iter()
-            .all(|target| stale_work_ids.contains(&target.work_id))
-}
-
-/// First open coordination request where this session is the requester and at least one
+/// Whether this session has an open coordination request as requester where at least one
 /// non-released edited path overlaps the proposed scope.
-fn waiter_overlap<'a>(
-    delivered: &'a Option<Delivered>,
-    holdable: &[String],
-) -> Option<(&'a CoordinationRequest, Vec<String>)> {
+fn has_waiter_overlap(delivered: &Option<Delivered>, holdable: &[String]) -> bool {
     let Some((principal, session, Ok(page))) = delivered.as_ref() else {
-        return None;
+        return false;
     };
     for request in &page.requests {
         if matches!(
@@ -1085,28 +1047,24 @@ fn waiter_overlap<'a>(
         {
             continue;
         }
-        let matched: Vec<String> = holdable
-            .iter()
-            .filter(|path| {
-                let key = super::intent::key_of(path);
-                let in_proposal = request
-                    .proposal
-                    .scope
-                    .iter()
-                    .any(|spec| super::intent::overlaps(key, super::intent::key_of(spec)));
-                let released = request
-                    .released_paths
-                    .iter()
-                    .any(|spec| super::intent::overlaps(key, super::intent::key_of(spec)));
-                in_proposal && !released
-            })
-            .cloned()
-            .collect();
-        if !matched.is_empty() {
-            return Some((request, matched));
+        let matched = holdable.iter().any(|path| {
+            let key = super::intent::key_of(path);
+            let in_proposal = request
+                .proposal
+                .scope
+                .iter()
+                .any(|spec| super::intent::overlaps(key, super::intent::key_of(spec)));
+            let released = request
+                .released_paths
+                .iter()
+                .any(|spec| super::intent::overlaps(key, super::intent::key_of(spec)));
+            in_proposal && !released
+        });
+        if matched {
+            return true;
         }
     }
-    None
+    false
 }
 
 fn first_note(key: String) -> bool {
@@ -1859,7 +1817,7 @@ impl Call {
                 }
                 // Only a shell call's end that could not observe its changes, or a lapse the
                 // lead has not been told of, says anything.
-                let mut outcome = Outcome::advice(self.observed_line(), false);
+                let mut outcome = Outcome::advice(self.observed_line());
                 if let Some(text) = lapsed {
                     let text = text.replace("when this was refused", "at this tool call");
                     outcome.text = format!(
@@ -2120,14 +2078,13 @@ impl Call {
                     }
                     Err(error) => return Err(reason(error)),
                 };
-                let mut outcome = Outcome::advice(advice.text, advice.stop);
-                outcome.deny = advice.deny;
+                let mut outcome = Outcome::advice(advice.text);
                 // A session that declared no Work is invisible to its person and the team, and
-                // its waits never reach them. Its first edit of a file that can be held is refused
-                // once with the start call, or noted beside the edit where the host cannot refuse;
-                // a repeat passes, so nothing is locked. A subagent works under its parent.
+                // its waits never reach them. Its first edit of an unheld file that can be held is
+                // refused once with the start call, or noted beside the edit where the host cannot
+                // refuse; a repeat passes, so nothing is locked. A subagent works under its parent.
                 // When another holder already holds the file, or this session already has an open
-                // coordination request for it, name the holder and choices instead of sending the
+                // coordination request for it, let the hold note speak instead of sending the
                 // session back to `agentscm_start`.
                 let holdable: Vec<String> = self
                     .paths
@@ -2136,53 +2093,10 @@ impl Call {
                     .cloned()
                     .collect();
                 let waiter = if coverage.item.is_none() && !holdable.is_empty() {
-                    waiter_overlap(delivered, &holdable)
-                        .map(|(request, paths)| (request.clone(), paths))
+                    has_waiter_overlap(delivered, &holdable)
                 } else {
-                    None
+                    false
                 };
-                if !applied
-                    && self.deny
-                    && !self.child
-                    && let Some((request, matched)) = &waiter
-                {
-                    if outcome.deny.is_some() {
-                        for path in matched {
-                            let _ = first_note(format!(
-                                "waiter-deny\0{}\0{resolved}\0{}\0{path}",
-                                principal.token_id, request.id
-                            ));
-                        }
-                    } else if advice.touched.repeated.is_empty()
-                        && !advice.touched.rate_limited
-                        && !all_waiter_targets_stale(
-                            request,
-                            matched,
-                            &advice.touched.stale_work_ids,
-                        )
-                    {
-                        let unseen: Vec<String> = matched
-                            .iter()
-                            .filter(|path| {
-                                first_note(format!(
-                                    "waiter-deny\0{}\0{resolved}\0{}\0{path}",
-                                    principal.token_id, request.id
-                                ))
-                            })
-                            .cloned()
-                            .collect();
-                        if !unseen.is_empty() {
-                            let text = super::advice::waiter_deny_reason(request, &unseen);
-                            outcome = Outcome {
-                                deny: Some(text.clone()),
-                                owner_notices: Vec::new(),
-                                memory: None,
-                                text,
-                                status: "stop",
-                            };
-                        }
-                    }
-                }
                 let has_mcp = {
                     let now = unix_now();
                     super::agent_messages::has_mcp(
@@ -2201,14 +2115,14 @@ impl Call {
                     })
                 };
                 let held_or_waiting = outcome.deny.is_some()
-                    || !advice.touched.repeated.is_empty()
-                    || advice.touched.rate_limited
                     || outcome.status == "stop"
-                    || waiter.is_some()
+                    || waiter
+                    || !advice.touched.live_hold_ids.is_empty()
                     || !advice.touched.stale_work_ids.is_empty()
                     || (advice.touched.added.is_empty() && advice.touched.intent.is_some());
                 let applied_blocked = outcome.status == "stop"
-                    || waiter.is_some()
+                    || waiter
+                    || !advice.touched.live_hold_ids.is_empty()
                     || !advice.touched.stale_work_ids.is_empty();
                 if applied {
                     // The line that asks for Work comes right after the account of the change, so
@@ -2262,15 +2176,13 @@ impl Call {
                     super::session::count_undeclared();
                     let why = self.undeclared_text(&principal.repository, &holdable);
                     outcome = if self.deny {
-                        // One refusal: any note on a file another session holds rides along, and
-                        // that note's own warn-once is spent, so the repeat passes both.
+                        // Carry any non-blocking advisory text (such as a PR notice or handoff
+                        // update) alongside the one-time `WORK_UNDECLARED` refusal.
                         let mut text = format!(
                             "AgentSCM: {WORK_UNDECLARED}: this edit was not applied because {why} Then make the edit again. If it is not part of a task, repeat it unchanged: this refusal happens once per session. {NO_BYPASS}"
                         );
-                        // A holder's refusal is in `deny`; a plain note is in `text`.
-                        let prior = outcome.deny.as_deref().unwrap_or(&outcome.text);
-                        if !prior.is_empty() {
-                            text = format!("{text}\n{prior}");
+                        if !outcome.text.is_empty() {
+                            text = format!("{text}\n{}", outcome.text);
                         }
                         Outcome {
                             deny: Some(text.clone()),
@@ -2358,7 +2270,7 @@ impl Call {
                 let listing = others_for(state, &principal, own, true)
                     .await
                     .unwrap_or_else(|_| unknown("other agents could not be listed"));
-                let status = Outcome::advice(advice.text.clone(), advice.stop).status;
+                let status = Outcome::advice(advice.text.clone()).status;
                 // Work of this owner whose merged pull request closed its issue: once each, ever.
                 // The claim is the delivery, so `hook` makes it after rendering, for the lines the
                 // reply still shows, and drops a line another session won.
@@ -3652,7 +3564,7 @@ mod tests {
             "AgentSCM could not observe which files this shell call changed (git_failed). If it changed files, call `agentscm_check` with those paths."
         );
         // The context reaches the agent on the event's own channel.
-        let reply = unknown.render(&Outcome::advice(unknown.observed_line(), false));
+        let reply = unknown.render(&Outcome::advice(unknown.observed_line()));
         assert_eq!(
             reply["hookSpecificOutput"]["hookEventName"], "PostToolUse",
             "{reply}"
@@ -3842,7 +3754,7 @@ mod tests {
             .map(|item| format!("- wrk_{item:04}: a long synthetic briefing line for the budget"))
             .collect::<Vec<_>>()
             .join("\n");
-        let reply = call.render(&Outcome::advice(briefing, false));
+        let reply = call.render(&Outcome::advice(briefing));
         let context = reply["hookSpecificOutput"]["additionalContext"]
             .as_str()
             .unwrap();
@@ -3894,7 +3806,7 @@ mod tests {
             );
             let outcome = Outcome {
                 memory: Some(block.clone()),
-                ..Outcome::advice(text.clone(), false)
+                ..Outcome::advice(text.clone())
             };
             let reply = call.render(&outcome);
             let context = reply["hookSpecificOutput"]["additionalContext"]
@@ -3919,7 +3831,7 @@ mod tests {
             let unknown = Outcome {
                 status: "unknown",
                 memory: Some(block.clone()),
-                ..Outcome::advice(format!("AgentSCM: coordination unknown.\n{text}"), false)
+                ..Outcome::advice(format!("AgentSCM: coordination unknown.\n{text}"))
             };
             let reply = call.render(&unknown);
             let context = reply["hookSpecificOutput"]["additionalContext"]
@@ -4056,7 +3968,7 @@ mod tests {
             ),
         ] {
             let call = Call::parse(agent, &serde_json::to_vec(&payload).unwrap(), None);
-            let reply = call.render(&Outcome::advice(text.clone(), false));
+            let reply = call.render(&Outcome::advice(text.clone()));
             let context = reply.pointer(field).and_then(Value::as_str).unwrap();
             assert!(context.contains("native-id") && context.ends_with(SHORTENED));
             assert!(context.encode_utf16().count() <= START_CONTEXT);
@@ -4095,7 +4007,7 @@ mod tests {
             br#"{"hook_event_name":"SessionStart","session_id":"native-id"}"#,
             None,
         );
-        let reply = call.render(&Outcome::advice("Shared work: none.".into(), false));
+        let reply = call.render(&Outcome::advice("Shared work: none.".into()));
         let context = reply["hookSpecificOutput"]["additionalContext"]
             .as_str()
             .unwrap();
@@ -5679,7 +5591,10 @@ mod tests {
 
     #[test]
     fn only_a_refusal_decides_and_failures_say_unknown() {
-        let stop = Outcome::advice("AgentSCM STOP: x".into(), true);
+        let stop = Outcome {
+            status: "stop",
+            ..Outcome::advice("AgentSCM STOP: x".into())
+        };
         let refused = Outcome {
             deny: Some("R".into()),
             ..Outcome::clean()

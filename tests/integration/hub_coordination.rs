@@ -3306,15 +3306,15 @@ fn agreed_overlap_admits_and_checks_only_named_files(db: &Db) {
     assert!(
         touch(&a, "first", &["src/a.rs", "src/b.rs"], false, now + 6)
             .unwrap()
-            .denied
+            .live_holds
             .is_empty()
     );
     let agreed = touch(&b, "second", &["src/a.rs"], true, now + 7).unwrap();
-    assert!(agreed.denied.is_empty());
+    assert!(agreed.live_holds.is_empty());
     assert_eq!(agreed.overlaps[0].agreed_paths, ["src/a.rs"]);
     // Consent does not cover another file or a third lead's intent on the agreed file.
     let unrelated = touch(&third, "third", &["src/a.rs"], true, now + 8);
-    assert_eq!(unrelated.unwrap().denied[0].your_paths, ["src/a.rs"]);
+    assert_eq!(unrelated.unwrap().live_holds[0].your_paths, ["src/a.rs"]);
     let other = touch(&b, "second", &["src/b.rs"], true, now + 9);
     assert!(other.is_err());
     let helper = token(&*store, 201, "helper");
@@ -3333,9 +3333,16 @@ fn agreed_overlap_admits_and_checks_only_named_files(db: &Db) {
         .unwrap();
     touch(&helper, "helper", &["src/a.rs"], false, now + 9).unwrap();
     // The helper edits under the target Work, which holds the file: it adds no hold of its own,
-    // so the agreed edit stays agreed.
+    // so the agreed edit stays agreed (only `third`, which has no agreement, appears in live_holds).
     let under_target = touch(&b, "second", &["src/a.rs"], true, now + 9).unwrap();
-    assert!(under_target.denied.is_empty(), "{:?}", under_target.denied);
+    assert!(
+        under_target
+            .live_holds
+            .iter()
+            .all(|overlap| overlap.intent.token == third),
+        "{:?}",
+        under_target.live_holds
+    );
     // Invalidated acceptance cannot use an old receipt to restore an agreement.
     store
         .work_checkpoint(
@@ -3360,7 +3367,7 @@ fn agreed_overlap_admits_and_checks_only_named_files(db: &Db) {
     // nothing remains to collide with and the second lead's held edit is no longer contested.
     let invalidated = touch(&b, "second", &["src/a.rs"], true, now + 11).unwrap();
     assert!(
-        invalidated.denied.is_empty(),
+        invalidated.live_holds.is_empty(),
         "a narrowed scope frees the dropped file for the other lead"
     );
 }

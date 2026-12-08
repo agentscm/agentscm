@@ -1227,7 +1227,13 @@ async fn protocol_basics() {
             body["result"]["instructions"]
                 .as_str()
                 .unwrap()
-                .contains("agentscm_ask asks that agent to hand it over")
+                .contains("no edit is refused because of a hold")
+        );
+        assert!(
+            body["result"]["instructions"]
+                .as_str()
+                .unwrap()
+                .contains("agentscm_ask")
         );
         assert!(
             body["result"]["instructions"]

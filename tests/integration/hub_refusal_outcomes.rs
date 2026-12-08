@@ -5,7 +5,7 @@ use crate::hub_pg;
 use std::sync::Arc;
 
 use agentscm::hub::hook_overhead::{ClientReport, MAX_ROWS_PER_TOKEN, RETAIN_SECONDS, Sample};
-use agentscm::hub::session::{SESSION_TTL_SECONDS, SessionCall};
+use agentscm::hub::session::SessionCall;
 use agentscm::hub::store::{self, ForgeIdentity, Store, mint_agent_token};
 use agentscm::hub::value_metrics::{ValueMetrics, ValueMetricsQuery};
 use hub_pg::PgSchema;
@@ -80,12 +80,12 @@ fn hold(store: &dyn Store, token: &str, paths: &[&str], now: i64) {
         .unwrap();
 }
 
-/// A hook call before an edit, which may be refused.
+/// A hook call before an edit: returns whether a live-hold note was emitted.
 fn edit(store: &dyn Store, token: &str, session: &str, paths: &[&str], now: i64) -> bool {
     !store
         .touch_session(token, &call("hook:claude", Some(session), paths, true), now)
         .unwrap()
-        .denied
+        .live_holds
         .is_empty()
 }
 
@@ -97,44 +97,21 @@ fn metrics(store: &dyn Store, token: &str, now: i64) -> ValueMetrics {
     store.value_metrics(token, &query, now).unwrap()
 }
 
-fn refusal_outcomes_follow_what_the_session_did_next(db: &Db) {
+fn contested_edits_record_advisory_notices_across_clients(db: &Db) {
     let store = db.open();
     let alice = agent(&*store, 1, "a");
-    let (bob, dave, erin, frank) = (
+    let (bob, carol, george) = (
         agent(&*store, 2, "b"),
-        agent(&*store, 4, "d"),
-        agent(&*store, 5, "e"),
-        agent(&*store, 6, "f"),
+        agent(&*store, 3, "c"),
+        agent(&*store, 7, "g"),
     );
-    hold(&*store, &alice, &["a.rs", "b.rs", "c.rs", "d.rs"], T0);
-    for (who, file) in [
-        (&bob, "a.rs"),
-        (&dave, "b.rs"),
-        (&erin, "c.rs"),
-        (&frank, "d.rs"),
-    ] {
-        assert!(edit(&*store, who, "s", &[file], T0 + 1), "{file} refused");
-    }
-    // Bob edits again while the hold stands: pushed through.
+    hold(&*store, &alice, &["a.rs", "d.rs"], T0);
+    // Bob's pre-edit hook gets a one-time live-hold note and proceeds; repeat is silent.
+    assert!(edit(&*store, &bob, "s", &["a.rs"], T0 + 1));
     assert!(!edit(&*store, &bob, "s", &["a.rs"], T0 + 2));
-    // Dave asks for the file himself (the Hub's own ask after the refusal does not count),
-    // and Alice declines: asked, not handed off.
-    store
-        .ask_handoff(&dave, Some("s"), "b.rs", None, T0 + 3)
-        .unwrap();
-    store
-        .answer_handoff(&alice, None, "b.rs", false, None, T0 + 3)
-        .unwrap();
-    // Alice grants erin the Hub's request: handed off.
-    store
-        .answer_handoff(&alice, None, "c.rs", true, None, T0 + 4)
-        .unwrap();
-    // Carol's MCP touch is told about the overlap and claims the file anyway: proceeded.
-    let carol = agent(&*store, 3, "c");
+    // Carol's MCP touch gets a live-hold note on d.rs and proceeds.
     hold(&*store, &carol, &["d.rs"], T0 + 5);
-    // George's hook reports an edit it could not be refused before (as Cursor's does): told about
-    // both holds on d.rs (alice's and carol's) and went ahead. Nothing was dismissed.
-    let george = agent(&*store, 7, "g");
+    // George's non-refusing hook reports an edit to d.rs (overlapping alice and carol).
     store
         .touch_session(
             &george,
@@ -143,58 +120,13 @@ fn refusal_outcomes_follow_what_the_session_did_next(db: &Db) {
         )
         .unwrap();
 
-    let now = T0 + 10;
-    let live = metrics(&*store, &alice, now);
+    let live = metrics(&*store, &alice, T0 + 10);
     let refusals = &live.issues.contested_edits.refusals;
-    assert_eq!(refusals.observed, 4);
-    assert_eq!(
-        (
-            refusals.pushed_through,
-            refusals.asked,
-            refusals.handed_off,
-            refusals.pending
-        ),
-        (1, 1, 1, 1)
-    );
+    assert_eq!(refusals.observed, 0);
     let notices = &live.issues.contested_edits.notices;
-    assert_eq!((notices.observed, notices.proceeded), (3, 3));
-    // Only Bob overrode a refusal; only Erin's grant resolves; Dave's declined ask does not.
-    assert_eq!(live.issues.dismissed, Some(1));
-    assert_eq!(live.issues.resolved, 1);
-    assert_eq!(live.issues.unresolved, 2);
-
-    // Alice's hold lapses: Frank went elsewhere, inferred and counted apart; settled rows and
-    // Dave's unanswered ask keep their outcome.
-    let later = metrics(&*store, &alice, T0 + 10 + 2 * SESSION_TTL_SECONDS);
-    let contested = &later.issues.contested_edits;
-    assert_eq!(contested.refusals.went_elsewhere, 1);
-    assert_eq!(contested.refusals.pushed_through, 1);
-    assert_eq!(contested.refusals.asked, 1);
-    assert_eq!(contested.notices.proceeded, 3);
-    assert_eq!((later.issues.resolved, later.issues.unresolved), (1, 1));
-}
-
-fn a_hold_renewed_past_its_cap_keeps_the_refusal_live_and_its_grant_settles_it(db: &Db) {
-    use agentscm::hub::session::HOLD_CAP_SECONDS;
-    let store = db.open();
-    let (alice, bob) = (agent(&*store, 1, "a"), agent(&*store, 2, "b"));
-    hold(&*store, &alice, &["a.rs"], T0);
-    hold(&*store, &alice, &[], T0 + 1000);
-    let refused_at = T0 + HOLD_CAP_SECONDS - 300;
-    assert!(edit(&*store, &bob, "s", &["a.rs"], refused_at));
-    // The hold lapses at its cap; Alice's next edit of a.rs keeps it under a new hold id.
-    hold(&*store, &alice, &["a.rs"], T0 + HOLD_CAP_SECONDS + 1);
-    let renewed = metrics(&*store, &alice, T0 + HOLD_CAP_SECONDS + 2);
-    assert_eq!(
-        renewed.issues.contested_edits.refusals.pending, 1,
-        "still held by alice, not went elsewhere"
-    );
-    store
-        .answer_handoff(&alice, None, "a.rs", true, None, T0 + HOLD_CAP_SECONDS + 3)
-        .unwrap();
-    let granted = metrics(&*store, &alice, T0 + HOLD_CAP_SECONDS + 4);
-    assert_eq!(granted.issues.contested_edits.refusals.handed_off, 1);
-    assert_eq!(granted.issues.resolved, 1);
+    // 1 (bob on a.rs) + 1 (carol on d.rs) + 2 (george on d.rs against alice and carol) = 4.
+    assert_eq!((notices.observed, notices.proceeded), (4, 4));
+    assert_eq!(live.issues.dismissed, None);
 }
 
 fn a_failed_overhead_write_keeps_only_the_totals_not_yet_written(db: &Db) {
@@ -423,9 +355,8 @@ macro_rules! conformance {
 }
 
 conformance!(
-    refusal_outcomes_follow_what_the_session_did_next,
+    contested_edits_record_advisory_notices_across_clients,
     hook_overhead_adds_calls_per_session_and_prunes_old_rows,
     one_tokens_sessions_cannot_push_out_another_tokens_rows,
-    a_hold_renewed_past_its_cap_keeps_the_refusal_live_and_its_grant_settles_it,
     a_failed_overhead_write_keeps_only_the_totals_not_yet_written,
 );

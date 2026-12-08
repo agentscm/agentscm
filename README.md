@@ -101,8 +101,10 @@ Silicon macOS; Docker is an explicit fallback. Self-hosted server deployment is
 | Retain an owner's commitment | Living Promises keep versioned requests, criteria and constraints; agent proposals and reports remain advisory | [Living Promises](docs/advanced/living-promises.md) |
 | Pilot controlled native landing | Immutable revisions, pinned checks, bounded Claude Code review and human approval checked at native admission | [Native workflow loop](docs/advanced/claude-code-workflows.md) |
 
-Coordination is **not locking**. Supported hooks refuse the first contested edit once per
-session and file; a repeat passes, and handled Hub outages or hook timeouts let edits through
+Coordination is **not locking**. Live and stale holds never refuse an edit: supported pre-edit
+hooks let the edit through with a one-time note carrying the holder's task, branch and latest
+checkpoint, tell the holder once on its next call, and handled Hub outages or hook timeouts let
+edits through
 (Copilot CLI command hooks fail closed on a missing command, crash or other non-timeout non-zero
 exit; see [Hooks fail open](docs/agents.md#hooks-fail-open)). Cursor is currently wired for
 post-edit notes; MCP-only clients receive advice. Shell writes are not checked

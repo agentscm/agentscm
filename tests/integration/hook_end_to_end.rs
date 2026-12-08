@@ -136,7 +136,7 @@ async fn a_claude_http_hook_then_a_cursor_hook_on_the_same_file_gets_a_stop() {
             .unwrap();
     let text = warned["additional_context"].as_str().unwrap();
     assert!(
-        text.contains("already working on src/widget.rs"),
+        text.contains("another session is working on src/widget.rs; this edit is allowed"),
         "{warned}"
     );
     assert!(warned.get("permission").is_none(), "{warned}");
@@ -218,17 +218,17 @@ async fn a_hub_url_hook_through_a_symlink_is_refused_a_held_file() {
     let reply = run(&first, held).await.unwrap();
     assert!(reply.get("hookSpecificOutput").is_none(), "{reply}");
 
-    // The second reaches the same file through the symlink and is refused it.
-    let refused = run(&second, edit("b1", &alias, &alias.join("src/widget.rs")))
+    // The second reaches the same file through the symlink and is allowed with a one-time live-hold note.
+    let noted = run(&second, edit("b1", &alias, &alias.join("src/widget.rs")))
         .await
         .unwrap();
-    let out = &refused["hookSpecificOutput"];
-    assert_eq!(out["permissionDecision"], "deny", "{refused}");
-    let reason = out["permissionDecisionReason"].as_str().unwrap();
+    let out = &noted["hookSpecificOutput"];
+    assert_ne!(out["permissionDecision"], "deny", "{noted}");
+    let context = out["additionalContext"].as_str().unwrap();
     assert!(
-        reason.contains("another agent is working on that file")
-            && reason.contains("src/widget.rs"),
-        "{refused}"
+        context.contains("another session is working on src/widget.rs; this edit is allowed")
+            && context.contains("src/widget.rs"),
+        "{noted}"
     );
 
     // Every edit through the in-repository symlink says coordination is unknown, not only the

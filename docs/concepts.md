@@ -15,7 +15,8 @@ changing the same file. AgentSCM adds that shared view without replacing Git or 
 - Agents declare **Work**: a task, the files it covers and progress checkpoints, so a person or
   another agent can pick it up later without rereading every session.
 - Everything stays in Git and GitHub or GitLab as before. Nothing is locked: an edit to a file
-  another agent holds is refused once, with the reason, and goes through if the agent repeats it.
+  another agent holds goes through with a one-time note naming who holds it, their task, branch and
+  latest checkpoint.
 
 The tables below define each term, with an approximate Git comparison. Start with
 [Agents and the Hub](#agents-and-the-hub); the later sections cover the experimental native
@@ -36,9 +37,9 @@ workflows. See the [specification](spec/agentic-scm.md) for the precise model an
 | **Outbound** | An opt-in, per-connection setting, off by default (`agentscm hub connections outbound <id> on\|off`). When on, the hub writes one comment and one commit status on pull requests that overlap a live intent, and publishing needs it. | Letting a bot comment on your pull requests. |
 | **Publication** | Experimental. Sending one exported native revision to GitHub as a new branch and pull request through the hub (`agentscm hub publish`). It reports separately whether the revision is natively landed, whether the branch exists and whether the pull request is open or merged. GitHub only. | Pushing a branch and opening a PR. |
 | **Event log** | The hub's record of sign-ins, token changes, intents and notices. General events cannot be edited or deleted; stand-up work events have explicit [operator retention](standup.md#storage-maintenance). | An audit log. |
-| **Intent** | A short-lived note an agent posts to the hub: "I'm about to change these files for this task". Not a lock: a supported pre-edit hook refuses another session's first conflicting edit once, then lets a retry through. | Nothing; Git has no shared "I am working on this" signal. `git lfs lock` is the closest, and it blocks. |
+| **Intent** | A short-lived note an agent posts to the hub: "I'm about to change these files for this task". Not a lock: a supported pre-edit hook lets another session's edit through with a one-time note naming the holder, task, branch and latest checkpoint. | Nothing; Git has no shared "I am working on this" signal. `git lfs lock` is the closest, and it blocks. |
 | **Machine label** | The name of the computer shown in intents and warnings. Set with `AGENTSCM_MACHINE`; by default none is sent. | A CI runner name. |
-| **Claude Code hook** | The hook `agentscm client setup` adds to Claude Code (it runs `agentscm hook claude --client-connection`), or the manual HTTP example in `hooks/`, so that an edit overlapping another session's work is refused once (or noted, on hosts without pre-edit refusal) before it lands. | A pre-edit Git hook. |
+| **Claude Code hook** | The hook `agentscm client setup` adds to Claude Code (it runs `agentscm hook claude --client-connection`), or the manual HTTP example in `hooks/`, so that an edit overlapping another session's work gets a one-time note carrying the holder's intent before it lands (while scope, lease and undeclared-work checks can still refuse an edit). | A pre-edit Git hook. |
 | **Directory spec** | An intent path ending in `/**`, meaning everything under that directory. Any other path means exactly that file. | A pathspec like `src/`. |
 | **Notice** | A message the hub keeps for an agent when another intent is announced that overlaps its own, naming who (by agent kind and a short session key, so two sessions of one token differ) and which files. The agent collects it by asking (long-poll); nothing is pushed. | A notification that someone opened a PR touching your files, but before they write the code. |
 | **Collision scan** | `agentscm collisions`: a check of which branches and worktrees in one Git repository change the same files, and whether committed ones would conflict in a Git merge. Same-file overlap is a warning, not proof of conflict. | Running `git merge-tree` between every pair of branches before anyone opens a PR. |

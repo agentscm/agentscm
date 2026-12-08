@@ -23,8 +23,8 @@ pub(super) const NOTHING_CHANGED: &str =
 const ACTIVE: &str = ", last active ";
 const WORK: &str = ", Work title";
 
-/// How long ago, in the words an edit refusal uses (`advice::deny_reason`); the test
-/// `age_is_worded_as_the_edit_refusal_words_it` keeps the two alike.
+/// How long ago, used by `holder_named` and verified by
+/// `age_wording_matches_holder_summary_and_clamps_clock_skew`.
 fn age(now: i64, at: i64) -> String {
     match (now - at).max(0) {
         s if s < 60 => "just now".into(),
@@ -162,7 +162,7 @@ pub(super) fn file_conflict(path: &str, intents: &[&Intent], answering: bool, no
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::hub::advice::{holder_name, test_intent};
+    use crate::hub::advice::test_intent;
     use serde_json::json;
 
     const NOW: i64 = 10_000;
@@ -182,14 +182,21 @@ mod tests {
     }
 
     #[test]
-    fn age_is_worded_as_the_edit_refusal_words_it() {
-        for idle in [0, 59, 60, 180, 3599, 3600, 90_000] {
-            let mut intent = holder("int_1", "t", 0);
-            intent.started_at = Some(NOW - idle);
-            let refusal = holder_name(&intent, NOW);
+    fn age_wording_matches_holder_summary_and_clamps_clock_skew() {
+        for (idle, expected) in [
+            (0, "just now"),
+            (59, "just now"),
+            (60, "1 min ago"),
+            (180, "3 min ago"),
+            (3599, "59 min ago"),
+            (3600, "1 h ago"),
+            (90_000, "25 h ago"),
+        ] {
+            let intent = holder("int_1", "t", idle);
+            let line = holder_named("bob", &intent, NOW);
             assert!(
-                refusal.ends_with(&format!(", started {}", age(NOW, NOW - idle))),
-                "{refusal}"
+                line.contains(&format!("last active {expected}")),
+                "{line} (idle {idle})"
             );
         }
         assert_eq!(

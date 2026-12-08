@@ -282,11 +282,16 @@ impl Fixture {
         })
     }
 
-    /// Bob edits the file alice's agent holds: refused once, then repeated.
+    /// Bob asks alice for the file she holds, then edits it too (creating live contention).
     fn contest(&self) {
         self.edit(&self.alice, "a");
-        assert!(!self.edit(&self.bob, "b").denied.is_empty());
-        assert!(!self.edit(&self.bob, "b").repeated.is_empty());
+        self.listen(&self.bob, "b");
+        tokio::task::block_in_place(|| {
+            self.store()
+                .ask_handoff(&self.bob, Some("b"), PATH, None, unix_now())
+                .unwrap()
+        });
+        assert!(!self.edit(&self.bob, "b").live_hold_ids.is_empty());
     }
 
     /// The direct messages sent so far, as (Slack user, rendered text).
@@ -931,8 +936,13 @@ async fn the_holder_button_answers_for_the_session_that_holds_the_file() {
         report: false,
     };
     tokio::task::block_in_place(|| f.store().touch_session(&f.alice, &other, unix_now())).unwrap();
-    assert!(!f.edit(&f.bob, "b").denied.is_empty());
-    assert!(!f.edit(&f.bob, "b").repeated.is_empty());
+    f.listen(&f.bob, "b");
+    tokio::task::block_in_place(|| {
+        f.store()
+            .ask_handoff(&f.bob, Some("b"), PATH, None, unix_now())
+            .unwrap()
+    });
+    assert!(!f.edit(&f.bob, "b").live_hold_ids.is_empty());
     let body = old_handoff_body(&f.alice, "h", "g");
     f.seed("old-handoff", 0, body);
     f.run().await;

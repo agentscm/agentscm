@@ -282,6 +282,18 @@ pub struct ActivityEvent {
     pub owner: String,
 }
 
+/// One `hub_contested_edits` `kind = 'notice'` row for a digest window, with the editing owner's
+/// login and (when still resolvable from `hub_intents` or `hub_work_items`) the holder's login and
+/// start time.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ContestedNoticeRow {
+    pub observed_at: i64,
+    pub editor_owner: String,
+    pub path: String,
+    pub holder_owner: Option<String>,
+    pub holder_started_at: Option<i64>,
+}
+
 /// The event kinds the status page shows, as an SQL list.
 pub(super) const ACTIVITY_KINDS: &str = "'session_started', 'session_connected', 'session_ended',
     'edit_denied', 'edit_repeated', 'hold_expired', 'intent_announced', 'intent_released',
@@ -749,20 +761,7 @@ pub trait Store: Send + Sync {
         note: Option<&str>,
         now: i64,
     ) -> Result<Asked> {
-        self.ask_handoff_via(token, session, path, note, Via::Agent, now)
-    }
-    /// [`Store::ask_handoff`] with the record saying who asked: `Via::Hub` is the token owner
-    /// acting for the agent on the Hub's web pages. The caller has checked that they own `token`.
-    fn ask_handoff_via(
-        &self,
-        token: &str,
-        session: Option<&str>,
-        path: &str,
-        note: Option<&str>,
-        via: Via,
-        now: i64,
-    ) -> Result<Asked> {
-        self.ask_handoff_with_transport(token, session, path, note, (via, None), now)
+        self.ask_handoff_with_transport(token, session, path, note, (Via::Agent, None), now)
     }
     fn ask_handoff_with_transport(
         &self,
@@ -787,7 +786,8 @@ pub trait Store: Send + Sync {
     ) -> Result<Answered> {
         self.answer_handoff_via(token, session, path, (accept, reason), Via::Agent, now)
     }
-    /// [`Store::answer_handoff`] with the record saying who answered, as for `ask_handoff_via`.
+    /// [`Store::answer_handoff`] with the record saying who answered (`Via::Hub` is the token
+    /// owner acting for the agent on the Hub's web pages).
     fn answer_handoff_via(
         &self,
         token: &str,
@@ -1700,6 +1700,15 @@ pub trait Store: Send + Sync {
         query: &super::value_metrics::ValueMetricsQuery,
         now: i64,
     ) -> Result<super::value_metrics::ValueFacts>;
+    /// Up to `limit + 1` `hub_contested_edits` `kind = 'notice'` rows in `[since, until]` for
+    /// `who`'s repository scope, plus whether any token pruned rows inside the window.
+    fn digest_contested_notices(
+        &self,
+        who: &Principal,
+        since: i64,
+        until: i64,
+        limit: usize,
+    ) -> Result<(Vec<ContestedNoticeRow>, bool)>;
     fn value_observe(
         &self,
         token: &str,

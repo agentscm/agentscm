@@ -640,41 +640,6 @@ impl IntentFlag {
     }
 }
 
-pub(super) fn for_overlaps(
-    store: &dyn super::store::Store,
-    token: &str,
-    overlaps: impl Iterator<Item = super::intent::Intent>,
-    now: i64,
-) -> HolderIntents {
-    let keys: std::collections::BTreeSet<_> = overlaps
-        .map(|intent| (intent.token, intent.session))
-        .collect();
-    let mut unknown = keys.len() > MAX_HOLDERS;
-    let mut ids = Vec::new();
-    for (holder_token, session) in keys.into_iter().take(MAX_HOLDERS) {
-        let Some(session) = session else {
-            unknown = true;
-            continue;
-        };
-        match store.work_id_for_holder(token, &holder_token, &session, now) {
-            Ok(Some(id)) => ids.push(id),
-            Ok(None) => unknown = true,
-            Err(error) => {
-                super::error_envelope::log_internal(&error);
-                unknown = true;
-            }
-        }
-    }
-    let mut result = holders(store, token, ids, now);
-    if unknown {
-        result.complete = false;
-        result
-            .limits
-            .push("holder_work_identity_unavailable_or_truncated".into());
-    }
-    result
-}
-
 pub(super) fn enrich_error(
     store: &dyn super::store::Store,
     token: &str,
