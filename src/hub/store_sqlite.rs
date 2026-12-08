@@ -124,7 +124,8 @@ use super::work::{
     WorkScopeOverlap, WorkSearchItem, WorkSearchPage, WorkSource, WorkStart, WorkStartConflict,
     WorkStartResult, WorkState, WorkWho, check_work_delivery_page, check_work_payload_capacity,
     claim_status, delivery_cuts, fit_json_budget, normalized_scope, scope_overlap_reasons,
-    uncovered_scope, work_overlap_pairs, work_payload_row_bytes,
+    uncovered_scope, work_event_payload_bytes, work_overlap_pairs, work_payload_row_bytes,
+    work_transition_payload_bytes,
 };
 use super::work_lifecycle::{
     CallPhase, IN_FLIGHT_CAP_SECONDS, LEASE_SECONDS, Lease, OperationalRow, OutcomeFact,
@@ -132,7 +133,7 @@ use super::work_lifecycle::{
     lapsed_refusal_text, lapsed_unheld_text, lease_seconds, operational_page, reclaimed_hold,
 };
 use super::work_links::{
-    self, WorkPrLink, WorkPrLinkQuery, WorkPrLinkResult, WorkPrLinkUpdate, WorkPrLinkView,
+    self, WorkPrLinkQuery, WorkPrLinkResult, WorkPrLinkUpdate, WorkPrLinkView,
 };
 use super::work_preflight::{WorkPreflightResult, WorkPreflightStatus};
 use super::work_reconciliation::{
@@ -183,8 +184,8 @@ use self::work_queries::{
 use self::work_storage::{
     adjust_work_payload_capacity, carry_lead_credential, charge_work_payload,
     identified_lead_notes, record_decision, record_work_payload_delta, save_work_version,
-    stored_work_item_bytes, work_event, work_event_high_water, work_event_payload_bytes,
-    work_payload_bytes, work_retention_floors, work_transition_payload_bytes,
+    stored_work_item_bytes, work_event, work_event_high_water, work_payload_bytes,
+    work_retention_floors,
 };
 
 mod accounts;

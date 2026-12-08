@@ -10,6 +10,21 @@ pub const SET_SETTING: &str = "INSERT INTO hub_settings (key, value, updated_at,
 pub const CREATE_SETTING: &str = "INSERT INTO hub_settings (key, value, updated_at, updated_by) \
      VALUES ($1, $2, $3, $4) ON CONFLICT (key) DO NOTHING";
 
+pub const WORK_PR_LINK_SELECT: &str = "SELECT snapshot FROM hub_work_pr_links WHERE work=$1";
+pub const WORK_PR_LINK_UPSERT: &str = "INSERT INTO hub_work_pr_links \
+     (work,snapshot,number,head_sha) VALUES ($1,$2,$3,$4) \
+     ON CONFLICT(work) DO UPDATE SET snapshot=excluded.snapshot, \
+     number=excluded.number,head_sha=excluded.head_sha";
+pub const WORK_PR_LINK_DELETE: &str = "DELETE FROM hub_work_pr_links WHERE work=$1";
+pub const WORK_DECLARATIONS_SNAPSHOT_SELECT: &str =
+    "SELECT snapshot FROM hub_work_declarations WHERE work=$1";
+pub const WORK_OP_SELECT: &str = "SELECT o.request,v.snapshot,o.event_seq \
+     FROM hub_work_checkpoint_ops o \
+     JOIN hub_work_versions v ON v.work=o.work AND v.event_seq=o.event_seq \
+     WHERE o.work=$1 AND o.operation_id=$2";
+pub const WORK_OP_INSERT: &str = "INSERT INTO hub_work_checkpoint_ops \
+     (work,operation_id,request,event_seq) VALUES ($1,$2,$3,$4)";
+
 /// The statement for SQLite: each `$N` placeholder outside a string literal becomes `?N`.
 pub fn sqlite(sql: &str) -> Cow<'_, str> {
     if !sql.contains('$') {
@@ -66,6 +81,35 @@ mod tests {
                 CREATE_SETTING,
                 "INSERT INTO hub_settings (key, value, updated_at, updated_by) VALUES (?1, ?2, ?3, ?4)
                  ON CONFLICT (key) DO NOTHING",
+            ),
+            (
+                WORK_PR_LINK_SELECT,
+                "SELECT snapshot FROM hub_work_pr_links WHERE work=?1",
+            ),
+            (
+                WORK_PR_LINK_UPSERT,
+                "INSERT INTO hub_work_pr_links (work,snapshot,number,head_sha) VALUES (?1,?2,?3,?4)
+                        ON CONFLICT(work) DO UPDATE SET snapshot=excluded.snapshot,
+                        number=excluded.number,head_sha=excluded.head_sha",
+            ),
+            (
+                WORK_PR_LINK_DELETE,
+                "DELETE FROM hub_work_pr_links WHERE work=?1",
+            ),
+            (
+                WORK_DECLARATIONS_SNAPSHOT_SELECT,
+                "SELECT snapshot FROM hub_work_declarations WHERE work=?1",
+            ),
+            (
+                WORK_OP_SELECT,
+                "SELECT o.request,v.snapshot,o.event_seq FROM hub_work_checkpoint_ops o
+                 JOIN hub_work_versions v ON v.work=o.work AND v.event_seq=o.event_seq
+                 WHERE o.work=?1 AND o.operation_id=?2",
+            ),
+            (
+                WORK_OP_INSERT,
+                "INSERT INTO hub_work_checkpoint_ops (work,operation_id,request,event_seq)
+                        VALUES (?1,?2,?3,?4)",
             ),
         ] {
             assert_eq!(words(&sqlite(shared)), words(old));

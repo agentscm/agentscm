@@ -7,7 +7,7 @@ use serde::{Deserialize, Serialize};
 use super::coordination::CoordinationRequest;
 use super::github::valid_ref_name;
 use super::intent::{display, overlaps, spec_key, text};
-use super::store::{User, validate_repository};
+use super::store::{Event, User, validate_repository};
 use super::work_lifecycle::WorkTransitionKind;
 use super::work_preflight::{WorkPreflightRequest, WorkPreflightResult};
 use super::{HubError, Result};
@@ -1439,6 +1439,25 @@ pub(super) fn work_payload_row_bytes(payload_len: usize) -> Result<i64> {
     i64::try_from(payload_len)
         .ok()
         .and_then(|len| len.checked_add(WORK_PAYLOAD_ROW_BYTES))
+        .ok_or_else(|| invalid("work payload size is too large"))
+}
+
+pub(super) fn work_event_payload_bytes(event: &Event) -> Result<i64> {
+    work_payload_row_bytes(
+        event
+            .data
+            .len()
+            .saturating_add(event.kind.len())
+            .saturating_add(event.subject.len()),
+    )
+}
+
+pub(super) fn work_transition_payload_bytes(snapshot: &str, event: &Event) -> Result<i64> {
+    let snapshot = work_payload_row_bytes(snapshot.len())?;
+    let event = work_event_payload_bytes(event)?;
+    snapshot
+        .checked_mul(2)
+        .and_then(|bytes| bytes.checked_add(event))
         .ok_or_else(|| invalid("work payload size is too large"))
 }
 

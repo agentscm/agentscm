@@ -2035,130 +2035,74 @@ impl SqliteStore {
         now: i64,
     ) -> Result<WorkPrLinkResult> {
         update.validate()?;
-        // A distinct envelope prevents cross-operation idempotency-key reuse.
-        let request = json_string(&json!({"operation": "work_pr_link", "update": update}))?;
+        let request = work_links::request_envelope(update)?;
         let mut conn = self.conn();
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let who = work_who(&tx, token, now)?;
         if who.read_only {
             return Err(HubError::Unauthorized);
         }
-        let mut item = scoped_work(&tx, &who, &update.work_id, now)?
+        let item = scoped_work(&tx, &who, &update.work_id, now)?
             .ok_or_else(|| HubError::Invalid("unknown work item".into()))?;
         let old_link: Option<String> = tx
             .query_row(
-                "SELECT snapshot FROM hub_work_pr_links WHERE work=?1",
+                &store_sql::sqlite(store_sql::WORK_PR_LINK_SELECT),
                 [&item.id],
                 |row| row.get(0),
             )
             .optional()?;
-        if let Some((previous, committed_snapshot, event_seq)) = tx
+        let existing_op = tx
             .query_row(
-                "SELECT o.request,v.snapshot,o.event_seq FROM hub_work_checkpoint_ops o
-             JOIN hub_work_versions v ON v.work=o.work AND v.event_seq=o.event_seq
-             WHERE o.work=?1 AND o.operation_id=?2",
+                &store_sql::sqlite(store_sql::WORK_OP_SELECT),
                 params![item.id, update.operation_id],
                 |row| {
-                    Ok((
-                        row.get::<_, String>(0)?,
-                        row.get::<_, String>(1)?,
-                        row.get::<_, i64>(2)?,
-                    ))
+                    Ok(work_links::StoredPrLinkOp {
+                        request: row.get(0)?,
+                        committed_snapshot: row.get(1)?,
+                        event_seq: row.get(2)?,
+                    })
                 },
             )
-            .optional()?
-        {
-            if previous != request {
-                return Err(HubError::Invalid(
-                    "operation_id was already used for another request".into(),
-                ));
+            .optional()?;
+        let mut write = match work_links::decide_pr_link_set(
+            &who,
+            item,
+            old_link.as_deref(),
+            existing_op.as_ref(),
+            update,
+            &request,
+            now,
+        )? {
+            work_links::PrLinkDecision::Replay(result) => {
+                tx.commit()?;
+                return Ok(*result);
             }
-            // An exact retry belongs to the committing lead, even after a takeover.
-            let committed: WorkItem = json_value(&committed_snapshot)?;
-            let repository_id = update.authorize(&who, &committed)?;
-            let link = old_link
-                .as_deref()
-                .map(json_value::<WorkPrLink>)
-                .transpose()?;
-            let view = work_links::view(&item, repository_id, link, &WorkPrLinkQuery::default());
-            tx.commit()?;
-            return Ok(WorkPrLinkResult {
-                view,
-                receipt: CheckpointReceipt {
-                    work_id: item.id,
-                    operation_id: update.operation_id.clone(),
-                    generation: committed.generation,
-                    event_seq,
-                    replayed: true,
-                },
-            });
-        }
-        let repository_id = update.authorize(&who, &item)?;
-        if item.updated_seq != update.expected_updated_seq {
-            return Err(HubError::Invalid(
-                "PR link receipt expired or Work changed".into(),
-            ));
-        }
-        let previous_link = old_link
-            .as_deref()
-            .map(json_value::<WorkPrLink>)
-            .transpose()?;
-        if previous_link.as_ref().map(|link| &link.target) == update.link.as_ref() {
-            return Err(HubError::Invalid("PR relationship is unchanged".into()));
-        }
-        let previous_item_bytes = stored_work_item_bytes(&tx, &item.id)?;
-        item.updated_at = now;
-        let event = work_links::mutation_event(&item, &who, update, now)?;
-        let seq = append(&tx, &event)?;
-        item.updated_seq = seq;
-        let snapshot = save_work_version(&tx, &item, seq)?;
-        let link = work_links::asserted_link(&who, update, seq, now);
-        let new_link = link.as_ref().map(json_string).transpose()?;
-        if let (Some(snapshot), Some(link)) = (&new_link, &link) {
+            work_links::PrLinkDecision::Apply(write) => write,
+        };
+        let previous_item_bytes = stored_work_item_bytes(&tx, &write.item.id)?;
+        let seq = append(&tx, &write.event)?;
+        write.item.updated_seq = seq;
+        let work_snapshot = save_work_version(&tx, &write.item, seq)?;
+        let committed = write.finish(&who, update, &work_snapshot, previous_item_bytes, now)?;
+        if let Some(row) = &committed.upsert {
             tx.execute(
-                "INSERT INTO hub_work_pr_links (work,snapshot,number,head_sha) VALUES (?1,?2,?3,?4)
-                        ON CONFLICT(work) DO UPDATE SET snapshot=excluded.snapshot,
-                        number=excluded.number,head_sha=excluded.head_sha",
-                params![item.id, snapshot, link.target.number, link.target.head_sha],
+                &store_sql::sqlite(store_sql::WORK_PR_LINK_UPSERT),
+                params![write.item.id, row.snapshot, row.number, row.head_sha],
             )?;
         } else {
-            tx.execute("DELETE FROM hub_work_pr_links WHERE work=?1", [&item.id])?;
+            tx.execute(
+                &store_sql::sqlite(store_sql::WORK_PR_LINK_DELETE),
+                [&write.item.id],
+            )?;
         }
         tx.execute(
-            "INSERT INTO hub_work_checkpoint_ops (work,operation_id,request,event_seq)
-                    VALUES (?1,?2,?3,?4)",
-            params![item.id, update.operation_id, request, seq],
+            &store_sql::sqlite(store_sql::WORK_OP_INSERT),
+            params![write.item.id, update.operation_id, request, seq],
         )?;
-        let old_bytes = old_link
-            .as_ref()
-            .map(|s| work_payload_row_bytes(s.len()))
-            .transpose()?
-            .unwrap_or(0);
-        let new_bytes = new_link
-            .as_ref()
-            .map(|s| work_payload_row_bytes(s.len()))
-            .transpose()?
-            .unwrap_or(0);
-        let delta = work_transition_payload_bytes(&snapshot, &event)?
-            .checked_sub(previous_item_bytes)
-            .and_then(|v| v.checked_add(work_payload_row_bytes(request.len()).ok()?))
-            .and_then(|v| v.checked_add(new_bytes))
-            .and_then(|v| v.checked_sub(old_bytes))
-            .ok_or_else(|| HubError::Invalid("work payload size is too large".into()))?;
-        adjust_work_payload_capacity(&tx, &who, delta, now)?;
-        work_dependencies::changed(&tx, &who, &item, now)?;
-        let view = work_links::view(&item, repository_id, link, &WorkPrLinkQuery::default());
+        adjust_work_payload_capacity(&tx, &who, committed.payload_delta, now)?;
+        work_dependencies::changed(&tx, &who, &write.item, now)?;
         tx.commit()?;
-        Ok(WorkPrLinkResult {
-            view,
-            receipt: CheckpointReceipt {
-                work_id: item.id,
-                operation_id: update.operation_id.clone(),
-                generation: update.generation,
-                event_seq: seq,
-                replayed: false,
-            },
-        })
+        Ok(committed.result)
     }
 
     pub(super) fn work_repair_repository(

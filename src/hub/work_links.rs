@@ -4,7 +4,12 @@
 //! establish the provider's current head, verify execution, or grant approval.
 use serde::{Deserialize, Serialize};
 
-use super::work::{CheckpointReceipt, WorkItem, WorkWho, validate_id};
+use super::store::Event;
+use super::work::{
+    CheckpointReceipt, WorkItem, WorkWho, validate_id, work_payload_row_bytes,
+    work_transition_payload_bytes,
+};
+use super::work_reconciliation::WorkDeclarations;
 use super::{HubError, Result};
 
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
@@ -248,6 +253,189 @@ pub(super) fn asserted_link(
     })
 }
 
+fn encode_json<T: Serialize>(value: &T) -> Result<String> {
+    serde_json::to_string(value).map_err(|error| HubError::Unavailable(error.to_string()))
+}
+
+fn decode_json<T: serde::de::DeserializeOwned>(raw: &str) -> Result<T> {
+    serde_json::from_str(raw).map_err(|error| HubError::Unavailable(error.to_string()))
+}
+
+pub(super) fn decode_pr_link(snapshot: Option<&str>) -> Result<Option<WorkPrLink>> {
+    snapshot.map(decode_json).transpose()
+}
+
+pub(super) fn decode_pr_target(snapshot: Option<&str>) -> Result<Option<WorkPrLinkTarget>> {
+    Ok(decode_pr_link(snapshot)?.map(|link| link.target))
+}
+
+pub(super) fn decode_declared_links(snapshot: Option<&str>) -> Result<Vec<WorkPrLinkTarget>> {
+    let Some(raw) = snapshot else {
+        return Ok(Vec::new());
+    };
+    let declarations: WorkDeclarations = decode_json(raw)?;
+    Ok(declarations
+        .links
+        .into_iter()
+        .map(|link| link.target)
+        .collect())
+}
+
+/// Stored idempotency receipt row joined with the committed Work snapshot.
+#[derive(Clone, Debug)]
+pub(super) struct StoredPrLinkOp {
+    pub request: String,
+    pub committed_snapshot: String,
+    pub event_seq: i64,
+}
+
+/// Pure decision returned by [`decide_pr_link_set`] for a single repository-scoped Work item.
+pub(super) enum PrLinkDecision {
+    Replay(Box<WorkPrLinkResult>),
+    Apply(Box<PrLinkWrite>),
+}
+
+/// Prepared state transition waiting only for the store's monotonic `event_seq` and version write.
+pub(super) struct PrLinkWrite {
+    pub repository_id: i64,
+    pub item: WorkItem,
+    pub event: Event,
+    old_link_bytes: i64,
+    request_bytes: i64,
+}
+
+/// Row values for `WORK_PR_LINK_UPSERT` when setting or replacing a link.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct PrLinkUpsert {
+    pub snapshot: String,
+    pub number: i64,
+    pub head_sha: String,
+}
+
+/// Final persistence effects and reply produced once the store assigns `item.updated_seq`.
+#[derive(Debug)]
+pub(super) struct PrLinkCommit {
+    pub upsert: Option<PrLinkUpsert>,
+    pub payload_delta: i64,
+    pub result: WorkPrLinkResult,
+}
+
+/// Canonical idempotency envelope for `work_pr_link_set`.
+/// A distinct envelope prevents cross-operation idempotency-key reuse.
+pub(super) fn request_envelope(update: &WorkPrLinkUpdate) -> Result<String> {
+    encode_json(&serde_json::json!({"operation": "work_pr_link", "update": update}))
+}
+
+/// Pure Sans-I/O transition core for `work_pr_link_set` within one `(tenant, repository_id)` scope.
+pub(super) fn decide_pr_link_set(
+    who: &WorkWho,
+    item: WorkItem,
+    old_link: Option<&str>,
+    existing_op: Option<&StoredPrLinkOp>,
+    update: &WorkPrLinkUpdate,
+    request: &str,
+    now: i64,
+) -> Result<PrLinkDecision> {
+    if let Some(op) = existing_op {
+        if op.request != request {
+            return Err(invalid("operation_id was already used for another request"));
+        }
+        // An exact retry belongs to the committing lead, even after a takeover.
+        let committed: WorkItem = decode_json(&op.committed_snapshot)?;
+        let repository_id = update.authorize(who, &committed)?;
+        let link = decode_pr_link(old_link)?;
+        let view = view(&item, repository_id, link, &WorkPrLinkQuery::default());
+        return Ok(PrLinkDecision::Replay(Box::new(WorkPrLinkResult {
+            view,
+            receipt: CheckpointReceipt {
+                work_id: item.id,
+                operation_id: update.operation_id.clone(),
+                generation: committed.generation,
+                event_seq: op.event_seq,
+                replayed: true,
+            },
+        })));
+    }
+    let repository_id = update.authorize(who, &item)?;
+    if item.updated_seq != update.expected_updated_seq {
+        return Err(invalid("PR link receipt expired or Work changed"));
+    }
+    let previous_link = decode_pr_link(old_link)?;
+    if previous_link.as_ref().map(|link| &link.target) == update.link.as_ref() {
+        return Err(invalid("PR relationship is unchanged"));
+    }
+    let mut next_item = item;
+    next_item.updated_at = now;
+    let event = mutation_event(&next_item, who, update, now)?;
+    let old_link_bytes = old_link
+        .map(|s| work_payload_row_bytes(s.len()))
+        .transpose()?
+        .unwrap_or(0);
+    let request_bytes = work_payload_row_bytes(request.len())?;
+    Ok(PrLinkDecision::Apply(Box::new(PrLinkWrite {
+        repository_id,
+        item: next_item,
+        event,
+        old_link_bytes,
+        request_bytes,
+    })))
+}
+
+impl PrLinkWrite {
+    /// Computes the link upsert/delete payload, exact capacity delta and reply after the store
+    /// appends `self.event`, updates `self.item.updated_seq` and persists `work_snapshot`.
+    pub(super) fn finish(
+        &self,
+        who: &WorkWho,
+        update: &WorkPrLinkUpdate,
+        work_snapshot: &str,
+        previous_item_bytes: i64,
+        now: i64,
+    ) -> Result<PrLinkCommit> {
+        let seq = self.item.updated_seq;
+        let link = asserted_link(who, update, seq, now);
+        let new_link = link.as_ref().map(encode_json).transpose()?;
+        let new_link_bytes = new_link
+            .as_ref()
+            .map(|s| work_payload_row_bytes(s.len()))
+            .transpose()?
+            .unwrap_or(0);
+        let payload_delta = work_transition_payload_bytes(work_snapshot, &self.event)?
+            .checked_sub(previous_item_bytes)
+            .and_then(|v| v.checked_add(self.request_bytes))
+            .and_then(|v| v.checked_add(new_link_bytes))
+            .and_then(|v| v.checked_sub(self.old_link_bytes))
+            .ok_or_else(|| invalid("work payload size is too large"))?;
+        let upsert = new_link
+            .zip(link.as_ref())
+            .map(|(snapshot, link)| PrLinkUpsert {
+                snapshot,
+                number: link.target.number,
+                head_sha: link.target.head_sha.clone(),
+            });
+        let view = view(
+            &self.item,
+            self.repository_id,
+            link,
+            &WorkPrLinkQuery::default(),
+        );
+        Ok(PrLinkCommit {
+            upsert,
+            payload_delta,
+            result: WorkPrLinkResult {
+                view,
+                receipt: CheckpointReceipt {
+                    work_id: self.item.id.clone(),
+                    operation_id: update.operation_id.clone(),
+                    generation: update.generation,
+                    event_seq: seq,
+                    replayed: false,
+                },
+            },
+        })
+    }
+}
+
 fn explicit_link<'de, D: serde::Deserializer<'de>>(
     deserializer: D,
 ) -> std::result::Result<Option<WorkPrLinkTarget>, D::Error> {
@@ -255,23 +443,5 @@ fn explicit_link<'de, D: serde::Deserializer<'de>>(
 }
 
 #[cfg(test)]
-mod tests {
-    use super::WorkPrLinkUpdate;
-
-    #[test]
-    fn removal_requires_explicit_null_link() {
-        let mut value = serde_json::json!({
-            "work_id": "wrk_00000000000000000000000000000001",
-            "operation_id": "remove", "generation": 1, "session": "lead",
-            "expected_updated_seq": 1
-        });
-        assert!(serde_json::from_value::<WorkPrLinkUpdate>(value.clone()).is_err());
-        value["link"] = serde_json::Value::Null;
-        assert!(
-            serde_json::from_value::<WorkPrLinkUpdate>(value)
-                .unwrap()
-                .link
-                .is_none()
-        );
-    }
-}
+#[path = "work_links_test.rs"]
+mod tests;

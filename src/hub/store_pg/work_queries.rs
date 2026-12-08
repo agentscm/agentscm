@@ -387,16 +387,9 @@ pub(super) fn declaration_view(
     let snapshot: String = row.get(0);
     let seq: i64 = row.get(1);
     let link: Option<String> = tx
-        .query_opt(
-            "SELECT snapshot FROM hub_work_pr_links WHERE work=$1",
-            &[&item.id],
-        )?
+        .query_opt(store_sql::WORK_PR_LINK_SELECT, &[&item.id])?
         .map(|r| r.get(0));
-    let compatibility = link
-        .as_deref()
-        .map(json_value::<WorkPrLink>)
-        .transpose()?
-        .map(|l| l.target);
+    let compatibility = work_links::decode_pr_target(link.as_deref())?;
     Ok(declarations::view(
         item,
         seq,
@@ -1052,15 +1045,9 @@ impl PgStore {
                 return Ok(None);
             };
             let snapshot: Option<String> = tx
-                .query_opt(
-                    "SELECT snapshot FROM hub_work_pr_links WHERE work=$1",
-                    &[&id],
-                )?
+                .query_opt(store_sql::WORK_PR_LINK_SELECT, &[&id])?
                 .map(|row| row.get(0));
-            let link = snapshot
-                .as_deref()
-                .map(json_value::<WorkPrLink>)
-                .transpose()?;
+            let link = work_links::decode_pr_link(snapshot.as_deref())?;
             let view = work_links::view(&item, repository_id, link, query);
             tx.commit()?;
             Ok(Some(view))
@@ -1075,30 +1062,14 @@ impl PgStore {
     ) -> Result<Option<work_links::WorkPrLinkTarget>> {
         self.run(true, |client| {
             let mut tx = client.transaction()?;
-            let who = match reader {
-                WorkLifecycleReader::Token(token) => work_who(&mut tx, token, now)?,
-                WorkLifecycleReader::Person {
-                    owner,
-                    repository,
-                    repository_id,
-                } => {
-                    if owner.disabled {
-                        return Err(HubError::Unauthorized);
-                    }
-                    work_transition::person_who(owner, repository, *repository_id)
-                }
-            };
+            let who = reader.who(|token| work_who(&mut tx, token, now))?;
             if scoped_work(&mut tx, &who, id, now, false)?.is_none() {
                 return Ok(None);
             }
-            let target = tx
-                .query_opt(
-                    "SELECT snapshot FROM hub_work_pr_links WHERE work=$1",
-                    &[&id],
-                )?
-                .map(|row| json_value::<WorkPrLink>(&row.get::<_, String>(0)))
-                .transpose()?
-                .map(|link| link.target);
+            let snapshot: Option<String> = tx
+                .query_opt(store_sql::WORK_PR_LINK_SELECT, &[&id])?
+                .map(|row| row.get(0));
+            let target = work_links::decode_pr_target(snapshot.as_deref())?;
             tx.commit()?;
             Ok(target)
         })
@@ -1112,32 +1083,14 @@ impl PgStore {
     ) -> Result<Option<Vec<work_links::WorkPrLinkTarget>>> {
         self.run(true, |client| {
             let mut tx = client.transaction()?;
-            let who = match reader {
-                WorkLifecycleReader::Token(token) => work_who(&mut tx, token, now)?,
-                WorkLifecycleReader::Person {
-                    owner,
-                    repository,
-                    repository_id,
-                } => {
-                    if owner.disabled {
-                        return Err(HubError::Unauthorized);
-                    }
-                    work_transition::person_who(owner, repository, *repository_id)
-                }
-            };
+            let who = reader.who(|token| work_who(&mut tx, token, now))?;
             if scoped_work(&mut tx, &who, id, now, false)?.is_none() {
                 return Ok(None);
             }
-            let links = tx
-                .query_opt(
-                    "SELECT snapshot FROM hub_work_declarations WHERE work=$1",
-                    &[&id],
-                )?
-                .map(|row| json_value::<WorkDeclarations>(&row.get::<_, String>(0)))
-                .transpose()?
-                .map_or_else(Vec::new, |d| {
-                    d.links.into_iter().map(|l| l.target).collect()
-                });
+            let snapshot: Option<String> = tx
+                .query_opt(store_sql::WORK_DECLARATIONS_SNAPSHOT_SELECT, &[&id])?
+                .map(|row| row.get(0));
+            let links = work_links::decode_declared_links(snapshot.as_deref())?;
             tx.commit()?;
             Ok(Some(links))
         })

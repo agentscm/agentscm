@@ -195,16 +195,6 @@ pub(super) fn work_payload_bytes(
         .get(0))
 }
 
-pub(super) fn work_event_payload_bytes(event: &Event) -> Result<i64> {
-    work_payload_row_bytes(
-        event
-            .data
-            .len()
-            .saturating_add(event.kind.len())
-            .saturating_add(event.subject.len()),
-    )
-}
-
 pub(super) fn work_event_high_water(
     tx: &mut postgres::Transaction<'_>,
     who: &WorkWho,
@@ -233,15 +223,6 @@ pub(super) fn work_event_high_water(
             ],
         )?
         .get(0))
-}
-
-pub(super) fn work_transition_payload_bytes(snapshot: &str, event: &Event) -> Result<i64> {
-    let snapshot = work_payload_row_bytes(snapshot.len())?;
-    let event = work_event_payload_bytes(event)?;
-    snapshot
-        .checked_mul(2)
-        .and_then(|bytes| bytes.checked_add(event))
-        .ok_or_else(|| HubError::Invalid("work payload size is too large".into()))
 }
 
 pub(super) fn stored_work_item_bytes(tx: &mut postgres::Transaction<'_>, id: &str) -> Result<i64> {

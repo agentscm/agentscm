@@ -432,16 +432,12 @@ pub(super) fn declaration_view(
     )?;
     let link: Option<String> = tx
         .query_row(
-            "SELECT snapshot FROM hub_work_pr_links WHERE work=?1",
+            &store_sql::sqlite(store_sql::WORK_PR_LINK_SELECT),
             [&item.id],
             |r| r.get(0),
         )
         .optional()?;
-    let compatibility = link
-        .as_deref()
-        .map(json_value::<WorkPrLink>)
-        .transpose()?
-        .map(|l| l.target);
+    let compatibility = work_links::decode_pr_target(link.as_deref())?;
     Ok(declarations::view(
         item,
         seq,
@@ -1127,15 +1123,12 @@ impl SqliteStore {
         };
         let snapshot: Option<String> = tx
             .query_row(
-                "SELECT snapshot FROM hub_work_pr_links WHERE work=?1",
+                &store_sql::sqlite(store_sql::WORK_PR_LINK_SELECT),
                 [id],
                 |row| row.get(0),
             )
             .optional()?;
-        let link = snapshot
-            .as_deref()
-            .map(json_value::<WorkPrLink>)
-            .transpose()?;
+        let link = work_links::decode_pr_link(snapshot.as_deref())?;
         let view = work_links::view(&item, repository_id, link, query);
         tx.commit()?;
         Ok(Some(view))
@@ -1149,34 +1142,18 @@ impl SqliteStore {
     ) -> Result<Option<work_links::WorkPrLinkTarget>> {
         let mut conn = self.conn();
         let tx = conn.transaction()?;
-        let who = match reader {
-            WorkLifecycleReader::Token(token) => work_who(&tx, token, now)?,
-            WorkLifecycleReader::Person {
-                owner,
-                repository,
-                repository_id,
-            } => {
-                if owner.disabled {
-                    return Err(HubError::Unauthorized);
-                }
-                work_transition::person_who(owner, repository, *repository_id)
-            }
-        };
+        let who = reader.who(|token| work_who(&tx, token, now))?;
         if scoped_work(&tx, &who, id, now)?.is_none() {
             return Ok(None);
         }
         let snapshot: Option<String> = tx
             .query_row(
-                "SELECT snapshot FROM hub_work_pr_links WHERE work=?1",
+                &store_sql::sqlite(store_sql::WORK_PR_LINK_SELECT),
                 [id],
                 |row| row.get(0),
             )
             .optional()?;
-        let target = snapshot
-            .as_deref()
-            .map(json_value::<WorkPrLink>)
-            .transpose()?
-            .map(|link| link.target);
+        let target = work_links::decode_pr_target(snapshot.as_deref())?;
         tx.commit()?;
         Ok(target)
     }
@@ -1189,36 +1166,18 @@ impl SqliteStore {
     ) -> Result<Option<Vec<work_links::WorkPrLinkTarget>>> {
         let mut conn = self.conn();
         let tx = conn.transaction()?;
-        let who = match reader {
-            WorkLifecycleReader::Token(token) => work_who(&tx, token, now)?,
-            WorkLifecycleReader::Person {
-                owner,
-                repository,
-                repository_id,
-            } => {
-                if owner.disabled {
-                    return Err(HubError::Unauthorized);
-                }
-                work_transition::person_who(owner, repository, *repository_id)
-            }
-        };
+        let who = reader.who(|token| work_who(&tx, token, now))?;
         if scoped_work(&tx, &who, id, now)?.is_none() {
             return Ok(None);
         }
         let snapshot: Option<String> = tx
             .query_row(
-                "SELECT snapshot FROM hub_work_declarations WHERE work=?1",
+                &store_sql::sqlite(store_sql::WORK_DECLARATIONS_SNAPSHOT_SELECT),
                 [id],
                 |row| row.get(0),
             )
             .optional()?;
-        let links = snapshot
-            .as_deref()
-            .map(json_value::<WorkDeclarations>)
-            .transpose()?
-            .map_or_else(Vec::new, |d| {
-                d.links.into_iter().map(|l| l.target).collect()
-            });
+        let links = work_links::decode_declared_links(snapshot.as_deref())?;
         tx.commit()?;
         Ok(Some(links))
     }

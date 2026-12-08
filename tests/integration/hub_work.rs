@@ -26,6 +26,9 @@ use agentscm::hub::work_lifecycle::LEASE_SECONDS as LEASE;
 use agentscm::hub::work_links::{
     WorkPrHeadStatus, WorkPrLinkQuery, WorkPrLinkTarget, WorkPrLinkUpdate, WorkPrSnapshotStatus,
 };
+use agentscm::hub::work_reconciliation::{
+    DeclaredPrLink, WorkDeclarations, WorkDeclarationsUpdate,
+};
 use agentscm::hub::work_transition::{
     OperationalSelect, OutcomeProvenance, ReservationBasis, TerminalOutcome, WorkLifecycleReader,
     WorkTransitionActor, WorkTransitionKind, WorkTransitionRequest,
@@ -2849,6 +2852,7 @@ conformance!(
     issue_links_survive_compaction_with_correct_capacity,
     pr_link_noops_leave_no_mutation_or_receipt,
     concurrent_pr_link_updates_fence_and_replay,
+    scoped_pr_target_and_declared_links_respect_readers_and_scope,
     concurrent_forge_start_has_one_work_and_one_lead,
     native_and_automatic_starts_have_explicit_retry_rules,
     the_overview_lists_newest_work_first_and_pages,
@@ -3737,6 +3741,194 @@ fn pr_link_receipts_replay_after_takeover_changes_and_removal(db: &Db) {
         store.work_pr_link_set(&lead.token, &original_request, takeover_at + 4),
         Err(HubError::Unauthorized)
     ));
+}
+
+fn scoped_pr_target_and_declared_links_respect_readers_and_scope(db: &Db) {
+    let store = db.open();
+    let now = unix_now();
+    let lead = agent(&*store, 1);
+    let other_repo = agent_with(
+        &*store,
+        AgentSpec {
+            provider: "github",
+            host: "github.com",
+            user_id: 2,
+            repository: "acme/other",
+            repository_id: Some(REPOSITORY_ID + 1),
+            read_only: false,
+            ttl: TTL,
+        },
+    );
+    let person_user = user_of(&*store, &lead);
+    let mut disabled_user = person_user.clone();
+    disabled_user.disabled = true;
+
+    let item = store
+        .work_start(
+            &lead.token,
+            &native_start("scoped-links", "Scoped links", "lead"),
+            now,
+        )
+        .unwrap()
+        .item;
+
+    let token_reader = WorkLifecycleReader::Token(&lead.token);
+    let person_reader = WorkLifecycleReader::Person {
+        owner: &person_user,
+        repository: REPO,
+        repository_id: REPOSITORY_ID,
+    };
+    let disabled_reader = WorkLifecycleReader::Person {
+        owner: &disabled_user,
+        repository: REPO,
+        repository_id: REPOSITORY_ID,
+    };
+    let foreign_token = WorkLifecycleReader::Token(&other_repo.token);
+    let foreign_person = WorkLifecycleReader::Person {
+        owner: &person_user,
+        repository: "acme/other",
+        repository_id: REPOSITORY_ID + 1,
+    };
+
+    // Before any links are recorded: PR target is None, declared links is Some([]).
+    for reader in [&token_reader, &person_reader] {
+        assert_eq!(
+            store.work_pr_target_scoped(reader, &item.id, now).unwrap(),
+            None
+        );
+        assert_eq!(
+            store
+                .work_declared_links_scoped(reader, &item.id, now)
+                .unwrap(),
+            Some(Vec::new())
+        );
+        assert_eq!(
+            store
+                .work_pr_target_scoped(reader, "wrk_00000000000000000000000000000000", now)
+                .unwrap(),
+            None
+        );
+        assert_eq!(
+            store
+                .work_declared_links_scoped(reader, "wrk_00000000000000000000000000000000", now)
+                .unwrap(),
+            None
+        );
+    }
+    for reader in [&foreign_token, &foreign_person] {
+        assert_eq!(
+            store.work_pr_target_scoped(reader, &item.id, now).unwrap(),
+            None
+        );
+        assert_eq!(
+            store
+                .work_declared_links_scoped(reader, &item.id, now)
+                .unwrap(),
+            None
+        );
+    }
+    assert!(matches!(
+        store.work_pr_target_scoped(&disabled_reader, &item.id, now),
+        Err(HubError::Unauthorized)
+    ));
+    assert!(matches!(
+        store.work_declared_links_scoped(&disabled_reader, &item.id, now),
+        Err(HubError::Unauthorized)
+    ));
+
+    // Set both an asserted PR link and declared PR links.
+    let link_update = pr_link_update(&item, "scoped-link-set");
+    let expected_pr = link_update.link.clone().unwrap();
+    let linked = store
+        .work_pr_link_set(&lead.token, &link_update, now + 1)
+        .unwrap();
+    let declared_a = WorkPrLinkTarget {
+        repository_id: REPOSITORY_ID,
+        number: 51,
+        head_sha: "b".repeat(40),
+    };
+    let declared_b = WorkPrLinkTarget {
+        repository_id: REPOSITORY_ID,
+        number: 52,
+        head_sha: "c".repeat(40),
+    };
+    let declared = store
+        .work_declarations_set(
+            &lead.token,
+            &WorkDeclarationsUpdate {
+                work_id: item.id.clone(),
+                operation_id: "scoped-decl-set".into(),
+                generation: linked.view.generation,
+                session: "lead".into(),
+                expected_updated_seq: linked.view.updated_seq,
+                declarations: WorkDeclarations {
+                    links: vec![
+                        DeclaredPrLink {
+                            id: "second".into(),
+                            target: declared_b.clone(),
+                        },
+                        DeclaredPrLink {
+                            id: "first".into(),
+                            target: declared_a.clone(),
+                        },
+                    ],
+                    prerequisites: Vec::new(),
+                },
+            },
+            now + 2,
+        )
+        .unwrap();
+
+    for reader in [&token_reader, &person_reader] {
+        assert_eq!(
+            store
+                .work_pr_target_scoped(reader, &item.id, now + 2)
+                .unwrap(),
+            Some(expected_pr.clone())
+        );
+        // WorkDeclarations normalizes links sorted by id ("first" then "second").
+        assert_eq!(
+            store
+                .work_declared_links_scoped(reader, &item.id, now + 2)
+                .unwrap(),
+            Some(vec![declared_a.clone(), declared_b.clone()])
+        );
+    }
+    for reader in [&foreign_token, &foreign_person] {
+        assert_eq!(
+            store
+                .work_pr_target_scoped(reader, &item.id, now + 2)
+                .unwrap(),
+            None
+        );
+        assert_eq!(
+            store
+                .work_declared_links_scoped(reader, &item.id, now + 2)
+                .unwrap(),
+            None
+        );
+    }
+
+    // Removing the PR link clears work_pr_target_scoped while leaving declared links intact.
+    let mut remove = link_update;
+    remove.operation_id = "scoped-link-remove".into();
+    remove.expected_updated_seq = declared.view.updated_seq;
+    remove.link = None;
+    store
+        .work_pr_link_set(&lead.token, &remove, now + 3)
+        .unwrap();
+    assert_eq!(
+        store
+            .work_pr_target_scoped(&token_reader, &item.id, now + 3)
+            .unwrap(),
+        None
+    );
+    assert_eq!(
+        store
+            .work_declared_links_scoped(&person_reader, &item.id, now + 3)
+            .unwrap(),
+        Some(vec![declared_a, declared_b])
+    );
 }
 
 fn checkpoint_rejection_respects_removed_history_without_a_checkpoint_baseline(db: &Db) {

@@ -60,6 +60,25 @@ pub enum WorkLifecycleReader<'a> {
     },
 }
 
+impl WorkLifecycleReader<'_> {
+    /// The reader's scope, resolving a token through `token` and rejecting disabled people.
+    pub(super) fn who(&self, token: impl FnOnce(&str) -> Result<WorkWho>) -> Result<WorkWho> {
+        match *self {
+            Self::Token(id) => token(id),
+            Self::Person {
+                owner,
+                repository,
+                repository_id,
+            } => {
+                if owner.disabled {
+                    return Err(HubError::Unauthorized);
+                }
+                Ok(person_who(owner, repository, repository_id))
+            }
+        }
+    }
+}
+
 /// Which Work an operational read covers.
 #[derive(Clone, Copy, Debug)]
 pub enum OperationalSelect<'a> {
@@ -787,3 +806,7 @@ pub(super) fn provenance_from_event(kind: &str, data: &str) -> OutcomeProvenance
         _ => OutcomeProvenance::Unknown,
     }
 }
+
+#[cfg(test)]
+#[path = "work_transition_test.rs"]
+mod tests;

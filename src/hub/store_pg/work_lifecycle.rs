@@ -2063,7 +2063,7 @@ impl PgStore {
         now: i64,
     ) -> Result<WorkPrLinkResult> {
         update.validate()?;
-        let request = json_string(&json!({"operation": "work_pr_link", "update": update}))?;
+        let request = work_links::request_envelope(update)?;
         self.run(false, |client| {
             let mut tx = client.transaction()?;
             let who = work_who(&mut tx, token, now)?;
@@ -2071,121 +2071,54 @@ impl PgStore {
                 return Err(HubError::Unauthorized);
             }
             lock_work_capacity(&mut tx, &who)?;
-            let mut item = scoped_work(&mut tx, &who, &update.work_id, now, true)?
+            let item = scoped_work(&mut tx, &who, &update.work_id, now, true)?
                 .ok_or_else(|| HubError::Invalid("unknown work item".into()))?;
             let old_link: Option<String> = tx
-                .query_opt(
-                    "SELECT snapshot FROM hub_work_pr_links WHERE work=$1",
-                    &[&item.id],
-                )?
+                .query_opt(store_sql::WORK_PR_LINK_SELECT, &[&item.id])?
                 .map(|row| row.get(0));
-            if let Some(row) = tx.query_opt(
-                "SELECT o.request,v.snapshot,o.event_seq FROM hub_work_checkpoint_ops o
-                 JOIN hub_work_versions v ON v.work=o.work AND v.event_seq=o.event_seq
-                 WHERE o.work=$1 AND o.operation_id=$2",
-                &[&item.id, &update.operation_id],
-            )? {
-                let previous: String = row.get(0);
-                let committed_snapshot: String = row.get(1);
-                let event_seq: i64 = row.get(2);
-                if previous != request {
-                    return Err(HubError::Invalid(
-                        "operation_id was already used for another request".into(),
-                    ));
-                }
-                // An exact retry belongs to the committing lead, even after a takeover.
-                let committed: WorkItem = json_value(&committed_snapshot)?;
-                let repository_id = update.authorize(&who, &committed)?;
-                let link = old_link
-                    .as_deref()
-                    .map(json_value::<WorkPrLink>)
-                    .transpose()?;
-                let view =
-                    work_links::view(&item, repository_id, link, &WorkPrLinkQuery::default());
-                tx.commit()?;
-                return Ok(WorkPrLinkResult {
-                    view,
-                    receipt: CheckpointReceipt {
-                        work_id: item.id,
-                        operation_id: update.operation_id.clone(),
-                        generation: committed.generation,
-                        event_seq,
-                        replayed: true,
-                    },
+            let existing_op = tx
+                .query_opt(store_sql::WORK_OP_SELECT, &[&item.id, &update.operation_id])?
+                .map(|row| work_links::StoredPrLinkOp {
+                    request: row.get(0),
+                    committed_snapshot: row.get(1),
+                    event_seq: row.get(2),
                 });
-            }
-            let repository_id = update.authorize(&who, &item)?;
-            if item.updated_seq != update.expected_updated_seq {
-                return Err(HubError::Invalid(
-                    "PR link receipt expired or Work changed".into(),
-                ));
-            }
-            let previous_link = old_link
-                .as_deref()
-                .map(json_value::<WorkPrLink>)
-                .transpose()?;
-            if previous_link.as_ref().map(|link| &link.target) == update.link.as_ref() {
-                return Err(HubError::Invalid("PR relationship is unchanged".into()));
-            }
-            let previous_item_bytes = stored_work_item_bytes(&mut tx, &item.id)?;
-            item.updated_at = now;
-            let event = work_links::mutation_event(&item, &who, update, now)?;
-            let seq = append(&mut tx, &event)?;
-            item.updated_seq = seq;
-            let snapshot = save_work_version(&mut tx, &item, seq)?;
-            let link = work_links::asserted_link(&who, update, seq, now);
-            let new_link = link.as_ref().map(json_string).transpose()?;
-            if let (Some(snapshot), Some(link)) = (&new_link, &link) {
+            let mut write = match work_links::decide_pr_link_set(
+                &who,
+                item,
+                old_link.as_deref(),
+                existing_op.as_ref(),
+                update,
+                &request,
+                now,
+            )? {
+                work_links::PrLinkDecision::Replay(result) => {
+                    tx.commit()?;
+                    return Ok(*result);
+                }
+                work_links::PrLinkDecision::Apply(write) => write,
+            };
+            let previous_item_bytes = stored_work_item_bytes(&mut tx, &write.item.id)?;
+            let seq = append(&mut tx, &write.event)?;
+            write.item.updated_seq = seq;
+            let work_snapshot = save_work_version(&mut tx, &write.item, seq)?;
+            let committed = write.finish(&who, update, &work_snapshot, previous_item_bytes, now)?;
+            if let Some(row) = &committed.upsert {
                 tx.execute(
-                    "INSERT INTO hub_work_pr_links (work,snapshot,number,head_sha)
-                            VALUES ($1,$2,$3,$4)
-                            ON CONFLICT(work) DO UPDATE SET snapshot=excluded.snapshot,
-                            number=excluded.number,head_sha=excluded.head_sha",
-                    &[
-                        &item.id,
-                        snapshot,
-                        &link.target.number,
-                        &link.target.head_sha,
-                    ],
+                    store_sql::WORK_PR_LINK_UPSERT,
+                    &[&write.item.id, &row.snapshot, &row.number, &row.head_sha],
                 )?;
             } else {
-                tx.execute("DELETE FROM hub_work_pr_links WHERE work=$1", &[&item.id])?;
+                tx.execute(store_sql::WORK_PR_LINK_DELETE, &[&write.item.id])?;
             }
             tx.execute(
-                "INSERT INTO hub_work_checkpoint_ops (work,operation_id,request,event_seq)
-                        VALUES ($1,$2,$3,$4)",
-                &[&item.id, &update.operation_id, &request, &seq],
+                store_sql::WORK_OP_INSERT,
+                &[&write.item.id, &update.operation_id, &request, &seq],
             )?;
-            let old_bytes = old_link
-                .as_ref()
-                .map(|s| work_payload_row_bytes(s.len()))
-                .transpose()?
-                .unwrap_or(0);
-            let new_bytes = new_link
-                .as_ref()
-                .map(|s| work_payload_row_bytes(s.len()))
-                .transpose()?
-                .unwrap_or(0);
-            let delta = work_transition_payload_bytes(&snapshot, &event)?
-                .checked_sub(previous_item_bytes)
-                .and_then(|v| v.checked_add(work_payload_row_bytes(request.len()).ok()?))
-                .and_then(|v| v.checked_add(new_bytes))
-                .and_then(|v| v.checked_sub(old_bytes))
-                .ok_or_else(|| HubError::Invalid("work payload size is too large".into()))?;
-            adjust_work_payload_capacity(&mut tx, &who, delta, now)?;
-            work_dependencies::changed(&mut tx, &who, &item, now)?;
-            let view = work_links::view(&item, repository_id, link, &WorkPrLinkQuery::default());
+            adjust_work_payload_capacity(&mut tx, &who, committed.payload_delta, now)?;
+            work_dependencies::changed(&mut tx, &who, &write.item, now)?;
             tx.commit()?;
-            Ok(WorkPrLinkResult {
-                view,
-                receipt: CheckpointReceipt {
-                    work_id: item.id,
-                    operation_id: update.operation_id.clone(),
-                    generation: update.generation,
-                    event_seq: seq,
-                    replayed: false,
-                },
-            })
+            Ok(committed.result)
         })
     }
 
