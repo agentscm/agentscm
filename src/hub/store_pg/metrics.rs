@@ -775,6 +775,9 @@ impl PgStore {
         let merge_rows=tx.query("SELECT id,observed_at,head_commit,merge_commit,source,pull_number FROM hub_catchup_merges WHERE provider=$1 AND host=$2 AND repository=$3 AND repository_key=$4 AND observed_at>=$5 AND observed_at<=$6 ORDER BY seq DESC LIMIT $7",&[&provider,&host,&namespace,&key,&since,&until,&cap])?.iter().map(|r|(r.get::<_,String>(0),r.get::<_,i64>(1),r.get::<_,String>(2),r.get::<_,String>(3),r.get::<_,String>(4),r.get::<_,i64>(5))).collect::<Vec<_>>();
         complete &= merge_rows.len()<=MAX_FACTS;
         let merges=merge_rows.into_iter().take(MAX_FACTS).map(|(id,at,head,merge_commit,source,pull_number)|ValueMerge{id,at,head,merge_commit,source,pull_number}).collect::<Vec<_>>();
+        let handoff_rows=tx.query("SELECT resp.id,resp.request,resp.target_work,resp.target_generation,r.proposed_work,resp.source_revision,resp.released_paths,resp.created_at,resp.pickup_state,resp.pickup_at FROM hub_coordination_responses resp JOIN hub_coordination_requests r ON r.id=resp.request WHERE r.provider=$1 AND r.host=$2 AND r.repository=$3 AND r.repository_id IS NOT DISTINCT FROM $4 AND resp.source_revision IS NOT NULL AND ($5::text IS NULL OR resp.target_work=$5 OR r.proposed_work=$5) AND ($5::text IS NOT NULL OR COALESCE(resp.pickup_at,resp.created_at)>=$6) AND resp.created_at<=$7 ORDER BY COALESCE(resp.pickup_at,resp.created_at) DESC,resp.event_seq DESC LIMIT $8",&[&provider,&host,&repository,&repository_id,&work_id,&since,&until,&cap])?.iter().map(|r|(r.get::<_,String>(0),r.get::<_,String>(1),r.get::<_,String>(2),r.get::<_,i64>(3),r.get::<_,Option<String>>(4),r.get::<_,String>(5),r.get::<_,Option<String>>(6),r.get::<_,i64>(7),r.get::<_,Option<String>>(8),r.get::<_,Option<i64>>(9))).collect::<Vec<_>>();
+        let handoffs_complete=handoff_rows.len()<=MAX_FACTS;
+        let handoffs=handoff_rows.into_iter().take(MAX_FACTS).map(|(response_id,request_id,holder_work_id,holder_generation,waiter_work_id,source_revision,released_paths,created_at,pickup_state,pickup_at)|Ok(ValueHandoff{response_id,request_id,holder_work_id,holder_generation,waiter_work_id,source_revision,released_paths:released_paths.as_deref().map(json_value::<Vec<String>>).transpose()?.unwrap_or_default(),created_at,pickup:crate::hub::coordination::ResponsePickup::stored(pickup_state,pickup_at)?})).collect::<Result<Vec<_>>>()?;
         let merge_heads=merges.iter().map(|merge|merge.head.clone()).collect::<BTreeSet<_>>().into_iter().collect::<Vec<_>>();
         // Only the eligible cohort and bounded source references need current metadata.
         // Unrelated finished history must not consume the Work metadata cap.
@@ -797,7 +800,7 @@ impl PgStore {
         let (duplicate_starts,duplicate_starts_complete)=duplicate_start_facts(&mut tx,&rows_scope,since,until,now)?;
         let (overhead,overhead_complete)=overhead_facts(&mut tx,&rows_scope,since,until,now)?;
         tx.commit()?;
-        Ok(ValueFacts{scope,current_configuration,works,usage,deliveries,observations,merges,capture_failures,delivery_retained_from:Some(now.saturating_sub(86400)),cap_rejections,complete,request_membership,request_membership_complete,delivery_pruned_range,context_population,contested,contested_complete,duplicate_starts,duplicate_starts_complete,overhead,overhead_complete})
+        Ok(ValueFacts{scope,current_configuration,works,usage,deliveries,observations,merges,handoffs,handoffs_complete,capture_failures,delivery_retained_from:Some(now.saturating_sub(86400)),cap_rejections,complete,request_membership,request_membership_complete,delivery_pruned_range,context_population,contested,contested_complete,duplicate_starts,duplicate_starts_complete,overhead,overhead_complete})
         })
     }
 

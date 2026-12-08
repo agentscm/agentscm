@@ -1056,6 +1056,87 @@ impl SqliteStore {
                 },
             )
             .collect::<Vec<_>>();
+        let handoff_rows = {
+            let mut stmt = tx.prepare(
+                "SELECT resp.id, resp.request, resp.target_work, resp.target_generation, \
+                        r.proposed_work, resp.source_revision, resp.released_paths, \
+                        resp.created_at, resp.pickup_state, resp.pickup_at \
+                 FROM hub_coordination_responses resp \
+                 JOIN hub_coordination_requests r ON r.id = resp.request \
+                 WHERE r.provider=?1 AND r.host=?2 AND r.repository=?3 AND r.repository_id IS ?4 \
+                   AND resp.source_revision IS NOT NULL \
+                   AND (?5 IS NULL OR resp.target_work=?5 OR r.proposed_work=?5) \
+                   AND (?5 IS NOT NULL OR COALESCE(resp.pickup_at, resp.created_at)>=?6) \
+                   AND resp.created_at<=?7 \
+                 ORDER BY COALESCE(resp.pickup_at, resp.created_at) DESC, resp.event_seq DESC \
+                 LIMIT ?8",
+            )?;
+            stmt.query_map(
+                params![
+                    provider,
+                    host,
+                    repository,
+                    repository_id,
+                    work_id,
+                    since,
+                    until,
+                    cap
+                ],
+                |r| {
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        r.get::<_, String>(1)?,
+                        r.get::<_, String>(2)?,
+                        r.get::<_, i64>(3)?,
+                        r.get::<_, Option<String>>(4)?,
+                        r.get::<_, String>(5)?,
+                        r.get::<_, Option<String>>(6)?,
+                        r.get::<_, i64>(7)?,
+                        r.get::<_, Option<String>>(8)?,
+                        r.get::<_, Option<i64>>(9)?,
+                    ))
+                },
+            )?
+            .collect::<std::result::Result<Vec<_>, _>>()?
+        };
+        let handoffs_complete = handoff_rows.len() <= MAX_FACTS;
+        let handoffs = handoff_rows
+            .into_iter()
+            .take(MAX_FACTS)
+            .map(
+                |(
+                    response_id,
+                    request_id,
+                    holder_work_id,
+                    holder_generation,
+                    waiter_work_id,
+                    source_revision,
+                    released_paths,
+                    created_at,
+                    pickup_state,
+                    pickup_at,
+                )| {
+                    Ok(ValueHandoff {
+                        response_id,
+                        request_id,
+                        holder_work_id,
+                        holder_generation,
+                        waiter_work_id,
+                        source_revision,
+                        released_paths: released_paths
+                            .as_deref()
+                            .map(json_value::<Vec<String>>)
+                            .transpose()?
+                            .unwrap_or_default(),
+                        created_at,
+                        pickup: crate::hub::coordination::ResponsePickup::stored(
+                            pickup_state,
+                            pickup_at,
+                        )?,
+                    })
+                },
+            )
+            .collect::<Result<Vec<_>>>()?;
         let merge_heads = merges
             .iter()
             .map(|merge| merge.head.clone())
@@ -1147,6 +1228,8 @@ impl SqliteStore {
             deliveries,
             observations,
             merges,
+            handoffs,
+            handoffs_complete,
             capture_failures,
             delivery_retained_from: Some(now.saturating_sub(86400)),
             cap_rejections,

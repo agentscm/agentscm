@@ -2683,6 +2683,137 @@ fn value_history_merge_linkage_retains_aged_candidates_and_rejects_incomplete_un
     assert!(explicit.linked_merge.is_some());
 }
 
+fn value_handoff_pickup_linkage_keeps_claim_and_observation_distinct(db: &Db) {
+    use agentscm::hub::coordination::{
+        CoordinationAck, CoordinationReply, CoordinationResponseKind, PickupReport, PickupState,
+    };
+    use agentscm::hub::value_metrics::ValueMetricsQuery;
+    let store = db.open();
+    let now = unix_now();
+    let holder = ordinary_agent(&*store, 601);
+    let waiter = ordinary_agent(&*store, 602);
+    let mut holder_start = start("handoff-holder", "Holder change", "sess-holder");
+    holder_start.scope = vec!["src/cart.rs".into()];
+    let holder_work = store
+        .work_start(&holder.token, &holder_start, now)
+        .unwrap()
+        .item;
+
+    // Waiter hits scope_overlap -> coordination request created.
+    let mut waiter_start = start("handoff-waiter", "Waiter change", "sess-waiter");
+    waiter_start.scope = vec!["src/cart.rs".into()];
+    let request = store
+        .work_start(&waiter.token, &waiter_start, now + 1)
+        .unwrap()
+        .coordination_request
+        .expect("overlap opens a coordination request");
+
+    // Holder replies with branch + source_revision and releases src/cart.rs.
+    let rev = "d".repeat(40);
+    let answered = store
+        .coordination_reply(
+            &holder.token,
+            &CoordinationReply {
+                request_id: request.id.clone(),
+                target_work_id: holder_work.id.clone(),
+                operation_id: "release-cart".into(),
+                session: "sess-holder".into(),
+                expected_updated_seq: request.updated_seq,
+                kind: CoordinationResponseKind::Handover,
+                note: Some("pushed change".into()),
+                via: Default::default(),
+                release_paths: vec!["src/cart.rs".into()],
+                branch: Some("feat/holder".into()),
+                source_revision: Some(rev.clone()),
+            },
+            now + 2,
+        )
+        .unwrap();
+    let response_id = answered.responses[0].id.clone();
+
+    // Waiter retries start and binds proposed_work.
+    let waiter_work = store
+        .work_start(&waiter.token, &waiter_start, now + 3)
+        .unwrap()
+        .item;
+
+    // Before pickup report: waiter Work created AFTER holder's reply (`since = waiter_work.created_at`)
+    // still sees the claimed revision with pickup=None.
+    let q = |work: Option<&str>, until: i64| ValueMetricsQuery {
+        work_id: work.map(str::to_owned),
+        since: Some(waiter_work.created_at),
+        until: Some(until),
+        ..Default::default()
+    };
+    let before = store
+        .value_metrics(&waiter.token, &q(Some(&waiter_work.id), now + 10), now + 10)
+        .unwrap();
+    assert_eq!(before.linked_handoffs.len(), 1);
+    assert_eq!(before.linked_handoffs[0].request_id, request.id);
+    assert_eq!(before.linked_handoffs[0].response_id, response_id);
+    assert_eq!(before.linked_handoffs[0].holder_work_id, holder_work.id);
+    assert_eq!(
+        before.linked_handoffs[0].waiter_work_id.as_deref(),
+        Some(waiter_work.id.as_str())
+    );
+    assert_eq!(before.linked_handoffs[0].source_revision, rev);
+    assert_eq!(
+        before.linked_handoffs[0].claim_basis,
+        "coordination_reply_claim"
+    );
+    assert_eq!(before.linked_handoffs[0].claim_assurance, "self_reported");
+    assert_eq!(before.linked_handoffs[0].pickup, None);
+
+    // Waiter hook client reports observed pickup.
+    store
+        .coordination_ack(
+            &waiter.token,
+            &CoordinationAck {
+                request_id: request.id.clone(),
+                target_work_id: None,
+                session: "sess-waiter".into(),
+                expected_updated_seq: 0,
+                pickup: Some(PickupReport {
+                    response_id: response_id.clone(),
+                    source_revision: rev.clone(),
+                    state: PickupState::Observed,
+                }),
+            },
+            now + 5,
+        )
+        .unwrap();
+
+    // Both holder and waiter Work see observed pickup and an updated assessment_id.
+    let waiter_after = store
+        .value_metrics(&waiter.token, &q(Some(&waiter_work.id), now + 10), now + 10)
+        .unwrap();
+    assert_ne!(before.assessment_id, waiter_after.assessment_id);
+    let pickup = waiter_after.linked_handoffs[0].pickup.as_ref().unwrap();
+    assert_eq!(pickup.state, PickupState::Observed);
+    assert_eq!(pickup.observed_at, now + 5);
+    assert_eq!(pickup.basis, "hook_client_git_check");
+    assert_eq!(pickup.assurance, "client_observed");
+
+    let holder_after = store
+        .value_metrics(&holder.token, &q(Some(&holder_work.id), now + 10), now + 10)
+        .unwrap();
+    assert_eq!(holder_after.linked_handoffs.len(), 1);
+    assert_eq!(
+        holder_after.linked_handoffs[0]
+            .pickup
+            .as_ref()
+            .unwrap()
+            .state,
+        PickupState::Observed
+    );
+
+    // Window ending before pickup_at hides the future observation.
+    let pre_pickup = store
+        .value_metrics(&waiter.token, &q(Some(&waiter_work.id), now + 4), now + 10)
+        .unwrap();
+    assert_eq!(pre_pickup.linked_handoffs[0].pickup, None);
+}
+
 macro_rules! conformance {
     ($($case:ident),* $(,)?) => {
         mod on_sqlite {
@@ -2697,6 +2828,7 @@ macro_rules! conformance {
 }
 
 conformance!(
+    value_handoff_pickup_linkage_keeps_claim_and_observation_distinct,
     value_history_merge_linkage_retains_aged_candidates_and_rejects_incomplete_uniqueness,
     value_aged_finished_followups_keep_actionable_and_period_cohorts_separate,
     value_historical_work_metadata_does_not_expand_eligibility,

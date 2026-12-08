@@ -3967,6 +3967,251 @@ async fn value_metrics_and_receipts_are_scoped_and_automatic_delivery_is_idempot
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn contribution_receipt_links_handoff_source_revision_and_observed_pickup() {
+    use agentscm::hub::coordination::{CoordinationAck, PickupReport, PickupState};
+    let hub = Hub::start().await;
+    let holder_user = hub
+        .store
+        .upsert_user(
+            &ForgeIdentity {
+                provider: "github".into(),
+                host: "github.com".into(),
+                user_id: 91,
+            },
+            "handoff-holder",
+        )
+        .unwrap();
+    let waiter_user = hub
+        .store
+        .upsert_user(
+            &ForgeIdentity {
+                provider: "github".into(),
+                host: "github.com".into(),
+                user_id: 92,
+            },
+            "handoff-waiter",
+        )
+        .unwrap();
+    let (_, holder_key, _) = mint_bound_agent_token(
+        &*hub.store,
+        &holder_user.id,
+        "holder",
+        REPO,
+        100,
+        3600,
+        false,
+    )
+    .unwrap();
+    let (waiter_token_id, waiter_key, _) = mint_bound_agent_token(
+        &*hub.store,
+        &waiter_user.id,
+        "waiter",
+        REPO,
+        100,
+        3600,
+        false,
+    )
+    .unwrap();
+    let holder_key = holder_key.expose().to_owned();
+    let waiter_key = waiter_key.expose().to_owned();
+
+    let holder_started = hub
+        .tool_result(
+            &holder_key,
+            "agentscm_start",
+            json!({"task":"Holder edit","session":"sess-holder","paths":["src/cart.rs"]}),
+        )
+        .await;
+    assert_eq!(holder_started["isError"], false, "{holder_started}");
+    let holder_work_id = holder_started["structuredContent"]["work"]["item"]["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    let blocked = hub
+        .tool_result(
+            &waiter_key,
+            "agentscm_start",
+            json!({"task":"Waiter edit","session":"sess-waiter","paths":["src/cart.rs"]}),
+        )
+        .await;
+    assert_eq!(blocked["isError"], true, "{blocked}");
+    let req = &blocked["structuredContent"]["work"]["coordination_request"];
+    let req_id = req["id"].as_str().unwrap().to_owned();
+    let req_seq = req["updated_seq"].as_i64().unwrap();
+
+    let rev = "f".repeat(40);
+    let reply = hub
+        .tool_result(
+            &holder_key,
+            "agentscm_coordination_reply",
+            json!({
+                "session": "sess-holder",
+                "request_id": req_id,
+                "target_work_id": holder_work_id,
+                "operation_id": "handover-cart",
+                "expected_updated_seq": req_seq,
+                "kind": "handover",
+                "note": "pushed to branch",
+                "release_paths": ["src/cart.rs"],
+                "branch": "feat/holder",
+                "source_revision": rev
+            }),
+        )
+        .await;
+    assert_eq!(reply["isError"], false, "{reply}");
+    let response_id = reply["structuredContent"]["responses"][0]["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    let waiter_started = hub
+        .tool_result(
+            &waiter_key,
+            "agentscm_start",
+            json!({"task":"Waiter edit","session":"sess-waiter","paths":["src/cart.rs"]}),
+        )
+        .await;
+    assert_eq!(waiter_started["isError"], false, "{waiter_started}");
+    let waiter_work_id = waiter_started["structuredContent"]["work"]["item"]["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    // Receipt before pickup report: shows claimed source_revision with pickup: null.
+    let before = hub
+        .tool_result(
+            &waiter_key,
+            "agentscm_contribution_receipt",
+            json!({"work_id": waiter_work_id, "session": "sess-waiter"}),
+        )
+        .await;
+    assert_eq!(before["isError"], false, "{before}");
+    let before_sc = &before["structuredContent"];
+    assert_eq!(before_sc["handoff_pickups"][0]["source_revision"], rev);
+    assert_eq!(
+        before_sc["handoff_pickups"][0]["claim_basis"],
+        "coordination_reply_claim"
+    );
+    assert_eq!(
+        before_sc["handoff_pickups"][0]["claim_assurance"],
+        "self_reported"
+    );
+    assert!(before_sc["handoff_pickups"][0]["pickup"].is_null());
+    assert!(
+        before_sc["text"]
+            .as_str()
+            .unwrap()
+            .contains("Handoff pickup: 0/1 observed (latest: unobserved).")
+    );
+
+    // Waiter hook client records missing_object, then observed.
+    hub.store
+        .coordination_ack(
+            &waiter_token_id,
+            &CoordinationAck {
+                request_id: req_id.clone(),
+                target_work_id: None,
+                session: "sess-waiter".into(),
+                expected_updated_seq: 0,
+                pickup: Some(PickupReport {
+                    response_id: response_id.clone(),
+                    source_revision: rev.clone(),
+                    state: PickupState::MissingObject,
+                }),
+            },
+            unix_now(),
+        )
+        .unwrap();
+    let missing = hub
+        .tool_result(
+            &waiter_key,
+            "agentscm_contribution_receipt",
+            json!({"work_id": waiter_work_id, "session": "sess-waiter"}),
+        )
+        .await;
+    assert_eq!(missing["isError"], false, "{missing}");
+    assert_ne!(
+        before_sc["version"],
+        missing["structuredContent"]["version"]
+    );
+    assert_eq!(
+        missing["structuredContent"]["handoff_pickups"][0]["pickup"]["state"],
+        "missing_object"
+    );
+    assert_eq!(
+        missing["structuredContent"]["handoff_pickups"][0]["pickup"]["basis"],
+        "hook_client_git_check"
+    );
+    assert_eq!(
+        missing["structuredContent"]["handoff_pickups"][0]["pickup"]["assurance"],
+        "client_observed"
+    );
+
+    hub.store
+        .coordination_ack(
+            &waiter_token_id,
+            &CoordinationAck {
+                request_id: req_id,
+                target_work_id: None,
+                session: "sess-waiter".into(),
+                expected_updated_seq: 0,
+                pickup: Some(PickupReport {
+                    response_id,
+                    source_revision: rev.clone(),
+                    state: PickupState::Observed,
+                }),
+            },
+            unix_now(),
+        )
+        .unwrap();
+    let observed_waiter = hub
+        .tool_result(
+            &waiter_key,
+            "agentscm_contribution_receipt",
+            json!({"work_id": waiter_work_id, "session": "sess-waiter"}),
+        )
+        .await;
+    assert_eq!(observed_waiter["isError"], false, "{observed_waiter}");
+    let observed_sc = &observed_waiter["structuredContent"];
+    assert_ne!(
+        missing["structuredContent"]["version"],
+        observed_sc["version"]
+    );
+    assert_eq!(
+        observed_sc["handoff_pickups"][0]["pickup"]["state"],
+        "observed"
+    );
+    assert!(
+        observed_sc["text"]
+            .as_str()
+            .unwrap()
+            .contains("Handoff pickup: 1/1 observed (latest: observed).")
+    );
+    assert_eq!(observed_sc["rows"].as_array().unwrap().len(), 6);
+    assert!(observed_sc["text"].as_str().unwrap().len() < 2048);
+    assert!(observed_sc.to_string().len() < 8192);
+
+    // Holder's receipt links the same handoff and observed pickup.
+    let observed_holder = hub
+        .tool_result(
+            &holder_key,
+            "agentscm_contribution_receipt",
+            json!({"work_id": holder_work_id, "session": "sess-holder"}),
+        )
+        .await;
+    assert_eq!(observed_holder["isError"], false, "{observed_holder}");
+    assert_eq!(
+        observed_holder["structuredContent"]["handoff_pickups"][0]["source_revision"],
+        rev
+    );
+    assert_eq!(
+        observed_holder["structuredContent"]["handoff_pickups"][0]["pickup"]["state"],
+        "observed"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_same_lead_start_on_released_work_is_not_ready_for_work() {
     use agentscm::hub::catchup::{
         CatchupCoverageState, CatchupMergeSource, CatchupRepositoryScope, CatchupSourceStatus,

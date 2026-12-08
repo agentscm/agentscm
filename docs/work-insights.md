@@ -199,7 +199,14 @@ a completion receipt even when the preceding pre-merge receipt had the same metr
 recorded before a lost response can require explicit retrieval.
 
 The preview has at most six rows and three evidence references, under 2 KiB text and 8 KiB
-structured data. Full evidence remains available through bounded `agentscm_value_metrics`
+structured data. When coordination handoff responses for the Work named a `source_revision`,
+`agentscm_value_metrics` projects them as `linked_handoffs` and `handoff_pickup` evidence, and
+`agentscm_contribution_receipt` includes up to three bounded entries in `handoff_pickups` (and
+a one-phrase pickup count on the coverage row). Each entry keeps the holder's named commit
+(`claim_basis: "coordination_reply_claim"`, `claim_assurance: "self_reported"`) separate from the
+waiter hook client's Git check (`pickup.basis: "hook_client_git_check"`,
+`pickup.assurance: "client_observed"`, or `null` when unobserved), and advances the receipt
+`version` (`assessment_id`) when pickup state changes. Full evidence remains available through bounded `agentscm_value_metrics`
 reads. The receipt window starts at Work creation or 90 days before the read, whichever is
 later, and identifies that window. Automatic merge tracking retains at most 32 Works per
 session and 128 per token, with 30-day expiry; dedupe retains at most 64 phase/version announcement identities per Work

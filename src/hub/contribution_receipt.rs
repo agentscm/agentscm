@@ -408,7 +408,11 @@ fn preview(
     if let Some(merged) = merge {
         referenced.push(merged);
     }
-    for fact in evidence {
+    for fact in evidence
+        .iter()
+        .filter(|e| e["kind"] == "handoff_pickup")
+        .chain(evidence.iter())
+    {
         if referenced.len() == 3 {
             break;
         }
@@ -419,6 +423,54 @@ fn preview(
             referenced.push(fact);
         }
     }
+    let linked_handoffs = projection["linked_handoffs"]
+        .as_array()
+        .map(Vec::as_slice)
+        .unwrap_or_default();
+    let handoff_pickups: Vec<Value> = linked_handoffs
+        .iter()
+        .take(3)
+        .map(|h| {
+            let pickup = h.get("pickup").filter(|p| !p.is_null()).map(|p| {
+                json!({
+                    "state": short(p["state"].as_str(), 32),
+                    "observed_at": p["observed_at"],
+                    "basis": short(p["basis"].as_str(), 48),
+                    "assurance": short(p["assurance"].as_str(), 32),
+                })
+            });
+            json!({
+                "request_id": short(h["request_id"].as_str(), 64),
+                "response_id": short(h["response_id"].as_str(), 64),
+                "holder_work_id": short(h["holder_work_id"].as_str(), 64),
+                "waiter_work_id": h["waiter_work_id"].as_str().map(|s| short(Some(s), 64)),
+                "source_revision": short(h["source_revision"].as_str(), 64),
+                "claim_basis": short(h["claim_basis"].as_str(), 48),
+                "claim_assurance": short(h["claim_assurance"].as_str(), 32),
+                "pickup": pickup,
+            })
+        })
+        .collect();
+    let handoff_note = if linked_handoffs.is_empty() {
+        String::new()
+    } else {
+        let observed = linked_handoffs
+            .iter()
+            .filter(|h| h["pickup"]["state"] == "observed")
+            .count();
+        let latest = short(
+            Some(
+                linked_handoffs[0]["pickup"]["state"]
+                    .as_str()
+                    .unwrap_or("unobserved"),
+            ),
+            32,
+        );
+        format!(
+            " Handoff pickup: {observed}/{} observed (latest: {latest}).",
+            linked_handoffs.len()
+        )
+    };
     let references: Vec<Value> = referenced.iter().map(|e|json!({"id":short(e["id"].as_str(),128),"kind":short(e["kind"].as_str(),48),"state":short(e["state"].as_str(),48)})).collect();
     let rows = vec![
         format!(
@@ -457,7 +509,7 @@ fn preview(
             count(projection, "/resources/unallocated_usage_records")
         ),
         format!(
-            "Coverage: {}; {}; {} omitted; window {}–{}. {}. Refs: {}. Details: agentscm_value_metrics(work_id).",
+            "Coverage: {}; {}; {} omitted; window {}–{}. {}.{} Refs: {}. Details: agentscm_value_metrics(work_id).",
             short(projection["coverage"]["state"].as_str(), 32),
             coverage_limits(projection),
             count(projection, "/coverage/omitted"),
@@ -470,6 +522,7 @@ fn preview(
             } else {
                 "merge not observed"
             },
+            handoff_note,
             references
                 .iter()
                 .filter_map(|e| e["id"].as_str())
@@ -489,7 +542,7 @@ fn preview(
         .collect();
     let merge_source = merge.map(|e| short(e["source"].as_str(), 160));
     let merge_observation = merge.map(|e|json!({"id":short(e["id"].as_str(),128),"source":short(e["source"].as_str(),160),"basis":short(e["basis"].as_str(),160),"assurance":short(e["assurance"].as_str(),48),"applicability":short(e["applicability"].as_str(),64),"detail":short(e["detail"].as_str(),384)}));
-    json!({"receipt_id":format!("contribution-{}",identity(&["contribution.v1",work_id])),"version":version,"work_id":work_id,"generation":generation,"phase":phase,"method":"observed_contribution_v1","rows":rows,"text":rows.join("\n"),"evidence":references,"merge_source":merge_source,"merge_observation":merge_observation,"coverage_complete":projection["coverage"]["complete"]==true,"window":{"since":projection["since"],"until":projection["until"]},"coverage_gaps":gaps,"additional_coverage_gaps":gap_values.len().saturating_sub(8),"details":{"tool":"agentscm_value_metrics","arguments":{"work_id":work_id,"limit":20}}})
+    json!({"receipt_id":format!("contribution-{}",identity(&["contribution.v1",work_id])),"version":version,"work_id":work_id,"generation":generation,"phase":phase,"method":"observed_contribution_v1","rows":rows,"text":rows.join("\n"),"evidence":references,"merge_source":merge_source,"merge_observation":merge_observation,"handoff_pickups":handoff_pickups,"coverage_complete":projection["coverage"]["complete"]==true,"window":{"since":projection["since"],"until":projection["until"]},"coverage_gaps":gaps,"additional_coverage_gaps":gap_values.len().saturating_sub(8),"details":{"tool":"agentscm_value_metrics","arguments":{"work_id":work_id,"limit":20}}})
 }
 
 #[cfg(test)]
@@ -581,5 +634,60 @@ mod tests {
         assert_eq!(outcome_count(&p, "/followups/current"), "0");
         assert_eq!(outcome_count(&p, "/context/applied"), "unknown");
         assert_eq!(outcome_count(&p, "/resources/output_tokens"), "unknown");
+    }
+    #[test]
+    fn handoff_pickups_keep_claim_and_client_observation_separate_and_bounded() {
+        let rev = "b".repeat(40);
+        let p = json!({
+            "assessment_id": "handoff-v1",
+            "receipt_source": rev,
+            "since": 100,
+            "until": 200,
+            "coverage": {"state": "partial", "complete": true, "gaps": []},
+            "evidence": [
+                {"id": "handoff-crs_1", "kind": "handoff_pickup", "state": "observed", "work_id": "wrk_waiter"}
+            ],
+            "linked_handoffs": (0..5).map(|i| json!({
+                "request_id": format!("crq_{i}"),
+                "response_id": format!("crs_{i}"),
+                "holder_work_id": "wrk_holder",
+                "holder_generation": 1,
+                "waiter_work_id": "wrk_waiter",
+                "source_revision": rev,
+                "claim_basis": "coordination_reply_claim",
+                "claim_assurance": "self_reported",
+                "pickup": if i == 0 {
+                    json!({"state": "observed", "observed_at": 150, "basis": "hook_client_git_check", "assurance": "client_observed"})
+                } else {
+                    Value::Null
+                }
+            })).collect::<Vec<_>>()
+        });
+        let receipt = preview("acme/widgets", "wrk_waiter", 1, "completion", &p);
+        assert_eq!(receipt["rows"].as_array().unwrap().len(), 6);
+        assert!(receipt["text"].as_str().unwrap().len() < 2048);
+        assert!(receipt.to_string().len() < 8192);
+        assert!(
+            receipt["text"]
+                .as_str()
+                .unwrap()
+                .contains("Handoff pickup: 1/5 observed (latest: observed).")
+        );
+        let pickups = receipt["handoff_pickups"].as_array().unwrap();
+        assert_eq!(pickups.len(), 3);
+        assert_eq!(pickups[0]["source_revision"], rev);
+        assert_eq!(pickups[0]["claim_basis"], "coordination_reply_claim");
+        assert_eq!(pickups[0]["claim_assurance"], "self_reported");
+        assert_eq!(pickups[0]["pickup"]["state"], "observed");
+        assert_eq!(pickups[0]["pickup"]["basis"], "hook_client_git_check");
+        assert_eq!(pickups[0]["pickup"]["assurance"], "client_observed");
+        assert!(pickups[1]["pickup"].is_null());
+        assert!(
+            receipt["evidence"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|e| e["id"] == "handoff-crs_1" && e["kind"] == "handoff_pickup")
+        );
     }
 }

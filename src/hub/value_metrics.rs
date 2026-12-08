@@ -148,6 +148,33 @@ pub struct ValueEvidence {
     pub observed_at: i64,
     pub detail: String,
 }
+/// Hook-client Git check of a handed-off commit in the waiter's checkout; never an agent claim.
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+pub struct HandoffPickupObservation {
+    pub state: super::coordination::PickupState,
+    pub observed_at: i64,
+    pub basis: String,
+    pub assurance: String,
+}
+/// Machine-readable link between a holder's claimed handoff revision and the waiter hook client's
+/// separate Git pickup observation.
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+pub struct LinkedHandoff {
+    pub request_id: String,
+    pub response_id: String,
+    pub holder_work_id: String,
+    pub holder_generation: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub waiter_work_id: Option<String>,
+    pub source_revision: String,
+    pub claim_basis: String,
+    pub claim_assurance: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub released_paths: Vec<String>,
+    pub claimed_at: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pickup: Option<HandoffPickupObservation>,
+}
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
 pub struct ValueMetrics {
     pub version: u32,
@@ -164,6 +191,8 @@ pub struct ValueMetrics {
     pub coverage: ValueCoverage,
     pub evidence: Vec<ValueEvidence>,
     pub linked_merge: Option<ValueEvidence>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub linked_handoffs: Vec<LinkedHandoff>,
     pub next_after: Option<String>,
     pub merge_observations: usize,
     /// Hook calls, client-measured latency, timeouts, fail-open answers and injected characters.
@@ -257,6 +286,18 @@ pub struct ValueMerge {
     pub pull_number: i64,
 }
 #[derive(Clone, Debug, Serialize)]
+pub struct ValueHandoff {
+    pub response_id: String,
+    pub request_id: String,
+    pub holder_work_id: String,
+    pub holder_generation: i64,
+    pub waiter_work_id: Option<String>,
+    pub source_revision: String,
+    pub released_paths: Vec<String>,
+    pub created_at: i64,
+    pub pickup: Option<super::coordination::ResponsePickup>,
+}
+#[derive(Clone, Debug, Serialize)]
 pub struct ValueFacts {
     pub scope: ValueScope,
     pub current_configuration: Vec<(String, String)>,
@@ -265,6 +306,8 @@ pub struct ValueFacts {
     pub deliveries: Vec<ValueDelivery>,
     pub observations: Vec<StoredValueObservation>,
     pub merges: Vec<ValueMerge>,
+    pub handoffs: Vec<ValueHandoff>,
+    pub handoffs_complete: bool,
     pub capture_failures: bool,
     pub delivery_retained_from: Option<i64>,
     pub cap_rejections: usize,
@@ -398,6 +441,9 @@ pub fn project(
     let mut request_reports: BTreeMap<String, BTreeMap<String, usize>> = BTreeMap::new();
     let mut watermark = Vec::new();
     let mut merges = BTreeSet::new();
+    let mut handoff_ids = BTreeSet::new();
+    let mut linked_handoffs = Vec::new();
+    let mut handoffs_complete = true;
     let mut membership_complete = true;
     let mut contested = super::refusal_outcomes::ContestedMetrics::default();
     let mut contested_complete = true;
@@ -407,6 +453,7 @@ pub fn project(
     let mut overhead_complete = true;
     for fact in facts {
         complete &= fact.complete;
+        handoffs_complete &= fact.handoffs_complete;
         contested.add(&fact.contested);
         contested_complete &= fact.contested_complete;
         duplicate_starts.add(&fact.duplicate_starts);
@@ -823,6 +870,107 @@ pub fn project(
                 evidence.push(ValueEvidence { id: merge.id, kind: "provider_merge".into(), state: "observed".into(), repository: fact.scope.repository.clone(), work_id, source: Some(merge.head), recipe: None, policy: None,basis:format!("provider_observed:{}",merge.source),assurance:"provider_observed".into(),availability:"available".into(),applicability:"declared_source_association".into(),observed_at: merge.at, detail: format!("Provider-observed pull request #{} merge {}; Work association is declared, not acceptance", merge.pull_number, merge.merge_commit) });
             }
         }
+        for handoff in fact.handoffs {
+            if handoff.created_at > until {
+                continue;
+            }
+            let pickup = handoff.pickup.filter(|p| p.at <= until);
+            let latest_at = pickup.as_ref().map_or(handoff.created_at, |p| p.at);
+            if query.work_id.is_none() && latest_at < since {
+                continue;
+            }
+            if let Some(id) = &query.work_id
+                && &handoff.holder_work_id != id
+                && handoff.waiter_work_id.as_deref() != Some(id.as_str())
+            {
+                continue;
+            }
+            if !handoff_ids.insert(handoff.response_id.clone()) {
+                continue;
+            }
+            let pickup_stamp = pickup
+                .as_ref()
+                .map(|p| format!("{}:{}", p.state.as_str(), p.at))
+                .unwrap_or_else(|| "unobserved".into());
+            watermark.push(format!(
+                "handoff:{}:{}:{}:{}:{}:{}:{}",
+                handoff.response_id,
+                handoff.request_id,
+                handoff.holder_work_id,
+                handoff.holder_generation,
+                handoff.waiter_work_id.as_deref().unwrap_or_default(),
+                handoff.source_revision,
+                pickup_stamp
+            ));
+            let short_rev = &handoff.source_revision[..handoff.source_revision.len().min(12)];
+            let waiter_label = handoff.waiter_work_id.as_deref().unwrap_or("unbound");
+            let (state, basis, assurance, availability, applicability, detail) = match &pickup {
+                Some(p) => (
+                    p.state.as_str().to_owned(),
+                    "hook_client_git_check".to_owned(),
+                    "client_observed".to_owned(),
+                    "available".to_owned(),
+                    "git_ancestry_check".to_owned(),
+                    format!(
+                        "Holder claimed commit {short_rev} on {} (holder {}, waiter {}); waiter hook client Git check observed {} (separate from agent claim)",
+                        handoff.request_id,
+                        handoff.holder_work_id,
+                        waiter_label,
+                        p.state.as_str()
+                    ),
+                ),
+                None => (
+                    "unobserved".to_owned(),
+                    "coordination_reply_claim".to_owned(),
+                    "self_reported".to_owned(),
+                    "unobserved".to_owned(),
+                    "claimed_source_revision".to_owned(),
+                    format!(
+                        "Holder claimed commit {short_rev} on {} (holder {}, waiter {}); waiter hook client Git pickup not observed",
+                        handoff.request_id, handoff.holder_work_id, waiter_label
+                    ),
+                ),
+            };
+            let work_id = query
+                .work_id
+                .clone()
+                .or_else(|| handoff.waiter_work_id.clone())
+                .or_else(|| Some(handoff.holder_work_id.clone()));
+            evidence.push(ValueEvidence {
+                id: format!("handoff-{}", handoff.response_id),
+                kind: "handoff_pickup".into(),
+                state,
+                repository: fact.scope.repository.clone(),
+                work_id,
+                source: Some(handoff.source_revision.clone()),
+                recipe: None,
+                policy: None,
+                basis,
+                assurance,
+                availability,
+                applicability,
+                observed_at: latest_at,
+                detail,
+            });
+            linked_handoffs.push(LinkedHandoff {
+                request_id: handoff.request_id,
+                response_id: handoff.response_id,
+                holder_work_id: handoff.holder_work_id,
+                holder_generation: handoff.holder_generation,
+                waiter_work_id: handoff.waiter_work_id,
+                source_revision: handoff.source_revision,
+                claim_basis: "coordination_reply_claim".into(),
+                claim_assurance: "self_reported".into(),
+                released_paths: handoff.released_paths,
+                claimed_at: handoff.created_at,
+                pickup: pickup.map(|p| HandoffPickupObservation {
+                    state: p.state,
+                    observed_at: p.at,
+                    basis: "hook_client_git_check".into(),
+                    assurance: "client_observed".into(),
+                }),
+            });
+        }
     }
     referenced_bindings.extend(observed.iter().cloned());
     eligible_ids.extend(observed.intersection(&existing_metadata_ids).cloned());
@@ -960,6 +1108,24 @@ pub fn project(
         {
             missing_cost += 1;
         }
+    }
+    linked_handoffs.sort_by(|a, b| {
+        let a_at = a.pickup.as_ref().map_or(a.claimed_at, |p| p.observed_at);
+        let b_at = b.pickup.as_ref().map_or(b.claimed_at, |p| p.observed_at);
+        b_at.cmp(&a_at).then(a.response_id.cmp(&b.response_id))
+    });
+    if linked_handoffs.len() > 20 {
+        linked_handoffs.truncate(20);
+        gaps.insert(
+            "More than 20 coordination handoffs matched this window; linked_handoffs shows the 20 newest"
+                .into(),
+        );
+    }
+    if !handoffs_complete {
+        gaps.insert(
+            "Coordination handoff records for this window exceeded the read limit; handoff pickup links are partial"
+                .into(),
+        );
     }
     if !complete {
         gaps.insert(
@@ -1170,12 +1336,13 @@ pub fn project(
             .into(),
             eligible_works: complete.then_some(eligible),
             observed_works: observed.len(),
-            complete,
+            complete: complete && handoffs_complete,
             gaps: gaps.into_iter().collect(),
             omitted,
         },
         evidence: details,
         linked_merge,
+        linked_handoffs,
         next_after,
         merge_observations: merges.len(),
         overhead,
@@ -1296,7 +1463,7 @@ mod tests {
         AttemptOutcome, AttemptPhase, CostKind, ReportedCost, UsageBasis,
     };
     use super::*;
-    fn facts() -> ValueFacts {
+    pub(super) fn facts() -> ValueFacts {
         ValueFacts {
             current_configuration: vec![("recipe".into(), "policy".into())],
             scope: ValueScope {
@@ -1310,6 +1477,8 @@ mod tests {
             deliveries: vec![],
             observations: vec![],
             merges: vec![],
+            handoffs: vec![],
+            handoffs_complete: true,
             capture_failures: false,
             delivery_retained_from: None,
             cap_rejections: 0,
@@ -2132,3 +2301,7 @@ mod tests {
         assert_eq!(b.merge_observations, 1);
     }
 }
+
+#[cfg(test)]
+#[path = "value_metrics_test.rs"]
+mod handoff_tests;
