@@ -87,6 +87,67 @@ pub const BROWSER_SESSION_SLIDE: &str =
     "UPDATE hub_browser_sessions SET expires_at = $2 WHERE digest = $1";
 pub const BROWSER_SESSION_DELETE: &str = "DELETE FROM hub_browser_sessions WHERE digest = $1";
 
+pub const SHARED_BODY_COLUMNS: &str = "work,digest,size_bytes,session_id,generation,event_id,sequence,\
+     declared_token,declared_at,state,uploaded_at,expires_at,deleted_at,deleted_by,physical_deleted_at,\
+     author,delete_attempts";
+pub const CHANGE_SHARED_BODY_SIZE_SELECT: &str = "SELECT size_bytes FROM hub_change_shared_bodies WHERE work=$1 AND digest=$2 \
+     AND author=(SELECT owner FROM hub_agent_tokens WHERE id=$3)";
+pub const CHANGE_SHARED_BODY_DECLARE: &str = "INSERT INTO hub_change_shared_bodies \
+     (work,digest,author,size_bytes,media,session_id,generation,event_id,sequence,\
+      declared_token,declared_at,state) \
+     VALUES ($1,$2,(SELECT owner FROM hub_agent_tokens WHERE id=$8),$3,'json',$4,$5,$6,$7,\
+             $8,$9,'declared') \
+     ON CONFLICT (work,digest,author) DO NOTHING";
+pub const CHANGE_CONVERSATION_OCCURRENCE_INSERT: &str = "INSERT INTO hub_change_conversation_occurrences \
+     (work,generation,session_id,event_id,sequence,digest,author) \
+     VALUES ($1,$2,$3,$4,$5,$6,(SELECT owner FROM hub_agent_tokens WHERE id=$7))";
+pub const CHANGE_OP_SELECT: &str = "SELECT author_token,kind,request,response \
+     FROM hub_change_operations WHERE work=$1 AND operation_id=$2";
+pub const CHANGE_OP_INSERT: &str = "INSERT INTO hub_change_operations \
+     (work,operation_id,author_token,kind,request,response,received_at) \
+     VALUES ($1,$2,$3,$4,$5,$6,$7)";
+pub const WORK_PARTICIPANT_EXISTS: &str = "SELECT 1 FROM hub_work_participants \
+     WHERE work=$1 AND token=$2 AND session=$3 AND generation=$4";
+pub const CHANGE_EVENT_BY_ID_SELECT: &str = "SELECT sequence,event FROM hub_change_events \
+     WHERE work=$1 AND generation=$2 AND session_id=$3 AND event_id=$4";
+pub const CHANGE_EVENT_BY_SEQ_EXISTS: &str = "SELECT 1 FROM hub_change_events \
+     WHERE work=$1 AND generation=$2 AND session_id=$3 AND sequence=$4";
+pub const CHANGE_EVENT_INSERT: &str = "INSERT INTO hub_change_events \
+     (work,generation,session_id,event_id,sequence,event,observed_at) \
+     VALUES ($1,$2,$3,$4,$5,$6,$7)";
+pub const CHANGE_SHARED_BODY_LOOKUP: &str = "SELECT work,digest,size_bytes,session_id,generation,\
+     event_id,sequence,declared_token,declared_at,state,uploaded_at,expires_at,deleted_at,\
+     deleted_by,physical_deleted_at,author,delete_attempts FROM hub_change_shared_bodies \
+     WHERE work=$1 AND digest=$2 ORDER BY declared_at,author";
+pub const CHANGE_SHARED_BODY_MARK_AVAILABLE: &str = "UPDATE hub_change_shared_bodies \
+     SET state='available', uploaded_at=$4, expires_at=$5 \
+     WHERE work=$1 AND digest=$2 AND author=$3 AND state='declared'";
+pub const CHANGE_SHARED_BODY_STATE_SELECT: &str = "SELECT state FROM hub_change_shared_bodies \
+     WHERE work=$1 AND digest=$2 AND author=$3";
+pub const CHANGE_SHARED_BODY_PENDING_DELETE: &str = "SELECT work,digest,size_bytes,session_id,\
+     generation,event_id,sequence,declared_token,declared_at,state,uploaded_at,expires_at,\
+     deleted_at,deleted_by,physical_deleted_at,author,delete_attempts \
+     FROM hub_change_shared_bodies \
+     WHERE state IN ('expired','deleted') AND physical_deleted_at IS NULL \
+       AND (next_delete_at IS NULL OR next_delete_at<=$1) \
+     ORDER BY COALESCE(deleted_at,expires_at),work,digest,author LIMIT $2";
+pub const CHANGE_SHARED_BODY_OBJECT_IN_USE: &str = "SELECT EXISTS (SELECT 1 \
+     FROM hub_change_shared_bodies WHERE work=$1 AND digest=$2 AND state='available')";
+pub const CHANGE_SHARED_BODY_MARK_PHYSICALLY_DELETED: &str = "UPDATE hub_change_shared_bodies SET physical_deleted_at=$4, next_delete_at=NULL \
+     WHERE work=$1 AND digest=$2 AND author=$3 AND state IN ('expired','deleted') \
+       AND physical_deleted_at IS NULL";
+pub const CHANGE_SHARED_BODY_DELETE_FAILED: &str = "UPDATE hub_change_shared_bodies \
+     SET physical_deleted_at=NULL, delete_attempts=delete_attempts+1, next_delete_at=$4 \
+     WHERE work=$1 AND digest=$2 AND author=$3 AND state IN ('expired','deleted')";
+pub const CHANGE_ACTION_NEXT_ORDER: &str =
+    "SELECT COALESCE(MAX(received_order),0)+1 FROM hub_change_actions WHERE work=$1";
+pub const CHANGE_ACTION_INSERT: &str = "INSERT INTO hub_change_actions \
+     (work,action_id,generation,session_id,author_token,source_id,source_kind,start_request,\
+      started_at,received_at,received_order,updated_at) \
+     VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$10)";
+pub const CHANGE_ACTION_FINISH_UPDATE: &str = "UPDATE hub_change_actions \
+     SET finish_request=$3,finished_at=$4,updated_at=$5 WHERE work=$1 AND action_id=$2";
+
 /// Minimal backend SQL dialect differences for shared statements.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SqlDialect {
@@ -143,6 +204,13 @@ impl SqlDialect {
         }
     }
 
+    /// `COUNT(*)` cast to 64-bit integer (`COUNT(*)` in SQLite, `COUNT(*)::bigint` in PostgreSQL).
+    pub fn count_all(self) -> &'static str {
+        match self {
+            Self::Sqlite => "COUNT(*)",
+            Self::Postgres => "COUNT(*)::bigint",
+        }
+    }
     /// Table expression iterating a JSON array of text values as `(value)`.
     pub fn json_array_text(self, col: &str, key: &str, alias: &str) -> String {
         match self {
@@ -300,6 +368,218 @@ pub fn browser_session_insert(dialect: SqlDialect) -> String {
         dialect.for_share()
     );
     dialect.render(&sql).into_owned()
+}
+
+pub fn change_session_select(dialect: SqlDialect) -> String {
+    let sql = format!(
+        "SELECT identity,event_count,watermark,start_count,start_sequence,end_count,end_sequence \
+         FROM hub_change_sessions WHERE work=$1 AND generation=$2 AND session_id=$3{}",
+        dialect.for_update()
+    );
+    dialect.render(&sql).into_owned()
+}
+
+pub fn change_session_insert(dialect: SqlDialect) -> String {
+    let falses = match dialect {
+        SqlDialect::Sqlite => "0,0,NULL,NULL,0",
+        SqlDialect::Postgres => "FALSE,FALSE,NULL,NULL,FALSE",
+    };
+    let sql = format!(
+        "INSERT INTO hub_change_sessions \
+         (work,session_id,generation,identity,watermark,event_count,gap_count,started,ended,\
+          start_sequence,end_sequence,lifecycle_valid,first_observed_at,last_observed_at,updated_at) \
+         VALUES ($1,$2,$3,$4,0,0,0,{falses},$5,$5,$6)"
+    );
+    dialect.render(&sql).into_owned()
+}
+
+pub fn change_session_update(dialect: SqlDialect) -> String {
+    let max_fn = match dialect {
+        SqlDialect::Sqlite => "max",
+        SqlDialect::Postgres => "GREATEST",
+    };
+    let sql = format!(
+        "UPDATE hub_change_sessions SET watermark=$4,event_count=$5,gap_count=gap_count+$6,\
+         started=$7,ended=$8,start_sequence=$9,end_sequence=$10,lifecycle_valid=$11,\
+         last_observed_at={max_fn}(last_observed_at,$12),updated_at=$13,start_count=$14,end_count=$15 \
+         WHERE work=$1 AND generation=$2 AND session_id=$3"
+    );
+    dialect.render(&sql).into_owned()
+}
+
+pub fn change_operations_count(dialect: SqlDialect) -> String {
+    let sql = format!(
+        "SELECT {} FROM hub_change_operations WHERE work=$1",
+        dialect.count_all()
+    );
+    dialect.render(&sql).into_owned()
+}
+
+pub fn change_actions_count(dialect: SqlDialect) -> String {
+    let sql = format!(
+        "SELECT {} FROM hub_change_actions WHERE work=$1",
+        dialect.count_all()
+    );
+    dialect.render(&sql).into_owned()
+}
+
+pub fn change_action_select_for_finish(dialect: SqlDialect) -> String {
+    let sql = format!(
+        "SELECT author_token,generation,started_at,finish_request,start_request \
+         FROM hub_change_actions WHERE work=$1 AND action_id=$2{}",
+        dialect.for_update()
+    );
+    dialect.render(&sql).into_owned()
+}
+
+pub fn change_shared_body_tombstone_update(dialect: SqlDialect) -> String {
+    let p3 = dialect.nullable_text_param(3);
+    let sql = format!(
+        "UPDATE hub_change_shared_bodies SET state='deleted', deleted_at=$4, deleted_by=$5 \
+         WHERE work=$1 AND digest=$2 AND ({p3} IS NULL OR author=$3) AND state<>'deleted'"
+    );
+    dialect.render(&sql).into_owned()
+}
+
+pub fn change_shared_body_tombstone_select(dialect: SqlDialect) -> String {
+    let p3 = dialect.nullable_text_param(3);
+    let sql = format!(
+        "SELECT {SHARED_BODY_COLUMNS} FROM hub_change_shared_bodies \
+         WHERE work=$1 AND digest=$2 AND ({p3} IS NULL OR author=$3) ORDER BY author"
+    );
+    dialect.render(&sql).into_owned()
+}
+
+pub fn change_shared_body_demote_available(dialect: SqlDialect) -> String {
+    let p3 = dialect.nullable_text_param(3);
+    let sql = format!(
+        "UPDATE hub_change_shared_bodies SET state='declared' \
+         WHERE work=$1 AND digest=$2 AND ({p3} IS NULL OR author=$3) AND state='available'"
+    );
+    dialect.render(&sql).into_owned()
+}
+
+pub fn change_record_session_stats(dialect: SqlDialect) -> String {
+    let sql = match dialect {
+        SqlDialect::Sqlite => {
+            "SELECT COUNT(*), \
+             COALESCE(SUM(gap_count + CASE WHEN watermark > event_count THEN watermark-event_count ELSE 0 END),0), \
+             COALESCE(SUM(CASE WHEN lifecycle_valid=1 AND start_sequence=1 AND end_sequence=watermark THEN 1 ELSE 0 END),0) \
+             FROM hub_change_sessions WHERE work=$1 AND generation=$2"
+        }
+        SqlDialect::Postgres => {
+            "SELECT COUNT(*)::bigint, \
+             COALESCE(SUM(gap_count + CASE WHEN watermark > event_count THEN watermark-event_count ELSE 0 END),0)::bigint, \
+             COALESCE(COUNT(*) FILTER (WHERE lifecycle_valid AND start_sequence=1 AND end_sequence=watermark),0)::bigint \
+             FROM hub_change_sessions WHERE work=$1 AND generation=$2"
+        }
+    };
+    dialect.render(sql).into_owned()
+}
+
+pub fn change_record_setup_count(dialect: SqlDialect) -> String {
+    let has_setup = match dialect {
+        SqlDialect::Sqlite => "json_type(event,'$.setup') IS NOT NULL",
+        SqlDialect::Postgres => "event::jsonb ? 'setup'",
+    };
+    let sql = format!(
+        "SELECT {} FROM hub_change_events WHERE work=$1 AND generation=$2 AND {has_setup}",
+        dialect.count_all()
+    );
+    dialect.render(&sql).into_owned()
+}
+
+pub fn change_record_setups(dialect: SqlDialect) -> String {
+    let (model, mode, effort, has_setup, parent, collate) = match dialect {
+        SqlDialect::Sqlite => (
+            "json_extract(event,'$.setup.model')",
+            "json_extract(event,'$.setup.permission_mode')",
+            "json_extract(event,'$.setup.effort')",
+            "json_type(event,'$.setup') IS NOT NULL",
+            "json_extract(s.identity,'$.parent_session_id')",
+            "",
+        ),
+        SqlDialect::Postgres => (
+            "event::jsonb->'setup'->>'model'",
+            "event::jsonb->'setup'->>'permission_mode'",
+            "event::jsonb->'setup'->>'effort'",
+            "event::jsonb ? 'setup'",
+            "s.identity::jsonb->>'parent_session_id'",
+            " COLLATE \"C\"",
+        ),
+    };
+    let sql = format!(
+        "WITH latest AS ( \
+            SELECT session_id, {model} AS model, {mode} AS permission_mode, {effort} AS effort, \
+                   ROW_NUMBER() OVER (PARTITION BY session_id ORDER BY sequence DESC) AS rank \
+            FROM hub_change_events WHERE work=$1 AND generation=$2 AND {has_setup} \
+         ), picked AS ( \
+            SELECT latest.*, COUNT(*) OVER () AS total FROM latest WHERE rank=1 \
+         ) \
+         SELECT picked.session_id, {parent}, picked.model, picked.permission_mode, picked.effort, picked.total \
+         FROM picked JOIN hub_change_sessions s \
+           ON s.work=$1 AND s.generation=$2 AND s.session_id=picked.session_id \
+         ORDER BY picked.session_id{collate} LIMIT $3"
+    );
+    dialect.render(&sql).into_owned()
+}
+
+pub fn change_record_usage_count(dialect: SqlDialect) -> String {
+    let sql = format!(
+        "SELECT {} FROM hub_work_model_usage WHERE work=$1 AND generation=$2",
+        dialect.count_all()
+    );
+    dialect.render(&sql).into_owned()
+}
+
+pub fn change_record_latest_action(dialect: SqlDialect) -> String {
+    let (observed_order, scope_id) = match dialect {
+        SqlDialect::Sqlite => (
+            "COALESCE(CAST(json_extract(a.start_request,'$.observed_order') AS INTEGER),0)",
+            "json_extract(a.start_request,'$.observation_scope_id')",
+        ),
+        SqlDialect::Postgres => (
+            "COALESCE((a.start_request::jsonb->>'observed_order')::bigint,0)",
+            "a.start_request::jsonb->>'observation_scope_id'",
+        ),
+    };
+    let sql = format!(
+        "WITH scoped AS ( \
+            SELECT a.*, {observed_order} AS observed_order, {scope_id} AS observation_scope_id, \
+                   COALESCE({scope_id},a.action_id) AS scope_key \
+            FROM hub_change_actions a WHERE a.work=$1 AND a.generation=$2 \
+         ), scope_state AS ( \
+            SELECT scoped.*, \
+                   MIN(CASE WHEN observation_scope_id IS NOT NULL AND observed_order>0 THEN 1 ELSE 0 END) \
+                       OVER (PARTITION BY scope_key,session_id) AS all_ordered \
+            FROM scoped \
+         ), ranked AS ( \
+            SELECT scope_state.*, \
+                   ROW_NUMBER() OVER (PARTITION BY scope_key,session_id ORDER BY \
+                       CASE WHEN all_ordered=1 THEN observed_order ELSE received_order END DESC, \
+                       received_order DESC) AS scope_rank \
+            FROM scope_state \
+         ) \
+         SELECT start_request,finish_request,source_id,author_token FROM ranked \
+         WHERE scope_rank=1 ORDER BY received_order DESC LIMIT 1"
+    );
+    dialect.render(&sql).into_owned()
+}
+
+pub fn change_record_latest_decision(dialect: SqlDialect) -> String {
+    let sql = match dialect {
+        SqlDialect::Sqlite => {
+            "SELECT event_seq,snapshot FROM hub_work_versions \
+             WHERE work=$1 AND json_extract(snapshot,'$.current.kind')='decision' \
+             ORDER BY event_seq DESC LIMIT 1"
+        }
+        SqlDialect::Postgres => {
+            "SELECT event_seq,snapshot::text FROM hub_work_versions \
+             WHERE work=$1 AND snapshot::jsonb #>> '{current,kind}'='decision' \
+             ORDER BY event_seq DESC LIMIT 1"
+        }
+    };
+    dialect.render(sql).into_owned()
 }
 
 /// The statement for SQLite: each `$N` placeholder outside a string literal becomes `?N`.
@@ -499,6 +779,99 @@ mod tests {
                 BROWSER_SESSION_DELETE,
                 "DELETE FROM hub_browser_sessions WHERE digest = ?1",
             ),
+            (
+                CHANGE_SHARED_BODY_SIZE_SELECT,
+                "SELECT size_bytes FROM hub_change_shared_bodies WHERE work=?1 AND digest=?2
+                 AND author=(SELECT owner FROM hub_agent_tokens WHERE id=?3)",
+            ),
+            (
+                CHANGE_SHARED_BODY_DECLARE,
+                "INSERT INTO hub_change_shared_bodies
+                 (work,digest,author,size_bytes,media,session_id,generation,event_id,sequence,declared_token,declared_at,state)
+                 VALUES (?1,?2,(SELECT owner FROM hub_agent_tokens WHERE id=?8),?3,'json',?4,?5,?6,?7,?8,?9,'declared')
+                 ON CONFLICT (work,digest,author) DO NOTHING",
+            ),
+            (
+                CHANGE_CONVERSATION_OCCURRENCE_INSERT,
+                "INSERT INTO hub_change_conversation_occurrences
+                 (work,generation,session_id,event_id,sequence,digest,author)
+                 VALUES (?1,?2,?3,?4,?5,?6,(SELECT owner FROM hub_agent_tokens WHERE id=?7))",
+            ),
+            (
+                CHANGE_OP_SELECT,
+                "SELECT author_token,kind,request,response FROM hub_change_operations WHERE work=?1 AND operation_id=?2",
+            ),
+            (
+                CHANGE_OP_INSERT,
+                "INSERT INTO hub_change_operations (work,operation_id,author_token,kind,request,response,received_at)
+                 VALUES (?1,?2,?3,?4,?5,?6,?7)",
+            ),
+            (
+                WORK_PARTICIPANT_EXISTS,
+                "SELECT 1 FROM hub_work_participants WHERE work=?1 AND token=?2 AND session=?3 AND generation=?4",
+            ),
+            (
+                CHANGE_EVENT_BY_ID_SELECT,
+                "SELECT sequence,event FROM hub_change_events WHERE work=?1 AND generation=?2 AND session_id=?3 AND event_id=?4",
+            ),
+            (
+                CHANGE_EVENT_BY_SEQ_EXISTS,
+                "SELECT 1 FROM hub_change_events WHERE work=?1 AND generation=?2 AND session_id=?3 AND sequence=?4",
+            ),
+            (
+                CHANGE_EVENT_INSERT,
+                "INSERT INTO hub_change_events (work,generation,session_id,event_id,sequence,event,observed_at)
+                 VALUES (?1,?2,?3,?4,?5,?6,?7)",
+            ),
+            (
+                CHANGE_SHARED_BODY_LOOKUP,
+                "SELECT work,digest,size_bytes,session_id,generation,event_id,sequence,declared_token,declared_at,state,uploaded_at,expires_at,deleted_at,deleted_by,physical_deleted_at,author,delete_attempts FROM hub_change_shared_bodies
+                 WHERE work=?1 AND digest=?2 ORDER BY declared_at,author",
+            ),
+            (
+                CHANGE_SHARED_BODY_MARK_AVAILABLE,
+                "UPDATE hub_change_shared_bodies SET state='available', uploaded_at=?4, expires_at=?5
+                 WHERE work=?1 AND digest=?2 AND author=?3 AND state='declared'",
+            ),
+            (
+                CHANGE_SHARED_BODY_STATE_SELECT,
+                "SELECT state FROM hub_change_shared_bodies WHERE work=?1 AND digest=?2 AND author=?3",
+            ),
+            (
+                CHANGE_SHARED_BODY_PENDING_DELETE,
+                "SELECT work,digest,size_bytes,session_id,generation,event_id,sequence,declared_token,declared_at,state,uploaded_at,expires_at,deleted_at,deleted_by,physical_deleted_at,author,delete_attempts FROM hub_change_shared_bodies
+                 WHERE state IN ('expired','deleted') AND physical_deleted_at IS NULL
+                   AND (next_delete_at IS NULL OR next_delete_at<=?1)
+                 ORDER BY COALESCE(deleted_at,expires_at),work,digest,author LIMIT ?2",
+            ),
+            (
+                CHANGE_SHARED_BODY_OBJECT_IN_USE,
+                "SELECT EXISTS (SELECT 1 FROM hub_change_shared_bodies WHERE work=?1 AND digest=?2 AND state='available')",
+            ),
+            (
+                CHANGE_SHARED_BODY_MARK_PHYSICALLY_DELETED,
+                "UPDATE hub_change_shared_bodies SET physical_deleted_at=?4, next_delete_at=NULL
+                 WHERE work=?1 AND digest=?2 AND author=?3 AND state IN ('expired','deleted') AND physical_deleted_at IS NULL",
+            ),
+            (
+                CHANGE_SHARED_BODY_DELETE_FAILED,
+                "UPDATE hub_change_shared_bodies SET physical_deleted_at=NULL, delete_attempts=delete_attempts+1, next_delete_at=?4
+                 WHERE work=?1 AND digest=?2 AND author=?3 AND state IN ('expired','deleted')",
+            ),
+            (
+                CHANGE_ACTION_NEXT_ORDER,
+                "SELECT COALESCE(MAX(received_order),0)+1 FROM hub_change_actions WHERE work=?1",
+            ),
+            (
+                CHANGE_ACTION_INSERT,
+                "INSERT INTO hub_change_actions
+                 (work,action_id,generation,session_id,author_token,source_id,source_kind,start_request,started_at,received_at,received_order,updated_at)
+                 VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?10)",
+            ),
+            (
+                CHANGE_ACTION_FINISH_UPDATE,
+                "UPDATE hub_change_actions SET finish_request=?3,finished_at=?4,updated_at=?5 WHERE work=?1 AND action_id=?2",
+            ),
         ] {
             assert_eq!(words(&sqlite(shared)), words(old));
         }
@@ -615,6 +988,110 @@ mod tests {
                 browser_session_insert(SqlDialect::Postgres),
                 "INSERT INTO hub_browser_sessions (digest, owner, created_at, expires_at)
                  SELECT $1, id, $3, $4 FROM hub_users WHERE id = $2 AND NOT disabled FOR SHARE",
+            ),
+            (
+                change_session_select(SqlDialect::Sqlite),
+                "SELECT identity,event_count,watermark,start_count,start_sequence,end_count,end_sequence
+                 FROM hub_change_sessions WHERE work=?1 AND generation=?2 AND session_id=?3",
+                change_session_select(SqlDialect::Postgres),
+                "SELECT identity,event_count,watermark,start_count,start_sequence,end_count,end_sequence
+                 FROM hub_change_sessions WHERE work=$1 AND generation=$2 AND session_id=$3 FOR UPDATE",
+            ),
+            (
+                change_session_insert(SqlDialect::Sqlite),
+                "INSERT INTO hub_change_sessions
+                 (work,session_id,generation,identity,watermark,event_count,gap_count,started,ended,start_sequence,end_sequence,lifecycle_valid,first_observed_at,last_observed_at,updated_at)
+                 VALUES (?1,?2,?3,?4,0,0,0,0,0,NULL,NULL,0,?5,?5,?6)",
+                change_session_insert(SqlDialect::Postgres),
+                "INSERT INTO hub_change_sessions
+                 (work,session_id,generation,identity,watermark,event_count,gap_count,started,ended,start_sequence,end_sequence,lifecycle_valid,first_observed_at,last_observed_at,updated_at)
+                 VALUES ($1,$2,$3,$4,0,0,0,FALSE,FALSE,NULL,NULL,FALSE,$5,$5,$6)",
+            ),
+            (
+                change_session_update(SqlDialect::Sqlite),
+                "UPDATE hub_change_sessions SET watermark=?4,event_count=?5,gap_count=gap_count+?6,started=?7,ended=?8,start_sequence=?9,end_sequence=?10,lifecycle_valid=?11,last_observed_at=max(last_observed_at,?12),updated_at=?13,start_count=?14,end_count=?15
+                 WHERE work=?1 AND generation=?2 AND session_id=?3",
+                change_session_update(SqlDialect::Postgres),
+                "UPDATE hub_change_sessions SET watermark=$4,event_count=$5,gap_count=gap_count+$6,started=$7,ended=$8,start_sequence=$9,end_sequence=$10,lifecycle_valid=$11,last_observed_at=GREATEST(last_observed_at,$12),updated_at=$13,start_count=$14,end_count=$15
+                 WHERE work=$1 AND generation=$2 AND session_id=$3",
+            ),
+            (
+                change_operations_count(SqlDialect::Sqlite),
+                "SELECT COUNT(*) FROM hub_change_operations WHERE work=?1",
+                change_operations_count(SqlDialect::Postgres),
+                "SELECT COUNT(*)::bigint FROM hub_change_operations WHERE work=$1",
+            ),
+            (
+                change_actions_count(SqlDialect::Sqlite),
+                "SELECT COUNT(*) FROM hub_change_actions WHERE work=?1",
+                change_actions_count(SqlDialect::Postgres),
+                "SELECT COUNT(*)::bigint FROM hub_change_actions WHERE work=$1",
+            ),
+            (
+                change_action_select_for_finish(SqlDialect::Sqlite),
+                "SELECT author_token,generation,started_at,finish_request,start_request FROM hub_change_actions WHERE work=?1 AND action_id=?2",
+                change_action_select_for_finish(SqlDialect::Postgres),
+                "SELECT author_token,generation,started_at,finish_request,start_request FROM hub_change_actions WHERE work=$1 AND action_id=$2 FOR UPDATE",
+            ),
+            (
+                change_shared_body_tombstone_update(SqlDialect::Sqlite),
+                "UPDATE hub_change_shared_bodies SET state='deleted', deleted_at=?4, deleted_by=?5
+                 WHERE work=?1 AND digest=?2 AND (?3 IS NULL OR author=?3) AND state<>'deleted'",
+                change_shared_body_tombstone_update(SqlDialect::Postgres),
+                "UPDATE hub_change_shared_bodies SET state='deleted', deleted_at=$4, deleted_by=$5
+                 WHERE work=$1 AND digest=$2 AND ($3::text IS NULL OR author=$3) AND state<>'deleted'",
+            ),
+            (
+                change_shared_body_tombstone_select(SqlDialect::Sqlite),
+                "SELECT work,digest,size_bytes,session_id,generation,event_id,sequence,declared_token,declared_at,state,uploaded_at,expires_at,deleted_at,deleted_by,physical_deleted_at,author,delete_attempts FROM hub_change_shared_bodies
+                 WHERE work=?1 AND digest=?2 AND (?3 IS NULL OR author=?3) ORDER BY author",
+                change_shared_body_tombstone_select(SqlDialect::Postgres),
+                "SELECT work,digest,size_bytes,session_id,generation,event_id,sequence,declared_token,declared_at,state,uploaded_at,expires_at,deleted_at,deleted_by,physical_deleted_at,author,delete_attempts FROM hub_change_shared_bodies
+                 WHERE work=$1 AND digest=$2 AND ($3::text IS NULL OR author=$3) ORDER BY author",
+            ),
+            (
+                change_shared_body_demote_available(SqlDialect::Sqlite),
+                "UPDATE hub_change_shared_bodies SET state='declared'
+                 WHERE work=?1 AND digest=?2 AND (?3 IS NULL OR author=?3) AND state='available'",
+                change_shared_body_demote_available(SqlDialect::Postgres),
+                "UPDATE hub_change_shared_bodies SET state='declared'
+                 WHERE work=$1 AND digest=$2 AND ($3::text IS NULL OR author=$3) AND state='available'",
+            ),
+            (
+                change_record_session_stats(SqlDialect::Sqlite),
+                "SELECT COUNT(*), COALESCE(SUM(gap_count + CASE WHEN watermark > event_count THEN watermark-event_count ELSE 0 END),0), COALESCE(SUM(CASE WHEN lifecycle_valid=1 AND start_sequence=1 AND end_sequence=watermark THEN 1 ELSE 0 END),0) FROM hub_change_sessions WHERE work=?1 AND generation=?2",
+                change_record_session_stats(SqlDialect::Postgres),
+                "SELECT COUNT(*)::bigint, COALESCE(SUM(gap_count + CASE WHEN watermark > event_count THEN watermark-event_count ELSE 0 END),0)::bigint, COALESCE(COUNT(*) FILTER (WHERE lifecycle_valid AND start_sequence=1 AND end_sequence=watermark),0)::bigint FROM hub_change_sessions WHERE work=$1 AND generation=$2",
+            ),
+            (
+                change_record_setup_count(SqlDialect::Sqlite),
+                "SELECT COUNT(*) FROM hub_change_events WHERE work=?1 AND generation=?2 AND json_type(event,'$.setup') IS NOT NULL",
+                change_record_setup_count(SqlDialect::Postgres),
+                "SELECT COUNT(*)::bigint FROM hub_change_events WHERE work=$1 AND generation=$2 AND event::jsonb ? 'setup'",
+            ),
+            (
+                change_record_setups(SqlDialect::Sqlite),
+                "WITH latest AS ( SELECT session_id, json_extract(event,'$.setup.model') AS model, json_extract(event,'$.setup.permission_mode') AS permission_mode, json_extract(event,'$.setup.effort') AS effort, ROW_NUMBER() OVER (PARTITION BY session_id ORDER BY sequence DESC) AS rank FROM hub_change_events WHERE work=?1 AND generation=?2 AND json_type(event,'$.setup') IS NOT NULL ), picked AS ( SELECT latest.*, COUNT(*) OVER () AS total FROM latest WHERE rank=1 ) SELECT picked.session_id, json_extract(s.identity,'$.parent_session_id'), picked.model, picked.permission_mode, picked.effort, picked.total FROM picked JOIN hub_change_sessions s ON s.work=?1 AND s.generation=?2 AND s.session_id=picked.session_id ORDER BY picked.session_id LIMIT ?3",
+                change_record_setups(SqlDialect::Postgres),
+                "WITH latest AS ( SELECT session_id, event::jsonb->'setup'->>'model' AS model, event::jsonb->'setup'->>'permission_mode' AS permission_mode, event::jsonb->'setup'->>'effort' AS effort, ROW_NUMBER() OVER (PARTITION BY session_id ORDER BY sequence DESC) AS rank FROM hub_change_events WHERE work=$1 AND generation=$2 AND event::jsonb ? 'setup' ), picked AS ( SELECT latest.*, COUNT(*) OVER () AS total FROM latest WHERE rank=1 ) SELECT picked.session_id, s.identity::jsonb->>'parent_session_id', picked.model, picked.permission_mode, picked.effort, picked.total FROM picked JOIN hub_change_sessions s ON s.work=$1 AND s.generation=$2 AND s.session_id=picked.session_id ORDER BY picked.session_id COLLATE \"C\" LIMIT $3",
+            ),
+            (
+                change_record_usage_count(SqlDialect::Sqlite),
+                "SELECT COUNT(*) FROM hub_work_model_usage WHERE work=?1 AND generation=?2",
+                change_record_usage_count(SqlDialect::Postgres),
+                "SELECT COUNT(*)::bigint FROM hub_work_model_usage WHERE work=$1 AND generation=$2",
+            ),
+            (
+                change_record_latest_action(SqlDialect::Sqlite),
+                "WITH scoped AS ( SELECT a.*, COALESCE(CAST(json_extract(a.start_request,'$.observed_order') AS INTEGER),0) AS observed_order, json_extract(a.start_request,'$.observation_scope_id') AS observation_scope_id, COALESCE(json_extract(a.start_request,'$.observation_scope_id'),a.action_id) AS scope_key FROM hub_change_actions a WHERE a.work=?1 AND a.generation=?2 ), scope_state AS ( SELECT scoped.*, MIN(CASE WHEN observation_scope_id IS NOT NULL AND observed_order>0 THEN 1 ELSE 0 END) OVER (PARTITION BY scope_key,session_id) AS all_ordered FROM scoped ), ranked AS ( SELECT scope_state.*, ROW_NUMBER() OVER (PARTITION BY scope_key,session_id ORDER BY CASE WHEN all_ordered=1 THEN observed_order ELSE received_order END DESC, received_order DESC) AS scope_rank FROM scope_state ) SELECT start_request,finish_request,source_id,author_token FROM ranked WHERE scope_rank=1 ORDER BY received_order DESC LIMIT 1",
+                change_record_latest_action(SqlDialect::Postgres),
+                "WITH scoped AS ( SELECT a.*, COALESCE((a.start_request::jsonb->>'observed_order')::bigint,0) AS observed_order, a.start_request::jsonb->>'observation_scope_id' AS observation_scope_id, COALESCE(a.start_request::jsonb->>'observation_scope_id',a.action_id) AS scope_key FROM hub_change_actions a WHERE a.work=$1 AND a.generation=$2 ), scope_state AS ( SELECT scoped.*, MIN(CASE WHEN observation_scope_id IS NOT NULL AND observed_order>0 THEN 1 ELSE 0 END) OVER (PARTITION BY scope_key,session_id) AS all_ordered FROM scoped ), ranked AS ( SELECT scope_state.*, ROW_NUMBER() OVER (PARTITION BY scope_key,session_id ORDER BY CASE WHEN all_ordered=1 THEN observed_order ELSE received_order END DESC, received_order DESC) AS scope_rank FROM scope_state ) SELECT start_request,finish_request,source_id,author_token FROM ranked WHERE scope_rank=1 ORDER BY received_order DESC LIMIT 1",
+            ),
+            (
+                change_record_latest_decision(SqlDialect::Sqlite),
+                "SELECT event_seq,snapshot FROM hub_work_versions WHERE work=?1 AND json_extract(snapshot,'$.current.kind')='decision' ORDER BY event_seq DESC LIMIT 1",
+                change_record_latest_decision(SqlDialect::Postgres),
+                "SELECT event_seq,snapshot::text FROM hub_work_versions WHERE work=$1 AND snapshot::jsonb #>> '{current,kind}'='decision' ORDER BY event_seq DESC LIMIT 1",
             ),
         ] {
             assert_eq!(words(&rendered_sqlite), words(old_sqlite));

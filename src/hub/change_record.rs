@@ -1,19 +1,27 @@
 //! Shared change-record projection over authoritative work and retained capture facts.
 
 use crate::change_record::{
-    ActionFinishV1, ActionOutcomeV1, ActionStartV1, ActionSummaryV1, ApplicabilityV1,
-    AssuranceBasisV1, CapturedAttributionV1, CapturedEventV1, ChangeRecordSummaryV1, CheckResultV1,
-    CompletenessV1, ContentAvailabilityV1, ConversationEntryV1, CoverageV1, DecisionAuthorKindV1,
-    DecisionSourceRefV1, DecisionStatusV1, DecisionSummaryV1, DiffReferenceV1, DriftV1,
-    IntentSummaryV1, MAX_PROJECTED_DECISION_REFS, MAX_PROJECTED_SCOPE, RecipeProvenanceV1,
-    ReviewProjectionV1, SessionCoverageV1, SessionSetupV1, SourceBindingV1, SubjectSummaryV1,
-    UnknownFactV1,
+    ActionFinishV1, ActionKindV1, ActionMutationReceiptV1, ActionOutcomeV1, ActionStartV1,
+    ActionSummaryV1, ApplicabilityV1, AssuranceBasisV1, CapturedAttributionV1, CapturedEventKindV1,
+    CapturedEventV1, ChangeRecordSummaryV1, CheckResultV1, CompletenessV1, ContentAvailabilityV1,
+    ConversationEntryV1, CoverageV1, DecisionAuthorKindV1, DecisionSourceRefV1, DecisionStatusV1,
+    DecisionSummaryV1, DiffReferenceV1, DriftV1, IngestReceiptV1, IntentSummaryV1,
+    MAX_PROJECTED_DECISION_REFS, MAX_PROJECTED_SCOPE, RecipeProvenanceV1, ReviewProjectionV1,
+    SessionCoverageV1, SessionSetupV1, SourceBindingV1, SubjectSummaryV1, UnknownFactV1,
 };
 
+use super::capacity::CapacityLimit;
 use super::viewer::Viewer;
-use super::work::{Checkpoint, SourceRef, WorkItem};
+use super::work::{
+    Checkpoint, SourceRef, WorkItem, WorkWho, decode_json, encode_json, work_payload_row_bytes,
+};
 use super::work_http::actionable_status;
 use super::{HubError, Result};
+
+pub(super) const MAX_CHANGE_EVENTS_PER_SESSION: i64 = 100_000;
+pub(super) const MAX_CHANGE_ACTIONS_PER_WORK: i64 = 10_000;
+pub(super) const MAX_CHANGE_OPERATIONS_PER_WORK: i64 = 120_000;
+pub(super) const SHARED_BODY_COLUMN_COUNT: usize = 17;
 
 /// Lifecycle of one shared-conversation body declaration, keyed by (work, digest, author).
 /// `Declared` means an accepted event named the body but its author uploaded no bytes. The object
@@ -651,6 +659,252 @@ fn aggregate_availability(
         Availability::Mixed
     }
 }
+
+/// Stored idempotency receipt row from `hub_change_operations`.
+pub(super) struct StoredChangeOp {
+    pub author_token: String,
+    pub kind: String,
+    pub request: String,
+    pub response: String,
+}
+
+pub(super) fn replay_ingest_op(
+    op: &StoredChangeOp,
+    token: &str,
+    request: &str,
+) -> Result<IngestReceiptV1> {
+    if op.author_token == token && op.kind == "event_batch" && op.request == request {
+        let mut receipt: IngestReceiptV1 = decode_json(&op.response)?;
+        receipt.replayed = true;
+        return Ok(receipt);
+    }
+    Err(HubError::Invalid(
+        "operation_id is already used by a different capture request".into(),
+    ))
+}
+
+pub(super) fn replay_action_op(
+    op: &StoredChangeOp,
+    token: &str,
+    expected_kind: &str,
+    request: &str,
+) -> Result<ActionMutationReceiptV1> {
+    if op.author_token == token && op.kind == expected_kind && op.request == request {
+        let mut receipt: ActionMutationReceiptV1 = decode_json(&op.response)?;
+        receipt.replayed = true;
+        return Ok(receipt);
+    }
+    Err(HubError::Invalid(
+        "operation_id is already used by a different action request".into(),
+    ))
+}
+
+/// Retained per-session capture lifecycle counters updated incrementally in O(batch).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) struct SessionLifecycle {
+    pub retained_events: i64,
+    pub retained_watermark: i64,
+    pub start_count: i64,
+    pub start_sequence: Option<i64>,
+    pub end_count: i64,
+    pub end_sequence: Option<i64>,
+}
+
+impl SessionLifecycle {
+    pub(super) fn record_event(&mut self, event: &CapturedEventV1) {
+        let sequence = event.sequence as i64;
+        self.retained_events += 1;
+        self.retained_watermark = self.retained_watermark.max(sequence);
+        // A compaction restart continues the same session, not a second origin. A boundary
+        // sequence is kept only while exactly one such event is retained.
+        if event.kind == CapturedEventKindV1::SessionStarted
+            && event.boundary.as_deref() != Some("compact")
+        {
+            self.start_count += 1;
+            self.start_sequence = (self.start_count == 1).then_some(sequence);
+        }
+        if event.kind == CapturedEventKindV1::SessionEnded {
+            self.end_count += 1;
+            self.end_sequence = (self.end_count == 1).then_some(sequence);
+        }
+    }
+
+    pub(super) fn lifecycle_valid(&self) -> bool {
+        self.start_sequence == Some(1)
+            && self.end_sequence == Some(self.retained_watermark)
+            && self.retained_watermark > 1
+    }
+}
+
+pub(super) fn check_shared_body_size(declared: Option<i64>, size: i64) -> Result<()> {
+    if declared.is_some_and(|declared| declared != size) {
+        return Err(HubError::Invalid(
+            "shared body digest was already declared with a different size".into(),
+        ));
+    }
+    Ok(())
+}
+
+pub(super) fn check_existing_event(
+    stored_sequence: i64,
+    stored_encoded: &str,
+    event: &CapturedEventV1,
+    encoded: &str,
+) -> Result<()> {
+    if stored_sequence == event.sequence as i64 && stored_encoded == encoded {
+        return Ok(());
+    }
+    Err(HubError::Invalid(
+        "event_id is already used by different capture data".into(),
+    ))
+}
+
+pub(super) fn check_ingest_capacity(
+    who: &WorkWho,
+    retained_events: i64,
+    retained_operations: i64,
+) -> Result<()> {
+    if retained_events > MAX_CHANGE_EVENTS_PER_SESSION
+        || retained_operations >= MAX_CHANGE_OPERATIONS_PER_WORK
+    {
+        return Err(who.capacity(CapacityLimit::ChangeRecords));
+    }
+    Ok(())
+}
+
+pub(super) fn ingest_capture_bytes(request_len: usize, new_event_bytes: i64) -> Result<i64> {
+    work_payload_row_bytes(request_len)?
+        .checked_add(new_event_bytes)
+        .ok_or_else(|| HubError::Invalid("change capture size is too large".into()))
+}
+
+pub(super) fn validate_action_start(start: &ActionStartV1, now: i64) -> Result<String> {
+    start.validate()?;
+    let request = encode_json(start)?;
+    if start.started_at > now.saturating_add(300) {
+        return Err(HubError::Invalid(
+            "action start time is too far in the future".into(),
+        ));
+    }
+    Ok(request)
+}
+
+pub(super) fn check_action_start_scope(
+    who: &WorkWho,
+    item: &WorkItem,
+    start: &ActionStartV1,
+) -> Result<()> {
+    if !item.state.accepts_capture() || item.generation != start.generation {
+        return Err(HubError::Invalid("action work is no longer current".into()));
+    }
+    if start.source.repository() != who.repository {
+        return Err(HubError::Invalid(
+            "action source belongs to another repository".into(),
+        ));
+    }
+    Ok(())
+}
+
+pub(super) fn check_action_start_capacity(
+    who: &WorkWho,
+    action_count: i64,
+    operation_count: i64,
+) -> Result<()> {
+    if action_count >= MAX_CHANGE_ACTIONS_PER_WORK
+        || operation_count >= MAX_CHANGE_OPERATIONS_PER_WORK
+    {
+        return Err(who.capacity(CapacityLimit::ChangeRecords));
+    }
+    Ok(())
+}
+
+pub(super) fn validate_action_finish(finish: &ActionFinishV1, now: i64) -> Result<String> {
+    finish.validate()?;
+    if finish.assurance != AssuranceBasisV1::CallerAsserted {
+        return Err(HubError::Invalid(
+            "agent capture can only record caller_asserted assurance".into(),
+        ));
+    }
+    let request = encode_json(finish)?;
+    if finish.finished_at > now.saturating_add(300) {
+        return Err(HubError::Invalid(
+            "action finish time is too far in the future".into(),
+        ));
+    }
+    Ok(request)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn check_action_finish_state(
+    token: &str,
+    finish: &ActionFinishV1,
+    author: &str,
+    generation: i64,
+    started_at: i64,
+    already_finished: bool,
+    start_request: &str,
+) -> Result<()> {
+    if author != token || generation != finish.generation {
+        return Err(HubError::Invalid(
+            "action finish author or generation changed".into(),
+        ));
+    }
+    let retained_start: ActionStartV1 = decode_json(start_request)?;
+    if retained_start.kind == ActionKindV1::Execution && finish.result != CheckResultV1::Unknown {
+        return Err(HubError::Invalid(
+            "execution actions cannot assert verification results".into(),
+        ));
+    }
+    if retained_start.kind == ActionKindV1::Verification
+        && retained_start.recipe_provenance != RecipeProvenanceV1::ConfiguredExactMatch
+        && matches!(finish.result, CheckResultV1::Passed | CheckResultV1::Failed)
+    {
+        return Err(HubError::Invalid(
+            "verification result requires an exact configured recipe".into(),
+        ));
+    }
+    if already_finished {
+        return Err(HubError::Invalid("action is already finished".into()));
+    }
+    if finish.finished_at < started_at {
+        return Err(HubError::Invalid("action finish precedes its start".into()));
+    }
+    Ok(())
+}
+
+pub(super) fn action_capture_bytes(request_len: usize) -> Result<i64> {
+    work_payload_row_bytes(request_len)?
+        .checked_mul(2)
+        .ok_or_else(|| HubError::Invalid("change capture size is too large".into()))
+}
+
+pub(super) fn decode_stored_action(
+    start: &str,
+    finish: Option<&str>,
+    source_id: String,
+    author_token: String,
+) -> Result<StoredActionV1> {
+    Ok(StoredActionV1 {
+        start: decode_json(start)?,
+        finish: finish.map(decode_json).transpose()?,
+        source_id,
+        author_token,
+    })
+}
+
+pub(super) fn decode_stored_decision(event_seq: i64, snapshot: &str) -> Result<StoredDecisionV1> {
+    let retained: WorkItem = decode_json(snapshot)?;
+    Ok(StoredDecisionV1 {
+        event_seq,
+        checkpoint: retained.current.ok_or_else(|| {
+            HubError::Unavailable("retained decision checkpoint is missing".into())
+        })?,
+    })
+}
+
+#[cfg(test)]
+#[path = "change_record_test.rs"]
+mod store_tests;
 
 #[cfg(test)]
 mod tests {
