@@ -12,8 +12,11 @@ export default defineConfig({
     starlight({
       title: 'AgentSCM Documentation',
       favicon: '/favicon.png',
+      logo: { src: '../docs/assets/agentscm-logo-dark.png', replacesTitle: true },
+      customCss: ['./src/styles/twilight.css'],
       social: [{ icon: 'github', label: 'GitHub', href: 'https://github.com/agentscm/agentscm' }],
       components: {
+        Footer: './src/components/Footer.astro',
         MarkdownContent: './src/components/MarkdownContent.astro',
         SocialIcons: './src/components/SocialIcons.astro',
       },
@@ -25,6 +28,7 @@ export default defineConfig({
           { label: 'How it works', link: '/concepts/' },
           { label: 'Guided setup', link: '/setup-guide/' },
           { label: 'Two-container Hub walkthrough', link: '/two-agent-demo/' },
+          { label: 'Hosted and Community Edition', link: '/hosted-vs-community/' },
         ] },
         { label: 'Coordinate', items: [
           { label: 'Supported agents', link: '/agents/' },
@@ -42,7 +46,7 @@ export default defineConfig({
           { label: 'Architecture', link: '/architecture/' },
           { label: 'Roadmap', link: '/roadmap/' },
           { label: 'Deployment', link: '/deployment/' },
-          { label: 'Hosted Hub', link: '/hosted/' },
+          { label: 'Self-hosted team Hub', link: '/hosted/' },
         ] },
         { label: 'Reference and contributing', items: [
           { label: 'CLI reference', link: '/reference/cli/' },
