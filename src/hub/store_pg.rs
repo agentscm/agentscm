@@ -796,6 +796,8 @@ fn intent_row(row: &postgres::Row) -> (Intent, String, Option<String>) {
             via: Vec::new(),
             session: row.get(18),
             started_at: row.get(19),
+            claim_status: None,
+            last_checkin_at: None,
         },
         row.get(16),
         row.get(17),

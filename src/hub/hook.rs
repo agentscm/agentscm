@@ -1036,6 +1036,36 @@ fn drop_line(text: &mut String, line: &str) {
     *text = text.replacen(&format!("{line}\n"), "", 1);
 }
 
+/// Whether every target of `request` that covers `matched` is in `stale_work_ids`.
+fn all_waiter_targets_stale(
+    request: &CoordinationRequest,
+    matched: &[String],
+    stale_work_ids: &std::collections::BTreeSet<String>,
+) -> bool {
+    let covering: Vec<_> = request
+        .targets
+        .iter()
+        .filter(|target| {
+            !target.reasons_complete
+                || target.reasons.is_empty()
+                || target.reasons.iter().any(|reason| {
+                    matched.iter().any(|path| {
+                        let key = super::intent::key_of(path);
+                        super::intent::overlaps(key, super::intent::key_of(&reason.your_path))
+                            || super::intent::overlaps(
+                                key,
+                                super::intent::key_of(&reason.their_path),
+                            )
+                    })
+                })
+        })
+        .collect();
+    !covering.is_empty()
+        && covering
+            .iter()
+            .all(|target| stale_work_ids.contains(&target.work_id))
+}
+
 /// First open coordination request where this session is the requester and at least one
 /// non-released edited path overlaps the proposed scope.
 fn waiter_overlap<'a>(
@@ -2123,7 +2153,14 @@ impl Call {
                                 principal.token_id, request.id
                             ));
                         }
-                    } else if advice.touched.repeated.is_empty() && !advice.touched.rate_limited {
+                    } else if advice.touched.repeated.is_empty()
+                        && !advice.touched.rate_limited
+                        && !all_waiter_targets_stale(
+                            request,
+                            matched,
+                            &advice.touched.stale_work_ids,
+                        )
+                    {
                         let unseen: Vec<String> = matched
                             .iter()
                             .filter(|path| {
@@ -2168,8 +2205,11 @@ impl Call {
                     || advice.touched.rate_limited
                     || outcome.status == "stop"
                     || waiter.is_some()
+                    || !advice.touched.stale_work_ids.is_empty()
                     || (advice.touched.added.is_empty() && advice.touched.intent.is_some());
-                let applied_blocked = outcome.status == "stop" || waiter.is_some();
+                let applied_blocked = outcome.status == "stop"
+                    || waiter.is_some()
+                    || !advice.touched.stale_work_ids.is_empty();
                 if applied {
                     // The line that asks for Work comes right after the account of the change, so
                     // that cutting a long reply to fit never drops it.
@@ -5150,6 +5190,7 @@ mod tests {
                     },
                     true,
                     Some(&old.incarnation),
+                    None,
                     now,
                 )
                 .unwrap();

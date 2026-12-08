@@ -532,9 +532,18 @@ impl Store for PgStore {
         call: &SessionCall,
         named: bool,
         incarnation: Option<&str>,
+        waiting: Option<&crate::hub::session_waiting::WaitingLeads>,
         now: i64,
     ) -> Result<Touched> {
-        PgStore::touch_session_named_with_transport(self, token, call, named, incarnation, now)
+        PgStore::touch_session_named_with_transport(
+            self,
+            token,
+            call,
+            named,
+            incarnation,
+            waiting,
+            now,
+        )
     }
 
     fn session_activity_with_transport(

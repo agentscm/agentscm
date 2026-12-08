@@ -372,10 +372,12 @@ fn project_work_staged(
     let mut limits = BTreeSet::new();
     // A session that reported a wait is there, however long ago its Work checked in. One whose
     // wait this Hub may have lost is not known to be quiet.
-    let freshness = match (wait, item.claim_status) {
-        (LeadWait::Waiting(_), _) => ClaimStatus::Active,
-        (LeadWait::Unknown, ClaimStatus::Stale) => ClaimStatus::Unknown,
-        (_, claim) => claim,
+    let freshness = match wait {
+        LeadWait::Waiting(_) => {
+            crate::hub::work::effective_claim_status(item.claim_status, false, true)
+        }
+        LeadWait::Unknown if item.claim_status == ClaimStatus::Stale => ClaimStatus::Unknown,
+        _ => item.claim_status,
     };
     // Paused, or nothing says its lead is there.
     let quiet = item.state == WorkState::Paused || freshness != ClaimStatus::Active;
@@ -800,9 +802,11 @@ fn read_scoped(
         // Only the row reads the session's calls: where a request goes and which overlaps count
         // still follow the lead's reports.
         let mut shown = item.clone();
-        if called_at.is_some() && shown.claim_status == ClaimStatus::Stale {
-            shown.claim_status = ClaimStatus::Active;
-        }
+        shown.claim_status = crate::hub::work::effective_claim_status(
+            shown.claim_status,
+            called_at.is_some(),
+            false,
+        );
         staged.push((item.clone(), op.outcome.value));
         gathered.push((id, item, op.clone(), reconciliation, wait, shown));
     }

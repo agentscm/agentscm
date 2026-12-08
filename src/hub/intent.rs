@@ -79,6 +79,11 @@ pub struct Intent {
     /// When the hub first saw that session (`hub_sessions.created_at`), not when the agent
     /// started; `None` when announced through the REST API.
     pub started_at: Option<i64>,
+    /// Effective claim freshness for a Work hold (`None` for session and REST intents).
+    pub claim_status: Option<super::work::ClaimStatus>,
+    /// Last check-in time for a Work hold (`reported_at.unwrap_or(last_checkin_at)`), `None` for
+    /// session and REST intents.
+    pub last_checkin_at: Option<i64>,
 }
 
 /// A live intent of someone else that overlaps an announce; paths are display specs.
@@ -537,6 +542,7 @@ pub(super) fn work_hold_intent(
     expires_at: Option<i64>,
     owner: User,
     session: Option<(String, i64)>,
+    claim_status: super::work::ClaimStatus,
 ) -> Result<Intent> {
     let (via, started_at) = match session {
         Some((via, at)) => (
@@ -562,10 +568,16 @@ pub(super) fn work_hold_intent(
         via,
         session: Some(item.lead_session.clone()),
         started_at,
+        claim_status: Some(claim_status),
+        last_checkin_at: Some(item.reported_at.unwrap_or(item.last_checkin_at)),
     })
 }
 
 impl Intent {
+    /// Whether this hold represents a Work whose effective claim is stale.
+    pub(super) fn is_stale_work_hold(&self) -> bool {
+        is_work_hold(&self.id) && self.claim_status == Some(super::work::ClaimStatus::Stale)
+    }
     /// `{key, name, kind, started_at}` naming the holding session, never its id; null for REST.
     fn session_json(&self) -> Value {
         self.session.as_deref().map_or(Value::Null, |session| {

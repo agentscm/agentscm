@@ -36,6 +36,10 @@ impl Hub {
         let dir = TempDir::new().unwrap();
         let url = format!("sqlite://{}", dir.path().join("hub.sqlite").display());
         let store = store::open(&url).unwrap();
+        Self::start_with(store, dir).await
+    }
+
+    async fn start_with(store: Arc<dyn Store>, dir: TempDir) -> Self {
         let objects = LocalBackend::open(dir.path().join("objects")).unwrap();
         let app = router(HubState::new(store.clone(), Arc::new(objects)));
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -3700,5 +3704,431 @@ mod merged_prompts {
         w.turn_end(OTHER, json!({"asked_nothing": true}));
         w.session_end(OTHER);
         assert_eq!(w.outcome(&id).0, WorkState::Active);
+    }
+}
+
+/// Issue #714: stale Work holds let edits through with a one-time note while fresh holds still
+/// refuse, leaving the holder's Work and claim untouched, identically on SQLite and PostgreSQL.
+mod stale_holds {
+    use super::*;
+    use agentscm::hub::work::{ClaimStatus, WorkCheckpoint};
+    use agentscm::hub::work_transition::{WorkTransitionActor, WorkTransitionRequest};
+
+    fn edit_payload(session: &str, path: &str) -> Value {
+        let mut edit = fixture("claude-PreToolUse-Edit");
+        edit["session_id"] = json!(session);
+        edit["tool_input"]["file_path"] = json!(format!("/work/acme-widgets/{path}"));
+        edit
+    }
+
+    fn hook_context(reply: &Value) -> &str {
+        reply["hookSpecificOutput"]["additionalContext"]
+            .as_str()
+            .unwrap_or("")
+    }
+
+    fn is_denied(reply: &Value) -> bool {
+        reply["hookSpecificOutput"]["permissionDecision"] == "deny"
+    }
+
+    #[derive(Debug, PartialEq, Eq)]
+    struct StaleSuiteOutcome {
+        first_denied: bool,
+        first_note_has_all_fields: bool,
+        second_same_silent: bool,
+        second_other_silent: bool,
+        folder_denied: bool,
+        folder_repeat_same_silent: bool,
+        folder_repeat_other_silent: bool,
+        retained_denied: bool,
+        fresh_denied: bool,
+        live_session_denied: bool,
+    }
+
+    fn run_stale_hold_suite(mut hub: Hub) -> StaleSuiteOutcome {
+        let now = unix_now();
+        // 18 min ago: past CLAIM_STALE_SECONDS (15 min) while inside LEASE_SECONDS (20 min).
+        let stale_at = now - 1_080;
+        let holder = hub.agent();
+        let editor = hub.agent();
+        let holder_p = hub
+            .store
+            .authenticate(&agent_token_digest(&holder).unwrap(), now)
+            .unwrap()
+            .unwrap();
+        let editor_p = hub
+            .store
+            .authenticate(&agent_token_digest(&editor).unwrap(), now)
+            .unwrap()
+            .unwrap();
+
+        // 1. Stale exact-file hold (no live lead session): edit goes through with one-time note.
+        let stale_exact: WorkStart = serde_json::from_value(json!({
+            "request_key": "stale-exact",
+            "title": "Fix parser timeout",
+            "session": "holder-stale-exact",
+            "scope": ["src/widget.rs", "src/extra.rs"],
+            "branch": "feat/parser-timeout"
+        }))
+        .unwrap();
+        let started = hub
+            .store
+            .work_start(&holder_p.token_id, &stale_exact, stale_at)
+            .unwrap();
+        let stale_id = started.item.id.clone();
+        let before = hub
+            .store
+            .work_get(&holder_p.token_id, &stale_id, now)
+            .unwrap()
+            .unwrap();
+        assert_eq!(before.claim_status, ClaimStatus::Stale);
+
+        let first = hub.hook_raw(
+            "claude",
+            &editor,
+            &edit_payload("editor-1", "src/widget.rs"),
+        );
+        assert!(
+            !is_denied(&first),
+            "stale hold must not refuse edit: {first}"
+        );
+        let note = hook_context(&first);
+        let first_note_has_all_fields = note
+            .contains("a stale hold covers src/widget.rs; this edit is allowed")
+            && note.contains("user1")
+            && note.contains("Fix parser timeout")
+            && note.contains("feat/parser-timeout")
+            && note.contains("last check-in 18 min ago")
+            && note.contains("bring in feat/parser-timeout if it has pushed changes")
+            && !note.contains(NO_BYPASS)
+            && !note.contains(WORK_UNDECLARED);
+        assert!(first_note_has_all_fields, "unexpected stale note: {note}");
+
+        // Second edit to the same file gets no repeat note.
+        let second_same = hub.hook_raw(
+            "claude",
+            &editor,
+            &edit_payload("editor-1", "src/widget.rs"),
+        );
+        assert!(!is_denied(&second_same), "{second_same}");
+        let second_same_silent = hook_context(&second_same).is_empty();
+        assert!(
+            second_same_silent,
+            "second edit to same file must not repeat stale note: {second_same}"
+        );
+
+        // Second edit to a different file under the SAME stale holder also gets no repeat note.
+        let second_other =
+            hub.hook_raw("claude", &editor, &edit_payload("editor-1", "src/extra.rs"));
+        assert!(!is_denied(&second_other), "{second_other}");
+        let second_other_silent = hook_context(&second_other).is_empty();
+        assert!(
+            second_other_silent,
+            "second file under same stale holder must not repeat note: {second_other}"
+        );
+
+        // Holder's Work and claim are completely untouched.
+        let after = hub
+            .store
+            .work_get(&holder_p.token_id, &stale_id, now)
+            .unwrap()
+            .unwrap();
+        assert_eq!(after.state, before.state);
+        assert_eq!(after.generation, before.generation);
+        assert_eq!(after.updated_seq, before.updated_seq);
+        assert_eq!(after.claim_status, ClaimStatus::Stale);
+        assert_eq!(after.scope, before.scope);
+        assert_eq!(after.lead_session, before.lead_session);
+
+        // 2. Stale folder hold (`src/folder/**`) after refused `agentscm_start` (waiter has open
+        // CoordinationRequest): edit passes through with one-time note, no waiter refusal, no
+        // WORK_UNDECLARED, and repeat is silent.
+        let stale_folder: WorkStart = serde_json::from_value(json!({
+            "request_key": "stale-folder",
+            "title": "Folder refactor",
+            "session": "holder-stale-folder",
+            "scope": ["src/folder/**"],
+            "branch": "feat/folder-refactor"
+        }))
+        .unwrap();
+        hub.store
+            .work_start(&holder_p.token_id, &stale_folder, stale_at)
+            .unwrap();
+        let waiter_start: WorkStart = serde_json::from_value(json!({
+            "request_key": "waiter-folder",
+            "title": "Unrelated slice",
+            "session": "waiter-folder-sess",
+            "scope": ["src/folder/a.rs", "src/folder/b.rs"]
+        }))
+        .unwrap();
+        let waiter_result = hub
+            .store
+            .work_start(&editor_p.token_id, &waiter_start, now)
+            .unwrap();
+        assert!(
+            waiter_result.conflict.is_some() && waiter_result.coordination_request.is_some(),
+            "agentscm_start is unchanged and still opens coordination request: {waiter_result:?}"
+        );
+        let folder_first = hub.hook_raw(
+            "claude",
+            &editor,
+            &edit_payload("waiter-folder-sess", "src/folder/a.rs"),
+        );
+        assert!(
+            !is_denied(&folder_first),
+            "stale folder hold must not refuse waiter: {folder_first}"
+        );
+        let folder_note = hook_context(&folder_first);
+        assert!(folder_note.contains("Folder refactor"), "{folder_note}");
+        assert!(
+            folder_note.contains("feat/folder-refactor"),
+            "{folder_note}"
+        );
+        assert!(!folder_note.contains(WORK_UNDECLARED), "{folder_note}");
+
+        let folder_repeat_same = hub.hook_raw(
+            "claude",
+            &editor,
+            &edit_payload("waiter-folder-sess", "src/folder/a.rs"),
+        );
+        assert!(!is_denied(&folder_repeat_same), "{folder_repeat_same}");
+        let repeat_same_ctx = hook_context(&folder_repeat_same);
+        let folder_repeat_same_silent = !repeat_same_ctx.contains("stale hold")
+            && !repeat_same_ctx.contains("Folder refactor")
+            && !repeat_same_ctx.contains("feat/folder-refactor");
+        assert!(
+            folder_repeat_same_silent,
+            "repeat edit to same file under stale folder hold must not repeat stale note: {folder_repeat_same}"
+        );
+
+        let folder_repeat_other = hub.hook_raw(
+            "claude",
+            &editor,
+            &edit_payload("waiter-folder-sess", "src/folder/b.rs"),
+        );
+        assert!(!is_denied(&folder_repeat_other), "{folder_repeat_other}");
+        let repeat_other_ctx = hook_context(&folder_repeat_other);
+        let folder_repeat_other_silent = !repeat_other_ctx.contains("stale hold")
+            && !repeat_other_ctx.contains("Folder refactor")
+            && !repeat_other_ctx.contains("feat/folder-refactor");
+        assert!(
+            folder_repeat_other_silent,
+            "second file under same stale folder hold must not repeat stale note: {folder_repeat_other}"
+        );
+
+        // 3. Stale paused+retained hold (25 min old, 2h retain lease): passes through with note.
+        let retained_at = now - 1_500;
+        let retained_start: WorkStart = serde_json::from_value(json!({
+            "request_key": "stale-retained",
+            "title": "Retained pause task",
+            "session": "holder-retained",
+            "scope": ["src/retained.rs"],
+            "branch": "feat/retained-work"
+        }))
+        .unwrap();
+        let retained_work = hub
+            .store
+            .work_start(&holder_p.token_id, &retained_start, retained_at)
+            .unwrap();
+        let retain_req: WorkTransitionRequest = serde_json::from_value(json!({
+            "work_id": retained_work.item.id,
+            "operation_id": "retain-op-1",
+            "generation": retained_work.item.generation,
+            "expected_updated_seq": retained_work.item.updated_seq,
+            "session": "holder-retained",
+            "transition": "retain",
+            "reason": "keep while paused"
+        }))
+        .unwrap();
+        let retained_done = hub
+            .store
+            .work_transition(
+                &WorkTransitionActor::Agent {
+                    token: &holder_p.token_id,
+                },
+                &retain_req,
+                retained_at,
+            )
+            .unwrap();
+        let pause_cp: WorkCheckpoint = serde_json::from_value(json!({
+            "work_id": retained_done.item.id,
+            "operation_id": "pause-op-1",
+            "generation": retained_done.item.generation,
+            "expected_updated_seq": retained_done.item.updated_seq,
+            "session": "holder-retained",
+            "kind": "pause",
+            "summary": "pausing"
+        }))
+        .unwrap();
+        hub.store
+            .work_checkpoint(&holder_p.token_id, &pause_cp, retained_at)
+            .unwrap();
+        let retained_edit = hub.hook_raw(
+            "claude",
+            &editor,
+            &edit_payload("editor-retained", "src/retained.rs"),
+        );
+        assert!(
+            !is_denied(&retained_edit),
+            "stale paused+retained hold must pass through: {retained_edit}"
+        );
+        let retained_note = hook_context(&retained_edit);
+        assert!(
+            retained_note.contains("Retained pause task"),
+            "{retained_note}"
+        );
+        assert!(
+            retained_note.contains("feat/retained-work"),
+            "{retained_note}"
+        );
+        assert!(
+            retained_note.contains("last check-in 25 min ago"),
+            "{retained_note}"
+        );
+
+        // 4. Fresh hold is still refused as today.
+        let fresh_start: WorkStart = serde_json::from_value(json!({
+            "request_key": "fresh-exact",
+            "title": "Active live work",
+            "session": "holder-fresh",
+            "scope": ["src/fresh.rs"],
+            "branch": "feat/live"
+        }))
+        .unwrap();
+        hub.store
+            .work_start(&holder_p.token_id, &fresh_start, now - 60)
+            .unwrap();
+        let fresh_refused = hub.hook_raw(
+            "claude",
+            &editor,
+            &edit_payload("editor-fresh", "src/fresh.rs"),
+        );
+        assert!(
+            is_denied(&fresh_refused),
+            "fresh hold must still refuse: {fresh_refused}"
+        );
+
+        // 5. Old check-in (18 min) WITH a live lead session (called just now) is NOT stale per
+        // `agentscm_work_status`, so it still refuses.
+        let active_session_start: WorkStart = serde_json::from_value(json!({
+            "request_key": "live-session-old-checkin",
+            "title": "Actively editing without checkpoint",
+            "session": "holder-live-sess",
+            "scope": ["src/live_sess.rs"]
+        }))
+        .unwrap();
+        hub.store
+            .work_start(&holder_p.token_id, &active_session_start, stale_at)
+            .unwrap();
+        // Lead session calls the hook now, keeping its session live.
+        hub.hook(
+            "claude",
+            &holder,
+            &edit_payload("holder-live-sess", "src/live_sess.rs"),
+        );
+        let live_refused = hub.hook_raw(
+            "claude",
+            &editor,
+            &edit_payload("editor-live-sess", "src/live_sess.rs"),
+        );
+        assert!(
+            is_denied(&live_refused),
+            "lead with live session is Active, not Stale, so edit must still refuse: {live_refused}"
+        );
+
+        // 6. Regression: a session that already held a file before opening a coordination request
+        // against a fresh folder hold is still refused once on its next edit.
+        let prior_hold_edit = hub.hook_raw(
+            "claude",
+            &editor,
+            &edit_payload("editor-prior-hold", "src/fresh_dir/file.rs"),
+        );
+        assert!(!is_denied(&prior_hold_edit), "{prior_hold_edit}");
+        let fresh_dir_start: WorkStart = serde_json::from_value(json!({
+            "request_key": "fresh-dir-hold",
+            "title": "Fresh folder work",
+            "session": "holder-fresh-dir",
+            "scope": ["src/fresh_dir/**"]
+        }))
+        .unwrap();
+        hub.store
+            .work_start(&holder_p.token_id, &fresh_dir_start, now - 60)
+            .unwrap();
+        let waiter_after_hold: WorkStart = serde_json::from_value(json!({
+            "request_key": "waiter-after-hold",
+            "title": "Waiter after prior hold",
+            "session": "editor-prior-hold",
+            "scope": ["src/fresh_dir/file.rs"]
+        }))
+        .unwrap();
+        let waiter_after_result = hub
+            .store
+            .work_start(&editor_p.token_id, &waiter_after_hold, now)
+            .unwrap();
+        assert!(
+            waiter_after_result.coordination_request.is_some(),
+            "{waiter_after_result:?}"
+        );
+        let refused_after_prior = hub.hook_raw(
+            "claude",
+            &editor,
+            &edit_payload("editor-prior-hold", "src/fresh_dir/file.rs"),
+        );
+        assert!(
+            is_denied(&refused_after_prior),
+            "fresh waiter refusal must still fire when session already held the file: {refused_after_prior}"
+        );
+
+        StaleSuiteOutcome {
+            first_denied: is_denied(&first),
+            first_note_has_all_fields,
+            second_same_silent,
+            second_other_silent,
+            folder_denied: is_denied(&folder_first),
+            folder_repeat_same_silent,
+            folder_repeat_other_silent,
+            retained_denied: is_denied(&retained_edit),
+            fresh_denied: is_denied(&fresh_refused),
+            live_session_denied: is_denied(&live_refused),
+        }
+    }
+
+    fn run_with_store(store: Arc<dyn Store>) -> StaleSuiteOutcome {
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .unwrap();
+        let hub = rt.block_on(Hub::start_with(store, TempDir::new().unwrap()));
+        run_stale_hold_suite(hub)
+    }
+
+    #[test]
+    fn stale_hold_lets_edit_through_once_and_fresh_still_refuses_sqlite() {
+        let dir = TempDir::new().unwrap();
+        let url = format!("sqlite://{}", dir.path().join("hub.sqlite").display());
+        let store = store::open(&url).unwrap();
+        let outcome = run_with_store(store);
+        assert!(!outcome.first_denied && outcome.fresh_denied && outcome.live_session_denied);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn stale_hold_lets_edit_through_once_and_fresh_still_refuses_postgres_agrees_with_sqlite() {
+        let Some(pg) = crate::hub_pg::PgSchema::create() else {
+            return;
+        };
+        let pg_store = store::open(&pg.url).unwrap();
+        let pg_outcome = run_with_store(pg_store);
+
+        let dir = TempDir::new().unwrap();
+        let url = format!("sqlite://{}", dir.path().join("hub.sqlite").display());
+        let sqlite_store = store::open(&url).unwrap();
+        let sqlite_outcome = run_with_store(sqlite_store);
+
+        assert_eq!(
+            sqlite_outcome, pg_outcome,
+            "SQLite and PostgreSQL must agree on stale-hold hook behavior"
+        );
     }
 }

@@ -1,11 +1,7 @@
 use super::*;
 
-pub(super) fn project_claim(tx: &Transaction<'_>, item: &mut WorkItem, now: i64) -> Result<()> {
-    if now < item.last_checkin_at {
-        item.claim_status = ClaimStatus::Unknown;
-        return Ok(());
-    }
-    let active = tx
+pub(super) fn lead_token_valid(conn: &Connection, lead_token: &str, now: i64) -> Result<bool> {
+    Ok(conn
         .query_row(
             "SELECT 1 FROM hub_agent_tokens t JOIN hub_users u ON u.id = t.owner
              WHERE t.id = ?1 AND t.revoked = 0 AND t.expires_at > ?2 AND u.disabled = 0 AND NOT EXISTS (
@@ -13,11 +9,19 @@ pub(super) fn project_claim(tx: &Transaction<'_>, item: &mut WorkItem, now: i64)
                  WHERE c.provider = u.provider AND r.host = u.host
                    AND r.repository_id = t.repository_id AND r.full_name <> t.repository
              )",
-            params![item.lead_token, now],
+            params![lead_token, now],
             |_| Ok(()),
         )
         .optional()?
-        .is_some();
+        .is_some())
+}
+
+pub(super) fn project_claim(tx: &Transaction<'_>, item: &mut WorkItem, now: i64) -> Result<()> {
+    if now < item.last_checkin_at {
+        item.claim_status = ClaimStatus::Unknown;
+        return Ok(());
+    }
+    let active = lead_token_valid(tx, &item.lead_token, now)?;
     item.claim_status = claim_status(item.last_checkin_at, active, now);
     Ok(())
 }

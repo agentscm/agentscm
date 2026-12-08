@@ -1,5 +1,23 @@
 use super::*;
 
+pub(super) fn lead_token_valid(
+    tx: &mut postgres::Transaction<'_>,
+    lead_token: &str,
+    now: i64,
+) -> Result<bool> {
+    Ok(tx
+        .query_opt(
+            "SELECT 1 FROM hub_agent_tokens t JOIN hub_users u ON u.id = t.owner
+             WHERE t.id = $1 AND NOT t.revoked AND t.expires_at > $2 AND NOT u.disabled AND NOT EXISTS (
+                 SELECT 1 FROM hub_repositories r JOIN hub_connections c ON c.id = r.connection
+                 WHERE c.provider = u.provider AND r.host = u.host
+                   AND r.repository_id = t.repository_id AND r.full_name <> t.repository
+             )",
+            &[&lead_token, &now],
+        )?
+        .is_some())
+}
+
 pub(super) fn project_claim(
     tx: &mut postgres::Transaction<'_>,
     item: &mut WorkItem,
@@ -9,17 +27,7 @@ pub(super) fn project_claim(
         item.claim_status = ClaimStatus::Unknown;
         return Ok(());
     }
-    let active = tx
-        .query_opt(
-            "SELECT 1 FROM hub_agent_tokens t JOIN hub_users u ON u.id = t.owner
-             WHERE t.id = $1 AND NOT t.revoked AND t.expires_at > $2 AND NOT u.disabled AND NOT EXISTS (
-                 SELECT 1 FROM hub_repositories r JOIN hub_connections c ON c.id = r.connection
-                 WHERE c.provider = u.provider AND r.host = u.host
-                   AND r.repository_id = t.repository_id AND r.full_name <> t.repository
-             )",
-            &[&item.lead_token, &now],
-        )?
-        .is_some();
+    let active = lead_token_valid(tx, &item.lead_token, now)?;
     item.claim_status = claim_status(item.last_checkin_at, active, now);
     Ok(())
 }

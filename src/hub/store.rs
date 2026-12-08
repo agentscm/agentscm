@@ -514,7 +514,7 @@ pub trait Store: Send + Sync {
         named: bool,
         now: i64,
     ) -> Result<Touched> {
-        self.touch_session_named_with_transport(token, call, named, None, now)
+        self.touch_session_named_with_transport(token, call, named, None, None, now)
     }
     fn touch_session_named_with_transport(
         &self,
@@ -522,6 +522,7 @@ pub trait Store: Send + Sync {
         call: &SessionCall,
         named: bool,
         incarnation: Option<&str>,
+        waiting: Option<&super::session_waiting::WaitingLeads>,
         now: i64,
     ) -> Result<Touched>;
     /// Release the session's intent (if any) and delete the session row. `None` resolves like

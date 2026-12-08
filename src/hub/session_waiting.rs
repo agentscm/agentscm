@@ -1521,6 +1521,50 @@ impl Waiting {
             None => LeadWait::NotWaiting,
         }
     }
+
+    /// Snapshot of sessions currently reporting a known wait (`LeadWait::Waiting(_)`), for
+    /// synchronous store calls that need the same staleness rule as `agentscm_work_status`.
+    pub(super) fn waiting_leads(&self, now: i64) -> WaitingLeads {
+        let Ok(rows) = self.0.lock() else {
+            return WaitingLeads::default();
+        };
+        let mut leads = WaitingLeads::default();
+        for (_, row) in rows.iter() {
+            if !row.current(now) || row.uncertain {
+                continue;
+            }
+            if row.person {
+                leads
+                    .by_owner
+                    .insert((row.principal.owner.id.clone(), row.session.clone()));
+            } else {
+                leads
+                    .by_token
+                    .insert((row.principal.token_id.clone(), row.session.clone()));
+            }
+        }
+        leads
+    }
+}
+
+/// Snapshot of sessions currently in `LeadWait::Waiting(_)`.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct WaitingLeads {
+    by_owner: std::collections::BTreeSet<(String, String)>,
+    by_token: std::collections::BTreeSet<(String, String)>,
+}
+
+impl WaitingLeads {
+    pub(super) fn contains(&self, owner: &str, token: &str, session: &str) -> bool {
+        (!self.by_owner.is_empty()
+            && self
+                .by_owner
+                .contains(&(owner.to_owned(), session.to_owned())))
+            || (!self.by_token.is_empty()
+                && self
+                    .by_token
+                    .contains(&(token.to_owned(), session.to_owned())))
+    }
 }
 
 #[cfg(test)]

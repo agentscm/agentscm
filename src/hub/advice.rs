@@ -176,6 +176,29 @@ fn own_line(intent: &Intent, their_paths: &[String], now: i64) -> String {
     )
 }
 
+/// A stale Work hold whose file an edit passed through: holder, task, branch (when known), last
+/// check-in and bring-in advice.
+fn stale_hold_line(intent: &Intent, their_paths: &[String], now: i64) -> String {
+    let checked_in = age(now, intent.last_checkin_at.unwrap_or(intent.updated_at));
+    match intent.branch.as_deref() {
+        Some(branch) => {
+            let branch = ThirdPartyText::name(branch, PATH_CHARS);
+            format!(
+                "{} holds {} for \"{}\" on branch {branch} (claim stale, last check-in {checked_in}); fetch and bring in {branch} if it has pushed changes.",
+                holder_who(intent),
+                specs(&json!(their_paths)),
+                text(&json!(intent.task), TASK_CHARS),
+            )
+        }
+        None => format!(
+            "{} holds {} for \"{}\" (branch unknown; claim stale, last check-in {checked_in}); check the base branch for pushed changes.",
+            holder_who(intent),
+            specs(&json!(their_paths)),
+            text(&json!(intent.task), TASK_CHARS),
+        ),
+    }
+}
+
 /// `author` is a login string or `{login}`.
 fn pr_line(pr: &Value, author: &Value, tail: &str) -> String {
     let login = if author.is_object() {
@@ -252,9 +275,13 @@ pub fn warn(touched: &Touched, pulls: &[Value], now: i64) -> (String, bool) {
     let mut fyi = BTreeSet::new();
     let mut agreed = BTreeSet::new();
     let mut own = BTreeSet::new();
+    let mut stale = BTreeSet::new();
     let mut lines = Vec::new();
     let owner = touched.intent.as_ref().map(|intent| &intent.owner.id);
     for overlap in &touched.overlaps {
+        if overlap.intent.is_stale_work_hold() {
+            continue;
+        }
         // The caller's own other session: the edit goes ahead and only this note is left.
         if owner == Some(&overlap.intent.owner.id) {
             own.extend(overlap.your_paths.iter().cloned());
@@ -274,6 +301,10 @@ pub fn warn(touched: &Touched, pulls: &[Value], now: i64) -> (String, bool) {
             &json!(overlap.their_paths),
             now,
         ));
+    }
+    for overlap in &touched.stale_holds {
+        stale.extend(overlap.your_paths.iter().cloned());
+        lines.push(stale_hold_line(&overlap.intent, &overlap.their_paths, now));
     }
     for pull in pulls {
         fyi.extend(strings(&pull["your_paths"]));
@@ -301,6 +332,12 @@ pub fn warn(touched: &Touched, pulls: &[Value], now: i64) -> (String, bool) {
             specs(&json!(own))
         ));
     }
+    if !stale.is_empty() {
+        out.push(format!(
+            "AgentSCM: a stale hold covers {}; this edit is allowed. Check the holder's branch and bring in any pushed changes before continuing.",
+            specs(&json!(stale))
+        ));
+    }
     if !agreed.is_empty() {
         out.push(format!(
             "AgentSCM: agreed shared overlap on {}.",
@@ -320,7 +357,11 @@ pub fn warn(touched: &Touched, pulls: &[Value], now: i64) -> (String, bool) {
         ));
     }
     if !fyi.is_empty()
-        || (stop.is_empty() && !lines.is_empty() && agreed.is_empty() && own.is_empty())
+        || (stop.is_empty()
+            && !lines.is_empty()
+            && agreed.is_empty()
+            && own.is_empty()
+            && stale.is_empty())
     {
         out.push(format!(
             "AgentSCM: other work overlaps {}.",
@@ -853,6 +894,8 @@ pub(super) fn test_intent(id: &str, task: &str, paths: &[&str]) -> Intent {
         via: Vec::new(),
         session: None,
         started_at: None,
+        claim_status: None,
+        last_checkin_at: None,
     }
 }
 
@@ -917,6 +960,8 @@ mod tests {
             handoffs: Vec::new(),
             requested: Vec::new(),
             lead_notes: Vec::new(),
+            stale_holds: Vec::new(),
+            stale_work_ids: BTreeSet::new(),
         }
     }
 
@@ -1653,5 +1698,56 @@ mod tests {
         assert!(!stop);
         assert!(message.contains("agreed shared overlap on src/a.rs"));
         assert!(!message.contains("overlaps ."));
+    }
+
+    #[test]
+    fn stale_hold_note_names_holder_task_branch_checkin_and_sync_without_stop() {
+        use crate::hub::work::ClaimStatus;
+        let mut stale = intent("wrk_stale1", "Refactor hook", &["src/**"]);
+        stale.branch = Some("feat/holder".into());
+        stale.via = vec!["hook:claude".into()];
+        stale.session = Some("sess-holder".into());
+        stale.claim_status = Some(ClaimStatus::Stale);
+        stale.last_checkin_at = Some(1_000);
+        let stale_overlap = Overlap {
+            agreed_paths: Vec::new(),
+            intent: stale.clone(),
+            their_paths: vec!["src/**".into()],
+            your_paths: vec!["src/a.rs".into()],
+        };
+        let mut t = touched(vec![], vec![]);
+        t.stale_holds.push(stale_overlap);
+        let (message, stop) = warn(&t, &[], 2_500);
+        assert!(!stop);
+        assert!(
+            message.contains("a stale hold covers src/a.rs; this edit is allowed"),
+            "{message}"
+        );
+        assert!(message.contains("bob's Claude Code session"), "{message}");
+        assert!(message.contains("\"Refactor hook\""), "{message}");
+        assert!(message.contains("on branch feat/holder"), "{message}");
+        assert!(message.contains("last check-in 25 min ago"), "{message}");
+        assert!(
+            message.contains("bring in feat/holder if it has pushed changes"),
+            "{message}"
+        );
+        assert!(!message.contains("overlaps ."), "{message}");
+
+        // Without a recorded branch, falls back cleanly.
+        let mut no_branch = stale;
+        no_branch.branch = None;
+        let mut t2 = touched(vec![], vec![]);
+        t2.stale_holds.push(Overlap {
+            agreed_paths: Vec::new(),
+            intent: no_branch,
+            their_paths: vec!["src/a.rs".into()],
+            your_paths: vec!["src/a.rs".into()],
+        });
+        let (message2, stop2) = warn(&t2, &[], 2_500);
+        assert!(!stop2);
+        assert!(
+            message2.contains("branch unknown; claim stale, last check-in 25 min ago"),
+            "{message2}"
+        );
     }
 }

@@ -35,12 +35,14 @@ pub(super) fn end_session_in(
 }
 
 /// The announce of `intent` (validated into `keys`) inside the caller's transaction.
+#[allow(clippy::too_many_arguments)]
 fn announce_in(
     tx: &mut postgres::Transaction<'_>,
     who: &Who,
     intent: &NewIntent,
     keys: &[String],
     (session, via): (Option<&str>, &[String]),
+    waiting: &crate::hub::session_waiting::WaitingLeads,
     now: i64,
 ) -> Result<Announced> {
     let token = who.token.as_str();
@@ -77,7 +79,15 @@ fn announce_in(
         now,
     )?;
     // Read before the first append takes the event lock, so the lock is held briefly.
-    let mut found = holders(tx, who, session.unwrap_or_default(), &intent.id, keys, now)?;
+    let mut found = holders(
+        tx,
+        who,
+        session.unwrap_or_default(),
+        &intent.id,
+        keys,
+        waiting,
+        now,
+    )?;
     match &plan {
         Plan::Unchanged => {}
         Plan::Renew => {
@@ -394,7 +404,7 @@ fn guard_managed_touch(
     // session end cut it short and the session only went quiet, so its own edit takes the hold
     // back; otherwise it needs fresh admission first.
     if let Some((renewed, expired)) = lapsed_at(tx, &eligible[0].id, now)? {
-        let taken = work_holds_on(tx, who, keys, now)?
+        let taken = work_holds_on(tx, who, keys, false, now)?
             .iter()
             .any(|other| other.id != eligible[0].id);
         if !taken && revive_lease(tx, &eligible[0].id, now)? {
@@ -418,6 +428,7 @@ fn touch_in(
     who: &Who,
     call: &Checked,
     named: bool,
+    waiting: &crate::hub::session_waiting::WaitingLeads,
     now: i64,
 ) -> Result<Touched> {
     let token = who.token.as_str();
@@ -535,7 +546,7 @@ fn touch_in(
         call,
         now,
         |keys| {
-            let mut intents = holders(tx, who, &name, own, keys, now)?;
+            let mut intents = holders(tx, who, &name, own, keys, waiting, now)?;
             let work = work_who(tx, token, now)?;
             for intent in &mut intents {
                 let agreed = work_overlap::agreed_intent_paths(tx, &work, &name, intent, now)?;
@@ -588,11 +599,20 @@ fn touch_in(
                 &step.keys,
                 (&name, &step.via),
                 &previous,
+                waiting,
                 now,
             )?)
         }
         (Some(new), None) => {
-            let announced = announce_in(tx, who, new, &step.keys, (Some(&name), &step.via), now)?;
+            let announced = announce_in(
+                tx,
+                who,
+                new,
+                &step.keys,
+                (Some(&name), &step.via),
+                waiting,
+                now,
+            )?;
             // Every touch is a sign of life, also when the hold cap leaves the expiry as it was.
             tx.execute(
                 "UPDATE hub_intents SET updated_at = $2 WHERE id = $1",
@@ -648,7 +668,7 @@ fn touch_in(
     for event in guarded.events(token, &name)? {
         append(tx, &event)?;
     }
-    let requested = auto_ask(tx, who, &name, &guarded.denied_keys(), now);
+    let requested = auto_ask(tx, who, &name, &guarded.denied_keys(), waiting, now);
     let lead_notes = if work.read_only || (!named && !call.via.starts_with("hook:")) {
         Vec::new()
     } else {
@@ -682,6 +702,7 @@ fn ask_in(
     key: &str,
     note: Option<&str>,
     (auto, via): (bool, Via),
+    waiting: &crate::hub::session_waiting::WaitingLeads,
     now: i64,
 ) -> Result<Asked> {
     let token = who.token.as_str();
@@ -699,14 +720,18 @@ fn ask_in(
     // Work that names the file holds it; Work that covers it only by a folder reserves it.
     let mut own = row.intent.clone();
     let work = work_who(tx, token, now)?;
-    for item in work_holds_on(tx, &work, &[key.to_owned()], now)? {
+    for item in work_holds_on(tx, &work, &[key.to_owned()], false, now)? {
         if !item.scope.iter().any(|entry| entry == key) {
             continue;
         }
         if eligible_on(tx, &item.id, token, name)? {
             own = Some(item.id.clone());
         }
-        holders.push(work_hold(tx, &item, &item.scope)?);
+        let hold = work_hold(tx, &item, &item.scope, now, waiting)?;
+        if auto && hold.is_stale_work_hold() {
+            continue;
+        }
+        holders.push(hold);
     }
     let open: Vec<(String, String)> = tx
         .query(
@@ -874,6 +899,8 @@ fn work_hold(
     tx: &mut postgres::Transaction<'_>,
     item: &WorkItem,
     scope: &[String],
+    now: i64,
+    waiting: &crate::hub::session_waiting::WaitingLeads,
 ) -> Result<Intent> {
     let row = tx.query_one(
         "SELECT w.reservation_expires_at, u.id, u.provider, u.host, u.forge_user_id, u.login
@@ -893,11 +920,29 @@ fn work_hold(
     };
     let session = tx
         .query_opt(
-            "SELECT via, created_at FROM hub_sessions WHERE token = $1 AND session = $2",
+            "SELECT via, created_at, updated_at FROM hub_sessions WHERE token = $1 AND session = $2",
             &[&item.lead_token, &item.lead_session],
         )?
-        .map(|found| (found.get::<_, String>(0), found.get::<_, i64>(1)));
-    crate::hub::intent::work_hold_intent(item, scope, row.get(0), owner, session)
+        .map(|found| {
+            (
+                found.get::<_, String>(0),
+                found.get::<_, i64>(1),
+                found.get::<_, i64>(2),
+            )
+        });
+    let lead_valid = work_queries::lead_token_valid(tx, &item.lead_token, now)?;
+    let projected = crate::hub::work::claim_status(item.last_checkin_at, lead_valid, now);
+    let session_live = lead_valid
+        && session
+            .as_ref()
+            .is_some_and(|(_, _, updated_at)| *updated_at >= now - SESSION_TTL_SECONDS);
+    let effective = crate::hub::work::effective_claim_status(
+        projected,
+        session_live,
+        waiting.contains(&item.owner, &item.lead_token, &item.lead_session),
+    );
+    let session = session.map(|(via, created_at, _)| (via, created_at));
+    crate::hub::intent::work_hold_intent(item, scope, row.get(0), owner, session, effective)
 }
 
 /// The held reservations of working Work (active or blocked) in one repository, as holds, at
@@ -970,7 +1015,13 @@ fn live_work_holds(
             continue;
         }
         let item: WorkItem = json_value(&row.get::<_, String>(0))?;
-        holds.push(work_hold(tx, &item, &item.scope)?);
+        holds.push(work_hold(
+            tx,
+            &item,
+            &item.scope,
+            now,
+            &crate::hub::session_waiting::WaitingLeads::default(),
+        )?);
     }
     Ok(holds)
 }
@@ -982,21 +1033,29 @@ fn work_holds_on(
     tx: &mut postgres::Transaction<'_>,
     who: &WorkWho,
     keys: &[String],
+    include_paused_retained: bool,
     now: i64,
 ) -> Result<Vec<WorkItem>> {
     if keys.is_empty() {
         return Ok(Vec::new());
     }
+    let state_filter = if include_paused_retained {
+        "(w.state IN ('active', 'blocked') OR (w.state = 'paused' AND w.reservation_basis = 'retained'))"
+    } else {
+        "w.state IN ('active', 'blocked')"
+    };
     let rows = tx.query(
-        "SELECT DISTINCT w.id, w.snapshot FROM hub_work_items w,
-             jsonb_array_elements_text(w.scope::jsonb) j(value), unnest($5::text[]) k(value)
-         WHERE w.provider = $1 AND w.host = $2 AND w.repository = $3
-           AND w.repository_id IS NOT DISTINCT FROM $4
-           AND w.reservation_basis IS NOT NULL AND w.reservation_expires_at > $6
-           AND w.state IN ('active', 'blocked')
-           AND (j.value = k.value
-                OR (right(j.value, 1) = '/' AND left(k.value, length(j.value)) = j.value))
-         ORDER BY w.id LIMIT $7",
+        &format!(
+            "SELECT DISTINCT w.id, w.snapshot FROM hub_work_items w,
+                 jsonb_array_elements_text(w.scope::jsonb) j(value), unnest($5::text[]) k(value)
+             WHERE w.provider = $1 AND w.host = $2 AND w.repository = $3
+               AND w.repository_id IS NOT DISTINCT FROM $4
+               AND w.reservation_basis IS NOT NULL AND w.reservation_expires_at > $6
+               AND {state_filter}
+               AND (j.value = k.value
+                    OR (right(j.value, 1) = '/' AND left(k.value, length(j.value)) = j.value))
+             ORDER BY w.id LIMIT $7"
+        ),
         &[
             &who.owner.identity.provider,
             &who.owner.identity.host,
@@ -1020,17 +1079,24 @@ fn holders(
     name: &str,
     own: &str,
     keys: &[String],
+    waiting: &crate::hub::session_waiting::WaitingLeads,
     now: i64,
 ) -> Result<Vec<Intent>> {
     let ids: Vec<String> = probe(tx, who, own, keys, now)?.into_iter().collect();
     let loaded = load_intents(tx, &ids)?;
     let mut found = current_intents(tx, loaded)?;
     let work = work_who(tx, &who.token, now)?;
-    for item in work_holds_on(tx, &work, keys, now)? {
+    for item in work_holds_on(tx, &work, keys, true, now)? {
         if item.id == own || eligible_on(tx, &item.id, &who.token, name)? {
             continue;
         }
-        found.push(work_hold(tx, &item, &item.scope)?);
+        let hold = work_hold(tx, &item, &item.scope, now, waiting)?;
+        // Fresh paused+retained holds remain handled by `waiter_overlap`; stale ones pass through
+        // with the one-time stale note.
+        if item.state == WorkState::Paused && !hold.is_stale_work_hold() {
+            continue;
+        }
+        found.push(hold);
     }
     found.sort_by(|a, b| a.id.cmp(&b.id));
     Ok(found)
@@ -1047,10 +1113,11 @@ fn announce_work(
     keys: &[String],
     (session, via): (&str, &[String]),
     previous: &BTreeSet<String>,
+    waiting: &crate::hub::session_waiting::WaitingLeads,
     now: i64,
 ) -> Result<Announced> {
-    let mut found = holders(tx, who, session, &item.id, keys, now)?;
-    found.push(work_hold(tx, item, &item.scope)?);
+    let mut found = holders(tx, who, session, &item.id, keys, waiting, now)?;
+    found.push(work_hold(tx, item, &item.scope, now, waiting)?);
     let mut announced = announced(&item.id, keys, found)?;
     let work = work_who(tx, &who.token, now)?;
     for overlap in &mut announced.overlaps {
@@ -1110,6 +1177,7 @@ fn auto_ask(
     who: &Who,
     name: &str,
     keys: &[String],
+    waiting: &crate::hub::session_waiting::WaitingLeads,
     now: i64,
 ) -> Vec<(String, Intent)> {
     let mut requested = Vec::new();
@@ -1127,6 +1195,7 @@ fn auto_ask(
                 key,
                 note.as_deref(),
                 (true, Via::Agent),
+                waiting,
                 now,
             )?;
             tx.batch_execute("RELEASE auto_ask")?;
@@ -1304,15 +1373,18 @@ impl PgStore {
         call: &SessionCall,
         named: bool,
         incarnation: Option<&str>,
+        waiting: Option<&crate::hub::session_waiting::WaitingLeads>,
         now: i64,
     ) -> Result<Touched> {
         let call = check(call)?;
+        let default_waiting = crate::hub::session_waiting::WaitingLeads::default();
+        let waiting = waiting.unwrap_or(&default_waiting);
         self.run(false, |client| {
             let mut tx = client.transaction()?;
             let native_session = session_name(&mut tx, token, call.session.as_deref(), now)?;
             session_lifecycle::check(&mut tx, token, &native_session, incarnation, now)?;
             let who = active_token(&mut tx, token, now)?;
-            let touched = touch_in(&mut tx, &who, &call, named, now)?;
+            let touched = touch_in(&mut tx, &who, &call, named, waiting, now)?;
             tx.commit()?;
             Ok(touched)
         })
@@ -1332,7 +1404,14 @@ impl PgStore {
             let native_session = session_name(&mut tx, token, call.session.as_deref(), now)?;
             session_lifecycle::check(&mut tx, token, &native_session, incarnation, now)?;
             let who = active_token(&mut tx, token, now)?;
-            let touched = touch_in(&mut tx, &who, &call, call.session.is_some(), now)?;
+            let touched = touch_in(
+                &mut tx,
+                &who,
+                &call,
+                call.session.is_some(),
+                &crate::hub::session_waiting::WaitingLeads::default(),
+                now,
+            )?;
             let mut lapsed = None;
             if call.session.is_some() {
                 session_tool_call(&mut tx, token, &touched.session, phase, now)?;
@@ -1484,6 +1563,7 @@ impl PgStore {
                 &key,
                 note.as_deref(),
                 (false, via),
+                &crate::hub::session_waiting::WaitingLeads::default(),
                 now,
             )?;
             tx.commit()?;
@@ -1708,7 +1788,14 @@ impl PgStore {
                 )? {
                     let call =
                         grant_call(&request.requester_session, &key, Some(&requester_row.via));
-                    touch_in(&mut tx, &requester_who, &check(&call)?, true, now)?;
+                    touch_in(
+                        &mut tx,
+                        &requester_who,
+                        &check(&call)?,
+                        true,
+                        &crate::hub::session_waiting::WaitingLeads::default(),
+                        now,
+                    )?;
                 }
             }
             tx.execute(

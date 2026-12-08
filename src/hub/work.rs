@@ -1271,6 +1271,22 @@ pub(super) fn claim_status(last_checkin_at: i64, lead_valid: bool, now: i64) -> 
     }
 }
 
+/// Effective claim freshness once live session activity and an active lead wait are folded in.
+/// `session_live` must be true only when the lead's token is valid and its session called within
+/// `SESSION_TTL_SECONDS`. Shared by `agentscm_work_status` and the edit hook so both apply the
+/// same staleness rule.
+pub(super) fn effective_claim_status(
+    projected: ClaimStatus,
+    session_live: bool,
+    lead_waiting: bool,
+) -> ClaimStatus {
+    if lead_waiting || (session_live && projected == ClaimStatus::Stale) {
+        ClaimStatus::Active
+    } else {
+        projected
+    }
+}
+
 impl BriefingAck {
     pub(super) fn validate(&self) -> Result<()> {
         validate_id("delivery", &self.delivery, "dlv")

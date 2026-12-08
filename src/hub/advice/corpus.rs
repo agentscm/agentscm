@@ -222,6 +222,49 @@ fn renderers() -> Vec<(&'static str, Render)> {
                 )
             }),
         ),
+        (
+            "stale hold",
+            Box::new(|s: &str, n: &str| {
+                let mut with_branch = test_intent("wrk_1", s, &[n]);
+                with_branch.owner.login = n.to_owned();
+                with_branch.branch = Some(n.to_owned());
+                with_branch.claim_status = Some(ClaimStatus::Stale);
+                with_branch.last_checkin_at = Some(0);
+                let mut without_branch = with_branch.clone();
+                without_branch.id = "wrk_2".into();
+                without_branch.branch = None;
+                let touched = crate::hub::session::Touched {
+                    session: "s1".into(),
+                    via: vec!["hook:claude".into()],
+                    intent: None,
+                    added: Vec::new(),
+                    overlaps: Vec::new(),
+                    notices: Vec::new(),
+                    denied: Vec::new(),
+                    repeated: Vec::new(),
+                    rate_limited: false,
+                    handoffs: Vec::new(),
+                    requested: Vec::new(),
+                    lead_notes: Vec::new(),
+                    stale_holds: vec![
+                        Overlap {
+                            agreed_paths: Vec::new(),
+                            intent: with_branch,
+                            their_paths: vec![n.to_owned()],
+                            your_paths: vec![n.to_owned()],
+                        },
+                        Overlap {
+                            agreed_paths: Vec::new(),
+                            intent: without_branch,
+                            their_paths: vec![n.to_owned()],
+                            your_paths: vec![n.to_owned()],
+                        },
+                    ],
+                    stale_work_ids: std::collections::BTreeSet::new(),
+                };
+                advice::warn(&touched, &[], 1_800).0
+            }),
+        ),
     ]
 }
 

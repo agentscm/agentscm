@@ -7,6 +7,7 @@ fn announce_in(
     intent: &NewIntent,
     keys: &[String],
     (session, via): (Option<&str>, &[String]),
+    waiting: &crate::hub::session_waiting::WaitingLeads,
     now: i64,
 ) -> Result<Announced> {
     let paths = display_all(keys);
@@ -103,7 +104,15 @@ fn announce_in(
             append(tx, &event)?;
         }
     }
-    let mut found = holders(tx, who, session.unwrap_or_default(), &intent.id, keys, now)?;
+    let mut found = holders(
+        tx,
+        who,
+        session.unwrap_or_default(),
+        &intent.id,
+        keys,
+        waiting,
+        now,
+    )?;
     found.extend(load_intents(tx, std::slice::from_ref(&intent.id))?);
     let mut announced = announced(&intent.id, keys, found)?;
     if let Some(session) = session {
@@ -416,7 +425,7 @@ fn guard_managed_touch(
     // session end cut it short and the session only went quiet, so its own edit takes the hold
     // back; otherwise it needs fresh admission first.
     if let Some((renewed, expired)) = lapsed_at(tx, &eligible[0].id, now)? {
-        let taken = work_holds_on(tx, &work, keys, now)?
+        let taken = work_holds_on(tx, &work, keys, false, now)?
             .iter()
             .any(|other| other.id != eligible[0].id);
         if !taken && revive_lease(tx, &eligible[0].id, now)? {
@@ -441,6 +450,7 @@ fn touch_in(
     who: &Who,
     call: &Checked,
     named: bool,
+    waiting: &crate::hub::session_waiting::WaitingLeads,
     now: i64,
 ) -> Result<Touched> {
     let token = who.token.as_str();
@@ -536,7 +546,7 @@ fn touch_in(
         call,
         now,
         |keys| {
-            let mut intents = holders(tx, who, &name, own, keys, now)?;
+            let mut intents = holders(tx, who, &name, own, keys, waiting, now)?;
             let work = work_who(tx, token, now)?;
             for intent in &mut intents {
                 let agreed = work_overlap::agreed_intent_paths(tx, &work, &name, intent, now)?;
@@ -591,11 +601,20 @@ fn touch_in(
                 &step.keys,
                 (&name, &step.via),
                 &previous,
+                waiting,
                 now,
             )?)
         }
         (Some(new), None) => {
-            let announced = announce_in(tx, who, new, &step.keys, (Some(&name), &step.via), now)?;
+            let announced = announce_in(
+                tx,
+                who,
+                new,
+                &step.keys,
+                (Some(&name), &step.via),
+                waiting,
+                now,
+            )?;
             // Every touch is a sign of life, also when the hold cap leaves the expiry as it was.
             tx.execute(
                 "UPDATE hub_intents SET updated_at = ?2 WHERE id = ?1",
@@ -651,7 +670,7 @@ fn touch_in(
     for event in guarded.events(token, &name)? {
         append(tx, &event)?;
     }
-    let requested = auto_ask(tx, who, &name, &guarded.denied_keys(), now);
+    let requested = auto_ask(tx, who, &name, &guarded.denied_keys(), waiting, now);
     let lead_notes = identified_lead_notes(tx, token, call, named, &name, now)?;
     // After the carry above, so a session whose token changed renews in the same touch. Only a
     // named call renews: an unnamed one resolves to whichever session the token used last.
@@ -681,6 +700,7 @@ fn ask_in(
     key: &str,
     note: Option<&str>,
     (auto, via): (bool, Via),
+    waiting: &crate::hub::session_waiting::WaitingLeads,
     now: i64,
 ) -> Result<Asked> {
     let token = who.token.as_str();
@@ -696,14 +716,18 @@ fn ask_in(
     // Work that names the file holds it; Work that covers it only by a folder reserves it.
     let mut own = row.intent.clone();
     let work = work_who(tx, token, now)?;
-    for item in work_holds_on(tx, &work, &[key.to_owned()], now)? {
+    for item in work_holds_on(tx, &work, &[key.to_owned()], false, now)? {
         if !item.scope.iter().any(|entry| entry == key) {
             continue;
         }
         if eligible_on(tx, &item.id, token, name)? {
             own = Some(item.id.clone());
         }
-        holders.push(work_hold(tx, &item, &item.scope)?);
+        let hold = work_hold(tx, &item, &item.scope, now, waiting)?;
+        if auto && hold.is_stale_work_hold() {
+            continue;
+        }
+        holders.push(hold);
     }
     let open = tx
         .prepare_cached(
@@ -858,7 +882,13 @@ fn held_by_work(
 
 /// A Work hold in the shape refusals, asks and notices read: the Work's id, its lead and that
 /// lead session's connection modes, its title as the task and `scope` as its paths.
-fn work_hold(tx: &Connection, item: &WorkItem, scope: &[String]) -> Result<Intent> {
+fn work_hold(
+    tx: &Connection,
+    item: &WorkItem,
+    scope: &[String],
+    now: i64,
+    waiting: &crate::hub::session_waiting::WaitingLeads,
+) -> Result<Intent> {
     let (expires_at, owner): (Option<i64>, User) = tx.query_row(
         "SELECT w.reservation_expires_at, u.id, u.provider, u.host, u.forge_user_id, u.login
          FROM hub_work_items w JOIN hub_users u ON u.id = ?2 WHERE w.id = ?1",
@@ -880,14 +910,26 @@ fn work_hold(tx: &Connection, item: &WorkItem, scope: &[String]) -> Result<Inten
             ))
         },
     )?;
-    let session: Option<(String, i64)> = tx
+    let session: Option<(String, i64, i64)> = tx
         .query_row(
-            "SELECT via, created_at FROM hub_sessions WHERE token = ?1 AND session = ?2",
+            "SELECT via, created_at, updated_at FROM hub_sessions WHERE token = ?1 AND session = ?2",
             params![item.lead_token, item.lead_session],
-            |row| Ok((row.get(0)?, row.get(1)?)),
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
         )
         .optional()?;
-    crate::hub::intent::work_hold_intent(item, scope, expires_at, owner, session)
+    let lead_valid = work_queries::lead_token_valid(tx, &item.lead_token, now)?;
+    let projected = crate::hub::work::claim_status(item.last_checkin_at, lead_valid, now);
+    let session_live = lead_valid
+        && session
+            .as_ref()
+            .is_some_and(|(_, _, updated_at)| *updated_at >= now - SESSION_TTL_SECONDS);
+    let effective = crate::hub::work::effective_claim_status(
+        projected,
+        session_live,
+        waiting.contains(&item.owner, &item.lead_token, &item.lead_session),
+    );
+    let session = session.map(|(via, created_at, _)| (via, created_at));
+    crate::hub::intent::work_hold_intent(item, scope, expires_at, owner, session, effective)
 }
 
 /// The held reservations of working Work (active or blocked) in one repository, as holds, at
@@ -965,7 +1007,13 @@ fn live_work_holds(
             continue;
         }
         let item: WorkItem = json_value(&snapshot)?;
-        holds.push(work_hold(conn, &item, &item.scope)?);
+        holds.push(work_hold(
+            conn,
+            &item,
+            &item.scope,
+            now,
+            &crate::hub::session_waiting::WaitingLeads::default(),
+        )?);
     }
     Ok(holds)
 }
@@ -977,21 +1025,27 @@ fn work_holds_on(
     tx: &Transaction<'_>,
     who: &WorkWho,
     keys: &[String],
+    include_paused_retained: bool,
     now: i64,
 ) -> Result<Vec<WorkItem>> {
     if keys.is_empty() {
         return Ok(Vec::new());
     }
-    let mut statement = tx.prepare(
+    let state_filter = if include_paused_retained {
+        "(w.state IN ('active', 'blocked') OR (w.state = 'paused' AND w.reservation_basis = 'retained'))"
+    } else {
+        "w.state IN ('active', 'blocked')"
+    };
+    let mut statement = tx.prepare(&format!(
         "SELECT DISTINCT w.id, w.snapshot FROM hub_work_items w, json_each(w.scope) j,
              json_each(?5) k
          WHERE w.provider = ?1 AND w.host = ?2 AND w.repository = ?3 AND w.repository_id IS ?4
            AND w.reservation_basis IS NOT NULL AND w.reservation_expires_at > ?6
-           AND w.state IN ('active', 'blocked')
+           AND {state_filter}
            AND (j.value = k.value
                 OR (substr(j.value, -1) = '/' AND substr(k.value, 1, length(j.value)) = j.value))
-         ORDER BY w.id LIMIT ?7",
-    )?;
+         ORDER BY w.id LIMIT ?7"
+    ))?;
     let snapshots = statement
         .query_map(
             params![
@@ -1020,16 +1074,23 @@ fn holders(
     name: &str,
     own: &str,
     keys: &[String],
+    waiting: &crate::hub::session_waiting::WaitingLeads,
     now: i64,
 ) -> Result<Vec<Intent>> {
     let ids: Vec<String> = probe(tx, who, own, keys, now)?.into_iter().collect();
     let mut found = current_intents(tx, load_intents(tx, &ids)?)?;
     let work = work_who(tx, &who.token, now)?;
-    for item in work_holds_on(tx, &work, keys, now)? {
+    for item in work_holds_on(tx, &work, keys, true, now)? {
         if item.id == own || eligible_on(tx, &item.id, &who.token, name)? {
             continue;
         }
-        found.push(work_hold(tx, &item, &item.scope)?);
+        let hold = work_hold(tx, &item, &item.scope, now, waiting)?;
+        // Fresh paused+retained holds remain handled by `waiter_overlap`; stale ones pass through
+        // with the one-time stale note.
+        if item.state == WorkState::Paused && !hold.is_stale_work_hold() {
+            continue;
+        }
+        found.push(hold);
     }
     found.sort_by(|a, b| a.id.cmp(&b.id));
     Ok(found)
@@ -1046,10 +1107,11 @@ fn announce_work(
     keys: &[String],
     (session, via): (&str, &[String]),
     previous: &BTreeSet<String>,
+    waiting: &crate::hub::session_waiting::WaitingLeads,
     now: i64,
 ) -> Result<Announced> {
-    let mut found = holders(tx, who, session, &item.id, keys, now)?;
-    found.push(work_hold(tx, item, &item.scope)?);
+    let mut found = holders(tx, who, session, &item.id, keys, waiting, now)?;
+    found.push(work_hold(tx, item, &item.scope, now, waiting)?);
     let mut announced = announced(&item.id, keys, found)?;
     let work = work_who(tx, &who.token, now)?;
     for overlap in &mut announced.overlaps {
@@ -1100,6 +1162,7 @@ fn auto_ask(
     who: &Who,
     name: &str,
     keys: &[String],
+    waiting: &crate::hub::session_waiting::WaitingLeads,
     now: i64,
 ) -> Vec<(String, Intent)> {
     let mut requested = Vec::new();
@@ -1117,6 +1180,7 @@ fn auto_ask(
                 key,
                 note.as_deref(),
                 (true, Via::Agent),
+                waiting,
                 now,
             )?;
             tx.execute_batch("RELEASE auto_ask")?;
@@ -1293,15 +1357,18 @@ impl SqliteStore {
         call: &SessionCall,
         named: bool,
         incarnation: Option<&str>,
+        waiting: Option<&crate::hub::session_waiting::WaitingLeads>,
         now: i64,
     ) -> Result<Touched> {
         let call = check(call)?;
+        let default_waiting = crate::hub::session_waiting::WaitingLeads::default();
+        let waiting = waiting.unwrap_or(&default_waiting);
         let mut conn = self.conn();
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let native_session = session_name(&tx, token, call.session.as_deref(), now)?;
         session_lifecycle::check(&tx, token, &native_session, incarnation, now)?;
         let who = active_token(&tx, token, now)?;
-        let touched = touch_in(&tx, &who, &call, named, now)?;
+        let touched = touch_in(&tx, &who, &call, named, waiting, now)?;
         tx.commit()?;
         Ok(touched)
     }
@@ -1320,7 +1387,14 @@ impl SqliteStore {
         let native_session = session_name(&tx, token, call.session.as_deref(), now)?;
         session_lifecycle::check(&tx, token, &native_session, incarnation, now)?;
         let who = active_token(&tx, token, now)?;
-        let touched = touch_in(&tx, &who, &call, call.session.is_some(), now)?;
+        let touched = touch_in(
+            &tx,
+            &who,
+            &call,
+            call.session.is_some(),
+            &crate::hub::session_waiting::WaitingLeads::default(),
+            now,
+        )?;
         let mut lapsed = None;
         if call.session.is_some() {
             session_tool_call(&tx, token, &touched.session, phase, now)?;
@@ -1453,6 +1527,7 @@ impl SqliteStore {
             &key,
             note.as_deref(),
             (false, via),
+            &crate::hub::session_waiting::WaitingLeads::default(),
             now,
         )?;
         tx.commit()?;
@@ -1627,7 +1702,14 @@ impl SqliteStore {
             // A requester with Work adds the file to its scope itself; one without holds it now.
             if !holds_through_work(&tx, &request.requester_token, &request.requester_session)? {
                 let call = grant_call(&request.requester_session, &key, Some(&requester_row.via));
-                touch_in(&tx, &requester_who, &check(&call)?, true, now)?;
+                touch_in(
+                    &tx,
+                    &requester_who,
+                    &check(&call)?,
+                    true,
+                    &crate::hub::session_waiting::WaitingLeads::default(),
+                    now,
+                )?;
             }
         }
         tx.execute(

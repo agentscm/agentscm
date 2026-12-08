@@ -89,6 +89,12 @@ pub struct Touched {
     /// Same-owner notice that this touch kept a lead whose recorded token or
     /// agent label did not match the caller. Empty when nothing was carried.
     pub lead_notes: Vec<String>,
+    /// Stale Work holds whose one-time note is due on this touch (at most once per session per
+    /// holder, never spent when the touch was refused).
+    pub stale_holds: Vec<Overlap>,
+    /// Every stale Work id overlapping this touch's files (whether noted now or earlier in this
+    /// session), so `waiter_overlap` and `WORK_UNDECLARED` stay out of the way.
+    pub stale_work_ids: BTreeSet<String>,
 }
 
 /// What ending a session did, all in one transaction.
@@ -397,9 +403,13 @@ fn contested(
 ) -> Vec<Overlap> {
     let mut found: Vec<Overlap> = intents
         .into_iter()
-        // Only session intents refuse; one announced through the intent API stays a note.
+        // Only live session/Work holds of another owner refuse; stale Work holds pass through with
+        // a one-time note, and REST intents stay notes.
         .filter(|intent| {
-            !intent.via.is_empty() && intent.owner.id != owner && !same_agent(token, via, intent)
+            !intent.via.is_empty()
+                && intent.owner.id != owner
+                && !same_agent(token, via, intent)
+                && !intent.is_stale_work_hold()
         })
         .filter_map(|intent| {
             let both: Vec<String> = keys
@@ -412,6 +422,48 @@ fn contested(
                 intent,
                 their_paths: both.clone(),
                 your_paths: both,
+            })
+        })
+        .collect();
+    found.sort_by(|a, b| a.intent.id.cmp(&b.intent.id));
+    found
+}
+
+/// Stale Work holds (exact file or folder) overlapping any of `keys`, sorted by Work id.
+fn stale_overlaps(
+    token: &str,
+    via: &[String],
+    keys: &[String],
+    intents: &[Intent],
+) -> Vec<Overlap> {
+    let mut found: Vec<Overlap> = intents
+        .iter()
+        .filter(|intent| intent.is_stale_work_hold() && !same_agent(token, via, intent))
+        .filter_map(|intent| {
+            let your: Vec<String> = keys
+                .iter()
+                .filter(|key| {
+                    intent
+                        .paths
+                        .iter()
+                        .any(|spec| super::intent::overlaps(key_of(spec), key))
+                })
+                .cloned()
+                .collect();
+            let their: Vec<String> = intent
+                .paths
+                .iter()
+                .filter(|spec| {
+                    keys.iter()
+                        .any(|key| super::intent::overlaps(key_of(spec), key))
+                })
+                .cloned()
+                .collect();
+            (!your.is_empty()).then(|| Overlap {
+                agreed_paths: Vec::new(),
+                intent: intent.clone(),
+                their_paths: their,
+                your_paths: your,
             })
         })
         .collect();
@@ -478,10 +530,24 @@ pub(super) struct Guarded {
     denied: Vec<Overlap>,
     repeated: Vec<String>,
     rate_limited: bool,
+    stale_holds: Vec<Overlap>,
+    stale_work_ids: BTreeSet<String>,
     /// The session row's new `denied`, `deny_times` and `unchecked`.
     pub denied_json: String,
     pub times_json: String,
     pub unchecked_json: String,
+}
+
+/// Sentinel prefix for a remembered stale-hold note in `hub_sessions.denied`. Leading NUL cannot
+/// appear in any repository path, so it never collides with file refusals.
+const STALE_NOTE_PREFIX: &str = "\0stale\0";
+
+fn stale_note_entry(work_id: &str) -> String {
+    format!("{STALE_NOTE_PREFIX}{work_id}")
+}
+
+fn is_stale_note_entry(entry: &str) -> bool {
+    entry.starts_with(STALE_NOTE_PREFIX)
 }
 
 /// A remembered refusal: the file and the hold (intent) it was refused for. A repeat passes only
@@ -522,6 +588,8 @@ pub(super) fn guard(
         denied: Vec::new(),
         repeated: Vec::new(),
         rate_limited: false,
+        stale_holds: Vec::new(),
+        stale_work_ids: BTreeSet::new(),
         denied_json: String::new(),
         times_json: String::new(),
         unchecked_json: String::new(),
@@ -540,54 +608,79 @@ pub(super) fn guard(
                 unchecked.push(key.clone());
             }
         }
-    } else if !first.is_empty() {
-        // Only holds this session was not refused for count; the others are repeats.
-        let found: Vec<Overlap> = contested((token, owner), &out.step.via, &first, load(&first)?)
-            .into_iter()
-            .filter_map(|mut overlap| {
-                let hold = overlap.intent.id.clone();
-                overlap
-                    .your_paths
-                    .retain(|key| !denied.contains(&refusal(key, &hold)));
-                overlap.their_paths.clone_from(&overlap.your_paths);
-                (!overlap.your_paths.is_empty()).then_some(overlap)
-            })
-            .collect();
-        let keys: BTreeSet<String> = found
+    }
+    if !call.keys.is_empty() && (call.deny || call.report) {
+        let loaded = load(&call.keys)?;
+        let stale = stale_overlaps(token, &out.step.via, &call.keys, &loaded);
+        out.stale_work_ids = stale
             .iter()
-            .flat_map(|overlap| overlap.your_paths.clone())
+            .map(|overlap| overlap.intent.id.clone())
             .collect();
-        let keys: Vec<String> = keys.into_iter().collect();
-        let earlier: Vec<String> = denied
-            .iter()
-            .map(|entry| refused_file(entry).to_owned())
-            .collect();
-        let decision = decide(&earlier, &times, &first, &keys, now);
-        if decision.deny.is_empty() {
-            out.repeated = decision.repeat;
-            out.rate_limited = decision.rate_limited;
-            unchecked.retain(|key| !first.contains(key));
-        } else {
-            out.step = plan(
-                row,
-                held,
-                &Checked {
-                    keys: Vec::new(),
-                    ..call.clone()
-                },
-                now,
-            )?;
-            denied.extend(found.iter().flat_map(|overlap| {
-                overlap
-                    .your_paths
-                    .iter()
-                    .map(|key| refusal(key, &overlap.intent.id))
-            }));
-            out.denied = found;
+        if call.deny && !first.is_empty() {
+            // Only holds this session was not refused for count; the others are repeats.
+            let found: Vec<Overlap> = contested((token, owner), &out.step.via, &first, loaded)
+                .into_iter()
+                .filter_map(|mut overlap| {
+                    let hold = overlap.intent.id.clone();
+                    overlap
+                        .your_paths
+                        .retain(|key| !denied.contains(&refusal(key, &hold)));
+                    overlap.their_paths.clone_from(&overlap.your_paths);
+                    (!overlap.your_paths.is_empty()).then_some(overlap)
+                })
+                .collect();
+            let keys: BTreeSet<String> = found
+                .iter()
+                .flat_map(|overlap| overlap.your_paths.clone())
+                .collect();
+            let keys: Vec<String> = keys.into_iter().collect();
+            let earlier: Vec<String> = denied
+                .iter()
+                .filter(|entry| !is_stale_note_entry(entry))
+                .map(|entry| refused_file(entry).to_owned())
+                .collect();
+            let decision = decide(&earlier, &times, &first, &keys, now);
+            if decision.deny.is_empty() {
+                out.repeated = decision.repeat;
+                out.rate_limited = decision.rate_limited;
+                unchecked.retain(|key| !first.contains(key));
+            } else {
+                out.step = plan(
+                    row,
+                    held,
+                    &Checked {
+                        keys: Vec::new(),
+                        ..call.clone()
+                    },
+                    now,
+                )?;
+                denied.extend(found.iter().flat_map(|overlap| {
+                    overlap
+                        .your_paths
+                        .iter()
+                        .map(|key| refusal(key, &overlap.intent.id))
+                }));
+                out.denied = found;
+                if denied.len() > MAX_DENIED {
+                    denied.drain(..denied.len() - MAX_DENIED);
+                }
+                times.push(now);
+            }
+        }
+        if !out.refused() && call.report && !stale.is_empty() {
+            for overlap in stale {
+                let entry = stale_note_entry(&overlap.intent.id);
+                if !denied.contains(&entry) {
+                    denied.push(entry);
+                    out.stale_holds.push(overlap);
+                }
+            }
+            // ponytail: stale-note markers share `hub_sessions.denied`'s 200-entry cap with file
+            // refusals to avoid a schema migration; >200 distinct stale Work holds in one session
+            // can evict older entries.
             if denied.len() > MAX_DENIED {
                 denied.drain(..denied.len() - MAX_DENIED);
             }
-            times.push(now);
         }
     }
     unchecked.retain(|key| out.step.keys.contains(key));
@@ -650,6 +743,8 @@ impl Guarded {
             denied,
             repeated,
             rate_limited,
+            stale_holds,
+            stale_work_ids,
             ..
         } = self;
         let (intent, overlaps) = match announced {
@@ -664,7 +759,10 @@ impl Guarded {
                     .cloned()
                     .collect();
                 let mut overlaps = only_added(announced.overlaps, &reported);
-                overlaps.retain(|overlap| !same_agent(token, &step.via, &overlap.intent));
+                overlaps.retain(|overlap| {
+                    !same_agent(token, &step.via, &overlap.intent)
+                        && !overlap.intent.is_stale_work_hold()
+                });
                 (Some(intent), overlaps)
             }
             None => (None, Vec::new()),
@@ -682,6 +780,8 @@ impl Guarded {
             handoffs,
             requested,
             lead_notes,
+            stale_holds,
+            stale_work_ids,
         }
     }
 }
@@ -902,13 +1002,16 @@ async fn announce_with<T: Send + 'static>(
     let store = state.store.clone();
     let token = principal.token_id.clone();
     let caller = principal.clone();
+    let waiting = state.onboarding.waiting().waiting_leads(unix_now());
     let (touched, read, holder_intents, prior) = blocking(state, move || {
+        let now = unix_now();
         let touched = store.touch_session_named_with_transport(
             &token,
             &call,
             named,
             incarnation.as_deref(),
-            unix_now(),
+            Some(&waiting),
+            now,
         )?;
         let read = read(&*store, &touched);
         let prior = prior_changes(&*store, &caller, &touched, unix_now());
@@ -1344,6 +1447,8 @@ mod tests {
             handoffs: Vec::new(),
             requested: Vec::new(),
             lead_notes: Vec::new(),
+            stale_holds: Vec::new(),
+            stale_work_ids: BTreeSet::new(),
         };
         let woken = |touched: &Touched| {
             let notified = waiters.notified();
@@ -1562,5 +1667,139 @@ mod tests {
         assert_eq!(found[0].your_paths, ["a.rs"]);
         // The holder's own owner (`usr_1`) is noted, never refused.
         assert!(contested(("tok_1", "usr_1"), &hook, &keys, held).is_empty());
+    }
+
+    #[test]
+    fn guard_lets_stale_work_holds_through_once_and_never_spends_them_on_a_refusal() {
+        use crate::hub::work::ClaimStatus;
+        let stale_work = |id: &str, paths: &[&str]| {
+            let mut intent = crate::hub::advice::test_intent(id, "Stale task", paths);
+            intent.token = "tok_2".into();
+            intent.owner.id = "usr_2".into();
+            intent.via = vec!["hook:claude".into()];
+            intent.branch = Some("feat/stale".into());
+            intent.claim_status = Some(ClaimStatus::Stale);
+            intent.last_checkin_at = Some(100);
+            intent
+        };
+        let fresh_work = |id: &str, paths: &[&str]| {
+            let mut intent = crate::hub::advice::test_intent(id, "Fresh task", paths);
+            intent.token = "tok_3".into();
+            intent.owner.id = "usr_3".into();
+            intent.via = vec!["hook:claude".into()];
+            intent.claim_status = Some(ClaimStatus::Active);
+            intent.last_checkin_at = Some(1_900);
+            intent
+        };
+        let call_for = |paths: &[&str]| Checked {
+            session: Some("s1".into()),
+            via: "hook:claude".into(),
+            task: None,
+            keys: paths.iter().map(|p| (*p).into()).collect(),
+            deny: true,
+            report: true,
+        };
+        let now = 2_000;
+
+        // 1. Stale hold alone (folder hold): allowed, noted once, never refused.
+        let call = call_for(&["src/a.rs"]);
+        let step = plan(None, None, &call, now).unwrap();
+        let first = guard(("tok_1", "usr_1"), None, None, step, &call, now, |_| {
+            Ok(vec![stale_work("wrk_stale1", &["src/**"])])
+        })
+        .unwrap();
+        assert!(!first.refused());
+        assert_eq!(first.stale_holds.len(), 1);
+        assert_eq!(first.stale_holds[0].intent.id, "wrk_stale1");
+        assert!(first.stale_work_ids.contains("wrk_stale1"));
+
+        // 2. Second file under the same stale holder: no repeat note, still tracked in stale_work_ids.
+        let row_after_first = Row {
+            intent: Some("int_s1".into()),
+            task: None,
+            via: "[\"hook:claude\"]".into(),
+            cursor: 0,
+            denied: first.denied_json.clone(),
+            deny_times: first.times_json.clone(),
+            unchecked: first.unchecked_json.clone(),
+            touched: "[]".into(),
+        };
+        let held_after_first = Held {
+            id: "int_s1".into(),
+            keys: vec!["src/a.rs".into()],
+            created_at: now,
+        };
+        let call2 = call_for(&["src/b.rs"]);
+        let step2 = plan(Some(&row_after_first), Some(&held_after_first), &call2, now).unwrap();
+        let second = guard(
+            ("tok_1", "usr_1"),
+            Some(&row_after_first),
+            Some(&held_after_first),
+            step2,
+            &call2,
+            now,
+            |_| Ok(vec![stale_work("wrk_stale1", &["src/**"])]),
+        )
+        .unwrap();
+        assert!(!second.refused());
+        assert!(
+            second.stale_holds.is_empty(),
+            "same stale holder must not repeat"
+        );
+        assert!(second.stale_work_ids.contains("wrk_stale1"));
+        assert!(
+            second.repeated.is_empty(),
+            "stale sentinel must not trigger repeat"
+        );
+
+        // 3. Mixed fresh + stale hold: fresh refuses, stale note is NOT spent yet; repeat passes
+        // and carries the stale note then.
+        let call3 = call_for(&["src/shared.rs"]);
+        let step3 = plan(None, None, &call3, now).unwrap();
+        let mixed_first = guard(("tok_1", "usr_1"), None, None, step3, &call3, now, |_| {
+            Ok(vec![
+                fresh_work("wrk_fresh1", &["src/shared.rs"]),
+                stale_work("wrk_stale2", &["src/shared.rs"]),
+            ])
+        })
+        .unwrap();
+        assert!(mixed_first.refused());
+        assert_eq!(mixed_first.denied.len(), 1);
+        assert_eq!(mixed_first.denied[0].intent.id, "wrk_fresh1");
+        assert!(
+            mixed_first.stale_holds.is_empty(),
+            "refused edit must not spend stale hold note"
+        );
+        assert!(!mixed_first.denied_json.contains("wrk_stale2"));
+
+        let row_after_refusal = Row {
+            intent: None,
+            task: None,
+            via: "[\"hook:claude\"]".into(),
+            cursor: 0,
+            denied: mixed_first.denied_json.clone(),
+            deny_times: mixed_first.times_json.clone(),
+            unchecked: mixed_first.unchecked_json.clone(),
+            touched: "[]".into(),
+        };
+        let step4 = plan(Some(&row_after_refusal), None, &call3, now).unwrap();
+        let mixed_repeat = guard(
+            ("tok_1", "usr_1"),
+            Some(&row_after_refusal),
+            None,
+            step4,
+            &call3,
+            now,
+            |_| {
+                Ok(vec![
+                    fresh_work("wrk_fresh1", &["src/shared.rs"]),
+                    stale_work("wrk_stale2", &["src/shared.rs"]),
+                ])
+            },
+        )
+        .unwrap();
+        assert!(!mixed_repeat.refused());
+        assert_eq!(mixed_repeat.stale_holds.len(), 1);
+        assert_eq!(mixed_repeat.stale_holds[0].intent.id, "wrk_stale2");
     }
 }

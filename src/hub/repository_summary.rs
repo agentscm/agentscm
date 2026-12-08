@@ -150,6 +150,8 @@ mod tests {
             via: via.iter().map(|v| (*v).into()).collect(),
             session: None,
             started_at: None,
+            claim_status: None,
+            last_checkin_at: None,
         }
     }
 
