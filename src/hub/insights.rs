@@ -7,7 +7,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 use super::work::{ClaimStatus, WorkItem, WorkState};
-use super::work_lifecycle::TerminalOutcome;
+use super::work_lifecycle::{TerminalOutcome, WorkLifecycleState};
 use super::{HubError, Result};
 
 pub const MAX_OBSERVATIONS: usize = 500;
@@ -398,9 +398,9 @@ pub struct PublicationEvidence {
 #[derive(Clone, Debug)]
 pub struct InsightInput {
     pub item: WorkItem,
-    /// Why the Work finished. Abandoned and superseded Work is finished but not a reported
-    /// completion.
-    pub terminal_outcome: Option<TerminalOutcome>,
+    /// Internal lifecycle state: finished Work carries its optional terminal outcome; abandoned
+    /// and superseded Work is finished but not a reported completion.
+    pub(super) lifecycle: WorkLifecycleState<(), TerminalOutcome>,
     pub history: Vec<HistoryPoint>,
     pub history_complete: bool,
     pub retention_gap: bool,
@@ -971,7 +971,7 @@ pub fn summarize_usage(observations: &[UsageObservation]) -> Result<UsageSummary
 pub fn project(input: InsightInput) -> WorkInsight {
     let InsightInput {
         item,
-        terminal_outcome,
+        lifecycle,
         history,
         history_complete,
         retention_gap,
@@ -981,6 +981,7 @@ pub fn project(input: InsightInput) -> WorkInsight {
         commits_truncated,
         as_of,
     } = input;
+    debug_assert_eq!(item.state, lifecycle.work_state());
     let complete = history_complete
         && !retention_gap
         && item.created_seq > 0
@@ -1065,15 +1066,16 @@ pub fn project(input: InsightInput) -> WorkInsight {
         as_of,
         work_id: item.id,
         title: item.title,
-        state: item.state,
+        state: lifecycle.work_state(),
         claim_status: item.claim_status,
         created_at: item.created_at,
         updated_at: item.updated_at,
-        reported_finished: item.state == WorkState::Finished
-            && !matches!(
-                terminal_outcome,
-                Some(TerminalOutcome::Abandoned | TerminalOutcome::Superseded)
-            ),
+        reported_finished: matches!(
+            lifecycle,
+            WorkLifecycleState::Finished {
+                outcome: None | Some(TerminalOutcome::Completed)
+            }
+        ),
         history_complete: complete,
         history_retention_gap: retention_gap,
         scanned_events: history.len(),
@@ -1185,9 +1187,10 @@ mod tests {
             updated_seq: last.seq,
             finished_paths: Vec::new(),
         };
+        let lifecycle = WorkLifecycleState::from_outcome_column(item.state, None);
         InsightInput {
             item,
-            terminal_outcome: None,
+            lifecycle,
             history,
             history_complete: true,
             retention_gap: false,
@@ -1475,7 +1478,7 @@ mod tests {
                 &[(100, WorkState::Active, 1), (200, WorkState::Finished, 1)],
                 300,
             );
-            finished.terminal_outcome = outcome;
+            finished.lifecycle = WorkLifecycleState::Finished { outcome };
             assert_eq!(project(finished).reported_finished, reported, "{outcome:?}");
         }
     }

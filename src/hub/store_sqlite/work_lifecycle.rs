@@ -800,7 +800,11 @@ pub(super) fn work_transition_in(
         [&item.id],
         |row| Ok((row.get(0)?, row.get(1)?)),
     )?;
-    let held = basis_column.is_some();
+    let prior = crate::hub::work_checkpoint::prior_from_columns(
+        &item,
+        outcome_column.as_deref(),
+        basis_column.as_deref(),
+    );
     let only_joins_since = item.updated_seq != request.expected_updated_seq
         && !request.transition.needs_exact_seq()
         && tx.query_row(
@@ -808,7 +812,13 @@ pub(super) fn work_transition_in(
             params![item.id, request.expected_updated_seq, item.updated_seq],
             |row| row.get::<_, bool>(0),
         )?;
-    work_transition::check(&item, held, &acting, request, only_joins_since)?;
+    work_transition::check(
+        &item,
+        prior.lifecycle.shape(),
+        &acting,
+        request,
+        only_joins_since,
+    )?;
     if request.transition == work_transition::WorkTransitionKind::Retain
         && let Some((renewed, expired)) = lapsed_at(tx, &item.id, now)?
     {
@@ -851,11 +861,6 @@ pub(super) fn work_transition_in(
             });
         }
     }
-    let prior = crate::hub::work_checkpoint::prior_from_columns(
-        &item,
-        outcome_column.as_deref(),
-        basis_column.as_deref(),
-    );
     let previous_item_bytes = stored_work_item_bytes(tx, &item.id)?;
     let columns = work_transition::apply(&mut item, request, &acting, &prior, now)?;
     let event = work_transition::event(&item, request, &acting, &prior, &columns)?;
@@ -873,9 +878,13 @@ pub(super) fn work_transition_in(
             tx,
             &item.id,
             columns
-                .outcome
+                .lifecycle
+                .terminal_outcome()
                 .map(work_transition::TerminalOutcome::column),
-            columns.basis.map(work_transition::ReservationBasis::column),
+            columns
+                .lifecycle
+                .reservation_basis()
+                .map(work_transition::ReservationBasis::column),
             now,
         )?;
     }

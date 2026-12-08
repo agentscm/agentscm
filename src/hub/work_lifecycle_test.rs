@@ -162,14 +162,59 @@ fn all_enum_lists_are_exhaustive_and_unique() {
     );
 }
 
-/// Independent, wildcard-free oracle for `decide_transition` over the full Cartesian product
-/// `(State × Transition × Actor × Via × Reservation)`.
+const ALL_LIFECYCLES: [LifecycleShape; 9] = [
+    WorkLifecycleState::Unfinished {
+        state: UnfinishedState::Active,
+        reservation: false,
+    },
+    WorkLifecycleState::Unfinished {
+        state: UnfinishedState::Active,
+        reservation: true,
+    },
+    WorkLifecycleState::Unfinished {
+        state: UnfinishedState::Blocked,
+        reservation: false,
+    },
+    WorkLifecycleState::Unfinished {
+        state: UnfinishedState::Blocked,
+        reservation: true,
+    },
+    WorkLifecycleState::Unfinished {
+        state: UnfinishedState::Paused,
+        reservation: false,
+    },
+    WorkLifecycleState::Unfinished {
+        state: UnfinishedState::Paused,
+        reservation: true,
+    },
+    WorkLifecycleState::Unfinished {
+        state: UnfinishedState::Handover,
+        reservation: false,
+    },
+    WorkLifecycleState::Unfinished {
+        state: UnfinishedState::Handover,
+        reservation: true,
+    },
+    WorkLifecycleState::Finished { outcome: None },
+];
+
+fn lifecycle_is_held(lifecycle: LifecycleShape) -> bool {
+    matches!(
+        lifecycle,
+        WorkLifecycleState::Unfinished {
+            reservation: true,
+            ..
+        }
+    )
+}
+
+/// Independent, wildcard-free oracle for `decide_transition` over every valid
+/// `(LifecycleShape × Transition × Actor × Via)` combination.
 fn expected_decision(
     kind: WorkTransitionKind,
     actor: WorkActorKind,
     via: ActorVia,
-    state: WorkState,
-    reservation_held: bool,
+    lifecycle: LifecycleShape,
 ) -> Decision {
     let authorized = match (actor, via) {
         (WorkActorKind::Lead, ActorVia::Agent) => match kind {
@@ -231,97 +276,98 @@ fn expected_decision(
         return Err(Refusal::NotAuthorized);
     }
 
-    let is_finished = match state {
-        WorkState::Active | WorkState::Blocked | WorkState::Paused | WorkState::Handover => false,
-        WorkState::Finished => true,
-    };
-
-    match kind {
-        WorkTransitionKind::Reopen => {
-            if is_finished {
-                Ok(())
-            } else {
-                Err(Refusal::WrongState)
-            }
+    match (kind, lifecycle) {
+        (WorkTransitionKind::Reopen, WorkLifecycleState::Finished { .. }) => Ok(()),
+        (WorkTransitionKind::Reopen, WorkLifecycleState::Unfinished { .. }) => {
+            Err(Refusal::WrongState)
         }
-        WorkTransitionKind::PruneParticipants => Ok(()),
-        WorkTransitionKind::Complete
-        | WorkTransitionKind::Abandon
-        | WorkTransitionKind::Supersede => {
-            if is_finished {
-                Err(Refusal::WrongState)
-            } else {
-                Ok(())
-            }
-        }
-        WorkTransitionKind::Release
-        | WorkTransitionKind::Retain
-        | WorkTransitionKind::ReleasePaths => {
-            if is_finished {
-                Err(Refusal::WrongState)
-            } else if !reservation_held {
-                Err(Refusal::NoReservation)
-            } else {
-                Ok(())
-            }
-        }
+        (WorkTransitionKind::PruneParticipants, _) => Ok(()),
+        (
+            WorkTransitionKind::Complete
+            | WorkTransitionKind::Abandon
+            | WorkTransitionKind::Supersede,
+            WorkLifecycleState::Finished { .. },
+        ) => Err(Refusal::WrongState),
+        (
+            WorkTransitionKind::Complete
+            | WorkTransitionKind::Abandon
+            | WorkTransitionKind::Supersede,
+            WorkLifecycleState::Unfinished { .. },
+        ) => Ok(()),
+        (
+            WorkTransitionKind::Release
+            | WorkTransitionKind::Retain
+            | WorkTransitionKind::ReleasePaths,
+            WorkLifecycleState::Finished { .. },
+        ) => Err(Refusal::WrongState),
+        (
+            WorkTransitionKind::Release
+            | WorkTransitionKind::Retain
+            | WorkTransitionKind::ReleasePaths,
+            WorkLifecycleState::Unfinished {
+                reservation: false, ..
+            },
+        ) => Err(Refusal::NoReservation),
+        (
+            WorkTransitionKind::Release
+            | WorkTransitionKind::Retain
+            | WorkTransitionKind::ReleasePaths,
+            WorkLifecycleState::Unfinished {
+                reservation: true, ..
+            },
+        ) => Ok(()),
     }
 }
 
 #[test]
 fn decide_transition_matrix_is_exhaustive() {
     let mut checked = 0usize;
-    for state in WorkState::ALL {
+    for lifecycle in ALL_LIFECYCLES {
         for kind in WorkTransitionKind::ALL {
             for actor in WorkActorKind::ALL {
                 for via in ActorVia::ALL {
-                    for held in [false, true] {
-                        let got = decide_transition(kind, actor, via, state, held);
-                        let want = expected_decision(kind, actor, via, state, held);
-                        assert_eq!(
-                            got, want,
-                            "state={state:?} kind={kind:?} actor={actor:?} via={via:?} held={held}"
-                        );
-                        checked += 1;
-                    }
+                    let got = decide_transition(kind, actor, via, lifecycle);
+                    let want = expected_decision(kind, actor, via, lifecycle);
+                    assert_eq!(
+                        got, want,
+                        "lifecycle={lifecycle:?} kind={kind:?} actor={actor:?} via={via:?}"
+                    );
+                    checked += 1;
                 }
             }
         }
     }
     assert_eq!(
         checked,
-        WorkState::ALL.len()
+        ALL_LIFECYCLES.len()
             * WorkTransitionKind::ALL.len()
             * WorkActorKind::ALL.len()
             * ActorVia::ALL.len()
-            * 2
     );
-    assert_eq!(checked, 720);
+    assert_eq!(checked, 648);
 }
 
 #[test]
 fn remedies_match_decide_transition_across_every_state_and_reservation() {
-    for state in WorkState::ALL {
-        for held in [false, true] {
-            let mut want: Vec<WorkTransitionKind> = WorkTransitionKind::ALL
-                .into_iter()
-                .filter(|kind| {
-                    !matches!(
-                        kind,
-                        WorkTransitionKind::PruneParticipants | WorkTransitionKind::ReleasePaths
-                    )
+    for lifecycle in ALL_LIFECYCLES {
+        let mut want: Vec<WorkTransitionKind> = WorkTransitionKind::ALL
+            .into_iter()
+            .filter(|kind| {
+                !matches!(
+                    kind,
+                    WorkTransitionKind::PruneParticipants | WorkTransitionKind::ReleasePaths
+                )
+            })
+            .filter(|&kind| {
+                WorkActorKind::ALL.into_iter().any(|actor| {
+                    ActorVia::ALL
+                        .into_iter()
+                        .any(|via| decide_transition(kind, actor, via, lifecycle).is_ok())
                 })
-                .filter(|&kind| {
-                    WorkActorKind::ALL.into_iter().any(|actor| {
-                        ActorVia::ALL
-                            .into_iter()
-                            .any(|via| decide_transition(kind, actor, via, state, held).is_ok())
-                    })
-                })
-                .collect();
-            want.sort_by_key(|kind| kind.as_str());
-            assert_eq!(remedies(state, held), want, "state={state:?} held={held}");
-        }
+            })
+            .collect();
+        want.sort_by_key(|kind| kind.as_str());
+        assert_eq!(remedies_for(lifecycle), want, "lifecycle={lifecycle:?}");
     }
 }
 
@@ -393,19 +439,27 @@ fn synthetic_item(state: WorkState) -> WorkItem {
 }
 
 /// Runs production `work_transition::apply` for one allowed transition and returns the resulting
-/// `(WorkState, reservation_held)`.
+/// `LifecycleShape`.
 fn apply_outcome(
     kind: WorkTransitionKind,
     actor: WorkActorKind,
     via: ActorVia,
-    state: WorkState,
-    held: bool,
-) -> (WorkState, bool) {
+    lifecycle: LifecycleShape,
+) -> LifecycleShape {
+    let state = lifecycle.work_state();
     let mut item = synthetic_item(state);
     let prior = Prior {
-        state,
-        basis: held.then_some(ReservationBasis::Admitted),
-        outcome: (state == WorkState::Finished).then_some(TerminalOutcome::Completed),
+        lifecycle: match lifecycle {
+            WorkLifecycleState::Unfinished { state, reservation } => {
+                WorkLifecycleState::Unfinished {
+                    state,
+                    reservation: reservation.then_some(ReservationBasis::Admitted),
+                }
+            }
+            WorkLifecycleState::Finished { .. } => WorkLifecycleState::Finished {
+                outcome: Some(TerminalOutcome::Completed),
+            },
+        },
         generation: item.generation,
         lead_token: item.lead_token.clone(),
         lead_agent: item.lead_agent.clone(),
@@ -451,33 +505,32 @@ fn apply_outcome(
     let columns = work_transition::apply(&mut item, &request, &acting, &prior, 20)
         .unwrap_or_else(|err| {
             panic!(
-                "apply failed for state={state:?} kind={kind:?} actor={actor:?} via={via:?} held={held}: {err:?}"
+                "apply failed for lifecycle={lifecycle:?} kind={kind:?} actor={actor:?} via={via:?}: {err:?}"
             )
         });
-    (item.state, columns.basis.is_some())
+    assert_eq!(item.state, columns.lifecycle.work_state());
+    columns.lifecycle.shape()
 }
 
 #[test]
 fn allowed_transitions_have_actor_invariant_state_and_reservation_outcomes() {
     let mut applied = 0usize;
-    for state in WorkState::ALL {
+    for lifecycle in ALL_LIFECYCLES {
         for kind in WorkTransitionKind::ALL {
-            for held in [false, true] {
-                let mut expected_outcome: Option<(WorkState, bool)> = None;
-                for actor in WorkActorKind::ALL {
-                    for via in ActorVia::ALL {
-                        if decide_transition(kind, actor, via, state, held).is_ok() {
-                            let outcome = apply_outcome(kind, actor, via, state, held);
-                            if let Some(prev) = expected_outcome {
-                                assert_eq!(
-                                    outcome, prev,
-                                    "state/reservation outcome varied by actor for state={state:?} kind={kind:?} actor={actor:?} via={via:?} held={held}"
-                                );
-                            } else {
-                                expected_outcome = Some(outcome);
-                            }
-                            applied += 1;
+            let mut expected_outcome: Option<LifecycleShape> = None;
+            for actor in WorkActorKind::ALL {
+                for via in ActorVia::ALL {
+                    if decide_transition(kind, actor, via, lifecycle).is_ok() {
+                        let outcome = apply_outcome(kind, actor, via, lifecycle);
+                        if let Some(prev) = expected_outcome {
+                            assert_eq!(
+                                outcome, prev,
+                                "state/reservation outcome varied by actor for lifecycle={lifecycle:?} kind={kind:?} actor={actor:?} via={via:?}"
+                            );
+                        } else {
+                            expected_outcome = Some(outcome);
                         }
+                        applied += 1;
                     }
                 }
             }
@@ -496,11 +549,10 @@ fn held_str(held: bool) -> &'static str {
 }
 
 fn render_golden_matrix() -> String {
-    let total = WorkState::ALL.len()
+    let total = ALL_LIFECYCLES.len()
         * WorkTransitionKind::ALL.len()
         * WorkActorKind::ALL.len()
-        * ActorVia::ALL.len()
-        * 2;
+        * ActorVia::ALL.len();
     let mut out = String::new();
     writeln!(
         &mut out,
@@ -513,15 +565,31 @@ fn render_golden_matrix() -> String {
     )
     .unwrap();
     for state in WorkState::ALL {
+        let shapes: Vec<LifecycleShape> = match UnfinishedState::from_work_state(state) {
+            Some(unfinished) => vec![
+                WorkLifecycleState::Unfinished {
+                    state: unfinished,
+                    reservation: false,
+                },
+                WorkLifecycleState::Unfinished {
+                    state: unfinished,
+                    reservation: true,
+                },
+            ],
+            None => vec![WorkLifecycleState::Finished { outcome: None }],
+        };
         for kind in WorkTransitionKind::ALL {
             for actor in WorkActorKind::ALL {
                 for via in ActorVia::ALL {
-                    for held in [false, true] {
-                        let result = match decide_transition(kind, actor, via, state, held) {
+                    for &lifecycle in &shapes {
+                        let result = match decide_transition(kind, actor, via, lifecycle) {
                             Ok(()) => {
-                                let (next_state, next_held) =
-                                    apply_outcome(kind, actor, via, state, held);
-                                format!("ok -> {} ({})", state_str(next_state), held_str(next_held))
+                                let next = apply_outcome(kind, actor, via, lifecycle);
+                                format!(
+                                    "ok -> {} ({})",
+                                    state_str(next.work_state()),
+                                    held_str(lifecycle_is_held(next))
+                                )
                             }
                             Err(refusal) => format!("err:{}", refusal_str(refusal)),
                         };
@@ -532,7 +600,7 @@ fn render_golden_matrix() -> String {
                             kind.as_str(),
                             actor_str(actor),
                             via_str(via),
-                            held_str(held),
+                            held_str(lifecycle_is_held(lifecycle)),
                             result
                         )
                         .unwrap();
@@ -546,13 +614,12 @@ fn render_golden_matrix() -> String {
 
 fn any_allowed_actor(
     kind: WorkTransitionKind,
-    state: WorkState,
-    held: bool,
+    lifecycle: LifecycleShape,
 ) -> Option<(WorkActorKind, ActorVia)> {
     WorkActorKind::ALL.into_iter().find_map(|actor| {
         ActorVia::ALL
             .into_iter()
-            .find(|&via| decide_transition(kind, actor, via, state, held).is_ok())
+            .find(|&via| decide_transition(kind, actor, via, lifecycle).is_ok())
             .map(|via| (actor, via))
     })
 }
@@ -575,15 +642,13 @@ fn render_markdown_table() -> String {
             {
                 continue;
             }
-            for state in WorkState::ALL {
+            for lifecycle in ALL_LIFECYCLES {
                 for kind in WorkTransitionKind::ALL {
-                    for held in [false, true] {
-                        assert_eq!(
-                            decide_transition(kind, actor, via, state, held),
-                            Err(Refusal::NotAuthorized),
-                            "unexpectedly allowed omitted pair ({actor:?}, {via:?})"
-                        );
-                    }
+                    assert_eq!(
+                        decide_transition(kind, actor, via, lifecycle),
+                        Err(Refusal::NotAuthorized),
+                        "unexpectedly allowed omitted pair ({actor:?}, {via:?})"
+                    );
                 }
             }
         }
@@ -606,18 +671,27 @@ fn render_markdown_table() -> String {
         let mut requires_held = true;
         let mut transitions = Vec::new();
         for state in WorkState::ALL {
-            let unheld = any_allowed_actor(kind, state, false);
-            let held = any_allowed_actor(kind, state, true);
+            let unheld_shape = LifecycleShape::from_state_and_held(state, false);
+            let unheld = any_allowed_actor(kind, unheld_shape);
+            let held_shape = UnfinishedState::from_work_state(state).map(|state| {
+                WorkLifecycleState::Unfinished {
+                    state,
+                    reservation: true,
+                }
+            });
+            let held = held_shape.and_then(|shape| any_allowed_actor(kind, shape));
             if unheld.is_some() || held.is_some() {
                 allowed_states.push(state);
                 if unheld.is_some() {
                     requires_held = false;
                 }
                 if let Some((actor, via)) = unheld {
-                    transitions.push((state, false, apply_outcome(kind, actor, via, state, false)));
+                    let next = apply_outcome(kind, actor, via, unheld_shape);
+                    transitions.push((state, false, (next.work_state(), lifecycle_is_held(next))));
                 }
-                if let Some((actor, via)) = held {
-                    transitions.push((state, true, apply_outcome(kind, actor, via, state, true)));
+                if let (Some(shape), Some((actor, via))) = (held_shape, held) {
+                    let next = apply_outcome(kind, actor, via, shape);
+                    transitions.push((state, true, (next.work_state(), lifecycle_is_held(next))));
                 }
             }
         }
@@ -643,11 +717,9 @@ fn render_markdown_table() -> String {
 
         let mut actor_cells = Vec::new();
         for &((actor, via), _) in &CONSISTENT_ACTORS {
-            let allowed = WorkState::ALL.into_iter().any(|state| {
-                [false, true]
-                    .into_iter()
-                    .any(|held| decide_transition(kind, actor, via, state, held).is_ok())
-            });
+            let allowed = ALL_LIFECYCLES
+                .into_iter()
+                .any(|lifecycle| decide_transition(kind, actor, via, lifecycle).is_ok());
             actor_cells.push(if allowed { "yes" } else { "no" });
         }
 
@@ -713,24 +785,48 @@ fn render_mermaid_block() -> String {
         for to in WorkState::ALL {
             let mut groups: Vec<(&'static str, Vec<&'static str>)> = Vec::new();
             for kind in WorkTransitionKind::ALL {
-                let unheld = any_allowed_actor(kind, from, false)
-                    .map(|(a, v)| apply_outcome(kind, a, v, from, false))
-                    .filter(|&(next, _)| next == to)
-                    .map(|(_, next_held)| next_held);
-                let held = any_allowed_actor(kind, from, true)
-                    .map(|(a, v)| apply_outcome(kind, a, v, from, true))
-                    .filter(|&(next, _)| next == to)
-                    .map(|(_, next_held)| next_held);
-                let tag = match (unheld, held) {
-                    (None, None) => continue,
-                    (None, Some(false)) => "held, clears hold",
-                    (None, Some(true)) => "held, keeps hold",
-                    (Some(false), Some(false)) => "clears hold",
-                    (Some(true), Some(true)) => "acquires hold",
-                    (Some(false), Some(true)) => "",
-                    (Some(false), None) => "unheld, stays unheld",
-                    (Some(true), None) => "unheld, acquires hold",
-                    (Some(true), Some(false)) => "toggles hold",
+                let tag = match UnfinishedState::from_work_state(from) {
+                    Some(unfinished) => {
+                        let unheld_shape = WorkLifecycleState::Unfinished {
+                            state: unfinished,
+                            reservation: false,
+                        };
+                        let held_shape = WorkLifecycleState::Unfinished {
+                            state: unfinished,
+                            reservation: true,
+                        };
+                        let unheld = any_allowed_actor(kind, unheld_shape)
+                            .map(|(a, v)| apply_outcome(kind, a, v, unheld_shape))
+                            .filter(|next| next.work_state() == to)
+                            .map(lifecycle_is_held);
+                        let held = any_allowed_actor(kind, held_shape)
+                            .map(|(a, v)| apply_outcome(kind, a, v, held_shape))
+                            .filter(|next| next.work_state() == to)
+                            .map(lifecycle_is_held);
+                        match (unheld, held) {
+                            (None, None) => continue,
+                            (None, Some(false)) => "held, clears hold",
+                            (None, Some(true)) => "held, keeps hold",
+                            (Some(false), Some(false)) => "clears hold",
+                            (Some(true), Some(true)) => "acquires hold",
+                            (Some(false), Some(true)) => "",
+                            (Some(false), None) => "unheld, stays unheld",
+                            (Some(true), None) => "unheld, acquires hold",
+                            (Some(true), Some(false)) => "toggles hold",
+                        }
+                    }
+                    None => {
+                        let finished_shape = WorkLifecycleState::Finished { outcome: None };
+                        let outcome = any_allowed_actor(kind, finished_shape)
+                            .map(|(a, v)| apply_outcome(kind, a, v, finished_shape))
+                            .filter(|next| next.work_state() == to)
+                            .map(lifecycle_is_held);
+                        match outcome {
+                            None => continue,
+                            Some(true) => "acquires hold",
+                            Some(false) => "",
+                        }
+                    }
                 };
                 if let Some((_, kinds)) = groups.iter_mut().find(|(t, _)| *t == tag) {
                     kinds.push(kind.as_str());
@@ -819,5 +915,153 @@ fn work_lifecycle_design_doc_matches_generated_table_and_mermaid() {
     assert_eq!(
         got_diagram, want_diagram,
         "generated Mermaid diagram in engine/docs/design/work-lifecycle.md is out of sync;\nexpected:\n{want_diagram}"
+    );
+}
+
+#[test]
+fn operational_lifecycle_normalizes_invalid_storage_combinations() {
+    let lease = Lease {
+        renewed_at: 10,
+        expires_at: 20,
+        grace_at: None,
+    };
+    let fact = OutcomeFact {
+        outcome: TerminalOutcome::Completed,
+        provenance: OutcomeProvenance::AgentReport,
+    };
+
+    // Finished Work drops stray reservation basis and lease.
+    assert_eq!(
+        WorkLifecycleState::from_operational_parts(
+            WorkState::Finished,
+            Some(fact),
+            Some(ReservationBasis::Admitted),
+            Some(lease),
+        ),
+        WorkLifecycleState::Finished {
+            outcome: Some(fact)
+        }
+    );
+
+    // Unfinished Work drops stray outcome and drops a lease when unheld.
+    for state in [
+        WorkState::Active,
+        WorkState::Blocked,
+        WorkState::Paused,
+        WorkState::Handover,
+    ] {
+        let unfinished = UnfinishedState::from_work_state(state).unwrap();
+        assert_eq!(unfinished.work_state(), state);
+        assert_eq!(
+            WorkLifecycleState::from_operational_parts(state, Some(fact), None, Some(lease)),
+            WorkLifecycleState::Unfinished {
+                state: unfinished,
+                reservation: None,
+            }
+        );
+        assert_eq!(
+            WorkLifecycleState::from_operational_parts(
+                state,
+                Some(fact),
+                Some(ReservationBasis::Retained),
+                Some(lease),
+            ),
+            WorkLifecycleState::Unfinished {
+                state: unfinished,
+                reservation: Some(HeldReservation {
+                    basis: ReservationBasis::Retained,
+                    lease: Some(lease),
+                }),
+            }
+        );
+    }
+
+    // Raw column boundary skips provenance lookup for unfinished Work and for unrecognized outcomes.
+    let mut provenance_calls = 0usize;
+    let unfinished: Result<_, ()> = WorkLifecycleState::try_from_operational_columns(
+        WorkState::Active,
+        Some("completed"),
+        Some("admitted"),
+        Some(lease),
+        || {
+            provenance_calls += 1;
+            Ok(OutcomeProvenance::AgentReport)
+        },
+    );
+    assert_eq!(provenance_calls, 0);
+    assert_eq!(
+        unfinished.unwrap(),
+        WorkLifecycleState::Unfinished {
+            state: UnfinishedState::Active,
+            reservation: Some(HeldReservation {
+                basis: ReservationBasis::Admitted,
+                lease: Some(lease),
+            }),
+        }
+    );
+
+    let finished_unknown: Result<_, ()> = WorkLifecycleState::try_from_operational_columns(
+        WorkState::Finished,
+        Some("bogus"),
+        Some("admitted"),
+        Some(lease),
+        || {
+            provenance_calls += 1;
+            Ok(OutcomeProvenance::AgentReport)
+        },
+    );
+    assert_eq!(provenance_calls, 0);
+    assert_eq!(
+        finished_unknown.unwrap(),
+        WorkLifecycleState::Finished { outcome: None }
+    );
+
+    let finished_known: Result<_, ()> = WorkLifecycleState::try_from_operational_columns(
+        WorkState::Finished,
+        Some("abandoned"),
+        Some("admitted"),
+        Some(lease),
+        || {
+            provenance_calls += 1;
+            Ok(OutcomeProvenance::Admin)
+        },
+    );
+    assert_eq!(provenance_calls, 1);
+    assert_eq!(
+        finished_known.unwrap(),
+        WorkLifecycleState::Finished {
+            outcome: Some(OutcomeFact {
+                outcome: TerminalOutcome::Abandoned,
+                provenance: OutcomeProvenance::Admin,
+            }),
+        }
+    );
+
+    // Transition/insight column boundaries also normalize impossible combinations.
+    assert_eq!(
+        WorkLifecycleState::from_columns(WorkState::Paused, Some("completed"), Some("admitted")),
+        WorkLifecycleState::Unfinished {
+            state: UnfinishedState::Paused,
+            reservation: Some(ReservationBasis::Admitted),
+        }
+    );
+    assert_eq!(
+        WorkLifecycleState::from_columns(WorkState::Finished, Some("superseded"), Some("retained")),
+        WorkLifecycleState::Finished {
+            outcome: Some(TerminalOutcome::Superseded),
+        }
+    );
+    assert_eq!(
+        WorkLifecycleState::from_outcome_column(WorkState::Active, Some("completed")),
+        WorkLifecycleState::Unfinished {
+            state: UnfinishedState::Active,
+            reservation: (),
+        }
+    );
+    assert_eq!(
+        WorkLifecycleState::from_outcome_column(WorkState::Finished, Some("abandoned")),
+        WorkLifecycleState::Finished {
+            outcome: Some(TerminalOutcome::Abandoned),
+        }
     );
 }

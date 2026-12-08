@@ -172,34 +172,25 @@ fn operational_rows(
     project_claims(tx, &mut items, now)?;
     let mut rows = Vec::new();
     for (item, row) in items.into_iter().zip(&found) {
-        let outcome = row
-            .get::<_, Option<String>>(1)
-            .as_deref()
-            .and_then(work_transition::TerminalOutcome::from_column)
-            .filter(|_| item.state == WorkState::Finished);
-        let outcome = match outcome {
-            Some(outcome) => Some(OutcomeFact {
-                outcome,
-                provenance: terminal_provenance(tx, &item.id)?,
-            }),
-            None => None,
-        };
+        let lease = row
+            .get::<_, Option<i64>>(4)
+            .zip(row.get::<_, Option<i64>>(5))
+            .map(|(renewed_at, expires_at)| Lease {
+                renewed_at,
+                expires_at,
+                grace_at: row.get::<_, Option<i64>>(8),
+            });
+        let lifecycle = WorkLifecycleState::try_from_operational_columns(
+            item.state,
+            row.get::<_, Option<String>>(1).as_deref(),
+            row.get::<_, Option<String>>(2).as_deref(),
+            lease,
+            || terminal_provenance(tx, &item.id),
+        )?;
         rows.push(OperationalRow {
             item,
-            outcome,
-            basis: row
-                .get::<_, Option<String>>(2)
-                .as_deref()
-                .and_then(work_transition::ReservationBasis::from_column),
+            lifecycle,
             hidden_by_merged_pr: row.get::<_, bool>(3),
-            lease: row
-                .get::<_, Option<i64>>(4)
-                .zip(row.get::<_, Option<i64>>(5))
-                .map(|(renewed_at, expires_at)| Lease {
-                    renewed_at,
-                    expires_at,
-                    grace_at: row.get::<_, Option<i64>>(8),
-                }),
             coverage: RenewalCoverage::of(
                 row.get::<_, Option<String>>(6).as_deref(),
                 row.get::<_, Option<bool>>(7).unwrap_or(false),

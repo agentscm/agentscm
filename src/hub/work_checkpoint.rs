@@ -14,8 +14,8 @@ use super::work::{
 };
 use super::work_overlap::WorkOverlapConsent;
 use super::work_transition::{
-    self, ActorVia, Prior, ReservationBasis, TerminalOutcome, WorkLifecycleReader,
-    WorkTransitionActor, WorkTransitionRequest, WorkTransitionResult,
+    self, ActorVia, Prior, WorkLifecycleReader, WorkTransitionActor, WorkTransitionRequest,
+    WorkTransitionResult,
 };
 use super::{HubError, Result};
 
@@ -331,9 +331,11 @@ pub(super) fn prior_from_columns(
     basis_column: Option<&str>,
 ) -> Prior {
     Prior {
-        state: item.state,
-        basis: basis_column.and_then(ReservationBasis::from_column),
-        outcome: outcome_column.and_then(TerminalOutcome::from_column),
+        lifecycle: super::work_lifecycle::WorkLifecycleState::from_columns(
+            item.state,
+            outcome_column,
+            basis_column,
+        ),
         generation: item.generation,
         lead_token: item.lead_token.clone(),
         lead_agent: item.lead_agent.clone(),

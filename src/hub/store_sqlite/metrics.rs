@@ -293,17 +293,15 @@ fn sqlite_insight_input(
         publications_complete = false;
     }
     project_claim(tx, &mut item, now)?;
-    let terminal_outcome = tx
-        .query_row(
-            "SELECT terminal_outcome FROM hub_work_items WHERE id = ?1",
-            [&item.id],
-            |row| row.get::<_, Option<String>>(0),
-        )?
-        .as_deref()
-        .and_then(work_transition::TerminalOutcome::from_column);
+    let outcome_column: Option<String> = tx.query_row(
+        "SELECT terminal_outcome FROM hub_work_items WHERE id = ?1",
+        [&item.id],
+        |row| row.get(0),
+    )?;
+    let lifecycle = WorkLifecycleState::from_outcome_column(item.state, outcome_column.as_deref());
     Ok(InsightInput {
         usage: sqlite_usage_summary(tx, &item.id, group_limit)?,
-        terminal_outcome,
+        lifecycle,
         item,
         history,
         history_complete: rows.len() <= MAX_HISTORY && !retention_gap,

@@ -1,4 +1,4 @@
-# Golden transition matrix for decide_transition + work_transition::apply (720 rows)
+# Golden transition matrix for decide_transition + work_transition::apply (648 rows)
 # state | transition | actor | via | reservation | result
 active | release | lead | agent | unheld | err:no_reservation
 active | release | lead | agent | held | ok -> paused (unheld)
@@ -577,146 +577,74 @@ handover | release_paths | admin | person | held | err:not_authorized
 handover | release_paths | admin | policy | unheld | err:not_authorized
 handover | release_paths | admin | policy | held | err:not_authorized
 finished | release | lead | agent | unheld | err:wrong_state
-finished | release | lead | agent | held | err:wrong_state
 finished | release | lead | person | unheld | err:not_authorized
-finished | release | lead | person | held | err:not_authorized
 finished | release | lead | policy | unheld | err:not_authorized
-finished | release | lead | policy | held | err:not_authorized
 finished | release | owner | agent | unheld | err:wrong_state
-finished | release | owner | agent | held | err:wrong_state
 finished | release | owner | person | unheld | err:wrong_state
-finished | release | owner | person | held | err:wrong_state
 finished | release | owner | policy | unheld | err:wrong_state
-finished | release | owner | policy | held | err:wrong_state
 finished | release | admin | agent | unheld | err:not_authorized
-finished | release | admin | agent | held | err:not_authorized
 finished | release | admin | person | unheld | err:wrong_state
-finished | release | admin | person | held | err:wrong_state
 finished | release | admin | policy | unheld | err:not_authorized
-finished | release | admin | policy | held | err:not_authorized
 finished | retain | lead | agent | unheld | err:wrong_state
-finished | retain | lead | agent | held | err:wrong_state
 finished | retain | lead | person | unheld | err:not_authorized
-finished | retain | lead | person | held | err:not_authorized
 finished | retain | lead | policy | unheld | err:not_authorized
-finished | retain | lead | policy | held | err:not_authorized
 finished | retain | owner | agent | unheld | err:wrong_state
-finished | retain | owner | agent | held | err:wrong_state
 finished | retain | owner | person | unheld | err:wrong_state
-finished | retain | owner | person | held | err:wrong_state
 finished | retain | owner | policy | unheld | err:not_authorized
-finished | retain | owner | policy | held | err:not_authorized
 finished | retain | admin | agent | unheld | err:not_authorized
-finished | retain | admin | agent | held | err:not_authorized
 finished | retain | admin | person | unheld | err:not_authorized
-finished | retain | admin | person | held | err:not_authorized
 finished | retain | admin | policy | unheld | err:not_authorized
-finished | retain | admin | policy | held | err:not_authorized
 finished | complete | lead | agent | unheld | err:wrong_state
-finished | complete | lead | agent | held | err:wrong_state
 finished | complete | lead | person | unheld | err:not_authorized
-finished | complete | lead | person | held | err:not_authorized
 finished | complete | lead | policy | unheld | err:not_authorized
-finished | complete | lead | policy | held | err:not_authorized
 finished | complete | owner | agent | unheld | err:wrong_state
-finished | complete | owner | agent | held | err:wrong_state
 finished | complete | owner | person | unheld | err:wrong_state
-finished | complete | owner | person | held | err:wrong_state
 finished | complete | owner | policy | unheld | err:wrong_state
-finished | complete | owner | policy | held | err:wrong_state
 finished | complete | admin | agent | unheld | err:not_authorized
-finished | complete | admin | agent | held | err:not_authorized
 finished | complete | admin | person | unheld | err:not_authorized
-finished | complete | admin | person | held | err:not_authorized
 finished | complete | admin | policy | unheld | err:not_authorized
-finished | complete | admin | policy | held | err:not_authorized
 finished | abandon | lead | agent | unheld | err:wrong_state
-finished | abandon | lead | agent | held | err:wrong_state
 finished | abandon | lead | person | unheld | err:not_authorized
-finished | abandon | lead | person | held | err:not_authorized
 finished | abandon | lead | policy | unheld | err:not_authorized
-finished | abandon | lead | policy | held | err:not_authorized
 finished | abandon | owner | agent | unheld | err:wrong_state
-finished | abandon | owner | agent | held | err:wrong_state
 finished | abandon | owner | person | unheld | err:wrong_state
-finished | abandon | owner | person | held | err:wrong_state
 finished | abandon | owner | policy | unheld | err:wrong_state
-finished | abandon | owner | policy | held | err:wrong_state
 finished | abandon | admin | agent | unheld | err:not_authorized
-finished | abandon | admin | agent | held | err:not_authorized
 finished | abandon | admin | person | unheld | err:wrong_state
-finished | abandon | admin | person | held | err:wrong_state
 finished | abandon | admin | policy | unheld | err:not_authorized
-finished | abandon | admin | policy | held | err:not_authorized
 finished | supersede | lead | agent | unheld | err:wrong_state
-finished | supersede | lead | agent | held | err:wrong_state
 finished | supersede | lead | person | unheld | err:not_authorized
-finished | supersede | lead | person | held | err:not_authorized
 finished | supersede | lead | policy | unheld | err:not_authorized
-finished | supersede | lead | policy | held | err:not_authorized
 finished | supersede | owner | agent | unheld | err:wrong_state
-finished | supersede | owner | agent | held | err:wrong_state
 finished | supersede | owner | person | unheld | err:wrong_state
-finished | supersede | owner | person | held | err:wrong_state
 finished | supersede | owner | policy | unheld | err:not_authorized
-finished | supersede | owner | policy | held | err:not_authorized
 finished | supersede | admin | agent | unheld | err:not_authorized
-finished | supersede | admin | agent | held | err:not_authorized
 finished | supersede | admin | person | unheld | err:wrong_state
-finished | supersede | admin | person | held | err:wrong_state
 finished | supersede | admin | policy | unheld | err:not_authorized
-finished | supersede | admin | policy | held | err:not_authorized
 finished | reopen | lead | agent | unheld | ok -> active (held)
-finished | reopen | lead | agent | held | ok -> active (held)
 finished | reopen | lead | person | unheld | err:not_authorized
-finished | reopen | lead | person | held | err:not_authorized
 finished | reopen | lead | policy | unheld | err:not_authorized
-finished | reopen | lead | policy | held | err:not_authorized
 finished | reopen | owner | agent | unheld | ok -> active (held)
-finished | reopen | owner | agent | held | ok -> active (held)
 finished | reopen | owner | person | unheld | err:not_authorized
-finished | reopen | owner | person | held | err:not_authorized
 finished | reopen | owner | policy | unheld | err:not_authorized
-finished | reopen | owner | policy | held | err:not_authorized
 finished | reopen | admin | agent | unheld | err:not_authorized
-finished | reopen | admin | agent | held | err:not_authorized
 finished | reopen | admin | person | unheld | err:not_authorized
-finished | reopen | admin | person | held | err:not_authorized
 finished | reopen | admin | policy | unheld | err:not_authorized
-finished | reopen | admin | policy | held | err:not_authorized
 finished | prune_participants | lead | agent | unheld | err:not_authorized
-finished | prune_participants | lead | agent | held | err:not_authorized
 finished | prune_participants | lead | person | unheld | err:not_authorized
-finished | prune_participants | lead | person | held | err:not_authorized
 finished | prune_participants | lead | policy | unheld | err:not_authorized
-finished | prune_participants | lead | policy | held | err:not_authorized
 finished | prune_participants | owner | agent | unheld | ok -> finished (unheld)
-finished | prune_participants | owner | agent | held | ok -> finished (held)
 finished | prune_participants | owner | person | unheld | ok -> finished (unheld)
-finished | prune_participants | owner | person | held | ok -> finished (held)
 finished | prune_participants | owner | policy | unheld | err:not_authorized
-finished | prune_participants | owner | policy | held | err:not_authorized
 finished | prune_participants | admin | agent | unheld | err:not_authorized
-finished | prune_participants | admin | agent | held | err:not_authorized
 finished | prune_participants | admin | person | unheld | ok -> finished (unheld)
-finished | prune_participants | admin | person | held | ok -> finished (held)
 finished | prune_participants | admin | policy | unheld | err:not_authorized
-finished | prune_participants | admin | policy | held | err:not_authorized
 finished | release_paths | lead | agent | unheld | err:wrong_state
-finished | release_paths | lead | agent | held | err:wrong_state
 finished | release_paths | lead | person | unheld | err:not_authorized
-finished | release_paths | lead | person | held | err:not_authorized
 finished | release_paths | lead | policy | unheld | err:not_authorized
-finished | release_paths | lead | policy | held | err:not_authorized
 finished | release_paths | owner | agent | unheld | err:wrong_state
-finished | release_paths | owner | agent | held | err:wrong_state
 finished | release_paths | owner | person | unheld | err:wrong_state
-finished | release_paths | owner | person | held | err:wrong_state
 finished | release_paths | owner | policy | unheld | err:not_authorized
-finished | release_paths | owner | policy | held | err:not_authorized
 finished | release_paths | admin | agent | unheld | err:not_authorized
-finished | release_paths | admin | agent | held | err:not_authorized
 finished | release_paths | admin | person | unheld | err:not_authorized
-finished | release_paths | admin | person | held | err:not_authorized
 finished | release_paths | admin | policy | unheld | err:not_authorized
-finished | release_paths | admin | policy | held | err:not_authorized

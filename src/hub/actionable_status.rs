@@ -2250,22 +2250,26 @@ mod tests {
         }
     }
     fn op(item: &WorkItem, held: bool, merged: bool) -> WorkOperationalV1 {
+        // A held reservation has a live lease, renewed on every tool call.
+        let lease = held.then_some(Lease {
+            renewed_at: 100,
+            expires_at: 100 + LEASE_SECONDS,
+            grace_at: None,
+        });
         work_operational(&OperationalFacts {
             item,
-            outcome: None,
-            basis: held.then_some(ReservationBasis::Admitted),
+            lifecycle: crate::hub::work_lifecycle::WorkLifecycleState::from_operational_parts(
+                item.state,
+                None,
+                held.then_some(ReservationBasis::Admitted),
+                lease,
+            ),
             hidden_by_merged_pr: merged,
             merge: if merged {
                 MergeStatus::Observed
             } else {
                 MergeStatus::Unknown
             },
-            // A held reservation has a live lease, renewed on every tool call.
-            lease: held.then_some(Lease {
-                renewed_at: 100,
-                expires_at: 100 + LEASE_SECONDS,
-                grace_at: None,
-            }),
             coverage: RenewalCoverage::ToolCalls,
             now: 100,
         })
@@ -3107,15 +3111,18 @@ mod tests {
         // Its lease lapsed, so the reservation it still names blocks nobody.
         let lapsed = work_operational(&OperationalFacts {
             item: &item,
-            outcome: None,
-            basis: Some(ReservationBasis::Admitted),
+            lifecycle: crate::hub::work_lifecycle::WorkLifecycleState::from_operational_parts(
+                item.state,
+                None,
+                Some(ReservationBasis::Admitted),
+                Some(Lease {
+                    renewed_at: 100,
+                    expires_at: 100 + LEASE_SECONDS,
+                    grace_at: None,
+                }),
+            ),
             hidden_by_merged_pr: true,
             merge: MergeStatus::Observed,
-            lease: Some(Lease {
-                renewed_at: 100,
-                expires_at: 100 + LEASE_SECONDS,
-                grace_at: None,
-            }),
             coverage: RenewalCoverage::ToolCalls,
             now: 100 + LEASE_SECONDS,
         });

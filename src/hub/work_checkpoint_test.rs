@@ -274,9 +274,25 @@ fn transition_actor_replay_and_prior_helpers_match_store_rules() {
     assert_eq!(via, ActorVia::Agent);
 
     let item = sample_item();
+    // Active Work drops a stray terminal_outcome column at the storage boundary.
     let prior = prior_from_columns(&item, Some("completed"), Some("retained"));
-    assert_eq!(prior.outcome, Some(TerminalOutcome::Completed));
-    assert_eq!(prior.basis, Some(ReservationBasis::Retained));
+    assert_eq!(
+        prior.lifecycle,
+        crate::hub::work_lifecycle::WorkLifecycleState::Unfinished {
+            state: crate::hub::work_lifecycle::UnfinishedState::Active,
+            reservation: Some(ReservationBasis::Retained),
+        }
+    );
+    // Finished Work drops a stray reservation_basis column at the storage boundary.
+    let mut finished = sample_item();
+    finished.state = WorkState::Finished;
+    let finished_prior = prior_from_columns(&finished, Some("completed"), Some("retained"));
+    assert_eq!(
+        finished_prior.lifecycle,
+        crate::hub::work_lifecycle::WorkLifecycleState::Finished {
+            outcome: Some(TerminalOutcome::Completed),
+        }
+    );
 
     let req = WorkTransitionRequest {
         work_id: item.id.clone(),

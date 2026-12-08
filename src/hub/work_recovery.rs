@@ -847,8 +847,9 @@ fn decide(
         } else {
             ActorVia::Agent
         };
-        use super::work_lifecycle::Refusal;
-        return match decide_transition(kind, actor, via, item.state, subject.held()) {
+        use super::work_lifecycle::{LifecycleShape, Refusal};
+        let lifecycle = LifecycleShape::from_state_and_held(item.state, subject.held());
+        return match decide_transition(kind, actor, via, lifecycle) {
             Err(Refusal::NotAuthorized) => refusal(
                 if kind == WorkTransitionKind::Reopen && caller.person() {
                     RefusalCode::NeedsSession
@@ -1140,18 +1141,7 @@ fn bounded(mut ids: Vec<String>) -> (Vec<String>, bool) {
 
 /// The projection of every row the store read, in work id order.
 fn projections(facts: &RecoveryFacts, now: i64) -> Vec<WorkOperationalV1> {
-    let rows = facts
-        .rows
-        .iter()
-        .map(|row| OperationalRow {
-            item: row.row.item.clone(),
-            outcome: row.row.outcome,
-            basis: row.row.basis,
-            hidden_by_merged_pr: row.row.hidden_by_merged_pr,
-            lease: row.row.lease,
-            coverage: row.row.coverage,
-        })
-        .collect();
+    let rows = facts.rows.iter().map(|row| row.row.clone()).collect();
     operational_page(
         rows,
         facts.forge_window_from,
@@ -2168,9 +2158,7 @@ pub fn render_text(recovery: &WorkRecoveryV1) -> String {
 mod tests {
     use super::*;
     use crate::hub::work::{WorkParticipant, WorkSource};
-    use crate::hub::work_lifecycle::{
-        Lease, OutcomeFact, RenewalCoverage, ReservationBasis, work_operational,
-    };
+    use crate::hub::work_lifecycle::{Lease, RenewalCoverage, ReservationBasis, work_operational};
 
     const OWNER: &str = "user-owner";
 
@@ -2222,17 +2210,18 @@ mod tests {
     }
 
     fn view(item: &WorkItem, basis: Option<ReservationBasis>, expires: i64) -> WorkOperationalV1 {
+        let lease = basis.map(|_| Lease {
+            renewed_at: 50,
+            expires_at: expires,
+            grace_at: None,
+        });
         work_operational(&super::super::work_lifecycle::OperationalFacts {
             item,
-            outcome: None::<OutcomeFact>,
-            basis,
+            lifecycle: super::super::work_lifecycle::WorkLifecycleState::from_operational_parts(
+                item.state, None, basis, lease,
+            ),
             hidden_by_merged_pr: false,
             merge: super::super::work_lifecycle::MergeStatus::Unknown,
-            lease: basis.map(|_| Lease {
-                renewed_at: 50,
-                expires_at: expires,
-                grace_at: None,
-            }),
             coverage: RenewalCoverage::ToolCalls,
             now: 100,
         })

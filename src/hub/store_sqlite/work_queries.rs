@@ -188,25 +188,17 @@ fn operational_rows(
     project_claims(tx, &mut items, now)?;
     let mut rows = Vec::new();
     for (item, (_, outcome, basis, hidden, lease, coverage)) in items.into_iter().zip(found) {
-        let outcome = outcome
-            .as_deref()
-            .and_then(work_transition::TerminalOutcome::from_column)
-            .filter(|_| item.state == WorkState::Finished);
-        let outcome = match outcome {
-            Some(outcome) => Some(OutcomeFact {
-                outcome,
-                provenance: terminal_provenance(tx, &item.id)?,
-            }),
-            None => None,
-        };
+        let lifecycle = WorkLifecycleState::try_from_operational_columns(
+            item.state,
+            outcome.as_deref(),
+            basis.as_deref(),
+            lease,
+            || terminal_provenance(tx, &item.id),
+        )?;
         rows.push(OperationalRow {
             item,
-            outcome,
-            basis: basis
-                .as_deref()
-                .and_then(work_transition::ReservationBasis::from_column),
+            lifecycle,
             hidden_by_merged_pr: hidden,
-            lease,
             coverage,
         });
     }

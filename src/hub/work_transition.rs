@@ -10,13 +10,16 @@ use super::intent::text;
 use super::store::{Event, User};
 use super::work::{
     CheckpointReceipt, ClaimStatus, WorkItem, WorkParticipant, WorkRole, WorkStartConflict,
-    WorkState, WorkWho, validate_id,
+    WorkWho, validate_id,
 };
 pub use super::work_lifecycle::{
     ActorVia, OperationalOverviewV1, OutcomeProvenance, ReservationBasis, TerminalOutcome,
     WorkActorKind, WorkOperationalV1, WorkTransitionKind,
 };
-use super::work_lifecycle::{MAX_OTHER_OWNER_PARTICIPANTS, Refusal, decide_transition};
+use super::work_lifecycle::{
+    LifecycleShape, MAX_OTHER_OWNER_PARTICIPANTS, Refusal, UnfinishedState, WorkLifecycleState,
+    decide_transition,
+};
 use super::{HubError, Result};
 
 const MAX_REASON_BYTES: usize = 500;
@@ -374,25 +377,21 @@ pub(super) fn classify(
 /// every later event of it is a `work_joined`, so the sequence fence is met.
 pub(super) fn check(
     item: &WorkItem,
-    held: bool,
+    lifecycle: LifecycleShape,
     acting: &Acting,
     request: &WorkTransitionRequest,
     only_joins_since: bool,
 ) -> Result<()> {
-    decide_transition(
-        request.transition,
-        acting.kind,
-        acting.via,
-        item.state,
-        held,
-    )
-    .map_err(|refusal| {
-        invalid(match refusal {
-            Refusal::NotAuthorized => "this actor may not request this transition",
-            Refusal::WrongState => "the Work state does not allow this transition",
-            Refusal::NoReservation => "the Work holds no reservation",
-        })
-    })?;
+    debug_assert_eq!(item.state, lifecycle.work_state());
+    decide_transition(request.transition, acting.kind, acting.via, lifecycle).map_err(
+        |refusal| {
+            invalid(match refusal {
+                Refusal::NotAuthorized => "this actor may not request this transition",
+                Refusal::WrongState => "the Work state does not allow this transition",
+                Refusal::NoReservation => "the Work holds no reservation",
+            })
+        },
+    )?;
     if item.generation != request.generation {
         return Err(HubError::Invalid(format!(
             "transition generation is fenced; current generation is {}",
@@ -410,9 +409,7 @@ pub(super) fn check(
 
 /// What the item was before the transition, for the audit event.
 pub(super) struct Prior {
-    pub state: WorkState,
-    pub basis: Option<ReservationBasis>,
-    pub outcome: Option<TerminalOutcome>,
+    pub lifecycle: WorkLifecycleState,
     pub generation: i64,
     pub lead_token: String,
     pub lead_agent: String,
@@ -426,10 +423,9 @@ impl Prior {
     }
 }
 
-/// The reservation columns after the transition.
+/// The lifecycle columns after the transition.
 pub(super) struct Columns {
-    pub outcome: Option<TerminalOutcome>,
-    pub basis: Option<ReservationBasis>,
+    pub lifecycle: WorkLifecycleState,
     /// The participants a prune removed; empty for every other transition.
     pub removed: Vec<WorkParticipant>,
 }
@@ -446,26 +442,46 @@ pub(super) fn apply(
     use WorkTransitionKind::{
         Abandon, Complete, PruneParticipants, Release, ReleasePaths, Reopen, Retain, Supersede,
     };
+    debug_assert_eq!(item.state, prior.lifecycle.work_state());
     let lead = acting.kind == WorkActorKind::Lead;
     item.updated_at = now;
     Ok(match request.transition {
         Release => {
+            let next_state = match prior.lifecycle {
+                WorkLifecycleState::Unfinished {
+                    state: UnfinishedState::Active,
+                    ..
+                } => UnfinishedState::Paused,
+                WorkLifecycleState::Unfinished { state, .. } => state,
+                WorkLifecycleState::Finished { .. } => {
+                    return Err(invalid("the Work state does not allow this transition"));
+                }
+            };
             item.finished_paths.clear();
             item.generation += 1;
-            if item.state == WorkState::Active {
-                item.state = WorkState::Paused;
-            }
+            let lifecycle = WorkLifecycleState::Unfinished {
+                state: next_state,
+                reservation: None,
+            };
+            item.state = lifecycle.work_state();
             Columns {
-                outcome: None,
-                basis: None,
+                lifecycle,
                 removed: Vec::new(),
             }
         }
-        Retain => Columns {
-            outcome: None,
-            basis: Some(ReservationBasis::Retained),
-            removed: Vec::new(),
-        },
+        Retain => {
+            let WorkLifecycleState::Unfinished { state, .. } = prior.lifecycle else {
+                return Err(invalid("the Work state does not allow this transition"));
+            };
+            let lifecycle = WorkLifecycleState::Unfinished {
+                state,
+                reservation: Some(ReservationBasis::Retained),
+            };
+            Columns {
+                lifecycle,
+                removed: Vec::new(),
+            }
+        }
         ReleasePaths => {
             let released = request.released_keys()?;
             let absent: Vec<String> = released
@@ -487,8 +503,7 @@ pub(super) fn apply(
                 ));
             }
             Columns {
-                outcome: prior.outcome,
-                basis: prior.basis,
+                lifecycle: prior.lifecycle,
                 removed: Vec::new(),
             }
         }
@@ -523,8 +538,7 @@ pub(super) fn apply(
             item.participants = kept;
             // The reservation and outcome stay as stored.
             Columns {
-                outcome: prior.outcome,
-                basis: prior.basis,
+                lifecycle: prior.lifecycle,
                 removed,
             }
         }
@@ -541,14 +555,16 @@ pub(super) fn apply(
             if !lead {
                 item.generation += 1;
             }
-            item.state = WorkState::Finished;
-            Columns {
+            let lifecycle = WorkLifecycleState::Finished {
                 outcome: Some(match request.transition {
                     Complete => TerminalOutcome::Completed,
                     Abandon => TerminalOutcome::Abandoned,
                     _ => TerminalOutcome::Superseded,
                 }),
-                basis: None,
+            };
+            item.state = lifecycle.work_state();
+            Columns {
+                lifecycle,
                 removed: Vec::new(),
             }
         }
@@ -588,13 +604,16 @@ pub(super) fn apply(
             item.lead_session = session.clone();
             item.finished_paths.clear();
             item.generation += 1;
-            item.state = WorkState::Active;
+            let lifecycle = WorkLifecycleState::Unfinished {
+                state: UnfinishedState::Active,
+                reservation: Some(ReservationBasis::Admitted),
+            };
+            item.state = lifecycle.work_state();
             item.last_checkin_at = now;
             item.reported_at = None;
             item.claim_status = ClaimStatus::Active;
             Columns {
-                outcome: None,
-                basis: Some(ReservationBasis::Admitted),
+                lifecycle,
                 removed: Vec::new(),
             }
         }
@@ -628,12 +647,12 @@ pub(super) fn event(
                       "via": acting.via},
             "reason": request.reason,
             "operation_id": request.operation_id,
-            "prior_state": prior.state,
-            "prior_basis": prior.basis,
-            "prior_outcome": prior.outcome,
+            "prior_state": prior.lifecycle.work_state(),
+            "prior_basis": prior.lifecycle.reservation_basis(),
+            "prior_outcome": prior.lifecycle.terminal_outcome(),
             "prior_generation": prior.generation,
-            "outcome": columns.outcome,
-            "basis": columns.basis,
+            "outcome": columns.lifecycle.terminal_outcome(),
+            "basis": columns.lifecycle.reservation_basis(),
             "superseded_by": request.superseded_by,
             "removed_participants": (!removed.is_empty()).then_some(removed),
             "released_paths": (request.transition == WorkTransitionKind::ReleasePaths)

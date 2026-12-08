@@ -1488,11 +1488,11 @@ mod tests {
     ) -> ReconcileFacts<'a> {
         let operational = work_operational(&OperationalFacts {
             item,
-            outcome,
-            basis,
+            lifecycle: super::super::work_lifecycle::WorkLifecycleState::from_operational_parts(
+                item.state, outcome, basis, None,
+            ),
             hidden_by_merged_pr: false,
             merge: MergeStatus::Unknown,
-            lease: None,
             coverage: RenewalCoverage::Unknown,
             now: 0,
         });

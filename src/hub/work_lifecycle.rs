@@ -375,8 +375,7 @@ pub(super) fn decide_transition(
     kind: WorkTransitionKind,
     actor: WorkActorKind,
     via: ActorVia,
-    state: WorkState,
-    reservation_held: bool,
+    lifecycle: LifecycleShape,
 ) -> Decision {
     use WorkActorKind::{Admin, Lead, Owner};
     use WorkTransitionKind::{
@@ -398,18 +397,24 @@ pub(super) fn decide_transition(
     if !authorized || !consistent {
         return Err(Refusal::NotAuthorized);
     }
-    let finished = state == WorkState::Finished;
-    match kind {
-        Reopen if !finished => Err(Refusal::WrongState),
-        Reopen | PruneParticipants => Ok(()),
-        _ if finished => Err(Refusal::WrongState),
-        Release | Retain | ReleasePaths if !reservation_held => Err(Refusal::NoReservation),
-        _ => Ok(()),
+    match (kind, lifecycle) {
+        (Reopen, WorkLifecycleState::Finished { .. }) => Ok(()),
+        (Reopen, WorkLifecycleState::Unfinished { .. }) => Err(Refusal::WrongState),
+        (PruneParticipants, _) => Ok(()),
+        (_, WorkLifecycleState::Finished { .. }) => Err(Refusal::WrongState),
+        (
+            Release | Retain | ReleasePaths,
+            WorkLifecycleState::Unfinished {
+                reservation: false, ..
+            },
+        ) => Err(Refusal::NoReservation),
+        (_, WorkLifecycleState::Unfinished { .. }) => Ok(()),
     }
 }
 
-/// Transitions the state allows, sorted by wire name, without regard to who may request them.
-pub(super) fn remedies(state: WorkState, reservation_held: bool) -> Vec<WorkTransitionKind> {
+/// Transitions the lifecycle state allows, sorted by wire name, without regard to who may request
+/// them.
+pub(super) fn remedies_for(lifecycle: LifecycleShape) -> Vec<WorkTransitionKind> {
     let mut found: Vec<_> = WorkTransitionKind::ALL
         .into_iter()
         .filter(|kind| {
@@ -427,13 +432,17 @@ pub(super) fn remedies(state: WorkState, reservation_held: bool) -> Vec<WorkTran
                 (WorkActorKind::Admin, ActorVia::Person),
             ]
             .into_iter()
-            .any(|(actor, via)| {
-                decide_transition(*kind, actor, via, state, reservation_held).is_ok()
-            })
+            .any(|(actor, via)| decide_transition(*kind, actor, via, lifecycle).is_ok())
         })
         .collect();
     found.sort_by_key(|kind| kind.as_str());
     found
+}
+
+/// Compatibility adapter for frozen labs callers (`work_reconciliation.rs`); new callers use
+/// [`remedies_for`].
+pub(super) fn remedies(state: WorkState, reservation_held: bool) -> Vec<WorkTransitionKind> {
+    remedies_for(LifecycleShape::from_state_and_held(state, reservation_held))
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
@@ -608,14 +617,201 @@ pub struct OperationalOverviewV1 {
     pub complete: bool,
 }
 
+/// Non-terminal states of a Work item.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum UnfinishedState {
+    Active,
+    Blocked,
+    Paused,
+    Handover,
+}
+
+impl UnfinishedState {
+    #[cfg(test)]
+    pub(super) const ALL: [Self; 4] = [Self::Active, Self::Blocked, Self::Paused, Self::Handover];
+
+    pub(super) fn work_state(self) -> WorkState {
+        match self {
+            Self::Active => WorkState::Active,
+            Self::Blocked => WorkState::Blocked,
+            Self::Paused => WorkState::Paused,
+            Self::Handover => WorkState::Handover,
+        }
+    }
+
+    pub(super) fn from_work_state(state: WorkState) -> Option<Self> {
+        match state {
+            WorkState::Active => Some(Self::Active),
+            WorkState::Blocked => Some(Self::Blocked),
+            WorkState::Paused => Some(Self::Paused),
+            WorkState::Handover => Some(Self::Handover),
+            WorkState::Finished => None,
+        }
+    }
+}
+
+/// A reservation held by unfinished Work and its optional lease timestamps.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct HeldReservation {
+    pub(super) basis: ReservationBasis,
+    pub(super) lease: Option<Lease>,
+}
+
+/// Internal lifecycle state of a Work item: unfinished Work carries its non-terminal state and
+/// reservation representation `R` (never an outcome); finished Work carries an optional outcome
+/// `O` (never a reservation or lease).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum WorkLifecycleState<R = Option<ReservationBasis>, O = TerminalOutcome> {
+    Unfinished {
+        state: UnfinishedState,
+        reservation: R,
+    },
+    Finished {
+        outcome: Option<O>,
+    },
+}
+
+impl<R, O> WorkLifecycleState<R, O> {
+    pub(super) fn work_state(&self) -> WorkState {
+        match self {
+            Self::Unfinished { state, .. } => state.work_state(),
+            Self::Finished { .. } => WorkState::Finished,
+        }
+    }
+}
+
+/// Lifecycle shape without outcome or reservation payloads, used by transition decisions and
+/// remedies so finished Work can never be paired with a held reservation.
+pub(super) type LifecycleShape = WorkLifecycleState<bool, ()>;
+
+impl LifecycleShape {
+    pub(super) fn from_state_and_held(state: WorkState, held: bool) -> Self {
+        match UnfinishedState::from_work_state(state) {
+            Some(state) => Self::Unfinished {
+                state,
+                reservation: held,
+            },
+            None => Self::Finished { outcome: None },
+        }
+    }
+}
+
+impl<T, O> WorkLifecycleState<Option<T>, O> {
+    pub(super) fn shape(&self) -> LifecycleShape {
+        match self {
+            Self::Unfinished { state, reservation } => WorkLifecycleState::Unfinished {
+                state: *state,
+                reservation: reservation.is_some(),
+            },
+            Self::Finished { .. } => WorkLifecycleState::Finished { outcome: None },
+        }
+    }
+}
+
+impl WorkLifecycleState<Option<ReservationBasis>, TerminalOutcome> {
+    /// Normalizes separate state, outcome and reservation basis columns at a storage boundary.
+    pub(super) fn from_columns(
+        state: WorkState,
+        outcome_column: Option<&str>,
+        basis_column: Option<&str>,
+    ) -> Self {
+        match UnfinishedState::from_work_state(state) {
+            Some(state) => Self::Unfinished {
+                state,
+                reservation: basis_column.and_then(ReservationBasis::from_column),
+            },
+            None => Self::Finished {
+                outcome: outcome_column.and_then(TerminalOutcome::from_column),
+            },
+        }
+    }
+
+    pub(super) fn reservation_basis(&self) -> Option<ReservationBasis> {
+        match *self {
+            Self::Unfinished { reservation, .. } => reservation,
+            Self::Finished { .. } => None,
+        }
+    }
+
+    pub(super) fn terminal_outcome(&self) -> Option<TerminalOutcome> {
+        match *self {
+            Self::Unfinished { .. } => None,
+            Self::Finished { outcome } => outcome,
+        }
+    }
+}
+
+impl WorkLifecycleState<(), TerminalOutcome> {
+    /// Normalizes separate state and terminal outcome column at a storage boundary.
+    pub(super) fn from_outcome_column(state: WorkState, outcome_column: Option<&str>) -> Self {
+        match UnfinishedState::from_work_state(state) {
+            Some(state) => Self::Unfinished {
+                state,
+                reservation: (),
+            },
+            None => Self::Finished {
+                outcome: outcome_column.and_then(TerminalOutcome::from_column),
+            },
+        }
+    }
+}
+
+impl WorkLifecycleState<Option<HeldReservation>, OutcomeFact> {
+    /// Normalizes separate state, outcome, basis and lease inputs at a test boundary.
+    /// Finished Work drops any stray basis or lease; unfinished Work drops any stray outcome;
+    /// an unheld unfinished Work drops any stray lease.
+    #[cfg(test)]
+    pub(super) fn from_operational_parts(
+        state: WorkState,
+        outcome: Option<OutcomeFact>,
+        basis: Option<ReservationBasis>,
+        lease: Option<Lease>,
+    ) -> Self {
+        match UnfinishedState::from_work_state(state) {
+            Some(state) => Self::Unfinished {
+                state,
+                reservation: basis.map(|basis| HeldReservation { basis, lease }),
+            },
+            None => Self::Finished { outcome },
+        }
+    }
+
+    /// Normalizes raw database columns for one operational row, invoking `provenance` only when
+    /// the Work is finished and has a recognized terminal outcome column.
+    pub(super) fn try_from_operational_columns<E>(
+        state: WorkState,
+        outcome_column: Option<&str>,
+        basis_column: Option<&str>,
+        lease: Option<Lease>,
+        provenance: impl FnOnce() -> std::result::Result<OutcomeProvenance, E>,
+    ) -> std::result::Result<Self, E> {
+        match UnfinishedState::from_work_state(state) {
+            Some(state) => Ok(Self::Unfinished {
+                state,
+                reservation: basis_column
+                    .and_then(ReservationBasis::from_column)
+                    .map(|basis| HeldReservation { basis, lease }),
+            }),
+            None => {
+                let outcome = match outcome_column.and_then(TerminalOutcome::from_column) {
+                    Some(outcome) => Some(OutcomeFact {
+                        outcome,
+                        provenance: provenance()?,
+                    }),
+                    None => None,
+                };
+                Ok(Self::Finished { outcome })
+            }
+        }
+    }
+}
+
 /// Facts the caller read for one Work item.
 pub(super) struct OperationalFacts<'a> {
     pub(super) item: &'a WorkItem,
-    pub(super) outcome: Option<OutcomeFact>,
-    pub(super) basis: Option<ReservationBasis>,
+    pub(super) lifecycle: WorkLifecycleState<Option<HeldReservation>, OutcomeFact>,
     pub(super) hidden_by_merged_pr: bool,
     pub(super) merge: MergeStatus,
-    pub(super) lease: Option<Lease>,
     pub(super) coverage: RenewalCoverage,
     /// The request time that decides whether the lease is live, like `freshness`.
     pub(super) now: i64,
@@ -630,29 +826,37 @@ const ACTIVITY_LAPSED_AFTER_GRACE: &str = "Its last extension was the Hub's rest
 
 pub(super) fn work_operational(facts: &OperationalFacts<'_>) -> WorkOperationalV1 {
     let item = facts.item;
-    let finished = item.state == WorkState::Finished;
-    // Finished Work holds nothing, whatever a caller read.
-    let basis = if finished { None } else { facts.basis };
-    let held = basis.is_some();
-    let outcome = match (finished, facts.outcome) {
-        (true, Some(fact)) => OutcomeV1 {
-            value: match fact.outcome {
-                TerminalOutcome::Completed => OutcomeValue::Completed,
-                TerminalOutcome::Abandoned => OutcomeValue::Abandoned,
-                TerminalOutcome::Superseded => OutcomeValue::Superseded,
+    let state = facts.lifecycle.work_state();
+    debug_assert_eq!(item.state, state);
+    let (outcome, basis, lease) = match facts.lifecycle {
+        WorkLifecycleState::Finished { outcome } => (
+            match outcome {
+                Some(fact) => OutcomeV1 {
+                    value: match fact.outcome {
+                        TerminalOutcome::Completed => OutcomeValue::Completed,
+                        TerminalOutcome::Abandoned => OutcomeValue::Abandoned,
+                        TerminalOutcome::Superseded => OutcomeValue::Superseded,
+                    },
+                    provenance: fact.provenance,
+                },
+                None => OutcomeV1 {
+                    value: OutcomeValue::Unstated,
+                    provenance: OutcomeProvenance::Unknown,
+                },
             },
-            provenance: fact.provenance,
-        },
-        (true, None) => OutcomeV1 {
-            value: OutcomeValue::Unstated,
-            provenance: OutcomeProvenance::Unknown,
-        },
-        (false, _) => OutcomeV1 {
-            value: OutcomeValue::None,
-            provenance: OutcomeProvenance::Unknown,
-        },
+            None,
+            None,
+        ),
+        WorkLifecycleState::Unfinished { reservation, .. } => (
+            OutcomeV1 {
+                value: OutcomeValue::None,
+                provenance: OutcomeProvenance::Unknown,
+            },
+            reservation.map(|held| held.basis),
+            reservation.and_then(|held| held.lease),
+        ),
     };
-    let lease = facts.lease.filter(|_| held);
+    let held = basis.is_some();
     let lapsed = lease.is_some_and(|lease| lease.expires_at <= facts.now);
     let reservation = ReservationV1 {
         status: if !held {
@@ -717,7 +921,9 @@ pub(super) fn work_operational(facts: &OperationalFacts<'_>) -> WorkOperationalV
     }
     if outcome.value == OutcomeValue::Unstated {
         unknown.insert("outcome".to_owned());
-    } else if finished && outcome.provenance == OutcomeProvenance::Unknown {
+    } else if matches!(facts.lifecycle, WorkLifecycleState::Finished { .. })
+        && outcome.provenance == OutcomeProvenance::Unknown
+    {
         // The outcome is stored but the event that stated it is gone, so nobody can say who did.
         unknown.insert("outcome_provenance".to_owned());
     }
@@ -728,7 +934,7 @@ pub(super) fn work_operational(facts: &OperationalFacts<'_>) -> WorkOperationalV
     WorkOperationalV1 {
         schema_version: OPERATIONAL_SCHEMA_VERSION,
         work_id: item.id.clone(),
-        state: item.state,
+        state,
         generation: item.generation,
         updated_seq: item.updated_seq,
         outcome,
@@ -743,8 +949,8 @@ pub(super) fn work_operational(facts: &OperationalFacts<'_>) -> WorkOperationalV
             hidden_by_merged_pr: facts.hidden_by_merged_pr,
             status: facts.merge,
         },
-        actionable: actionable(item.state, status, facts.hidden_by_merged_pr),
-        remedies: remedies(item.state, held)
+        actionable: actionable(facts.lifecycle, status, facts.hidden_by_merged_pr),
+        remedies: remedies_for(facts.lifecycle.shape())
             .into_iter()
             .map(|transition| RemedyV1 {
                 transition,
@@ -762,37 +968,46 @@ pub(super) fn work_operational(facts: &OperationalFacts<'_>) -> WorkOperationalV
 /// and is reported as `freshness`; mixing it in here would make this field change with the clock.
 /// A lapsed lease blocks nobody, so it names nobody, as a release does.
 fn actionable(
-    state: WorkState,
+    lifecycle: WorkLifecycleState<Option<HeldReservation>, OutcomeFact>,
     reservation: ReservationStatus,
     hidden_by_merged_pr: bool,
 ) -> ActionableV1 {
-    let (recipient, reason) = if state == WorkState::Finished {
-        (Recipient::None, "Work is finished.")
-    } else if reservation == ReservationStatus::None {
-        (
+    let (recipient, reason) = match lifecycle {
+        WorkLifecycleState::Finished { .. } => (Recipient::None, "Work is finished."),
+        WorkLifecycleState::Unfinished {
+            reservation: None, ..
+        } => (
             Recipient::None,
             "No reservation is held, so this Work blocks nobody.",
-        )
-    } else if reservation == ReservationStatus::Lapsed {
-        (
+        ),
+        WorkLifecycleState::Unfinished {
+            reservation: Some(_),
+            ..
+        } if reservation == ReservationStatus::Lapsed => (
             Recipient::None,
             "The hold lapsed, so this Work blocks nobody; it stays unfinished until someone resumes, releases or ends it.",
-        )
-    } else if hidden_by_merged_pr {
-        (
+        ),
+        WorkLifecycleState::Unfinished {
+            reservation: Some(_),
+            ..
+        } if hidden_by_merged_pr => (
             Recipient::Owner,
             "A merged pull request was observed; the owner decides whether to release or finish.",
-        )
-    } else if matches!(state, WorkState::Paused | WorkState::Handover) {
-        (
+        ),
+        WorkLifecycleState::Unfinished {
+            state: UnfinishedState::Paused | UnfinishedState::Handover,
+            reservation: Some(_),
+        } => (
             Recipient::Owner,
             "The lead paused or handed over the Work but its reservation is still held; the owner decides whether to retain, release or finish it.",
-        )
-    } else {
-        (
+        ),
+        WorkLifecycleState::Unfinished {
+            state: UnfinishedState::Active | UnfinishedState::Blocked,
+            reservation: Some(_),
+        } => (
             Recipient::Lead,
             "The lead holds the reservation; freshness says whether its claim is current.",
-        )
+        ),
     };
     ActionableV1 {
         recipient,
@@ -816,13 +1031,12 @@ pub(super) fn operational_overview(
 }
 
 /// One Work row as a store read it: the snapshot and the facts kept beside it.
+#[derive(Clone)]
 pub struct OperationalRow {
     pub(super) item: WorkItem,
-    pub(super) outcome: Option<OutcomeFact>,
-    pub(super) basis: Option<ReservationBasis>,
+    pub(super) lifecycle: WorkLifecycleState<Option<HeldReservation>, OutcomeFact>,
     /// Computed by the stores' shared settled rule, never by this module.
     pub(super) hidden_by_merged_pr: bool,
-    pub(super) lease: Option<Lease>,
     pub(super) coverage: RenewalCoverage,
 }
 
@@ -866,11 +1080,9 @@ pub(super) fn operational_page(
             viewer.work(&mut row.item);
             work_operational(&OperationalFacts {
                 item: &row.item,
-                outcome: row.outcome,
-                basis: row.basis,
+                lifecycle: row.lifecycle,
                 hidden_by_merged_pr: row.hidden_by_merged_pr,
                 merge: merge_status(&row.item, row.hidden_by_merged_pr, forge_window_from),
-                lease: row.lease,
                 coverage: row.coverage,
                 now,
             })
@@ -927,25 +1139,17 @@ mod tests {
 
     #[test]
     fn inconsistent_actor_and_via_is_refused() {
+        let active_held = WorkLifecycleState::Unfinished {
+            state: UnfinishedState::Active,
+            reservation: true,
+        };
         for kind in WorkTransitionKind::ALL {
             assert_eq!(
-                decide_transition(
-                    kind,
-                    WorkActorKind::Lead,
-                    ActorVia::Person,
-                    WorkState::Active,
-                    true
-                ),
+                decide_transition(kind, WorkActorKind::Lead, ActorVia::Person, active_held),
                 Err(Refusal::NotAuthorized)
             );
             assert_eq!(
-                decide_transition(
-                    kind,
-                    WorkActorKind::Admin,
-                    ActorVia::Agent,
-                    WorkState::Active,
-                    true
-                ),
+                decide_transition(kind, WorkActorKind::Admin, ActorVia::Agent, active_held),
                 Err(Refusal::NotAuthorized)
             );
         }
@@ -953,6 +1157,10 @@ mod tests {
 
     #[test]
     fn policy_may_only_release_complete_or_abandon() {
+        let paused_held = WorkLifecycleState::Unfinished {
+            state: UnfinishedState::Paused,
+            reservation: true,
+        };
         for kind in WorkTransitionKind::ALL {
             let want = if matches!(
                 kind,
@@ -965,19 +1173,13 @@ mod tests {
                 Err(Refusal::NotAuthorized)
             };
             assert_eq!(
-                decide_transition(
-                    kind,
-                    WorkActorKind::Owner,
-                    ActorVia::Policy,
-                    WorkState::Paused,
-                    true
-                ),
+                decide_transition(kind, WorkActorKind::Owner, ActorVia::Policy, paused_held),
                 want,
                 "{kind:?}"
             );
             for actor in [WorkActorKind::Lead, WorkActorKind::Admin] {
                 assert_eq!(
-                    decide_transition(kind, actor, ActorVia::Policy, WorkState::Paused, true),
+                    decide_transition(kind, actor, ActorVia::Policy, paused_held),
                     Err(Refusal::NotAuthorized)
                 );
             }
@@ -987,20 +1189,31 @@ mod tests {
     #[test]
     fn admin_may_not_complete_or_retain() {
         for kind in [WorkTransitionKind::Complete, WorkTransitionKind::Retain] {
-            for state in WorkState::ALL {
+            for state in UnfinishedState::ALL {
                 for held in [false, true] {
                     assert_eq!(
                         decide_transition(
                             kind,
                             WorkActorKind::Admin,
                             ActorVia::Person,
-                            state,
-                            held
+                            WorkLifecycleState::Unfinished {
+                                state,
+                                reservation: held,
+                            }
                         ),
                         Err(Refusal::NotAuthorized)
                     );
                 }
             }
+            assert_eq!(
+                decide_transition(
+                    kind,
+                    WorkActorKind::Admin,
+                    ActorVia::Person,
+                    WorkLifecycleState::Finished { outcome: None }
+                ),
+                Err(Refusal::NotAuthorized)
+            );
         }
     }
 
@@ -1012,8 +1225,7 @@ mod tests {
                     WorkTransitionKind::Reopen,
                     actor,
                     ActorVia::Person,
-                    WorkState::Finished,
-                    false
+                    WorkLifecycleState::Finished { outcome: None }
                 ),
                 Err(Refusal::NotAuthorized)
             );
@@ -1022,28 +1234,21 @@ mod tests {
 
     #[test]
     fn finished_work_only_has_reopen_as_a_remedy() {
-        for held in [false, true] {
-            assert_eq!(
-                remedies(WorkState::Finished, held),
-                vec![WorkTransitionKind::Reopen]
-            );
-        }
+        assert_eq!(
+            remedies_for(WorkLifecycleState::Finished { outcome: None }),
+            vec![WorkTransitionKind::Reopen]
+        );
     }
 
     #[test]
     fn remedies_are_sorted_and_depend_on_the_reservation() {
-        let names = |state, held| {
-            remedies(state, held)
+        let names = |state, reservation| {
+            remedies_for(WorkLifecycleState::Unfinished { state, reservation })
                 .into_iter()
                 .map(WorkTransitionKind::as_str)
                 .collect::<Vec<_>>()
         };
-        for state in [
-            WorkState::Active,
-            WorkState::Blocked,
-            WorkState::Paused,
-            WorkState::Handover,
-        ] {
+        for state in UnfinishedState::ALL {
             assert_eq!(
                 names(state, true),
                 ["abandon", "complete", "release", "retain", "supersede"]
@@ -1143,13 +1348,19 @@ mod tests {
     }
 
     fn facts(item: &WorkItem, basis: Option<ReservationBasis>) -> OperationalFacts<'_> {
+        facts_with_lease(item, basis, None)
+    }
+
+    fn facts_with_lease(
+        item: &WorkItem,
+        basis: Option<ReservationBasis>,
+        lease: Option<Lease>,
+    ) -> OperationalFacts<'_> {
         OperationalFacts {
             item,
-            outcome: None,
-            basis,
+            lifecycle: WorkLifecycleState::from_operational_parts(item.state, None, basis, lease),
             hidden_by_merged_pr: false,
             merge: MergeStatus::None,
-            lease: None,
             coverage: RenewalCoverage::ToolCalls,
             now: 100,
         }
@@ -1158,12 +1369,12 @@ mod tests {
     #[test]
     fn a_held_lease_is_live_until_it_expires_then_lapsed() {
         let item = item(WorkState::Active);
-        let mut input = facts(&item, Some(ReservationBasis::Admitted));
-        input.lease = Some(Lease {
+        let lease = Lease {
             renewed_at: 40,
             expires_at: 100 + 1,
             grace_at: None,
-        });
+        };
+        let mut input = facts_with_lease(&item, Some(ReservationBasis::Admitted), Some(lease));
         let live = work_operational(&input);
         assert_eq!(live.activity.status, ActivityStatus::Live);
         assert_eq!(live.activity.lease_expires_at, Some(101));
@@ -1186,10 +1397,10 @@ mod tests {
                 .iter()
                 .any(|r| r.transition == WorkTransitionKind::Release)
         );
-        // A lease without a reservation is never reported.
-        input.basis = None;
+        // A lease without a reservation is dropped at the boundary and never reported.
+        let unheld = facts_with_lease(&item, None, Some(lease));
         assert_eq!(
-            work_operational(&input).activity.status,
+            work_operational(&unheld).activity.status,
             ActivityStatus::Unknown
         );
         assert_eq!(lease_seconds("retained"), RETAIN_CAP_SECONDS);
@@ -1200,12 +1411,15 @@ mod tests {
     fn restart_grace_is_never_reported_as_a_renewal() {
         for state in [WorkState::Paused, WorkState::Active] {
             let item = item(state);
-            let mut input = facts(&item, Some(ReservationBasis::Admitted));
-            input.lease = Some(Lease {
-                renewed_at: 10,
-                expires_at: 100 + LEASE_SECONDS,
-                grace_at: Some(100),
-            });
+            let mut input = facts_with_lease(
+                &item,
+                Some(ReservationBasis::Admitted),
+                Some(Lease {
+                    renewed_at: 10,
+                    expires_at: 100 + LEASE_SECONDS,
+                    grace_at: Some(100),
+                }),
+            );
             let graced = work_operational(&input);
             assert_eq!(graced.activity.status, ActivityStatus::Live);
             assert_eq!(graced.activity.lease_grace_at, Some(100));
@@ -1275,12 +1489,15 @@ mod tests {
         );
         assert_eq!(RenewalCoverage::of(None, false), RenewalCoverage::Unknown);
         let item = item(WorkState::Active);
-        let mut input = facts(&item, Some(ReservationBasis::Admitted));
-        input.lease = Some(Lease {
-            renewed_at: 90,
-            expires_at: 200,
-            grace_at: None,
-        });
+        let mut input = facts_with_lease(
+            &item,
+            Some(ReservationBasis::Admitted),
+            Some(Lease {
+                renewed_at: 90,
+                expires_at: 200,
+                grace_at: None,
+            }),
+        );
         input.coverage = RenewalCoverage::McpOnly;
         let view = work_operational(&input);
         assert_eq!(view.activity.coverage, RenewalCoverage::McpOnly);
@@ -1344,10 +1561,15 @@ mod tests {
     fn finished_work_drops_a_stray_basis_and_reports_reopen_only() {
         let item = item(WorkState::Finished);
         let mut input = facts(&item, Some(ReservationBasis::Admitted));
-        input.outcome = Some(OutcomeFact {
-            outcome: TerminalOutcome::Abandoned,
-            provenance: OutcomeProvenance::Admin,
-        });
+        input.lifecycle = WorkLifecycleState::from_operational_parts(
+            item.state,
+            Some(OutcomeFact {
+                outcome: TerminalOutcome::Abandoned,
+                provenance: OutcomeProvenance::Admin,
+            }),
+            Some(ReservationBasis::Admitted),
+            None,
+        );
         let view = work_operational(&input);
         assert_eq!(view.reservation.status, ReservationStatus::None);
         assert_eq!(view.reservation.basis, None);
@@ -1478,20 +1700,24 @@ mod tests {
 
         let finished = item(WorkState::Finished);
         let mut input = facts(&finished, None);
-        input.outcome = Some(OutcomeFact {
-            outcome: TerminalOutcome::Completed,
-            provenance: OutcomeProvenance::Unknown,
-        });
+        input.lifecycle = WorkLifecycleState::Finished {
+            outcome: Some(OutcomeFact {
+                outcome: TerminalOutcome::Completed,
+                provenance: OutcomeProvenance::Unknown,
+            }),
+        };
         let view = work_operational(&input);
         assert_eq!(view.outcome.value, OutcomeValue::Completed);
         assert_eq!(
             view.completeness.unknown,
             ["activity", "outcome_provenance"]
         );
-        input.outcome = Some(OutcomeFact {
-            outcome: TerminalOutcome::Completed,
-            provenance: OutcomeProvenance::AgentReport,
-        });
+        input.lifecycle = WorkLifecycleState::Finished {
+            outcome: Some(OutcomeFact {
+                outcome: TerminalOutcome::Completed,
+                provenance: OutcomeProvenance::AgentReport,
+            }),
+        };
         assert_eq!(work_operational(&input).completeness.unknown, ["activity"]);
     }
 

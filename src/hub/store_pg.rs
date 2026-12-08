@@ -130,9 +130,9 @@ use super::work::{
     work_payload_row_bytes, work_transition_payload_bytes,
 };
 use super::work_lifecycle::{
-    CallPhase, IN_FLIGHT_CAP_SECONDS, LEASE_SECONDS, Lease, OperationalRow, OutcomeFact,
-    RENEW_INTERVAL_SECONDS, RenewalCoverage, SESSION_END_LEASE_SECONDS, Unheld,
-    lapsed_refusal_text, lapsed_unheld_text, lease_seconds, operational_page, reclaimed_hold,
+    CallPhase, IN_FLIGHT_CAP_SECONDS, LEASE_SECONDS, Lease, OperationalRow, RENEW_INTERVAL_SECONDS,
+    RenewalCoverage, SESSION_END_LEASE_SECONDS, Unheld, WorkLifecycleState, lapsed_refusal_text,
+    lapsed_unheld_text, lease_seconds, operational_page, reclaimed_hold,
 };
 use super::work_links::{
     self, WorkPrLinkQuery, WorkPrLinkResult, WorkPrLinkUpdate, WorkPrLinkView,

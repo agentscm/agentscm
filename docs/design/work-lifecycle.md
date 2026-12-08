@@ -145,8 +145,9 @@ the claim is stale. A helper or reviewer joining finished Work is still allowed 
 Ordinary takeover permissions are unchanged; tightening stale takeover belongs to #311.
 
 The pure decision function and the sorted remedies are implemented in `work_lifecycle.rs` and
-verified exhaustively in `work_lifecycle_test.rs` across all 720
-`(state × transition × actor × via × reservation)` combinations (with a golden snapshot at
+verified exhaustively in `work_lifecycle_test.rs` across all 648 valid
+`(lifecycle × transition × actor × via)` combinations — four unfinished states × held/unheld plus
+finished, which never holds a reservation — (with a golden snapshot at
 `engine/tests/fixtures/work_lifecycle_matrix.snap`). The table and state diagram below are
 generated from `decide_transition` and `work_transition::apply` and checked against this file by
 unit tests (starts, checkpoints, and lease lapses are outside `work_transition`):

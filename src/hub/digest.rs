@@ -17,8 +17,8 @@ use super::store::{ActivityEvent, Principal, Store};
 use super::viewer::Viewer;
 use super::work::{AUTO_PAUSE_SUMMARY, WorkItem, WorkState};
 use super::work_lifecycle::{
-    ActorVia, MergeStatus, ReservationStatus, WorkActorKind, WorkTransitionKind, decide_transition,
-    operational_page,
+    ActorVia, MergeStatus, ReservationStatus, UnfinishedState, WorkActorKind, WorkLifecycleState,
+    WorkTransitionKind, decide_transition, operational_page,
 };
 use super::work_recovery::{MAX_RECOVERY_PAGE, RecoveryRead};
 use super::work_transition::WorkLifecycleReader;
@@ -232,22 +232,18 @@ fn stale(store: &dyn Store, who: &Principal, now: i64) -> Result<StaleWork> {
                 continue;
             };
             let quiet_since = quiet_since(item);
-            if item.owner != who.owner.id
-                || item.state == WorkState::Finished
-                || now - quiet_since < QUIET_DAYS * DAY
-            {
+            let Some(state) = UnfinishedState::from_work_state(item.state) else {
+                continue;
+            };
+            if item.owner != who.owner.id || now - quiet_since < QUIET_DAYS * DAY {
                 continue;
             }
-            let held = view.reservation.status != ReservationStatus::None;
+            let lifecycle = WorkLifecycleState::Unfinished {
+                state,
+                reservation: view.reservation.status != ReservationStatus::None,
+            };
             let may = |kind| {
-                decide_transition(
-                    kind,
-                    WorkActorKind::Owner,
-                    ActorVia::Person,
-                    item.state,
-                    held,
-                )
-                .is_ok()
+                decide_transition(kind, WorkActorKind::Owner, ActorVia::Person, lifecycle).is_ok()
             };
             found.push(StaleItem {
                 work_id: item.id.clone(),
