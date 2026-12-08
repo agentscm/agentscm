@@ -208,6 +208,7 @@ async fn ack(
     Authenticated(principal): Authenticated,
     JsonBody(request): JsonBody<CoordinationAck>,
 ) -> std::result::Result<Json<CoordinationRequest>, ApiError> {
+    let is_pickup = request.pickup.is_some();
     let store = state.store.clone();
     let result = blocking(&state, move || {
         store
@@ -216,14 +217,21 @@ async fn ack(
     })
     .await
     .map_err(|error| match error {
+        HubError::Unauthorized if is_pickup => {
+            ApiError::forbidden().with_message(PICKUP_ROLE_DENIED)
+        }
         HubError::Unauthorized => ApiError::forbidden().with_message(ACK_ROLE_DENIED),
         other => other.into(),
     })?;
-    CHANGED.notify_waiters();
+    if !is_pickup {
+        CHANGED.notify_waiters();
+    }
     Ok(Json(result))
 }
 
 pub(super) const ACK_ROLE_DENIED: &str = "Only the requester or the lead of one of this request's target Work items can acknowledge it, and the session in this call is neither. A lead of several target Work items passes target_work_id.";
+
+pub(super) const PICKUP_ROLE_DENIED: &str = "Only the requester's session can report pickup for a coordination request, and the session in this call is not it.";
 
 pub(super) const REPLY_ROLE_DENIED: &str = "Only the current affected Work lead can reply. As requester, read the coordination inbox for the lead's response, then resolve or withdraw your request when appropriate.";
 

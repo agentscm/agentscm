@@ -796,6 +796,107 @@ fn a_handed_off_commit_missing_from_the_checkout_is_named_and_reported() {
 }
 
 #[cfg(unix)]
+#[test]
+fn a_handed_off_commit_without_response_id_warns_when_missing_and_stays_quiet_once_in_head() {
+    let revision = std::sync::Arc::new(std::sync::Mutex::new("c".repeat(40)));
+    let served = revision.clone();
+    let (hub, seen) = serve(move |request| {
+        if request.path.starts_with("/v1/hub/hook/") {
+            let rev = served.lock().unwrap().clone();
+            (
+                200,
+                json!({
+                    "hookSpecificOutput": {
+                        "hookEventName": "PreToolUse",
+                        "additionalContext": "AgentSCM: hub text"
+                    },
+                    "agentscm_handoff": {
+                        "request_id": "crq_done",
+                        "response_id": null,
+                        "revision": rev,
+                        "branch": "fix/done-branch",
+                        "paths": ["src/a.rs"],
+                        "pickup": null
+                    }
+                }),
+            )
+        } else {
+            (200, json!({}))
+        }
+    });
+    let dir = home();
+    let root = connected_checkout(&dir, &hub);
+    let payload = json!({
+        "hook_event_name": "PreToolUse",
+        "tool_name": "Edit",
+        "session_id": "s1",
+        "cwd": root,
+        "tool_input": {"file_path": root.join("src/a.rs")}
+    });
+    let run = run_with(
+        &["claude", "--client-connection"],
+        &[],
+        &dir,
+        payload.to_string().as_bytes(),
+    );
+    assert_eq!(run.code, Some(0));
+    assert!(!run.stdout.contains("agentscm_handoff"), "{}", run.stdout);
+    let context = run.json()["hookSpecificOutput"]["additionalContext"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    assert!(context.contains("is not in this checkout"), "{context}");
+    assert!(
+        context.contains("git fetch <remote> fix/done-branch"),
+        "{context}"
+    );
+    let calls: Vec<Seen> = seen.try_iter().collect();
+    assert!(
+        !calls
+            .iter()
+            .any(|call| call.path == "/v1/hub/standup/coordination/ack"),
+        "without a response_id there is no reply row to post pickup to"
+    );
+
+    // Once the named commit IS in HEAD, no warning is added and no ack is posted.
+    let head = String::from_utf8(
+        std::process::Command::new("git")
+            .args(["-C", root.to_str().unwrap(), "rev-parse", "HEAD"])
+            .output()
+            .unwrap()
+            .stdout,
+    )
+    .unwrap()
+    .trim()
+    .to_owned();
+    *revision.lock().unwrap() = head;
+    let quiet = run_with(
+        &["claude", "--client-connection"],
+        &[],
+        &dir,
+        payload.to_string().as_bytes(),
+    );
+    assert_eq!(quiet.code, Some(0));
+    assert!(
+        !quiet.stdout.contains("agentscm_handoff"),
+        "{}",
+        quiet.stdout
+    );
+    let quiet_context = quiet.json()["hookSpecificOutput"]["additionalContext"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    assert_eq!(quiet_context, "AgentSCM: hub text", "{quiet_context}");
+    let calls: Vec<Seen> = seen.try_iter().collect();
+    assert!(
+        !calls
+            .iter()
+            .any(|call| call.path == "/v1/hub/standup/coordination/ack"),
+        "no ack posted when response_id is absent"
+    );
+}
+
+#[cfg(unix)]
 fn capture_checkout(
     dir: &TempDir,
     hub: &str,

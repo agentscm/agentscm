@@ -1475,14 +1475,16 @@ async fn handoff_note(
     })
     .await
     .ok()?;
-    if field("pickup") != Some(state.as_str()) {
+    if field("pickup") != Some(state.as_str())
+        && let (Some(request_id), Some(response_id)) = (field("request_id"), field("response_id"))
+    {
         let report = CoordinationAck {
-            request_id: field("request_id")?.to_owned(),
+            request_id: request_id.to_owned(),
             target_work_id: None,
             session: session.to_owned(),
             expected_updated_seq: 0,
             pickup: Some(PickupReport {
-                response_id: field("response_id")?.to_owned(),
+                response_id: response_id.to_owned(),
                 source_revision: revision.clone(),
                 state,
             }),

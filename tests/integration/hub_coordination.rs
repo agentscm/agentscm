@@ -4287,6 +4287,97 @@ parity_case!(
     a_requester_reports_what_its_checkout_holds_of_the_handed_off_commit
 );
 
+fn a_withdrawn_coordination_request_refuses_pickup_reports(db: &Db) {
+    let store = db.open();
+    let (holder, requester, _, request, now) =
+        holder_and_request(&*store, &FILES[..1], &FILES[..1]);
+    let mut reply = release_reply(&request, CoordinationResponseKind::Handover, &FILES[..1]);
+    reply.source_revision = Some("e".repeat(40));
+    let answered = store.coordination_reply(&holder, &reply, now + 2).unwrap();
+    let response_id = answered.responses[0].id.clone();
+    store
+        .coordination_withdraw(
+            &requester,
+            &CoordinationWithdraw {
+                request_id: request.id.clone(),
+                operation_id: "abandon-wait".into(),
+                session: "asker".into(),
+                expected_updated_seq: answered.updated_seq,
+                target: None,
+                via_hub: false,
+            },
+            now + 3,
+        )
+        .unwrap();
+    let pickup = CoordinationAck {
+        request_id: request.id.clone(),
+        target_work_id: None,
+        session: "asker".into(),
+        expected_updated_seq: 0,
+        pickup: Some(PickupReport {
+            response_id,
+            source_revision: "e".repeat(40),
+            state: PickupState::Observed,
+        }),
+    };
+    let err = store
+        .coordination_ack(&requester, &pickup, now + 4)
+        .unwrap_err();
+    assert!(
+        err.to_string().contains("closed"),
+        "expected closed error, got {err}"
+    );
+}
+
+parity_case!(
+    reply_pickup_withdrawn,
+    a_withdrawn_coordination_request_refuses_pickup_reports
+);
+
+fn a_resolved_coordination_request_refuses_pickup_reports(db: &Db) {
+    let store = db.open();
+    let (holder, requester, _, req, now) = holder_and_request(&*store, &FILES[1..2], &FILES[1..2]);
+    let mut reply = release_reply(&req, CoordinationResponseKind::Handover, &FILES[1..2]);
+    reply.source_revision = Some("f".repeat(40));
+    let answered = store.coordination_reply(&holder, &reply, now + 2).unwrap();
+    let response_id = answered.responses[0].id.clone();
+    store
+        .coordination_resolve(
+            &requester,
+            &CoordinationResolve {
+                request_id: req.id.clone(),
+                operation_id: "resolve-wait".into(),
+                session: "asker".into(),
+                expected_updated_seq: answered.updated_seq,
+            },
+            now + 3,
+        )
+        .unwrap();
+    let pickup = CoordinationAck {
+        request_id: req.id.clone(),
+        target_work_id: None,
+        session: "asker".into(),
+        expected_updated_seq: 0,
+        pickup: Some(PickupReport {
+            response_id,
+            source_revision: "f".repeat(40),
+            state: PickupState::Observed,
+        }),
+    };
+    let err = store
+        .coordination_ack(&requester, &pickup, now + 4)
+        .unwrap_err();
+    assert!(
+        err.to_string().contains("closed"),
+        "expected closed error, got {err}"
+    );
+}
+
+parity_case!(
+    reply_pickup_resolved,
+    a_resolved_coordination_request_refuses_pickup_reports
+);
+
 fn a_handover_naming_another_holders_path_is_refused(db: &Db) {
     let store = db.open();
     let now = unix_now();

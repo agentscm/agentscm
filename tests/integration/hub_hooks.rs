@@ -1820,6 +1820,440 @@ async fn a_checked_edit_of_a_released_file_carries_the_handoff_for_a_client_that
     );
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn handoff_tracks_branch_movement_disappeared_holder_and_abandoned_wait() {
+    use agentscm::hub::coordination::{
+        CoordinationAck, CoordinationInboxQuery, CoordinationReply, CoordinationResponseKind,
+        CoordinationWithdraw, PickupReport, PickupState,
+    };
+    use agentscm::hub::work::{CheckpointKind, SourceRef, WorkCheckpoint};
+    let mut hub = Hub::start().await;
+    let lead = hub.agent();
+    let other = hub.agent();
+    let token_id = |secret: &str| {
+        hub.store
+            .authenticate(&agent_token_digest(secret).unwrap(), unix_now())
+            .unwrap()
+            .unwrap()
+            .token_id
+    };
+    let start = |key: &str, session: &str, path: &str| WorkStart {
+        issue_choice: None,
+        work_id: None,
+        source: None,
+        request_key: Some(key.into()),
+        title: key.into(),
+        description: None,
+        session: session.into(),
+        role: WorkRole::Lead,
+        scope: vec![path.into()],
+        branch: Some("fix/widget".into()),
+        worktree: None,
+        checkout_id: None,
+        next_action: None,
+        depends_on: Vec::new(),
+        related_work: Vec::new(),
+        takeover_generation: None,
+        preflight: None,
+    };
+    let now = unix_now();
+    let lead_token = token_id(&lead);
+    let other_token = token_id(&other);
+    let session = "11111111-2222-3333-4444-555555555555";
+    let ask_file = |hub: &Hub, path: &str| {
+        let mut edit = fixture("claude-PreToolUse-Write");
+        edit["session_id"] = json!("other-session");
+        edit["tool_input"]["file_path"] = json!(format!("/work/acme-widgets/{path}"));
+        let (status, answer) = hub.post_with(
+            "/v1/hub/hook/claude",
+            Some(&other),
+            "X-Agentscm-Hook-Pickup: 1\r\n",
+            edit.to_string().as_bytes(),
+        );
+        assert_eq!(status, 200, "{answer}");
+        answer
+    };
+
+    // 1. Branch moved after release: a follow-up reply with a newer commit supersedes the
+    //    observed earlier reply, while unrelated edits never receive a handoff.
+    let first = "a".repeat(40);
+    let second = "b".repeat(40);
+    hub.store
+        .work_start(
+            &lead_token,
+            &start("hold-widget", session, "src/widget.rs"),
+            now,
+        )
+        .unwrap();
+    let request = hub
+        .store
+        .work_start(
+            &other_token,
+            &start("needs-widget", "other-session", "src/widget.rs"),
+            now,
+        )
+        .unwrap()
+        .coordination_request
+        .unwrap();
+    let held = hub
+        .store
+        .coordination_inbox(
+            &lead_token,
+            &CoordinationInboxQuery {
+                session: Some(session.into()),
+                ..Default::default()
+            },
+            now,
+        )
+        .unwrap()
+        .requests
+        .remove(0);
+    let target = held.targets[0].work_id.clone();
+    let answered = hub
+        .store
+        .coordination_reply(
+            &lead_token,
+            &CoordinationReply {
+                request_id: request.id.clone(),
+                operation_id: "release-1".into(),
+                target_work_id: target.clone(),
+                session: session.into(),
+                expected_updated_seq: held.updated_seq,
+                kind: CoordinationResponseKind::Handover,
+                note: None,
+                release_paths: vec!["src/widget.rs".into()],
+                branch: Some("fix/widget".into()),
+                source_revision: Some(first.clone()),
+                via: agentscm::hub::handoff::Via::Agent,
+            },
+            now,
+        )
+        .unwrap();
+    // Unrelated file receives no handoff.
+    assert!(
+        ask_file(&hub, "src/other.rs")
+            .get("agentscm_handoff")
+            .is_none()
+    );
+    // Waiter observes first revision -> handoff stops.
+    hub.store
+        .coordination_ack(
+            &other_token,
+            &CoordinationAck {
+                request_id: request.id.clone(),
+                target_work_id: None,
+                session: "other-session".into(),
+                expected_updated_seq: 0,
+                pickup: Some(PickupReport {
+                    response_id: answered.responses[0].id.clone(),
+                    source_revision: first.clone(),
+                    state: PickupState::Observed,
+                }),
+            },
+            now,
+        )
+        .unwrap();
+    assert!(
+        ask_file(&hub, "src/widget.rs")
+            .get("agentscm_handoff")
+            .is_none()
+    );
+
+    // Holder pushes a second commit on the branch and sends a follow-up reply (no release_paths,
+    // because the file is already free). Waiter's next edit must check the newer commit.
+    let moved = hub
+        .store
+        .coordination_reply(
+            &lead_token,
+            &CoordinationReply {
+                request_id: request.id.clone(),
+                operation_id: "release-2".into(),
+                target_work_id: target,
+                session: session.into(),
+                expected_updated_seq: answered.updated_seq,
+                kind: CoordinationResponseKind::Handover,
+                note: Some("pushed follow-up fix".into()),
+                release_paths: Vec::new(),
+                branch: Some("fix/widget".into()),
+                source_revision: Some(second.clone()),
+                via: agentscm::hub::handoff::Via::Agent,
+            },
+            now + 1,
+        )
+        .unwrap();
+    let newest_id = moved
+        .responses
+        .iter()
+        .max_by_key(|r| r.seq)
+        .unwrap()
+        .id
+        .clone();
+    let asked = ask_file(&hub, "src/widget.rs");
+    assert_eq!(
+        asked["agentscm_handoff"]["revision"],
+        json!(second),
+        "{asked}"
+    );
+    assert_eq!(
+        asked["agentscm_handoff"]["response_id"],
+        json!(newest_id),
+        "{asked}"
+    );
+
+    // 2. Abandoned wait (withdrawn request) stops offering agentscm_handoff immediately.
+    hub.store
+        .coordination_withdraw(
+            &other_token,
+            &CoordinationWithdraw {
+                request_id: request.id.clone(),
+                operation_id: "abandon".into(),
+                session: "other-session".into(),
+                expected_updated_seq: moved.updated_seq,
+                target: None,
+                via_hub: false,
+            },
+            now + 2,
+        )
+        .unwrap();
+    assert!(
+        ask_file(&hub, "src/widget.rs")
+            .get("agentscm_handoff")
+            .is_none()
+    );
+
+    // 3. Holder disappears after a durable checkpoint carrying a commit (no coordination_reply):
+    //    once its lease lapses, the waiter's edit still gets agentscm_handoff with the
+    //    checkpoint's revision and response_id null.
+    use agentscm::hub::work_lifecycle::LEASE_SECONDS;
+    let third = "c".repeat(40);
+    let begun = now - 2 * LEASE_SECONDS;
+    hub.store.observe_lease_clock(begun).unwrap();
+    let held_two = hub
+        .store
+        .work_start(
+            &lead_token,
+            &start("hold-checkpoint", session, "src/checkpoint.rs"),
+            begun,
+        )
+        .unwrap()
+        .item;
+    hub.store
+        .work_start(
+            &other_token,
+            &start("needs-checkpoint", "other-session", "src/checkpoint.rs"),
+            begun,
+        )
+        .unwrap();
+    hub.store
+        .work_checkpoint(
+            &lead_token,
+            &WorkCheckpoint {
+                work_id: held_two.id.clone(),
+                operation_id: "durable-cp".into(),
+                generation: held_two.generation,
+                expected_updated_seq: Some(held_two.updated_seq),
+                session: session.into(),
+                kind: CheckpointKind::Progress,
+                summary: "pushed commit before disappearing".into(),
+                scope: None,
+                finished_paths: None,
+                branch: Some("fix/checkpoint".into()),
+                branches: None,
+                worktree: None,
+                checkout_id: None,
+                next_action: None,
+                depends_on: Vec::new(),
+                related_work: Vec::new(),
+                source_refs: vec![SourceRef::Commit {
+                    oid: third.clone(),
+                    path: None,
+                }],
+                resolve_blocker: false,
+            },
+            begun + 1,
+        )
+        .unwrap();
+    // Walk the lease clock forward to `now` in steps (as a running Hub does) so the hold lapses.
+    for step in [begun + LEASE_SECONDS, now] {
+        hub.store.observe_lease_clock(step).unwrap();
+    }
+    let cp_handoff = ask_file(&hub, "src/checkpoint.rs");
+    assert_eq!(
+        cp_handoff["agentscm_handoff"]["revision"],
+        json!(third),
+        "{cp_handoff}"
+    );
+    assert_eq!(
+        cp_handoff["agentscm_handoff"]["branch"],
+        json!("fix/checkpoint"),
+        "{cp_handoff}"
+    );
+    assert_eq!(
+        cp_handoff["agentscm_handoff"]["response_id"],
+        Value::Null,
+        "{cp_handoff}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn http_pickup_uses_its_own_denial_text_and_does_not_wake_inbox() {
+    use agentscm::hub::coordination::{
+        CoordinationInboxQuery, CoordinationReply, CoordinationResponseKind,
+    };
+    let mut hub = Hub::start().await;
+    let lead = hub.agent();
+    let other = hub.agent();
+    let token_id = |secret: &str| {
+        hub.store
+            .authenticate(&agent_token_digest(secret).unwrap(), unix_now())
+            .unwrap()
+            .unwrap()
+            .token_id
+    };
+    let start = |key: &str, session: &str| WorkStart {
+        issue_choice: None,
+        work_id: None,
+        source: None,
+        request_key: Some(key.into()),
+        title: key.into(),
+        description: None,
+        session: session.into(),
+        role: WorkRole::Lead,
+        scope: vec!["src/widget.rs".into()],
+        branch: None,
+        worktree: None,
+        checkout_id: None,
+        next_action: None,
+        depends_on: Vec::new(),
+        related_work: Vec::new(),
+        takeover_generation: None,
+        preflight: None,
+    };
+    let now = unix_now();
+    let revision = "d".repeat(40);
+    hub.store
+        .work_start(&token_id(&lead), &start("hold-w", "lead-s"), now)
+        .unwrap();
+    let req = hub
+        .store
+        .work_start(&token_id(&other), &start("wait-w", "wait-s"), now)
+        .unwrap()
+        .coordination_request
+        .unwrap();
+    let held = hub
+        .store
+        .coordination_inbox(
+            &token_id(&lead),
+            &CoordinationInboxQuery {
+                session: Some("lead-s".into()),
+                ..Default::default()
+            },
+            now,
+        )
+        .unwrap()
+        .requests
+        .remove(0);
+    let answered = hub
+        .store
+        .coordination_reply(
+            &token_id(&lead),
+            &CoordinationReply {
+                request_id: req.id.clone(),
+                operation_id: "rel".into(),
+                target_work_id: held.targets[0].work_id.clone(),
+                session: "lead-s".into(),
+                expected_updated_seq: held.updated_seq,
+                kind: CoordinationResponseKind::Handover,
+                note: None,
+                release_paths: vec!["src/widget.rs".into()],
+                branch: Some("fix/w".into()),
+                source_revision: Some(revision.clone()),
+                via: agentscm::hub::handoff::Via::Agent,
+            },
+            now,
+        )
+        .unwrap();
+    let response_id = answered.responses[0].id.clone();
+
+    // Holder trying to report pickup gets the pickup-specific 403 message, not the ack message.
+    let (status, denied) = hub.post_with(
+        "/v1/hub/standup/coordination/ack",
+        Some(&lead),
+        "",
+        json!({
+            "request_id": req.id,
+            "session": "lead-s",
+            "expected_updated_seq": 0,
+            "pickup": {
+                "response_id": response_id,
+                "source_revision": revision,
+                "state": "observed"
+            }
+        })
+        .to_string()
+        .as_bytes(),
+    );
+    assert_eq!(status, 403, "{denied}");
+    assert!(
+        denied["message"]
+            .as_str()
+            .is_some_and(|m| m.contains("report pickup") && !m.contains("target_work_id")),
+        "{denied}"
+    );
+
+    // A valid pickup report must not wake a long-polling inbox reader waiting past the current seq.
+    let client = reqwest::Client::new();
+    let poll_url = format!(
+        "http://{}/v1/hub/standup/inbox?session=lead-s&after={}&wait_seconds=1",
+        hub.address, answered.updated_seq
+    );
+    let started = std::time::Instant::now();
+    let poller = tokio::spawn({
+        let client = client.clone();
+        let lead = lead.clone();
+        async move {
+            let resp = client
+                .get(poll_url)
+                .bearer_auth(&lead)
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(resp.status(), 200);
+            started.elapsed()
+        }
+    });
+    tokio::time::sleep(std::time::Duration::from_millis(120)).await;
+    let ack_resp = client
+        .post(format!(
+            "http://{}/v1/hub/standup/coordination/ack",
+            hub.address
+        ))
+        .bearer_auth(&other)
+        .header("content-type", "application/json")
+        .body(
+            json!({
+                "request_id": req.id,
+                "session": "wait-s",
+                "expected_updated_seq": 0,
+                "pickup": {
+                    "response_id": response_id,
+                    "source_revision": revision,
+                    "state": "observed"
+                }
+            })
+            .to_string(),
+        )
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(ack_resp.status(), 200);
+    let elapsed = poller.await.unwrap();
+    assert!(
+        elapsed >= std::time::Duration::from_millis(800),
+        "pickup report should not wake inbox long-poll early (elapsed {elapsed:?})"
+    );
+}
+
 /// A partial release reaches the requester's prompt once per released set: an unchanged set
 /// stays quiet, and a further release shows again.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

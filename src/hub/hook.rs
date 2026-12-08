@@ -1160,8 +1160,11 @@ pub(super) fn with_holder_branches(
     page
 }
 
-/// The newest reply of `request` that released a path of the edit and named the commit it was
-/// pushed at, for the requester's hook client to check against its own checkout.
+/// The newest handed-off commit for a path of the edit, for the requester's hook client to check
+/// against its own checkout. Checks the newest reply from each target that released the path (so
+/// a follow-up reply after the branch moved supersedes an earlier one), then falls back to the
+/// holder's recorded checkpoint revision when paths were freed without a reply (e.g. `agentscm_done`
+/// or a holder that disappeared after a durable checkpoint).
 fn handoff_of(
     request: &CoordinationRequest,
     edited: &[String],
@@ -1174,31 +1177,97 @@ fn handoff_of(
                     .is_some_and(|rest| rest.starts_with('/'))
             })
     };
-    let (reply, paths) = request.responses.iter().find_map(|reply| {
-        reply.source_revision.as_ref()?;
-        let paths: Vec<&String> = edited
+    let all_released = request.requested_paths == Some(RequestedPathsHold::Released);
+    for target in &request.targets {
+        let mut paths: Vec<&String> = edited
             .iter()
-            .filter(|path| reply.released_paths.iter().any(|entry| covers(entry, path)))
+            .filter(|path| {
+                request.responses.iter().any(|reply| {
+                    reply.target_work_id == target.work_id
+                        && reply.released_paths.iter().any(|entry| covers(entry, path))
+                })
+            })
             .collect();
-        (!paths.is_empty()).then_some((reply, paths))
-    })?;
-    // Observed is final: the client has nothing more to check, and an older reply is not offered instead.
-    if reply
-        .pickup
-        .as_ref()
-        .is_some_and(|pickup| pickup.state == PickupState::Observed)
-    {
-        return None;
+        if paths.is_empty() && (all_released || !request.released_paths.is_empty()) {
+            let target_overlaps = |path: &str| {
+                target.reasons.iter().any(|reason| {
+                    covers(&reason.your_path, path) || covers(&reason.their_path, path)
+                }) || (!target.reasons_complete
+                    && request
+                        .proposal
+                        .scope
+                        .iter()
+                        .any(|entry| covers(entry, path)))
+            };
+            paths = edited
+                .iter()
+                .filter(|path| {
+                    target_overlaps(path)
+                        && (all_released
+                            || request
+                                .released_paths
+                                .iter()
+                                .any(|entry| covers(entry, path)))
+                })
+                .collect();
+        }
+        if paths.is_empty() {
+            continue;
+        }
+        if let Some(reply) = request
+            .responses
+            .iter()
+            .filter(|reply| {
+                reply.target_work_id == target.work_id && reply.source_revision.is_some()
+            })
+            .max_by_key(|reply| reply.seq)
+        {
+            // Observed is final for the newest reply: nothing left to check, and an older reply
+            // is never offered instead.
+            if reply
+                .pickup
+                .as_ref()
+                .is_some_and(|pickup| pickup.state == PickupState::Observed)
+            {
+                continue;
+            }
+            return Some(json!({
+                "request_id": request.id,
+                "response_id": reply.id,
+                "revision": reply.source_revision,
+                "branch": holder_branch(page, &target.work_id),
+                "paths": paths,
+                "pickup": reply.pickup.as_ref().map(|pickup| pickup.state.as_str()),
+            }));
+        }
+        // Fallback for paths freed without a reply: the holder's latest checkpoint commit (which
+        // may predate later uncheckpointed edits and has no reply row to record pickup on).
+        if let Some(revision) = holder_intent(page, &target.work_id)
+            .and_then(|intent| intent.source_revision.as_deref())
+        {
+            return Some(json!({
+                "request_id": request.id,
+                "response_id": Value::Null,
+                "revision": revision,
+                "branch": holder_branch(page, &target.work_id),
+                "paths": paths,
+                "pickup": Value::Null,
+            }));
+        }
     }
-    Some(json!({"request_id": request.id, "response_id": reply.id,
-        "revision": reply.source_revision, "branch": holder_branch(page, &reply.target_work_id),
-        "paths": paths, "pickup": reply.pickup.as_ref().map(|pickup| pickup.state.as_str())}))
+    None
+}
+
+fn holder_intent<'a>(
+    page: &'a CoordinationInbox,
+    work_id: &str,
+) -> Option<&'a super::work_intent::WorkIntentV1> {
+    let items = &page.holder_intents.as_ref()?.items;
+    items.iter().find(|i| i.work_id == work_id)?.intent.as_ref()
 }
 
 pub(super) fn holder_branch<'a>(page: &'a CoordinationInbox, work_id: &str) -> Option<&'a str> {
-    let items = &page.holder_intents.as_ref()?.items;
-    let item = items.iter().find(|i| i.work_id == work_id)?;
-    item.intent.as_ref()?.branch.as_deref()
+    holder_intent(page, work_id)?.branch.as_deref()
 }
 
 async fn authenticate(

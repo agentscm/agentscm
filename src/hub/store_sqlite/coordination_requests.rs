@@ -1218,6 +1218,12 @@ impl SqliteStore {
         if !coordination_is_requester(&request, &who, &native_session) {
             return Err(HubError::Unauthorized);
         }
+        if matches!(
+            request.status,
+            CoordinationStatus::Resolved | CoordinationStatus::Withdrawn
+        ) {
+            return Err(HubError::Invalid("coordination request is closed".into()));
+        }
         let response = request
             .responses
             .iter()

@@ -483,6 +483,13 @@ async fn refused_native_calls_do_not_publish_mcp_reach_or_deliver_messages() {
                 .is_some_and(|text| text.contains("agentscm_hub_message")),
             "{accepted}"
         );
+        if accepted["structuredContent"].is_object() {
+            assert_eq!(
+                accepted["structuredContent"]["source_notice"],
+                accepted["_meta"]["agentscm"]["source_notice"],
+                "{accepted}"
+            );
+        }
         assert!(
             !accepted
                 .to_string()
@@ -668,6 +675,10 @@ async fn named_overlap_tools_and_dependency_summary_delivery() {
     );
     assert_eq!(
         modern["_meta"]["agentscm"]["source_notice"]["delivery_id"], notice.id,
+        "{modern}"
+    );
+    assert_eq!(
+        modern["structuredContent"]["source_notice"], modern["_meta"]["agentscm"]["source_notice"],
         "{modern}"
     );
     assert_eq!(
@@ -5489,5 +5500,307 @@ async fn released_waiter_start_names_branch_recorded_by_reply_or_done() {
             .unwrap()
             .contains("Branch was not recorded."),
         "{done_none}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn mcp_notices_reach_structured_content_and_mcp_ack_rejects_pickup() {
+    let hub = Hub::start().await;
+    let alice = hub.secret(1, "alice");
+    let bob = hub.secret(2, "bob");
+    let first = "a".repeat(40);
+    let second = "b".repeat(40);
+
+    // 1. Holder starts Work on payroll.py; waiter starts and gets blocked.
+    let started = hub
+        .tool_result(
+            &alice,
+            "agentscm_start",
+            json!({"task": "edit payroll", "session": "a1", "paths": ["payroll.py"]}),
+        )
+        .await;
+    assert_eq!(started["isError"], false, "{started}");
+    let blocked = hub
+        .tool_result(
+            &bob,
+            "agentscm_start",
+            json!({"task": "append payroll", "session": "b1", "paths": ["payroll.py"]}),
+        )
+        .await;
+    assert_eq!(blocked["isError"], true, "{blocked}");
+    // Blocked start mirrors coordination_remedies into structuredContent (hosts that drop
+    // content and _meta still see the remedies).
+    assert_eq!(
+        blocked["structuredContent"]["coordination_remedies"],
+        blocked["_meta"]["agentscm"]["coordination_remedies"],
+        "{blocked}"
+    );
+    let req = &blocked["structuredContent"]["work"]["coordination_request"];
+
+    // 2. Holder's next structured MCP call receives coordination_notifications in structuredContent.
+    let overview = hub
+        .tool_result(&alice, "agentscm_work_overview", json!({"session": "a1"}))
+        .await;
+    assert_eq!(overview["isError"], false, "{overview}");
+    let holder_notif = &overview["structuredContent"]["coordination_notifications"];
+    assert_eq!(
+        holder_notif["notices"][0]["request_id"], req["id"],
+        "{overview}"
+    );
+    assert!(
+        holder_notif["guidance"]
+            .as_str()
+            .is_some_and(|text| text.contains("For requests addressed to you")),
+        "{overview}"
+    );
+
+    // 3. Holder replies with branch + source_revision; replay with the same operation_id is a no-op.
+    let reply_args = json!({
+        "session": "a1",
+        "request_id": req["id"],
+        "operation_id": "release-1",
+        "target_work_id": req["targets"][0]["work_id"],
+        "expected_updated_seq": req["updated_seq"],
+        "kind": "handover",
+        "release_paths": ["payroll.py"],
+        "branch": "fix/payroll-a1",
+        "source_revision": first
+    });
+    let replied = hub
+        .tool_result(&alice, "agentscm_coordination_reply", reply_args.clone())
+        .await;
+    assert_eq!(replied["isError"], false, "{replied}");
+    let response_id = replied["structuredContent"]["responses"][0]["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let replayed = hub
+        .tool_result(&alice, "agentscm_coordination_reply", reply_args)
+        .await;
+    assert_eq!(replayed["isError"], false, "{replayed}");
+    assert_eq!(
+        replayed["structuredContent"]["responses"]
+            .as_array()
+            .unwrap()
+            .len(),
+        1
+    );
+
+    // 4. MCP agentscm_coordination_ack rejects pickup (agents cannot forge Git observations).
+    let forged = hub
+        .tool_result(
+            &bob,
+            "agentscm_coordination_ack",
+            json!({
+                "session": "b1",
+                "request_id": req["id"],
+                "expected_updated_seq": 0,
+                "pickup": {
+                    "response_id": response_id,
+                    "source_revision": first,
+                    "state": "observed"
+                }
+            }),
+        )
+        .await;
+    assert_eq!(forged["isError"], true, "{forged}");
+    assert!(
+        forged["structuredContent"]["error"]["message"]
+            .as_str()
+            .is_some_and(|m| m.contains("pickup")),
+        "{forged}"
+    );
+
+    // 5. Released waiter's agentscm_start carries before_editing, branch, source_revision, and
+    //    notices inside structuredContent (not only in content/_meta).
+    let retry = hub
+        .tool_result(
+            &bob,
+            "agentscm_start",
+            json!({"task": "append payroll", "session": "b1", "paths": ["payroll.py"]}),
+        )
+        .await;
+    assert_eq!(retry["isError"], false, "{retry}");
+    let waiter_notif = &retry["structuredContent"]["coordination_notifications"];
+    let before = waiter_notif["before_editing"].as_str().unwrap_or("");
+    assert!(
+        before.contains("Before editing these released files:")
+            && before.contains("fix/payroll-a1")
+            && before.contains(&format!("The holder named commit {first} as")),
+        "{retry}"
+    );
+    assert_eq!(
+        waiter_notif["notices"][0]["affected_agents"][0]["source_revision"], first,
+        "{retry}"
+    );
+    assert_eq!(
+        waiter_notif["notices"][0]["replies"][0]["source_revision"], first,
+        "{retry}"
+    );
+    assert!(
+        waiter_notif["notices"][0]["replies"][0]
+            .get("pickup")
+            .is_none(),
+        "rejected MCP pickup left pickup unset: {retry}"
+    );
+
+    // 6. Restarted waiter (pauses and resumes its Work) still recovers the pending agreement
+    //    and updated source_revision after the holder moves the branch.
+    let work_id = retry["structuredContent"]["work"]["item"]["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let seq = retry["structuredContent"]["work"]["item"]["updated_seq"]
+        .as_i64()
+        .unwrap();
+    let paused = hub
+        .tool_result(
+            &bob,
+            "agentscm_work_checkpoint",
+            json!({
+                "work_id": work_id,
+                "operation_id": "pause-before-restart",
+                "generation": 1,
+                "expected_updated_seq": seq,
+                "session": "b1",
+                "kind": "pause",
+                "summary": "restarting session"
+            }),
+        )
+        .await;
+    assert_eq!(paused["isError"], false, "{paused}");
+    let updated_req = hub
+        .tool_result(
+            &bob,
+            "agentscm_coordination_inbox",
+            json!({"session": "b1"}),
+        )
+        .await;
+    let req_seq = updated_req["structuredContent"]["requests"][0]["updated_seq"]
+        .as_i64()
+        .unwrap();
+    // Holder pushes a newer commit after release.
+    let moved = hub
+        .tool_result(
+            &alice,
+            "agentscm_coordination_reply",
+            json!({
+                "session": "a1",
+                "request_id": req["id"],
+                "operation_id": "release-2",
+                "target_work_id": req["targets"][0]["work_id"],
+                "expected_updated_seq": req_seq,
+                "kind": "handover",
+                "branch": "fix/payroll-a1",
+                "source_revision": second
+            }),
+        )
+        .await;
+    assert_eq!(moved["isError"], false, "{moved}");
+    let resumed = hub
+        .tool_result(
+            &bob,
+            "agentscm_start",
+            json!({
+                "work_id": work_id,
+                "takeover_generation": 1,
+                "task": "append payroll",
+                "session": "b1",
+                "paths": ["payroll.py"]
+            }),
+        )
+        .await;
+    assert_eq!(resumed["isError"], false, "{resumed}");
+    let resumed_before =
+        resumed["structuredContent"]["coordination_notifications"]["before_editing"]
+            .as_str()
+            .unwrap_or("");
+    assert!(
+        resumed_before.contains(&format!("The holder named commit {second} as"))
+            && !resumed_before.contains(&first),
+        "{resumed}"
+    );
+
+    // 7. Abandoned wait (withdraw) clears coordination_notifications from structuredContent.
+    let latest_seq = moved["structuredContent"]["updated_seq"].as_i64().unwrap();
+    let withdrawn = hub
+        .tool_result(
+            &bob,
+            "agentscm_coordination_withdraw",
+            json!({
+                "session": "b1",
+                "request_id": req["id"],
+                "operation_id": "withdraw-wait",
+                "expected_updated_seq": latest_seq
+            }),
+        )
+        .await;
+    assert_eq!(withdrawn["isError"], false, "{withdrawn}");
+    let after_withdraw = hub
+        .tool_result(&bob, "agentscm_work_overview", json!({"session": "b1"}))
+        .await;
+    assert!(
+        after_withdraw["structuredContent"]
+            .get("coordination_notifications")
+            .is_none(),
+        "{after_withdraw}"
+    );
+
+    // 8. Legacy Hub messages delivered over MCP are mirrored into structuredContent.hub_message.
+    let now = unix_now();
+    let msg_owner = hub
+        .store
+        .upsert_user(
+            &ForgeIdentity {
+                provider: "github".into(),
+                host: "github.com".into(),
+                user_id: 9011,
+            },
+            "msg-owner",
+        )
+        .unwrap();
+    let (msg_token, msg_secret, _) = mint_bound_agent_token(
+        &*hub.store,
+        &msg_owner.id,
+        "msg-agent",
+        REPO,
+        7,
+        3600,
+        false,
+    )
+    .unwrap();
+    let msg_key = format!("agent_messages:{}:7", msg_owner.id);
+    let queued = json!([{
+        "id": format!("msg_{}", "a".repeat(32)),
+        "token": msg_token,
+        "session": "m1",
+        "note": "please pause after this test",
+        "from": "msg-owner",
+        "state": "queued",
+        "created_at": now,
+        "deadline_at": now + 600
+    }]);
+    hub.store
+        .set_setting(&msg_key, &queued.to_string(), &msg_owner.id)
+        .unwrap();
+    let delivered = hub
+        .tool_result(
+            msg_secret.expose(),
+            "agentscm_work_overview",
+            json!({"session": "m1"}),
+        )
+        .await;
+    assert_eq!(delivered["isError"], false, "{delivered}");
+    assert!(
+        delivered["structuredContent"]["hub_message"]
+            .as_str()
+            .is_some_and(|text| text.contains("agentscm_hub_message")),
+        "{delivered}"
+    );
+    assert!(
+        delivered["structuredContent"]["briefing_guidance"]
+            .as_str()
+            .is_some_and(|text| text.contains("agentscm_briefing_pending")),
+        "{delivered}"
     );
 }

@@ -1640,6 +1640,7 @@ async fn append_dependency_notices(
     {
         return;
     }
+    let enrich_structured = structured_enrichment(name);
     let args = params.and_then(|p| p.get("arguments"));
     let session = argument_session(args).map(str::to_owned);
     let store = state.store.clone();
@@ -1657,18 +1658,51 @@ async fn append_dependency_notices(
         Ok(Some(page)) => {
             let summary = dependency_summary(&page);
             value["_meta"]["agentscm"]["dependency_notifications"] = summary.clone();
+            let guidance = "Read agentscm_work_dependency_notices and page its latest-version mailbox. This advisory summary was attempted once for this token/session and recorded version; it is not a receipt or acknowledgement. If the response is lost, explicitly reread the mailbox. Recorded and current states are separate declarations/evidence, never completion authority.";
+            if enrich_structured && let Some(object) = value["structuredContent"].as_object_mut() {
+                let mut structured_summary = summary.clone();
+                if let Some(map) = structured_summary.as_object_mut() {
+                    map.insert("guidance".into(), json!(guidance));
+                }
+                object.insert("dependency_notifications".into(), structured_summary);
+            }
             if let Some(content) = value["content"].as_array_mut() {
-                content.push(json!({"type":"text","text":format!("AgentSCM declared dependency notice versions: {summary}. Read agentscm_work_dependency_notices and page its latest-version mailbox. This advisory summary was attempted once for this token/session and recorded version; it is not a receipt or acknowledgement. If the response is lost, explicitly reread the mailbox. Recorded and current states are separate declarations/evidence, never completion authority.")}));
+                content.push(json!({"type":"text","text":format!("AgentSCM declared dependency notice versions: {summary}. {guidance}")}));
             }
         }
         Ok(None) => {}
         Err(_) => {
             value["_meta"]["agentscm"]["dependency_delivery"] = json!({"status":"unknown"});
+            let guidance = "AgentSCM dependency summary delivery is unknown. Read agentscm_work_dependency_notices explicitly before assuming coverage.";
+            if enrich_structured && let Some(object) = value["structuredContent"].as_object_mut() {
+                object.insert(
+                    "dependency_delivery".into(),
+                    json!({"status":"unknown","guidance":guidance}),
+                );
+            }
             if let Some(content) = value["content"].as_array_mut() {
-                content.push(json!({"type":"text","text":"AgentSCM dependency summary delivery is unknown. Read agentscm_work_dependency_notices explicitly before assuming coverage."}));
+                content.push(json!({"type":"text","text":guidance}));
             }
         }
     }
+}
+
+/// Tools whose `structuredContent` is an extensible agent envelope (already enriched with
+/// `actionable_status`, `agent_briefing`, `contribution_receipt`, `operator_context`, etc.),
+/// rather than a strict HTTP-parity DTO deserialized with `deny_unknown_fields`.
+fn structured_enrichment(name: &str) -> bool {
+    matches!(
+        name,
+        "agentscm_start"
+            | "agentscm_work_overview"
+            | "agentscm_work_briefing"
+            | "agentscm_work_catchup"
+            | "agentscm_work_checkpoint"
+            | "agentscm_work_transition"
+            | "agentscm_work_overlap_start"
+            | "agentscm_work_overlap_checkpoint"
+            | "agentscm_briefing_read"
+    )
 }
 
 /// Parsed arguments; `None` for anything the tool does not accept.
@@ -1856,6 +1890,7 @@ async fn call(
         return Ok(value);
     }
     let name = params.and_then(|p| p["name"].as_str()).unwrap_or("");
+    let enrich_structured = structured_enrichment(name);
     // Enrichment is compact unless the call asked for every field.
     let full = params.is_some_and(|p| p["arguments"]["detail"] == "full");
     if value["isError"] != true
@@ -1960,9 +1995,13 @@ async fn call(
             "agentscm_start" | "agentscm_work_overview" | "agentscm_work_checkpoint"
         )
         && super::narrative::pending(state, principal).is_ok_and(|requests| !requests.is_empty())
-        && let Some(content) = value["content"].as_array_mut()
     {
-        content.push(json!({"type":"text", "text":NARRATIVE_GUIDANCE}));
+        if let Some(object) = value["structuredContent"].as_object_mut() {
+            object.insert("briefing_guidance".into(), json!(NARRATIVE_GUIDANCE));
+        }
+        if let Some(content) = value["content"].as_array_mut() {
+            content.push(json!({"type":"text", "text":NARRATIVE_GUIDANCE}));
+        }
     }
     if matches!(
         name,
@@ -2003,14 +2042,26 @@ async fn call(
             .await
             {
                 Ok(Some(offer)) => {
-                    value["_meta"]["agentscm"]["source_notice"] = json!(offer);
+                    let offer_json = json!(offer);
+                    value["_meta"]["agentscm"]["source_notice"] = offer_json.clone();
+                    if enrich_structured
+                        && let Some(object) = value["structuredContent"].as_object_mut()
+                    {
+                        object.insert("source_notice".into(), offer_json);
+                    }
                     if let Some(content) = value["content"].as_array_mut() {
                         content.push(json!({"type":"text","text":offer.text}));
                     }
                 }
                 Ok(None) => {}
                 Err(_) => {
-                    value["_meta"]["agentscm"]["source_notice"] = json!({"status":"unknown"});
+                    let unknown = json!({"status":"unknown"});
+                    value["_meta"]["agentscm"]["source_notice"] = unknown.clone();
+                    if enrich_structured
+                        && let Some(object) = value["structuredContent"].as_object_mut()
+                    {
+                        object.insert("source_notice".into(), unknown);
+                    }
                 }
             }
         }
@@ -2165,51 +2216,74 @@ async fn call(
             value["_meta"]["agentscm"]["coordination_notifications"] = summary.clone();
             let start_released =
                 name == "agentscm_start" && value["isError"] != true && own_released;
-            if let Some(content) = value["content"].as_array_mut() {
-                let holder = if holder_notice || !own_notice {
-                    " For requests addressed to you: acknowledge receipt, report a split/join/handover/decline (release_paths, or a narrowing agentscm_work_checkpoint scope, frees finished files; acknowledging alone keeps your hold), and make the agreed change before resolving. requested_by and overlap name who waits on which of your held paths."
-                } else {
-                    ""
-                };
-                let mut suffix = if released_branches.is_empty() {
-                    String::new()
-                } else {
+            let holder = if holder_notice || !own_notice {
+                " For requests addressed to you: acknowledge receipt, report a split/join/handover/decline (release_paths, or a narrowing agentscm_work_checkpoint scope, frees finished files; acknowledging alone keeps your hold), and make the agreed change before resolving. requested_by and overlap name who waits on which of your held paths."
+            } else {
+                ""
+            };
+            let mut suffix = if released_branches.is_empty() {
+                String::new()
+            } else {
+                format!(
+                    " The holder's Work records branch {} ({THIRD_PARTY_TEXT}).",
+                    released_branches.join(", ")
+                )
+            };
+            if !released_revisions.is_empty() {
+                suffix.push_str(&format!(
+                    " The holder named commit {} as its pushed change: merge that commit, not just the branch tip.",
+                    released_revisions.join(", ")
+                ));
+            }
+            let (lead_in, note) = if start_released {
+                (
                     format!(
-                        " The holder's Work records branch {} ({THIRD_PARTY_TEXT}).",
-                        released_branches.join(", ")
-                    )
-                };
-                if !released_revisions.is_empty() {
-                    suffix.push_str(&format!(
-                        " The holder named commit {} as its pushed change: merge that commit, not just the branch tip.",
-                        released_revisions.join(", ")
-                    ));
+                        "Before editing these released files: {BRING_IN_HOLDER_CHANGE}{suffix}\n"
+                    ),
+                    String::new(),
+                )
+            } else {
+                (String::new(), format!(" {BRING_IN_HOLDER_CHANGE}{suffix}"))
+            };
+            let requester = if own_notice {
+                format!(
+                    " For your own requests (yours: true): a reply or requested_paths \"released\" is news. If the paths are released, retry agentscm_start; released_paths are free already, so start on them alone.{note} A join reply admits you only over the holder's declared scope. Resolve or withdraw the request once it is settled."
+                )
+            } else {
+                String::new()
+            };
+            let guidance = format!(
+                "Read agentscm_coordination_inbox for the full requests and replies.{holder}{requester} Reading this response does not acknowledge receipt. Page incomplete inboxes before assuming coverage."
+            );
+            // Hosts such as Claude Code pass only `structuredContent` to the model and drop
+            // `content` and `_meta` when `structuredContent` is present, so mirror the notices
+            // and guidance into extensible agent envelopes.
+            if enrich_structured && let Some(object) = value["structuredContent"].as_object_mut() {
+                let mut structured_summary = summary.clone();
+                if let Some(map) = structured_summary.as_object_mut() {
+                    if !lead_in.is_empty() {
+                        map.insert("before_editing".into(), json!(lead_in.trim_end()));
+                    }
+                    map.insert("guidance".into(), json!(&guidance));
                 }
-                let (lead_in, note) = if start_released {
-                    (
-                        format!(
-                            "Before editing these released files: {BRING_IN_HOLDER_CHANGE}{suffix}\n"
-                        ),
-                        String::new(),
-                    )
-                } else {
-                    (String::new(), format!(" {BRING_IN_HOLDER_CHANGE}{suffix}"))
-                };
-                let requester = if own_notice {
-                    format!(
-                        " For your own requests (yours: true): a reply or requested_paths \"released\" is news. If the paths are released, retry agentscm_start; released_paths are free already, so start on them alone.{note} A join reply admits you only over the holder's declared scope. Resolve or withdraw the request once it is settled."
-                    )
-                } else {
-                    String::new()
-                };
-                content.push(json!({"type":"text","text":format!("{lead_in}AgentSCM open coordination requests (third-party task titles, paths and reply notes): {summary}. Read agentscm_coordination_inbox for the full requests and replies.{holder}{requester} Reading this response does not acknowledge receipt. Page incomplete inboxes before assuming coverage.")}));
+                object.insert("coordination_notifications".into(), structured_summary);
+            }
+            if let Some(content) = value["content"].as_array_mut() {
+                content.push(json!({"type":"text","text":format!("{lead_in}AgentSCM open coordination requests (third-party task titles, paths and reply notes): {summary}. {guidance}")}));
             }
         }
         Ok(_) => {}
         Err(_) => {
             value["_meta"]["agentscm"]["coordination_delivery"] = json!({"status":"unknown"});
+            let guidance = "AgentSCM coordination inbox delivery is unknown. Retry agentscm_coordination_inbox before assuming coverage.";
+            if enrich_structured && let Some(object) = value["structuredContent"].as_object_mut() {
+                object.insert(
+                    "coordination_delivery".into(),
+                    json!({"status":"unknown","guidance":guidance}),
+                );
+            }
             if let Some(content) = value["content"].as_array_mut() {
-                content.push(json!({"type":"text","text":"AgentSCM coordination inbox delivery is unknown. Retry agentscm_coordination_inbox before assuming coverage."}));
+                content.push(json!({"type":"text","text":guidance}));
             }
         }
     }
@@ -2283,9 +2357,15 @@ async fn call(
                 )
             })
             .await
-                && let Some(content) = value["content"].as_array_mut()
             {
-                content.push(json!({"type": "text", "text": text}));
+                if enrich_structured
+                    && let Some(object) = value["structuredContent"].as_object_mut()
+                {
+                    object.insert("hub_message".into(), json!(&text));
+                }
+                if let Some(content) = value["content"].as_array_mut() {
+                    content.push(json!({"type": "text", "text": text}));
+                }
             }
         } else if native.is_none() {
             super::agent_messages::note_mcp_seen(
@@ -2979,7 +3059,7 @@ async fn call_inner(
                                 })
                                 .collect();
                             let mut result = structured(&shown(page, &principal.owner.id));
-                            attach_coordination_steps(&mut result, steps);
+                            attach_coordination_steps(&mut result, steps, false);
                             result
                         }
                         Err(error) => work_failure(&error),
@@ -3000,6 +3080,11 @@ async fn call_inner(
         let token = principal.token_id.clone();
         let outcome = match name {
             "agentscm_coordination_ack" => {
+                // Pickup reports are the hook client's Git observation over HTTP, never an
+                // agent's MCP call.
+                if arguments.is_some_and(|args| args.get("pickup").is_some()) {
+                    return Ok(invalid_args(name, "unknown field `pickup`"));
+                }
                 let request = match try_args::<CoordinationAck>(arguments) {
                     Ok(value) => value,
                     Err(error) => return Ok(invalid_args(name, &error)),
@@ -3075,7 +3160,7 @@ async fn call_inner(
                     })
                     .unwrap_or_default();
                 let mut result = structured(&shown(request, &principal.owner.id));
-                attach_coordination_steps(&mut result, steps);
+                attach_coordination_steps(&mut result, steps, false);
                 result
             }
             Err(HubError::Unauthorized) if name == "agentscm_coordination_reply" => refused_with(
@@ -5132,6 +5217,7 @@ async fn start(
                     Some(&original_start),
                     &preferred,
                 ),
+                true,
             );
         }
         attach_recovery(&mut result, recovery, detail);
@@ -5675,14 +5761,18 @@ fn coordination_steps(
     steps
 }
 
-fn attach_coordination_steps(result: &mut Value, steps: Vec<Value>) {
+fn attach_coordination_steps(result: &mut Value, steps: Vec<Value>, in_structured: bool) {
     if steps.is_empty() {
         return;
     }
-    if let Some(content) = result["content"].as_array_mut() {
-        content.push(json!({"type":"text", "text":format!("Coordination remedies (advice, not edit authority): {}", json!(steps))}));
+    let steps = json!(steps);
+    if in_structured && let Some(object) = result["structuredContent"].as_object_mut() {
+        object.insert("coordination_remedies".into(), steps.clone());
     }
-    result["_meta"]["agentscm"]["coordination_remedies"] = json!(steps);
+    if let Some(content) = result["content"].as_array_mut() {
+        content.push(json!({"type":"text", "text":format!("Coordination remedies (advice, not edit authority): {steps}")}));
+    }
+    result["_meta"]["agentscm"]["coordination_remedies"] = steps;
 }
 
 fn catchup_summary(page: Option<&CatchupPreview>) -> String {
