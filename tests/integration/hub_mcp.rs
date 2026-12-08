@@ -1919,7 +1919,10 @@ async fn an_ask_lapses_once_when_the_holder_releases_the_file() {
     let (status, _) = hub.tool(&bob, "/mcp", "agentscm_status", json!({})).await;
     assert!(
         status.contains(
-            "your ask for src/billing.rs lapsed: the session you asked no longer holds it and gave no reply."
+            "your ask for src/billing.rs lapsed: the session you asked no longer holds it and gave no reply. \
+             agentscm_start tells you whether it is free now. user1's agent session"
+        ) && status.contains(
+            "may have changed src/billing.rs. AgentSCM does not know whether it merged: fetch the base branch and check before editing."
         ),
         "{status}"
     );
@@ -2035,7 +2038,9 @@ async fn a_refused_agent_asks_and_the_holder_hands_the_file_over() {
 
     let (status, _) = call(&bob, "agentscm_status", json!({})).await;
     assert!(
-        keyless(&status).contains("user1's agent session KEY handed src/billing.rs to this session; repeating the edit applies it."),
+        keyless(&status).contains("user1's agent session KEY handed src/billing.rs to this session; repeating the edit applies it. \
+            user1's agent session KEY may have changed src/billing.rs. AgentSCM does not know whether it merged: \
+            fetch the base branch and check before editing."),
         "{status}"
     );
     let (mine, _) = call(&bob, "agentscm_ask", json!({"path": file})).await;
@@ -5337,6 +5342,171 @@ fn start_text(result: &Value) -> String {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_start_on_a_file_another_session_just_finished_says_to_bring_its_change_in() {
+    let hub = Hub::start().await;
+    let alice = hub.secret(1, "alice");
+    let bob = hub.secret(2, "bob");
+    let started = hub
+        .tool_result(
+            &alice,
+            "agentscm_start",
+            json!({"task": "edit sync", "session": "a1", "paths": ["sync.py"], "branch": "fix/sync-a1"}),
+        )
+        .await;
+    assert_eq!(started["isError"], false, "{started}");
+    let done = hub
+        .tool_result(
+            &alice,
+            "agentscm_done",
+            json!({"session": "a1", "outcome": "complete", "summary": "done"}),
+        )
+        .await;
+    assert_eq!(done["isError"], false, "{done}");
+    let step = "changed sync.py on branch \"fix/sync-a1\". AgentSCM has not seen it merge: \
+                fetch, then merge the base branch if it has that change, otherwise merge that \
+                branch, before editing.";
+    let next = hub
+        .tool_result(
+            &bob,
+            "agentscm_start",
+            json!({"task": "append sync", "session": "b1", "paths": ["sync.py"]}),
+        )
+        .await;
+    assert_eq!(next["isError"], false, "{next}");
+    assert_eq!(start_text(&next).matches(step).count(), 1, "{next}");
+    // A path is added once, so a later check of it does not repeat the step.
+    let (checked, error) = hub
+        .tool(
+            &bob,
+            "/mcp",
+            "agentscm_check",
+            json!({"session": "b1", "paths": ["sync.py"]}),
+        )
+        .await;
+    assert!(!error, "{checked}");
+    assert!(!checked.contains("has not seen it merge"), "{checked}");
+    // A file nobody held reads as before.
+    let fresh = hub
+        .tool_result(
+            &bob,
+            "agentscm_start",
+            json!({"task": "new file", "session": "b2", "paths": ["fresh.py"]}),
+        )
+        .await;
+    assert_eq!(fresh["isError"], false, "{fresh}");
+    let fresh = start_text(&fresh);
+    assert!(
+        !fresh.contains("has not seen it merge") && !fresh.contains("whether it merged"),
+        "{fresh}"
+    );
+    // The session that finished the Work is not told to bring in its own change.
+    let first = hub
+        .tool_result(
+            &alice,
+            "agentscm_start",
+            json!({"task": "own file", "session": "a3", "paths": ["own.py"], "branch": "fix/own-a3"}),
+        )
+        .await;
+    assert_eq!(first["isError"], false, "{first}");
+    let finished = hub
+        .tool_result(
+            &alice,
+            "agentscm_done",
+            json!({"session": "a3", "outcome": "complete", "summary": "done"}),
+        )
+        .await;
+    assert_eq!(finished["isError"], false, "{finished}");
+    let own = hub
+        .tool_result(
+            &alice,
+            "agentscm_start",
+            json!({"task": "more own", "session": "a3", "paths": ["own.py"]}),
+        )
+        .await;
+    assert_eq!(own["isError"], false, "{own}");
+    assert!(!start_text(&own).contains("has not seen it merge"), "{own}");
+    // Abandoned Work changed nothing to bring in.
+    let dropped = hub
+        .tool_result(
+            &alice,
+            "agentscm_start",
+            json!({"task": "try drop", "session": "a2", "paths": ["drop.py"], "branch": "fix/drop-a2"}),
+        )
+        .await;
+    let item = &dropped["structuredContent"]["work"]["item"];
+    let abandoned = hub
+        .tool_result(
+            &alice,
+            "agentscm_work_transition",
+            json!({"work_id": item["id"], "operation_id": "drop-1",
+                "generation": item["generation"], "expected_updated_seq": item["updated_seq"],
+                "session": "a2", "transition": "abandon", "reason": "not needed"}),
+        )
+        .await;
+    assert_eq!(abandoned["isError"], false, "{abandoned}");
+    let after = hub
+        .tool_result(
+            &bob,
+            "agentscm_start",
+            json!({"task": "use drop", "session": "b3", "paths": ["drop.py"]}),
+        )
+        .await;
+    assert_eq!(after["isError"], false, "{after}");
+    let after = start_text(&after);
+    assert!(
+        !after.contains("fix/drop-a2") && !after.contains("whether it merged"),
+        "{after}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_handoff_grant_names_the_branch_the_holder_recorded() {
+    let hub = Hub::start().await;
+    let alice = hub.secret(1, "alice");
+    let bob = hub.secret(2, "bob");
+    let started = hub
+        .tool_result(
+            &alice,
+            "agentscm_start",
+            json!({"task": "edit grant", "session": "a1", "paths": ["grant.py"], "branch": "fix/grant-a1"}),
+        )
+        .await;
+    assert_eq!(started["isError"], false, "{started}");
+    hub.tool_result(
+        &bob,
+        "agentscm_start",
+        json!({"task": "other", "session": "b1", "paths": ["other.py"]}),
+    )
+    .await;
+    let (asked, error) = hub
+        .tool(
+            &bob,
+            "/mcp",
+            "agentscm_ask",
+            json!({"path": "grant.py", "session": "b1"}),
+        )
+        .await;
+    assert!(!error, "{asked}");
+    let (handed, error) = hub
+        .tool(
+            &alice,
+            "/mcp",
+            "agentscm_handoff",
+            json!({"path": "grant.py", "accept": true, "session": "a1"}),
+        )
+        .await;
+    assert!(!error, "{handed}");
+    let (status, _) = hub
+        .tool(&bob, "/mcp", "agentscm_status", json!({"session": "b1"}))
+        .await;
+    assert!(
+        status.contains("handed grant.py to this session")
+            && status.contains("changed grant.py on branch \"fix/grant-a1\""),
+        "{status}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn released_waiter_start_names_the_source_revision_from_reply_or_done() {
     let hub = Hub::start().await;
     let alice = hub.secret(1, "alice");
@@ -5400,7 +5570,7 @@ async fn released_waiter_start_names_the_source_revision_from_reply_or_done() {
     assert_eq!(retry["isError"], false, "{retry}");
     let text = start_text(&retry);
     assert_eq!(
-        text.matches(&format!("The holder named commit {first} as"))
+        text.matches(&format!("at commit {first}. AgentSCM"))
             .count(),
         1,
         "{text}"
@@ -5434,11 +5604,11 @@ async fn released_waiter_start_names_the_source_revision_from_reply_or_done() {
     assert_eq!(again["isError"], false, "{again}");
     let text = start_text(&blocked("payroll.py", "append payroll", "b1").await);
     assert!(
-        text.contains(&format!("The holder named commit {second} as")),
+        text.contains(&format!("at commit {second}. AgentSCM")),
         "{text}"
     );
     assert!(
-        !text.contains(&format!("The holder named commit {first}")),
+        !text.contains(&format!("at commit {first}")),
         "the older revision is superseded: {text}"
     );
 
@@ -5471,7 +5641,7 @@ async fn released_waiter_start_names_the_source_revision_from_reply_or_done() {
     assert_eq!(done["isError"], false, "{done}");
     let text = start_text(&blocked("fuel.py", "append fuel", "b2").await);
     assert!(
-        text.contains(&format!("The holder named commit {first} as")),
+        text.contains(&format!("at commit {first}. AgentSCM")),
         "{text}"
     );
 
@@ -5488,8 +5658,8 @@ async fn released_waiter_start_names_the_source_revision_from_reply_or_done() {
         .await;
     assert_eq!(done["isError"], false, "{done}");
     let text = start_text(&blocked("tax.py", "append tax", "b3").await);
-    assert!(text.contains("records branch \"fix/tax-a3\""), "{text}");
-    assert!(!text.contains("The holder named commit"), "{text}");
+    assert!(text.contains("on branch \"fix/tax-a3\""), "{text}");
+    assert!(!text.contains("at commit"), "{text}");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -5570,14 +5740,13 @@ async fn released_waiter_start_names_branch_recorded_by_reply_or_done() {
         "{texts}"
     );
     assert_eq!(
-        texts.matches("bring in its change first").count(),
+        texts
+            .matches("otherwise merge that branch, before editing")
+            .count(),
         1,
         "{texts}"
     );
-    assert!(
-        texts.contains("records branch \"fix/payroll-a1\""),
-        "{texts}"
-    );
+    assert!(texts.contains("on branch \"fix/payroll-a1\""), "{texts}");
     let notice = &retry_b["_meta"]["agentscm"]["coordination_notifications"]["notices"][0];
     assert_eq!(
         notice["affected_agents"][0]["branch"], "fix/payroll-a1",
@@ -5636,10 +5805,7 @@ async fn released_waiter_start_names_branch_recorded_by_reply_or_done() {
         texts2.contains("Before editing these released files:"),
         "{texts2}"
     );
-    assert!(
-        texts2.contains("records branch \"fix/fuel-a2\""),
-        "{texts2}"
-    );
+    assert!(texts2.contains("on branch \"fix/fuel-a2\""), "{texts2}");
 
     // 3. Holder records branch in agentscm_done (outcome: pause) and keeps pause reply text.
     let start_a3 = hub
@@ -5871,7 +6037,7 @@ async fn mcp_notices_reach_structured_content_and_mcp_ack_rejects_pickup() {
     assert!(
         before.contains("Before editing these released files:")
             && before.contains("fix/payroll-a1")
-            && before.contains(&format!("The holder named commit {first} as")),
+            && before.contains(&format!("at commit {first}. AgentSCM")),
         "{retry}"
     );
     assert_eq!(
@@ -5961,7 +6127,7 @@ async fn mcp_notices_reach_structured_content_and_mcp_ack_rejects_pickup() {
             .as_str()
             .unwrap_or("");
     assert!(
-        resumed_before.contains(&format!("The holder named commit {second} as"))
+        resumed_before.contains(&format!("at commit {second}. AgentSCM"))
             && !resumed_before.contains(&first),
         "{resumed}"
     );

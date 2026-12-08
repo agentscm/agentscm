@@ -219,6 +219,16 @@ fn issue(facts: &IntentFacts<'_>) -> IntentIssue {
     out
 }
 
+/// The newest commit the lead recorded as pushed on the Work's latest checkpoint.
+pub(super) fn source_revision(item: &WorkItem) -> Option<String> {
+    item.current.as_ref().and_then(|c| {
+        c.source_refs.iter().rev().find_map(|r| match r {
+            SourceRef::Commit { oid, .. } => Some(oid.clone()),
+            _ => None,
+        })
+    })
+}
+
 pub(super) fn project(facts: IntentFacts<'_>) -> super::Result<WorkIntentV1> {
     let item = facts.item;
     let issue = issue(&facts);
@@ -261,12 +271,7 @@ pub(super) fn project(facts: IntentFacts<'_>) -> super::Result<WorkIntentV1> {
             .map(|s| name(s, 256, &mut cut))
             .collect(),
         branch: item.branch.as_deref().map(|s| name(s, 200, &mut cut)),
-        source_revision: item.current.as_ref().and_then(|c| {
-            c.source_refs.iter().rev().find_map(|r| match r {
-                SourceRef::Commit { oid, .. } => Some(oid.clone()),
-                _ => None,
-            })
-        }),
+        source_revision: source_revision(item),
         pr_link: facts.declared.compatibility_link.clone(),
         pr_links: facts
             .declared

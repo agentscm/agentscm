@@ -374,6 +374,9 @@ pub struct CoordinationInbox {
     /// Read-time explanatory context; absent on legacy responses and durable records.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub holder_intents: Option<super::work_intent::HolderIntents>,
+    /// Read-time, never sent: the pull request the Hub saw merge for each released holder Work.
+    #[serde(skip)]
+    pub merged_pulls: std::collections::BTreeMap<String, u64>,
     pub from: i64,
     pub through: i64,
     pub next_after: i64,

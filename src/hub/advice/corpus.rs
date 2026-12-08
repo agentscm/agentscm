@@ -199,6 +199,29 @@ fn renderers() -> Vec<(&'static str, Render)> {
             "bounded paths",
             Box::new(|_: &str, n: &str| mcp::bounded_paths(&[n.to_owned(), n.to_owned()])),
         ),
+        (
+            "sync line",
+            Box::new(|_: &str, n: &str| {
+                let prior = advice::PriorChange {
+                    who: Some(advice::lead_name(n, n)),
+                    branch: Some(n),
+                    commit: Some(n),
+                    merged_pull: None,
+                    base: Some(n),
+                };
+                let merged = advice::PriorChange {
+                    merged_pull: Some(7),
+                    ..prior.clone()
+                };
+                let paths = [n.to_owned()];
+                format!(
+                    "{} {} {}",
+                    advice::sync_line(&prior, &paths),
+                    advice::sync_line(&merged, &paths),
+                    advice::sync_line(&advice::PriorChange::default(), &paths)
+                )
+            }),
+        ),
     ]
 }
 

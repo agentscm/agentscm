@@ -1170,6 +1170,8 @@ fn handoffs_in(
                         row.get::<_, Option<String>>(8)?.as_deref(),
                     ),
                     via: Via::stored(row.get(5)?, false),
+                    branch: None,
+                    base: None,
                 },
             ))
         })?
@@ -1218,11 +1220,15 @@ fn handoffs_in(
                                  AND NOT EXISTS (SELECT 1 FROM hub_work_participants q
                                                  WHERE q.work = w.id
                                                    AND q.token = h.requester_token
-                                                   AND q.session = h.requester_session))
+                                                   AND q.session = h.requester_session)),
+                    COALESCE(hi.branch, hw.branch),
+                    hi.base
              FROM hub_handoffs h JOIN hub_agent_tokens t ON t.id = h.holder_token
              JOIN hub_users u ON u.id = t.owner
              LEFT JOIN hub_sessions hs
                ON hs.token = h.holder_token AND hs.session = h.holder_session
+             LEFT JOIN hub_intents hi ON hi.id = h.holder_intent
+             LEFT JOIN hub_work_items hw ON hw.id = h.holder_intent
              WHERE h.requester_token = ?1 AND h.requester_session = ?2
                AND h.state IN ('granted', 'declined', 'lapsed') AND h.requester_told = 0
              ORDER BY h.decided_at, h.id LIMIT ?3",
@@ -1244,6 +1250,8 @@ fn handoffs_in(
                         row.get::<_, Option<String>>(10)?.as_deref(),
                     ),
                     via: Via::stored(row.get(6)?, row.get(7)?),
+                    branch: row.get(12)?,
+                    base: row.get(13)?,
                 },
             ))
         })?

@@ -55,7 +55,7 @@ use super::work_transition::{
 #[cfg(not(unix))]
 use super::workspace::PromiseExecution;
 use super::{HubError, HubState, Result};
-use crate::third_party::{THIRD_PARTY_TEXT, ThirdPartyText};
+use crate::third_party::ThirdPartyText;
 
 const VERSIONS: [&str; 3] = ["2025-11-25", "2025-06-18", "2025-03-26"];
 const MAX_CHECK_PATHS: usize = super::session::MAX_SESSION_PATHS;
@@ -2074,6 +2074,7 @@ async fn call(
     let session = native_session.map(str::to_owned);
     let store = state.store.clone();
     let token = principal.token_id.clone();
+    let reader = principal.clone();
     let inbox = blocking(state, move || {
         let now = unix_now();
         let session = store.session_name_for(&token, session.as_deref(), now)?;
@@ -2086,7 +2087,7 @@ async fn call(
             },
             now,
         )?;
-        let page = super::hook::with_holder_branches(&*store, &token, page);
+        let page = super::hook::with_holder_branches(&*store, &reader, page);
         let own = page
             .requests
             .iter()
@@ -2142,14 +2143,19 @@ async fn call(
     match inbox {
         Ok((page, own, replied, held)) if !page.requests.is_empty() || !page.complete => {
             let page = shown(page, &principal.owner.id);
-            let (mut own_released, mut released_branches, mut released_revisions) =
-                (false, Vec::new(), Vec::new());
+            let (mut own_released, mut released_lines) = (false, Vec::<String>::new());
             let notices = page.requests.iter().filter(|request| !matches!(request.status, CoordinationStatus::Resolved | CoordinationStatus::Withdrawn))
                 .map(|request| {
+                    let whole = request.requested_paths == Some(RequestedPathsHold::Released);
                     let is_released = own.contains(&request.id)
-                        && (request.requested_paths == Some(RequestedPathsHold::Released)
-                            || !request.released_paths.is_empty());
+                        && (whole || !request.released_paths.is_empty());
                     own_released |= is_released;
+                    if is_released {
+                        let freed = if whole { &request.proposal.scope } else { &request.released_paths };
+                        for line in super::hook::bring_in_lines(&page, request, freed) {
+                            if !released_lines.contains(&line) { released_lines.push(line); }
+                        }
+                    }
                     let mut notice = json!({"request_id":request.id,"title":ThirdPartyText::new(&request.proposal.title, 120),
                     "status":request.status,"updated_seq":request.updated_seq,
                     "affected_agent_count":request.targets.len(),
@@ -2158,12 +2164,9 @@ async fn call(
                         let mut a = json!({"work_id":target.work_id,"agent":target.lead.agent,"session":target.lead.session});
                         if let Some(b) = super::hook::holder_branch(&page, &target.work_id) {
                             a["branch"] = json!(b);
-                            let q = ThirdPartyText::new(b, 120).quoted();
-                            if is_released && !released_branches.contains(&q) { released_branches.push(q); }
                         }
                         if let Some(rev) = holder_revision(&page, request, &target.work_id) {
                             a["source_revision"] = json!(rev);
-                            if is_released && !released_revisions.iter().any(|r| r == rev) { released_revisions.push(rev.to_owned()); }
                         }
                         a
                     }).collect::<Vec<_>>() });
@@ -2221,29 +2224,19 @@ async fn call(
             } else {
                 ""
             };
-            let mut suffix = if released_branches.is_empty() {
-                String::new()
+            // Freed files name what each holder changed; otherwise the general step stands.
+            let bring = if released_lines.is_empty() {
+                BRING_IN_HOLDER_CHANGE.to_owned()
             } else {
-                format!(
-                    " The holder's Work records branch {} ({THIRD_PARTY_TEXT}).",
-                    released_branches.join(", ")
-                )
+                released_lines.join(" ")
             };
-            if !released_revisions.is_empty() {
-                suffix.push_str(&format!(
-                    " The holder named commit {} as its pushed change: merge that commit, not just the branch tip.",
-                    released_revisions.join(", ")
-                ));
-            }
             let (lead_in, note) = if start_released {
                 (
-                    format!(
-                        "Before editing these released files: {BRING_IN_HOLDER_CHANGE}{suffix}\n"
-                    ),
+                    format!("Before editing these released files: {bring}\n"),
                     String::new(),
                 )
             } else {
-                (String::new(), format!(" {BRING_IN_HOLDER_CHANGE}{suffix}"))
+                (String::new(), format!(" {bring}"))
             };
             let requester = if own_notice {
                 format!(
@@ -5460,7 +5453,7 @@ fn unlinked_start(item: &WorkItem, unknown: bool) -> String {
 
 /// The commit the holder named for this request: the newest reply that carried one, else the
 /// one on its Work's latest checkpoint (set by `agentscm_done`).
-fn holder_revision<'a>(
+pub(super) fn holder_revision<'a>(
     page: &'a super::coordination::CoordinationInbox,
     request: &'a super::coordination::CoordinationRequest,
     work_id: &str,

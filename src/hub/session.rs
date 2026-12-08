@@ -777,6 +777,120 @@ pub(super) async fn announce_reading<T: Send + 'static>(
     announce_with(state, principal, call, named, incarnation, read).await
 }
 
+/// How long after another session's Work finished a start or edit of one of its files is told to
+/// bring that change in first.
+const PRIOR_HOLDER_SECONDS: i64 = 24 * 60 * 60;
+
+/// One `AgentSCM:` line per Work of another session that finished within
+/// `PRIOR_HOLDER_SECONDS` and held files this touch added, saying how to bring its change in.
+/// A path is added to a session once, so the line is not repeated on each edit. Released session
+/// intents keep no paths to match, so only Work is read. Best effort: a failed read says nothing.
+fn prior_changes(
+    store: &dyn Store,
+    principal: &Principal,
+    touched: &Touched,
+    now: i64,
+) -> Vec<String> {
+    // A handoff answer in this touch already carries the line for its file.
+    let added: Vec<&String> = touched
+        .added
+        .iter()
+        .filter(|path| !touched.handoffs.iter().any(|note| &note.path == *path))
+        .collect();
+    if added.is_empty() {
+        return Vec::new();
+    }
+    let query = super::work::WorkOverviewQuery {
+        recent_since: Some(now - PRIOR_HOLDER_SECONDS),
+        ..Default::default()
+    };
+    let overview = match store.work_overview(&principal.token_id, &query, now) {
+        Ok(overview) => overview,
+        Err(error) => {
+            super::error_envelope::log_internal(&error);
+            return Vec::new();
+        }
+    };
+    let mut seen = BTreeSet::new();
+    let mut lines = Vec::new();
+    let mut waited = None;
+    for outcome in &overview.recent {
+        let item = &outcome.item;
+        // Dropped Work changed nothing to bring in; superseded Work's change is its successor's.
+        let dropped = outcome
+            .ended
+            .as_ref()
+            .is_some_and(|ended| matches!(ended.transition.as_str(), "abandon" | "supersede"));
+        if outcome.kind != super::work::WorkOutcomeKind::Completion
+            || dropped
+            || (item.lead_token == principal.token_id && item.lead_session == touched.session)
+            || !seen.insert(item.id.clone())
+        {
+            continue;
+        }
+        let paths: Vec<String> = added
+            .iter()
+            .filter(|path| {
+                item.scope
+                    .iter()
+                    .any(|held| super::intent::overlaps(held, key_of(path)))
+            })
+            .map(|path| (*path).clone())
+            .collect();
+        if paths.is_empty() {
+            continue;
+        }
+        // A coordination request this session has open already says to bring that Work in.
+        let waited = waited.get_or_insert_with(|| waited_on(store, principal, touched, now));
+        if waited.contains(&item.id) {
+            continue;
+        }
+        let merged = super::merged_holds::work_facts(store, principal, item, now)
+            .and_then(|facts| facts.merged_pull);
+        let mut shown = item.clone();
+        super::viewer::Shown::show(&mut shown, super::viewer::Viewer(&principal.owner.id));
+        let commit = super::work_intent::source_revision(&shown);
+        let prior = advice::PriorChange {
+            who: Some(advice::lead_name(&shown.owner_login, &shown.lead_agent)),
+            branch: shown.branch.as_deref(),
+            commit: commit.as_deref(),
+            merged_pull: merged,
+            base: None,
+        };
+        lines.push(format!("AgentSCM: {}", advice::sync_line(&prior, &paths)));
+    }
+    lines
+}
+
+/// The Work this session's open coordination requests wait on (first inbox page).
+fn waited_on(
+    store: &dyn Store,
+    principal: &Principal,
+    touched: &Touched,
+    now: i64,
+) -> BTreeSet<String> {
+    use super::coordination::{CoordinationInboxQuery, CoordinationStatus};
+    let query = CoordinationInboxQuery {
+        session: Some(touched.session.clone()),
+        ..Default::default()
+    };
+    let Ok(page) = store.coordination_inbox(&principal.token_id, &query, now) else {
+        return BTreeSet::new();
+    };
+    page.requests
+        .iter()
+        .filter(|request| {
+            request.requester.token == principal.token_id
+                && request.requester.session == touched.session
+                && !matches!(
+                    request.status,
+                    CoordinationStatus::Resolved | CoordinationStatus::Withdrawn
+                )
+        })
+        .flat_map(|request| request.targets.iter().map(|target| target.work_id.clone()))
+        .collect()
+}
+
 async fn announce_with<T: Send + 'static>(
     state: &HubState,
     principal: &Principal,
@@ -787,7 +901,8 @@ async fn announce_with<T: Send + 'static>(
 ) -> Result<(Advice, T)> {
     let store = state.store.clone();
     let token = principal.token_id.clone();
-    let (touched, read, holder_intents) = blocking(state, move || {
+    let caller = principal.clone();
+    let (touched, read, holder_intents, prior) = blocking(state, move || {
         let touched = store.touch_session_named_with_transport(
             &token,
             &call,
@@ -796,6 +911,7 @@ async fn announce_with<T: Send + 'static>(
             unix_now(),
         )?;
         let read = read(&*store, &touched);
+        let prior = prior_changes(&*store, &caller, &touched, unix_now());
         let holder_intents = if touched.denied.is_empty() && touched.overlaps.is_empty() {
             None
         } else {
@@ -810,7 +926,7 @@ async fn announce_with<T: Send + 'static>(
                 unix_now(),
             ))
         };
-        Ok((touched, read, holder_intents))
+        Ok((touched, read, holder_intents, prior))
     })
     .await?;
     wake_notice_waiters(&NOTICES, &touched);
@@ -844,7 +960,7 @@ async fn announce_with<T: Send + 'static>(
         }
         text.push_str(&unknown);
     }
-    for note in &touched.lead_notes {
+    for note in touched.lead_notes.iter().chain(&prior) {
         if !text.is_empty() {
             text.push('\n');
         }

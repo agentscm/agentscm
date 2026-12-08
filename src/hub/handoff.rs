@@ -141,6 +141,9 @@ pub struct HandoffNote {
     /// Whether the other side's person asked or answered from the Hub's web pages or Slack, not
     /// their agent.
     pub via: Via,
+    /// For an answer: the branch and base the holder's intent or Work recorded, if any.
+    pub branch: Option<String>,
+    pub base: Option<String>,
 }
 
 /// One handoff as its owner sees it on the Hub's web pages: either side may be their agent.

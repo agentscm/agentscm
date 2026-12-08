@@ -575,7 +575,7 @@ async fn hook(
                             },
                             now,
                         )?;
-                        Ok((session, with_holder_branches(&*store, &id, page)))
+                        Ok((session, with_holder_branches(&*store, &scope, page)))
                     },
                 )
             })
@@ -709,33 +709,14 @@ async fn hook(
                                         });
                                     format!(" Reply {}{note}.", response_kind_name(reply.kind))
                                 });
-                            // The branch each holder's Work recorded, so the waiter knows what to
-                            // bring in even when the holder's note does not name it.
-                            let branches: Vec<String> = request
-                                .targets
-                                .iter()
-                                .filter_map(|target| {
-                                    page.holder_intents
-                                        .as_ref()?
-                                        .items
-                                        .iter()
-                                        .find(|item| item.work_id == target.work_id)?
-                                        .intent
-                                        .as_ref()?
-                                        .branch
-                                        .as_deref()
-                                        .map(|branch| ThirdPartyText::new(branch, 120).quoted())
-                                })
-                                .collect();
-                            let bring = if branches.is_empty() {
-                                super::mcp::BRING_IN_HOLDER_CHANGE.to_string()
+                            // What each holder changed and whether it merged, so the waiter knows
+                            // what to bring in even when the holder's note does not name it.
+                            let freed = if released {
+                                &request.proposal.scope
                             } else {
-                                format!(
-                                    "{} The holder's Work records branch {} ({THIRD_PARTY_TEXT}).",
-                                    super::mcp::BRING_IN_HOLDER_CHANGE,
-                                    branches.join(", ")
-                                )
+                                &request.released_paths
                             };
+                            let bring = bring_in_lines(&page, request, freed).join(" ");
                             let partial_paths = if request.requested_paths
                                 == Some(RequestedPathsHold::Held)
                                 && !request.released_paths.is_empty()
@@ -1123,7 +1104,7 @@ type Delivered = (Principal, String, Result<CoordinationInbox, HubError>);
 
 /// Reads the touched session's coordination inbox inside the touch's own store hop.
 fn read_inbox(
-    token: String,
+    principal: Principal,
 ) -> impl FnOnce(&dyn Store, &Touched) -> (String, Result<CoordinationInbox, HubError>) + Send + 'static
 {
     move |store, touched| {
@@ -1132,19 +1113,21 @@ fn read_inbox(
             ..Default::default()
         };
         let page = store
-            .coordination_inbox(&token, &query, unix_now())
-            .map(|page| with_holder_branches(store, &token, page));
+            .coordination_inbox(&principal.token_id, &query, unix_now())
+            .map(|page| with_holder_branches(store, &principal, page));
         (touched.session.clone(), page)
     }
 }
 
 /// Reads the holders' intents for requests whose paths were freed, so the requester's line can
-/// name the branch that holds the change to bring in. Other pages skip the extra reads.
+/// name the branch that holds the change to bring in, and the pull request the Hub saw merge for
+/// each. Other pages skip the extra reads.
 pub(super) fn with_holder_branches(
     store: &dyn Store,
-    token: &str,
+    principal: &Principal,
     mut page: CoordinationInbox,
 ) -> CoordinationInbox {
+    let token = principal.token_id.as_str();
     let ids: Vec<String> = page
         .requests
         .iter()
@@ -1155,7 +1138,20 @@ pub(super) fn with_holder_branches(
         .flat_map(|request| request.targets.iter().map(|target| target.work_id.clone()))
         .collect();
     if !ids.is_empty() {
-        page.holder_intents = Some(super::work_intent::holders(store, token, ids, unix_now()));
+        let now = unix_now();
+        for id in &ids {
+            let merged = store
+                .work_get(token, id, now)
+                .ok()
+                .flatten()
+                .and_then(|item| {
+                    super::merged_holds::work_facts(store, principal, &item, now)?.merged_pull
+                });
+            if let Some(pull) = merged {
+                page.merged_pulls.insert(id.clone(), pull);
+            }
+        }
+        page.holder_intents = Some(super::work_intent::holders(store, token, ids, now));
     }
     page
 }
@@ -1268,6 +1264,33 @@ fn holder_intent<'a>(
 
 pub(super) fn holder_branch<'a>(page: &'a CoordinationInbox, work_id: &str) -> Option<&'a str> {
     holder_intent(page, work_id)?.branch.as_deref()
+}
+
+/// One sentence per holder of `request` (the first three, as the notices list them) telling the
+/// requester to bring in that holder's change to `paths` before editing.
+pub(super) fn bring_in_lines(
+    page: &CoordinationInbox,
+    request: &CoordinationRequest,
+    paths: &[String],
+) -> Vec<String> {
+    request
+        .targets
+        .iter()
+        .take(3)
+        .map(|target| {
+            let prior = super::advice::PriorChange {
+                who: Some(super::advice::lead_name(
+                    &target.lead.login,
+                    &target.lead.agent,
+                )),
+                branch: holder_branch(page, &target.work_id),
+                commit: super::mcp::holder_revision(page, request, &target.work_id),
+                merged_pull: page.merged_pulls.get(&target.work_id).copied(),
+                base: None,
+            };
+            super::advice::sync_line(&prior, paths)
+        })
+        .collect()
 }
 
 async fn authenticate(
@@ -2013,7 +2036,7 @@ impl Call {
                     &principal,
                     call(self.paths.clone()),
                     incarnation.clone(),
-                    read_inbox(principal.token_id.clone()),
+                    read_inbox(principal.clone()),
                 )
                 .await;
                 let advice = match touched {
@@ -2278,7 +2301,7 @@ impl Call {
                     Ok((briefing, overview, catchup))
                 })
                 .await;
-                let inbox = read_inbox(principal.token_id.clone());
+                let inbox = read_inbox(principal.clone());
                 let (advice, (session, page)) = announce_reading(
                     state,
                     &principal,

@@ -1638,12 +1638,13 @@ async fn requests_reach_the_prompted_session_and_subagents_get_a_pointer() {
         );
         // The holder's change is not in the waiter's checkout yet.
         assert!(
-            text_at(&answer, CLAUDE_CONTEXT).contains("bring in its change first"),
+            text_at(&answer, CLAUDE_CONTEXT)
+                .contains("otherwise merge that branch, before editing"),
             "{answer}"
         );
         // It names the branch the holder's Work records, although the holder's note did not.
         assert!(
-            text_at(&answer, CLAUDE_CONTEXT).contains("records branch \"fix/widget\""),
+            text_at(&answer, CLAUDE_CONTEXT).contains("on branch \"fix/widget\""),
             "{answer}"
         );
     }
@@ -2363,7 +2364,9 @@ async fn a_partial_release_shows_once_per_released_set() {
     let context = |answer: &Value| text_at(answer, CLAUDE_CONTEXT).to_owned();
     let first = context(&hub.hook("claude", &other, &prompt));
     assert!(
-        first.contains("src/a.rs from your request are free now"),
+        first.contains("src/a.rs from your request are free now")
+            && first
+                .contains("may have changed src/a.rs. AgentSCM does not know whether it merged"),
         "{first}"
     );
     assert_eq!(hub.hook("claude", &other, &prompt), json!({}));

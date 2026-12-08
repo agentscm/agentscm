@@ -380,10 +380,14 @@ fn handoff_line(note: &HandoffNote) -> String {
                  reason). The request lapses after 30 minutes."
             )
         }
-        "grant" => format!("{who} handed {path} to this session; repeating the edit applies it."),
+        "grant" => format!(
+            "{who} handed {path} to this session; repeating the edit applies it. {}",
+            note_sync(note)
+        ),
         "lapse" => format!(
             "your ask for {path} lapsed: the session you asked no longer holds it and gave no \
-             reply. agentscm_start tells you whether it is free now."
+             reply. agentscm_start tells you whether it is free now. {}",
+            note_sync(note)
         ),
         "lapse_held" => format!(
             "your ask for {path} lapsed: the session you asked no longer holds it, and another \
@@ -403,6 +407,77 @@ fn handoff_line(note: &HandoffNote) -> String {
             )
         }
     }
+}
+
+/// The sync sentence for the holder a handoff note names. A lapse to another holder gets none:
+/// that file is not free to edit yet.
+fn note_sync(note: &HandoffNote) -> String {
+    let prior = PriorChange {
+        who: Some(party_name(&note.login, &note.agent, &note.other)),
+        branch: note.branch.as_deref(),
+        base: note.base.as_deref(),
+        ..PriorChange::default()
+    };
+    sync_line(&prior, std::slice::from_ref(&note.path))
+}
+
+/// What the Hub knows of the change a previous holder of some files made. `who` is already
+/// rendered (`lead_name`, `party_name`); `merged_pull` is set only on a merge the Hub observed.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct PriorChange<'a> {
+    pub who: Option<String>,
+    pub branch: Option<&'a str>,
+    pub commit: Option<&'a str>,
+    pub merged_pull: Option<u64>,
+    pub base: Option<&'a str>,
+}
+
+/// `bob's Claude Code`: the lead of a Work, as a coordination refusal names it.
+pub(super) fn lead_name(login: &str, agent: &str) -> String {
+    format!("{}'s {}", ascii_name(login), ascii_name(&agent_name(agent)))
+}
+
+/// The one sentence telling an agent let through to files another agent held to bring in that
+/// holder's change before editing them.
+pub(super) fn sync_line(prior: &PriorChange<'_>, paths: &[String]) -> String {
+    let paths_text = specs(&json!(paths));
+    let base = prior.base.map_or("the base branch".into(), |base| {
+        ThirdPartyText::name(base, NAME_CHARS).to_string()
+    });
+    let who = prior.who.as_deref();
+    if let Some(pull) = prior.merged_pull {
+        let it = if paths.len() == 1 { "it" } else { "them" };
+        return format!(
+            "{} changed {paths_text} (pull request #{pull}, merged). Fetch and merge or rebase \
+             onto {base} before editing {it}.",
+            who.unwrap_or("The previous holder")
+        );
+    }
+    let branch = prior
+        .branch
+        .map(|branch| ThirdPartyText::name(branch, PATH_CHARS).quoted());
+    let commit = prior
+        .commit
+        .map(|commit| ThirdPartyText::name(commit, NAME_CHARS));
+    let (at, that) = match (branch, commit) {
+        (None, None) => {
+            return format!(
+                "{} may have changed {paths_text}. AgentSCM does not know whether it merged: \
+                 fetch {base} and check before editing.",
+                who.unwrap_or("The previous holder")
+            );
+        }
+        (Some(branch), None) => (format!("on branch {branch}"), "branch"),
+        (Some(branch), Some(commit)) => {
+            (format!("on branch {branch} at commit {commit}"), "commit")
+        }
+        (None, Some(commit)) => (format!("at commit {commit}"), "commit"),
+    };
+    format!(
+        "{} changed {paths_text} {at}. AgentSCM has not seen it merge: fetch, then merge \
+         {base} if it has that change, otherwise merge that {that}, before editing.",
+        who.unwrap_or("The previous holder")
+    )
 }
 
 /// Third-party text for the refusal reason: only ASCII letters, digits, space and a few
@@ -1101,6 +1176,8 @@ mod tests {
                 kind: Some("Codex".into()),
             },
             via: Via::Agent,
+            branch: None,
+            base: None,
         }
     }
 
@@ -1110,7 +1187,9 @@ mod tests {
         from_hub.via = Via::Hub;
         assert_eq!(
             handoff_line(&from_hub),
-            "amy (from the Hub's web page, for their agent Codex) handed src/a.rs to this session; repeating the edit applies it."
+            "amy (from the Hub's web page, for their agent Codex) handed src/a.rs to this session; repeating the edit applies it. \
+             amy's Codex session 01234567 may have changed src/a.rs. AgentSCM does not know whether it merged: \
+             fetch the base branch and check before editing."
         );
     }
 
@@ -1146,7 +1225,9 @@ mod tests {
                  Options: if this session is done with src/a.rs or can work on other files first, hand it over \
                  (agentscm_handoff with path \"src/a.rs\", accept true and session \"sess-1\"); otherwise keep it \
                  (accept false, with a one-line reason). The request lapses after 30 minutes.\n\
-                 AgentSCM: amy's Codex session 01234567 handed src/a.rs to this session; repeating the edit applies it.\n\
+                 AgentSCM: amy's Codex session 01234567 handed src/a.rs to this session; repeating the edit applies it. \
+                 amy's Codex session 01234567 may have changed src/a.rs. AgentSCM does not know whether it merged: \
+                 fetch the base branch and check before editing.\n\
                  AgentSCM: amy's Codex session 01234567 keeps src/a.rs for now. Options, in order: work on \
                  something else first; repeat the same edit only if their task text shows your change leaves \
                  their lines alone.\n\
@@ -1167,6 +1248,67 @@ mod tests {
             "{text}"
         );
         assert!(!block.contains("handed src/a.rs"), "{text}");
+        // A grant or lapse names the holder's branch and base when its intent or Work kept them;
+        // a lapse to another holder and a decline carry no sync step.
+        let mut grant = note("grant", None);
+        (grant.branch, grant.base) = (Some("fix/a".into()), Some("main".into()));
+        assert!(handoff_line(&grant).ends_with(
+            "amy's Codex session 01234567 changed src/a.rs on branch \"fix/a\". AgentSCM has not \
+             seen it merge: fetch, then merge main if it has that change, otherwise merge that branch, \
+             before editing."
+        ));
+        assert!(handoff_line(&note("lapse", None)).contains("fetch the base branch and check"));
+        for kind in ["lapse_held", "decline", "request"] {
+            assert!(
+                !handoff_line(&note(kind, None)).contains("before editing"),
+                "{kind}"
+            );
+        }
+    }
+
+    #[test]
+    fn the_sync_line_says_only_what_the_hub_knows() {
+        let paths = ["src/a.rs".to_owned()];
+        let who = || Some("bob's Codex".to_owned());
+        let merged = PriorChange {
+            who: who(),
+            branch: Some("fix/a"),
+            commit: Some("abc123"),
+            merged_pull: Some(42),
+            base: Some("main"),
+        };
+        assert_eq!(
+            sync_line(&merged, &paths),
+            "bob's Codex changed src/a.rs (pull request #42, merged). Fetch and merge or rebase onto \
+             main before editing it."
+        );
+        let open = PriorChange {
+            merged_pull: None,
+            ..merged.clone()
+        };
+        assert_eq!(
+            sync_line(&open, &paths),
+            "bob's Codex changed src/a.rs on branch \"fix/a\" at commit abc123. AgentSCM has not seen \
+             it merge: fetch, then merge main if it has that change, otherwise merge that commit, \
+             before editing."
+        );
+        let commit_only = PriorChange {
+            who: who(),
+            commit: Some("abc123"),
+            ..PriorChange::default()
+        };
+        assert!(sync_line(&commit_only, &paths).contains("at commit abc123. AgentSCM has not seen it merge: fetch, then merge the base branch if it has that change, otherwise merge that commit,"));
+        assert_eq!(
+            sync_line(&PriorChange::default(), &paths),
+            "The previous holder may have changed src/a.rs. AgentSCM does not know whether it \
+             merged: fetch the base branch and check before editing."
+        );
+        // Several files read as one sentence.
+        let two = ["a.rs".to_owned(), "b.rs".to_owned()];
+        assert!(sync_line(&merged, &two).contains("changed a.rs, b.rs (pull request #42, merged)"));
+        assert!(sync_line(&merged, &two).ends_with("before editing them."));
+        // No previous holder, no line: warn adds nothing for a touch without one.
+        assert_eq!(warn(&touched(vec![], vec![]), &[], 0).0, "");
     }
 
     #[test]

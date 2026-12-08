@@ -884,6 +884,7 @@ fn coordination_page(
     }
     Ok(CoordinationInbox {
         holder_intents: None,
+        merged_pulls: Default::default(),
         from: after,
         through,
         next_after,
