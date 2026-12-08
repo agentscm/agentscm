@@ -66,6 +66,13 @@ impl Hub {
     }
 
     async fn start_with(observer: Option<tokio::sync::mpsc::Sender<ToolCompletion>>) -> Self {
+        Self::start_with_access(observer, None).await
+    }
+
+    async fn start_with_access(
+        observer: Option<tokio::sync::mpsc::Sender<ToolCompletion>>,
+        access: Option<Arc<dyn agentscm::hub::access::Access>>,
+    ) -> Self {
         let dir = TempDir::new().unwrap();
         let url = format!("sqlite://{}", dir.path().join("hub.sqlite").display());
         let store = store::open(&url).unwrap();
@@ -73,6 +80,10 @@ impl Hub {
         let state = HubState::new(store.clone(), Arc::new(objects));
         let state = match observer {
             Some(observer) => state.with_mcp_tool_observer(observer),
+            None => state,
+        };
+        let state = match access {
+            Some(access) => state.with_access(access),
             None => state,
         };
         let app = router(state);
@@ -346,6 +357,74 @@ async fn addressed_owner_notice_http_and_mcp_keep_status_and_authority_separate(
         .await;
     assert_eq!(sender_status["structuredContent"]["acknowledged"], true);
     assert_eq!(sender_status["structuredContent"]["delivered"], false);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_owner_notice_needs_a_recipient_with_a_grant_on_the_senders_repository() {
+    use agentscm::hub::access::{Access, Grant, Level};
+    use agentscm::hub::connection::ConnectedRepository;
+
+    /// Grants each forge user the one repository id the test names.
+    struct Grants;
+    impl Access for Grants {
+        fn grants(&self, user: &store::User) -> agentscm::hub::Result<Option<Vec<Grant>>> {
+            let repository_id = match user.identity.user_id {
+                9801 | 9802 => 70,
+                _ => 71,
+            };
+            Ok(Some(vec![Grant {
+                repository: ConnectedRepository {
+                    id: format!("rep_{repository_id}"),
+                    connection: "synthetic".into(),
+                    host: "github.com".into(),
+                    repository_id,
+                    full_name: REPO.into(),
+                    node_id: None,
+                    installation_id: None,
+                    pulls_etag: None,
+                },
+                level: Level::Contribute,
+            }]))
+        }
+    }
+    let hub = Hub::start_with_access(None, Some(Arc::new(Grants))).await;
+    let user = |id: i64, login: &str| {
+        let identity = ForgeIdentity {
+            provider: "github".into(),
+            host: "github.com".into(),
+            user_id: id,
+        };
+        hub.store.upsert_user(&identity, login).unwrap()
+    };
+    let (sender, inside, outside) = (user(9801, "sender"), user(9802, "in"), user(9803, "out"));
+    let (_, secret, _) =
+        mint_bound_agent_token(&*hub.store, &sender.id, "agent", REPO, 70, 3600, false).unwrap();
+    let body = |recipient: &store::User, key: &str| {
+        json!({"idempotency_key":key, "source_id":key, "target":{"owner":recipient.id},
+            "body":"Please review.", "route":"private"})
+    };
+    let post = |body: Value| {
+        hub.client
+            .post(format!("{}/v1/hub/owner-notices", hub.base))
+            .bearer_auth(secret.expose())
+            .header("content-type", "application/json")
+            .body(body.to_string())
+            .send()
+    };
+    assert_eq!(
+        post(body(&outside, "http-out")).await.unwrap().status(),
+        401
+    );
+    assert_eq!(post(body(&inside, "http-in")).await.unwrap().status(), 200);
+    let send = |recipient: &store::User, key: &str| {
+        hub.tool_result(
+            secret.expose(),
+            "agentscm_owner_notice_send",
+            body(recipient, key),
+        )
+    };
+    assert_eq!(send(&outside, "mcp-out").await["isError"], true);
+    assert_eq!(send(&inside, "mcp-in").await["isError"], false);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

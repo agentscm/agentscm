@@ -5,6 +5,7 @@ use axum::routing::{get, post};
 use axum::{Json, Router};
 use serde::{Deserialize, Serialize};
 
+use super::access;
 use super::http::{ApiError, Authenticated, JsonBody, Reader, blocking};
 use super::notices::{
     NewOwnerNotice, OwnerNotice, OwnerNoticePage, OwnerNoticeRecipient, OwnerNoticeRecipientStatus,
@@ -148,6 +149,21 @@ async fn resolve_target(
     if user.identity.provider != principal.owner.identity.provider
         || user.identity.host != principal.owner.identity.host
     {
+        return Err(HubError::Unauthorized);
+    }
+    // With an access embedder the recipient must hold a grant on the sender's repository;
+    // the refusal matches an unknown recipient so a user id elsewhere is not revealed.
+    let reachable = match access::decide(state, &user).await? {
+        access::Decision::HubRules => true,
+        access::Decision::Refused => false,
+        access::Decision::Granted(grants) => access::token_level(
+            &grants,
+            &principal.owner.identity.host,
+            principal.repository_id,
+        )
+        .is_some(),
+    };
+    if !reachable {
         return Err(HubError::Unauthorized);
     }
     recipient(user)
