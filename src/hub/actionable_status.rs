@@ -5201,6 +5201,7 @@ mod tests {
                 via: None,
                 released_paths: Vec::new(),
                 source_revision: None,
+                pickup: None,
                 created_at: 100,
                 seq: 2,
             });

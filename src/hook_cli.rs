@@ -972,6 +972,7 @@ async fn call_hub(
     // One line for the agent's context about this computer's connection, when there is news.
     let mut note = None;
     let mut checkout_id = None;
+    let mut checkout_dir: Option<PathBuf> = None;
     let (url, token, repo, root, endpoint_agent, outbound, client_connection, report_completion) =
         if plugin_route {
             let mut routed = match route_client(&agent, &payload) {
@@ -1046,6 +1047,9 @@ async fn call_hub(
                 || matches!(payload["hook_event_name"].as_str(), Some("PostToolUse"))
             {
                 checkout_id = hook_checkout_id(&routed.checkout);
+            }
+            if !routed.edits.is_empty() {
+                checkout_dir = Some(routed.checkout.clone());
             }
             let conflicted = unmerged(&routed.checkout, &routed.edits, deadline);
             if !conflicted.is_empty() {
@@ -1191,6 +1195,7 @@ async fn call_hub(
                 && client_connection
                     .as_ref()
                     .is_some_and(|connection| connection.owned_token_id.is_some()),
+            pickup: plugin_route && end_contexts.is_none() && checkout_dir.is_some(),
             token: token.to_owned(),
             root: root.as_deref().and_then(Path::to_str).map(str::to_owned),
             checkout_id: checkout_id.clone(),
@@ -1226,6 +1231,23 @@ async fn call_hub(
                 && let (Some(connection), Some(expected)) = (&client_connection, &native_context)
             {
                 let _ = crate::client_cooperation::finish_hook(connection, expected).await;
+            }
+            let mut reply = reply;
+            let handoff = reply
+                .as_object_mut()
+                .and_then(|reply| reply.remove("agentscm_handoff"));
+            if let (Some(handoff), Some(dir), Some(connection), Some(session)) = (
+                handoff,
+                &checkout_dir,
+                &client_connection,
+                session_of(&payload),
+            ) && let Some(line) =
+                handoff_note(&handoff, &token, &connection.hub, session, dir, deadline).await
+            {
+                note = Some(match note {
+                    Some(note) => format!("{note}\n{line}"),
+                    None => line,
+                });
             }
             let reply = match table(&agent) {
                 _ if agent == "gemini" && plugin_route => gemini_reply(reply, &payload),
@@ -1424,6 +1446,91 @@ fn branch_advisory_at(
         snapshot.observed_at, snapshot.head, snapshot.base_name, snapshot.base_commit,
         if snapshot.incomplete { ", incomplete" } else { "" }, lines.join("; "),
     ))
+}
+
+/// What this checkout holds of the commit a holder handed off for the edited files, as a line
+/// for the agent when it is missing or not merged, and the Hub told when that differs from what
+/// it already has. Advisory: the edit goes ahead, and Git being unable to say is said, not hidden.
+#[cfg(unix)]
+async fn handoff_note(
+    handoff: &Value,
+    token: &str,
+    hub: &str,
+    session: &str,
+    checkout: &Path,
+    deadline: Instant,
+) -> Option<String> {
+    use agentscm::hub::coordination::{CoordinationAck, PickupReport, PickupState};
+    let field = |name: &str| handoff[name].as_str();
+    let revision = field("revision")?.to_owned();
+    // The text goes into the agent's context and the slice below needs the full length.
+    if !matches!(revision.len(), 40 | 64) || !revision.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return None;
+    }
+    let (git, dir) = (git_exe(), checkout.to_owned());
+    let until = deadline.min(Instant::now() + Duration::from_millis(700));
+    let check = revision.clone();
+    let state = tokio::task::spawn_blocking(move || {
+        agentscm::git_collisions::pickup(&git, &dir, &check, until)
+    })
+    .await
+    .ok()?;
+    if field("pickup") != Some(state.as_str()) {
+        let report = CoordinationAck {
+            request_id: field("request_id")?.to_owned(),
+            target_work_id: None,
+            session: session.to_owned(),
+            expected_updated_seq: 0,
+            pickup: Some(PickupReport {
+                response_id: field("response_id")?.to_owned(),
+                source_revision: revision.clone(),
+                state,
+            }),
+        };
+        if let Ok(client) = forge_http::client() {
+            let request = client
+                .post(format!("{hub}/v1/hub/standup/coordination/ack"))
+                .bearer_auth(token)
+                .header(reqwest::header::CONTENT_TYPE, "application/json")
+                .body(serde_json::to_vec(&report).ok()?);
+            let _ = tokio::time::timeout(
+                deadline
+                    .saturating_duration_since(Instant::now())
+                    .min(Duration::from_millis(500)),
+                send(request, REPLY_BYTES),
+            )
+            .await;
+        }
+    }
+    let short = &revision[..12];
+    let branch = field("branch").map(|name| agentscm::third_party::ThirdPartyText::name(name, 120));
+    Some(match (state, branch) {
+        (PickupState::Observed, _) => return None,
+        (PickupState::MissingObject, Some(branch)) => format!(
+            "AgentSCM: the holder's commit {short} is not in this checkout. Run `git fetch <remote> {branch}` then `git merge {revision}`, then edit; if it will not fetch, ask the holder. This edit is allowed."
+        ),
+        (PickupState::MissingObject, None) => format!(
+            "AgentSCM: the holder's commit {short} is not in this checkout and no branch was named. Ask the holder where it is pushed, then `git merge {revision}`. This edit is allowed."
+        ),
+        (PickupState::NotIncorporated, _) => format!(
+            "AgentSCM: the holder's commit {short} is in this checkout but this branch does not contain it. Run `git merge {revision}`, then edit. This edit is allowed."
+        ),
+        (PickupState::Unavailable, _) => format!(
+            "AgentSCM: could not check whether this checkout has the holder's commit {short}. Run `git merge-base --is-ancestor {revision} HEAD`; if it fails, `git merge {revision}`. This edit is allowed."
+        ),
+    })
+}
+
+#[cfg(not(unix))]
+async fn handoff_note(
+    _: &Value,
+    _: &str,
+    _: &str,
+    _: &str,
+    _: &Path,
+    _: Instant,
+) -> Option<String> {
+    None
 }
 
 /// The Git executable for the bounded local queries, which take an absolute path.
@@ -2377,6 +2484,7 @@ pub(crate) async fn forward_questions(
         repo: Some(connection.repo.clone()),
         client: Some(client_config::onboarding_client(&connection.root, &token)),
         auth_status: false,
+        pickup: false,
         token,
         root: None,
         checkout_id: None,
@@ -6224,6 +6332,7 @@ mod tests {
             checkout_id: None,
             client: None,
             auth_status: false,
+            pickup: false,
             report_completion: false,
             report: None,
             body: serde_json::to_vec(&routed.payload).unwrap(),

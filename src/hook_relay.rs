@@ -107,6 +107,9 @@ pub struct HookRequest {
     pub client: Option<String>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub auth_status: bool,
+    /// The client checks a handed-off commit itself (`hook::PICKUP_HEADER`).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub pickup: bool,
     pub report_completion: bool,
     /// The hook client's measure of its earlier calls (`hook_overhead::REPORT_HEADER`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -151,6 +154,9 @@ impl HookRequest {
         }
         if self.auth_status {
             request = request.header(crate::hub::hook::AUTH_STATUS_HEADER, "1");
+        }
+        if self.pickup {
+            request = request.header(crate::hub::hook::PICKUP_HEADER, "1");
         }
         if self.report_completion {
             request = request.header(crate::hub::insights::COMPLETION_HEADER, "true");

@@ -9,7 +9,8 @@ use agentscm::hub::coordination::{
     CoordinationAck, CoordinationAcknowledgement, CoordinationAgent, CoordinationInboxQuery,
     CoordinationListQuery, CoordinationProposal, CoordinationReply, CoordinationRequest,
     CoordinationResolve, CoordinationResponse, CoordinationResponseKind, CoordinationStatus,
-    CoordinationTarget, CoordinationWithdraw, CoordinationWithdrawTarget,
+    CoordinationTarget, CoordinationWithdraw, CoordinationWithdrawTarget, PickupReport,
+    PickupState,
 };
 use agentscm::hub::session::SessionCall;
 use agentscm::hub::store::{self, ForgeIdentity, Store, mint_bound_agent_token, unix_now};
@@ -335,6 +336,7 @@ fn durable_refusal_replays_on_both_stores(db: &Db) {
         target_work_id: Some(request.targets[0].work_id.clone()),
         session: "incumbent-session".into(),
         expected_updated_seq: request.updated_seq,
+        pickup: None,
     };
     let acknowledged = store.coordination_ack(&incumbent, &ack, now + 4).unwrap();
     let replayed_ack = store.coordination_ack(&incumbent, &ack, now + 5).unwrap();
@@ -2336,6 +2338,7 @@ fn maximum_projected_coordination_request_fits_the_json_budget() {
             note: Some("n".repeat(500)),
             via: None,
             source_revision: None,
+            pickup: None,
             created_at: index,
             seq: index,
         })
@@ -2466,6 +2469,7 @@ fn requester_sees_reply_and_release(db: &Db) {
         target_work_id: Some(request.targets[0].work_id.clone()),
         session: "holder-session".into(),
         expected_updated_seq: request.updated_seq,
+        pickup: None,
     };
     let acknowledged = store.coordination_ack(&holder, &ack, now + 3).unwrap();
     store
@@ -2670,6 +2674,7 @@ fn requester_acts_through_a_session_alias(db: &Db) {
                 target_work_id: None,
                 session: "native".into(),
                 expected_updated_seq: request.updated_seq,
+                pickup: None,
             },
             now + 3,
         )
@@ -2694,6 +2699,7 @@ fn requester_acts_through_a_session_alias(db: &Db) {
                 target_work_id: None,
                 session: "native".into(),
                 expected_updated_seq: acknowledged.updated_seq,
+                pickup: None,
             },
             now + 5,
         )
@@ -2759,6 +2765,7 @@ fn requester_keeps_its_request_after_a_lead_credential_carries(db: &Db) {
                 target_work_id: None,
                 session: "requester-session".into(),
                 expected_updated_seq: request.updated_seq,
+                pickup: None,
             },
             now + 1,
         )
@@ -2809,6 +2816,7 @@ fn requester_keeps_its_request_after_a_lead_credential_carries(db: &Db) {
                 target_work_id: None,
                 session: "requester-session".into(),
                 expected_updated_seq: request.updated_seq,
+                pickup: None,
             },
             now + 4,
         )
@@ -4208,6 +4216,77 @@ parity_case!(
     a_reply_stores_its_source_revision_once
 );
 
+fn a_requester_reports_what_its_checkout_holds_of_the_handed_off_commit(db: &Db) {
+    let store = db.open();
+    let (holder, requester, _, request, now) =
+        holder_and_request(&*store, &FILES[..2], &FILES[..2]);
+    let mut reply = release_reply(&request, CoordinationResponseKind::Handover, &FILES[..2]);
+    reply.source_revision = Some("c".repeat(40));
+    let answered = store.coordination_reply(&holder, &reply, now + 2).unwrap();
+    let response = answered.responses[0].id.clone();
+    assert!(answered.responses[0].pickup.is_none());
+    let report = |state, revision: &str| CoordinationAck {
+        request_id: request.id.clone(),
+        target_work_id: None,
+        session: "asker".into(),
+        expected_updated_seq: 0,
+        pickup: Some(PickupReport {
+            response_id: response.clone(),
+            source_revision: revision.into(),
+            state,
+        }),
+    };
+    let first = report(PickupState::MissingObject, &"c".repeat(40));
+    let stored = store.coordination_ack(&requester, &first, now + 3).unwrap();
+    let pickup = stored.responses[0].pickup.clone().unwrap();
+    assert_eq!(
+        (pickup.state, pickup.at),
+        (PickupState::MissingObject, now + 3)
+    );
+    // The same state again keeps its first time; a different one replaces it.
+    let again = store.coordination_ack(&requester, &first, now + 4).unwrap();
+    assert_eq!(again.responses[0].pickup.as_ref().unwrap().at, now + 3);
+    let merged = report(PickupState::Observed, &"c".repeat(40));
+    let seen = store
+        .coordination_ack(&requester, &merged, now + 5)
+        .unwrap();
+    assert_eq!(
+        seen.responses[0].pickup.as_ref().unwrap().state,
+        PickupState::Observed
+    );
+    // Observed is final: a later, staler report changes nothing.
+    let late = store.coordination_ack(&requester, &first, now + 6).unwrap();
+    assert_eq!(
+        late.responses[0].pickup.as_ref().unwrap().state,
+        PickupState::Observed
+    );
+    // Only the requester's session, and only for the commit the reply named.
+    assert!(store.coordination_ack(&holder, &merged, now + 7).is_err());
+    assert!(
+        store
+            .coordination_ack(
+                &requester,
+                &report(PickupState::Observed, &"d".repeat(40)),
+                now + 7
+            )
+            .is_err()
+    );
+    let mut other_session = merged.clone();
+    other_session.session = "elsewhere".into();
+    assert!(
+        store
+            .coordination_ack(&requester, &other_session, now + 7)
+            .is_err()
+    );
+    // The request itself did not move: nothing was notified.
+    assert_eq!(late.updated_seq, answered.updated_seq);
+}
+
+parity_case!(
+    reply_pickup,
+    a_requester_reports_what_its_checkout_holds_of_the_handed_off_commit
+);
+
 fn a_handover_naming_another_holders_path_is_refused(db: &Db) {
     let store = db.open();
     let now = unix_now();
@@ -4263,6 +4342,7 @@ fn a_lead_acks_without_naming_its_work(db: &Db) {
         target_work_id: None,
         session: session.into(),
         expected_updated_seq: request.updated_seq,
+        pickup: None,
     };
     let acked = store
         .coordination_ack(&holder, &ack("lead"), now + 2)
@@ -4608,6 +4688,7 @@ fn holder_sees_the_requesters_state(db: &Db) {
                 target_work_id: None,
                 session: "asker".into(),
                 expected_updated_seq: answered.updated_seq,
+                pickup: None,
             },
             now + 4,
         )

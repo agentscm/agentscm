@@ -1518,3 +1518,49 @@ mod worktree_observation {
         );
     }
 }
+
+fn head(dir: &Path) -> String {
+    let out = Command::new(git_path())
+        .current_dir(dir)
+        .args(["rev-parse", "HEAD"])
+        .output()
+        .unwrap();
+    String::from_utf8(out.stdout).unwrap().trim().to_owned()
+}
+
+/// A waiter's checkout is told apart four ways: the holder's commit is not there, is there but
+/// not in `HEAD`, is in `HEAD`, or Git cannot say.
+#[test]
+fn pickup_tells_a_missing_commit_from_an_unmerged_one() {
+    use agentscm::git_collisions::pickup;
+    use agentscm::hub::coordination::PickupState;
+    use std::time::{Duration, Instant};
+    let tmp = TempDir::new().unwrap();
+    let (holder, waiter) = (tmp.path().join("holder"), tmp.path().join("waiter"));
+    fs::create_dir(&holder).unwrap();
+    git(&holder, &["init", "-q", "-b", "main"]);
+    fs::write(holder.join("cart.py"), "base\n").unwrap();
+    git(&holder, &["add", "-A"]);
+    git(&holder, &["commit", "-qm", "base"]);
+    git(
+        tmp.path(),
+        &[
+            "clone",
+            "-q",
+            holder.to_str().unwrap(),
+            waiter.to_str().unwrap(),
+        ],
+    );
+    commit_file(&holder, "holder", "cart.py", "discount\n");
+    let revision = head(&holder);
+    let until = || Instant::now() + Duration::from_secs(5);
+    let check = |dir: &Path, rev: &str| pickup(&git_path(), dir, rev, until());
+    assert_eq!(check(&waiter, &revision), PickupState::MissingObject);
+    git(&waiter, &["fetch", "-q", "origin", "main"]);
+    assert_eq!(check(&waiter, &revision), PickupState::NotIncorporated);
+    git(&waiter, &["merge", "-q", "--no-edit", &revision]);
+    assert_eq!(check(&waiter, &revision), PickupState::Observed);
+    // Not a repository, and not a commit id: Git cannot say.
+    assert_eq!(check(tmp.path(), &revision), PickupState::Unavailable);
+    assert_eq!(check(&waiter, "main"), PickupState::Unavailable);
+}

@@ -3137,6 +3137,7 @@ mod tests {
                     target_work_id: Some(release.id.clone()),
                     session: session.clone(),
                     expected_updated_seq: second.updated_seq,
+                    pickup: None,
                 },
                 now,
             )

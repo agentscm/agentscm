@@ -166,7 +166,7 @@ pub(super) fn coordination_request_at(
     let response_rows = tx.query(
         "SELECT id, operation_id, target_work, token, agent, session, owner, login,
                 target_generation, kind, note, created_at, event_seq, via, released_paths,
-                source_revision
+                source_revision, pickup_state, pickup_at
          FROM hub_coordination_responses WHERE request = $1 AND event_seq <= $2
          ORDER BY CASE WHEN EXISTS (
              SELECT 1 FROM hub_coordination_targets t JOIN hub_work_items w ON w.id=t.work
@@ -210,6 +210,7 @@ pub(super) fn coordination_request_at(
                 .transpose()?
                 .unwrap_or_default(),
             source_revision: row.get(15),
+            pickup: ResponsePickup::stored(row.get(16), row.get(17))?,
             created_at: row.get(11),
             seq: row.get(12),
         });
@@ -1012,6 +1013,9 @@ impl PgStore {
         now: i64,
     ) -> Result<CoordinationRequest> {
         ack.validate()?;
+        if let Some(pickup) = &ack.pickup {
+            return self.coordination_pickup(token, ack, pickup, now);
+        }
         self.run(false, |client| {
             let mut tx = client.transaction()?;
             let native_session = session_name(&mut tx, token, Some(ack.session.as_str()), now)?;
@@ -1113,6 +1117,55 @@ impl PgStore {
                 None => crate::hub::agent_messages::coordination_reply_source(&request)?,
             };
             notices::resolve_source(&mut tx, &source, token, &ack.session, now)?;
+            let updated = coordination_request_at(&mut tx, &who, &ack.request_id, i64::MAX, now)?
+                .ok_or_else(|| {
+                HubError::Unavailable("coordination request disappeared".into())
+            })?;
+            tx.commit()?;
+            Ok(updated)
+        })
+    }
+
+    /// See the SQLite store: what the requester's hook client saw of a handed-off commit.
+    pub(super) fn coordination_pickup(
+        &self,
+        token: &str,
+        ack: &CoordinationAck,
+        pickup: &PickupReport,
+        now: i64,
+    ) -> Result<CoordinationRequest> {
+        self.run(false, |client| {
+            let mut tx = client.transaction()?;
+            let native_session = session_name(&mut tx, token, Some(ack.session.as_str()), now)?;
+            let who = work_who(&mut tx, token, now)?;
+            if who.read_only {
+                return Err(HubError::Unauthorized);
+            }
+            let request =
+                coordination_request_at(&mut tx, &who, &ack.request_id, i64::MAX, now)?
+                    .ok_or_else(|| HubError::Invalid("unknown coordination request".into()))?;
+            if !coordination_is_requester(&request, &who, &native_session) {
+                return Err(HubError::Unauthorized);
+            }
+            let response = request
+                .responses
+                .iter()
+                .find(|response| {
+                    response.id == pickup.response_id
+                        && response.source_revision.as_deref()
+                            == Some(pickup.source_revision.as_str())
+                })
+                .ok_or_else(|| {
+                    HubError::Invalid("no reply of this request named that commit".into())
+                })?;
+            if !pickup_changes(response.pickup.as_ref(), pickup.state) {
+                tx.commit()?;
+                return Ok(request);
+            }
+            tx.execute(
+                "UPDATE hub_coordination_responses SET pickup_state=$1, pickup_at=$2 WHERE id=$3",
+                &[&pickup.state.as_str(), &now, &pickup.response_id],
+            )?;
             let updated = coordination_request_at(&mut tx, &who, &ack.request_id, i64::MAX, now)?
                 .ok_or_else(|| {
                 HubError::Unavailable("coordination request disappeared".into())

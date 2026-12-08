@@ -5144,7 +5144,7 @@ async fn released_waiter_start_names_the_source_revision_from_reply_or_done() {
     assert_eq!(retry["isError"], false, "{retry}");
     let text = start_text(&retry);
     assert_eq!(
-        text.matches(&format!("Build on commit {first} exactly"))
+        text.matches(&format!("The holder named commit {first} as"))
             .count(),
         1,
         "{text}"
@@ -5178,11 +5178,11 @@ async fn released_waiter_start_names_the_source_revision_from_reply_or_done() {
     assert_eq!(again["isError"], false, "{again}");
     let text = start_text(&blocked("payroll.py", "append payroll", "b1").await);
     assert!(
-        text.contains(&format!("Build on commit {second} exactly")),
+        text.contains(&format!("The holder named commit {second} as")),
         "{text}"
     );
     assert!(
-        !text.contains(&format!("Build on commit {first}")),
+        !text.contains(&format!("The holder named commit {first}")),
         "the older revision is superseded: {text}"
     );
 
@@ -5215,7 +5215,7 @@ async fn released_waiter_start_names_the_source_revision_from_reply_or_done() {
     assert_eq!(done["isError"], false, "{done}");
     let text = start_text(&blocked("fuel.py", "append fuel", "b2").await);
     assert!(
-        text.contains(&format!("Build on commit {first} exactly")),
+        text.contains(&format!("The holder named commit {first} as")),
         "{text}"
     );
 
@@ -5233,7 +5233,7 @@ async fn released_waiter_start_names_the_source_revision_from_reply_or_done() {
     assert_eq!(done["isError"], false, "{done}");
     let text = start_text(&blocked("tax.py", "append tax", "b3").await);
     assert!(text.contains("records branch \"fix/tax-a3\""), "{text}");
-    assert!(!text.contains("Build on commit"), "{text}");
+    assert!(!text.contains("The holder named commit"), "{text}");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

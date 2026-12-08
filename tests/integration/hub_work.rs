@@ -5318,6 +5318,7 @@ fn responded_request_stays_responded_after_release(db: &Db) {
         target_work_id: Some(item.id.clone()),
         session: "s-a".into(),
         expected_updated_seq: first.updated_seq,
+        pickup: None,
     };
     let acked = store.coordination_ack(&alice.token, &ack, now + 3).unwrap();
     let responded = store
@@ -5801,6 +5802,7 @@ fn finish_checkpoint_cleans_up_like_a_terminal_transition(db: &Db) {
                 target_work_id: Some(item.id.clone()),
                 session: "s-a".into(),
                 expected_updated_seq: answered.updated_seq,
+                pickup: None,
             },
             now + 7,
         )
@@ -6190,6 +6192,7 @@ fn resuming_released_work_retargets_requests_only_when_the_lead_changes(db: &Db)
                 target_work_id: Some(item.id.clone()),
                 session: "s-a".into(),
                 expected_updated_seq: request.updated_seq,
+                pickup: None,
             },
             now + 2,
         )
@@ -6288,6 +6291,7 @@ fn reopen_by_another_session_retargets_open_requests(db: &Db) {
                 target_work_id: Some(item.id.clone()),
                 session: "s-a".into(),
                 expected_updated_seq: request.updated_seq,
+                pickup: None,
             },
             now + 2,
         )

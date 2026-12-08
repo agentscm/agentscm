@@ -19,6 +19,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use crate::git_snapshot::Git;
+use crate::hub::coordination::PickupState;
 use crate::hub::hook::OBSERVED_PATHS;
 use crate::{Error, Result};
 
@@ -1207,6 +1208,40 @@ pub struct WorktreeState {
     /// The commit `HEAD` names; `None` on an unborn branch.
     pub head: Option<String>,
     pub entries: BTreeMap<String, WorktreeEntry>,
+}
+
+/// What the checkout at `repository` holds of `revision`, a commit a holder pushed: not there
+/// (`cat-file -e`), there but outside `HEAD` (`merge-base --is-ancestor`), or in `HEAD`. Any
+/// other Git failure, or running out of time, is `Unavailable`; none of it changes the checkout.
+pub fn pickup(
+    git_path: &Path,
+    repository: &Path,
+    revision: &str,
+    deadline: Instant,
+) -> PickupState {
+    if !is_oid(revision) {
+        return PickupState::Unavailable;
+    }
+    let git = Git {
+        exe: git_path,
+        repository,
+        deadline: Some(deadline),
+    };
+    match git.run_code(&["cat-file", "-e", revision], None, 1024, true) {
+        Ok((0, _)) => {}
+        Ok(_) => return PickupState::MissingObject,
+        Err(_) => return PickupState::Unavailable,
+    }
+    match git.run_code(
+        &["merge-base", "--is-ancestor", revision, "HEAD"],
+        None,
+        1024,
+        true,
+    ) {
+        Ok((0, _)) => PickupState::Observed,
+        Ok(_) => PickupState::NotIncorporated,
+        Err(_) => PickupState::Unavailable,
+    }
 }
 
 fn is_oid(value: &str) -> bool {

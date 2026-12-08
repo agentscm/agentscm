@@ -19,6 +19,7 @@ struct Seen {
     authorization: String,
     content_type: String,
     root: String,
+    pickup: String,
     body: Vec<u8>,
 }
 
@@ -105,6 +106,7 @@ fn read_request(stream: &mut TcpStream) -> Seen {
         authorization: header("authorization"),
         content_type: header("content-type"),
         root: header("x-agentscm-root"),
+        pickup: header("x-agentscm-hook-pickup"),
         body: data[head_end..head_end + length].to_vec(),
     }
 }
@@ -721,6 +723,76 @@ fn a_stalled_git_cannot_hold_a_client_hook_past_its_deadline() {
             run.stdout
         );
     }
+}
+
+/// The waiter's hook client checks the commit the holder handed off against its own checkout, says
+/// how to get it when it is missing, tells the Hub what it saw, and never lets the host see the
+/// Hub's machine-readable field.
+#[cfg(unix)]
+#[test]
+fn a_handed_off_commit_missing_from_the_checkout_is_named_and_reported() {
+    let revision = "b".repeat(40);
+    let handoff = json!({"request_id": "crq_x", "response_id": "crs_y", "revision": revision,
+        "branch": "fix/widget", "paths": ["src/a.rs"], "pickup": null});
+    let (hub, seen) = serve(move |request| {
+        if request.path.starts_with("/v1/hub/hook/") {
+            (
+                200,
+                json!({"hookSpecificOutput": {"hookEventName": "PreToolUse",
+                    "additionalContext": "AgentSCM: hub text"}, "agentscm_handoff": handoff}),
+            )
+        } else {
+            (200, json!({}))
+        }
+    });
+    let dir = home();
+    let root = connected_checkout(&dir, &hub);
+    let payload = json!({"hook_event_name": "PreToolUse", "tool_name": "Edit", "session_id": "s1",
+        "cwd": root, "tool_input": {"file_path": root.join("src/a.rs")}});
+    let run = run_with(
+        &["claude", "--client-connection"],
+        &[],
+        &dir,
+        payload.to_string().as_bytes(),
+    );
+    assert_eq!(run.code, Some(0));
+    assert!(!run.stdout.contains("agentscm_handoff"), "{}", run.stdout);
+    let context = run.json()["hookSpecificOutput"]["additionalContext"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    assert!(context.contains("AgentSCM: hub text"), "{context}");
+    assert!(context.contains("is not in this checkout"), "{context}");
+    assert!(
+        context.contains(&format!(
+            "git fetch <remote> fix/widget` then `git merge {revision}"
+        )),
+        "{context}"
+    );
+    let calls: Vec<Seen> = seen.try_iter().collect();
+    let hook = calls
+        .iter()
+        .find(|call| call.path.starts_with("/v1/hub/hook/"))
+        .unwrap();
+    assert_eq!(hook.pickup, "1");
+    let report = calls
+        .iter()
+        .find(|call| call.path == "/v1/hub/standup/coordination/ack")
+        .expect("the client reports what it saw");
+    assert_eq!(report.authorization, "Bearer synthetic-private-token");
+    let body: Value = serde_json::from_slice(&report.body).unwrap();
+    assert_eq!(
+        (
+            body["request_id"].clone(),
+            body["session"].clone(),
+            body["pickup"].clone()
+        ),
+        (
+            json!("crq_x"),
+            json!("s1"),
+            json!({"response_id": "crs_y", "source_revision": revision, "state": "missing_object"})
+        )
+    );
 }
 
 #[cfg(unix)]

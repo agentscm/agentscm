@@ -104,8 +104,68 @@ pub struct CoordinationResponse {
     /// older client's reply never does.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub source_revision: Option<String>,
+    /// What the waiter's hook client observed of `source_revision` in the waiter's own checkout;
+    /// absent until it reports, which an older client never does. The client's observation,
+    /// not an agent's claim and not proof the commit was built on.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pickup: Option<ResponsePickup>,
     pub created_at: i64,
     pub seq: i64,
+}
+
+/// Whether a handed-off commit is in the waiter's checkout, as its hook client's Git saw it.
+#[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum PickupState {
+    /// The commit exists here and `HEAD` contains it.
+    Observed,
+    /// The commit is not in this checkout's object store: fetch it.
+    MissingObject,
+    /// The commit is here but `HEAD` does not contain it: merge it.
+    NotIncorporated,
+    /// Git could not say (no Git, no checkout, out of time).
+    Unavailable,
+}
+
+impl PickupState {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Observed => "observed",
+            Self::MissingObject => "missing_object",
+            Self::NotIncorporated => "not_incorporated",
+            Self::Unavailable => "unavailable",
+        }
+    }
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct ResponsePickup {
+    pub state: PickupState,
+    pub at: i64,
+}
+
+impl ResponsePickup {
+    /// The stored columns: both set, or neither.
+    pub(super) fn stored(state: Option<String>, at: Option<i64>) -> Result<Option<Self>> {
+        let (Some(state), Some(at)) = (state, at) else {
+            return Ok(None);
+        };
+        let state = serde_json::from_value(serde_json::Value::String(state))
+            .map_err(|_| HubError::Unavailable("stored pickup state is unknown".into()))?;
+        Ok(Some(Self { state, at }))
+    }
+}
+
+/// The waiter's hook client reporting what its checkout holds of a reply's `source_revision`,
+/// sent as part of an acknowledgement by the requester.
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct PickupReport {
+    pub response_id: String,
+    /// The commit the client checked; the report is kept only while it is the reply's.
+    pub source_revision: String,
+    pub state: PickupState,
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
@@ -328,7 +388,13 @@ pub struct CoordinationAck {
     pub request_id: String,
     pub target_work_id: Option<String>,
     pub session: String,
+    /// Required, except on a pickup report, which changes no request version.
+    #[serde(default)]
     pub expected_updated_seq: i64,
+    /// The requester reporting what its checkout holds of a replied commit, instead of
+    /// acknowledging a version. Not valid with `target_work_id`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pickup: Option<PickupReport>,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
@@ -357,6 +423,12 @@ pub struct CoordinationReply {
     /// through a connected app (`via: "slack"`). `Agent` when the agent answered itself.
     #[serde(skip)]
     pub via: Via,
+}
+
+/// Whether a report of `state` should replace what is stored: not once `Observed`, and not to
+/// repeat the stored state.
+pub(super) fn pickup_changes(stored: Option<&ResponsePickup>, state: PickupState) -> bool {
+    stored.is_none_or(|stored| stored.state != PickupState::Observed && stored.state != state)
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
@@ -438,6 +510,17 @@ fn validate_mutation(request_id: &str, session: &str, expected_updated_seq: i64)
 
 impl CoordinationAck {
     pub(super) fn validate(&self) -> Result<()> {
+        if let Some(report) = &self.pickup {
+            if self.target_work_id.is_some() {
+                return Err(invalid(
+                    "a pickup report is the requester's: omit target_work_id",
+                ));
+            }
+            validate_id("coordination request", &self.request_id, "crq")?;
+            text("session", &self.session, 255)?;
+            text("response_id", &report.response_id, 255)?;
+            return super::work::source_revision(&report.source_revision);
+        }
         validate_mutation(&self.request_id, &self.session, self.expected_updated_seq)?;
         if let Some(work) = &self.target_work_id {
             validate_id("target work", work, "wrk")?;

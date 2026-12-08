@@ -26,8 +26,8 @@ use super::agent_rules::NO_BYPASS;
 use super::catchup::{CatchupPreview, CatchupPreviewQuery};
 use super::coordination::CoordinationInbox;
 use super::coordination::{
-    CoordinationInboxQuery, CoordinationRequest, CoordinationStatus, RequestedPathsHold,
-    response_kind_name,
+    CoordinationInboxQuery, CoordinationRequest, CoordinationStatus, PickupState,
+    RequestedPathsHold, response_kind_name,
 };
 use super::error_envelope::{self, ErrorCode, ErrorEnvelope};
 use super::http::{ApiError, blocking};
@@ -400,6 +400,10 @@ async fn native_effect<T: Send + 'static>(
 /// Managed clients can handle authentication failure locally and still fail open to the host.
 pub const AUTH_STATUS_HEADER: &str = "x-agentscm-hook-auth-status";
 
+/// Sent by a hook client that checks a handed-off commit itself: the reply to a checked edit then
+/// carries `agentscm_handoff`, which the client removes before the host sees the reply.
+pub const PICKUP_HEADER: &str = "x-agentscm-hook-pickup";
+
 async fn hook(
     State(state): State<HubState>,
     Path(name): Path<String>,
@@ -429,6 +433,7 @@ async fn hook(
         },
     );
     let mut delivered = None;
+    let mut handoff = None;
     let (mut outcome, mut failure) = match timeout_at(
         deadline,
         call.run(
@@ -589,6 +594,20 @@ async fn hook(
                 // A subagent's context ends when it returns, so a request shown there is lost
                 // with it: point it at its lead instead, and never hold its edits for a reply.
                 let mut partial_keys = Vec::new();
+                if call.kind == Kind::Check
+                    && !call.child
+                    && parts.headers.contains_key(PICKUP_HEADER)
+                {
+                    handoff = page
+                        .requests
+                        .iter()
+                        .filter(open)
+                        .filter(|request| {
+                            request.requester.token == principal.token_id
+                                && request.requester.session == session
+                        })
+                        .find_map(|request| handoff_of(request, &call.paths, &page));
+                }
                 if call.child {
                     let waiting = page.requests.iter().filter(open).count();
                     if waiting > 0 {
@@ -948,7 +967,10 @@ async fn hook(
         call.shape = shape;
     }
     settle_owner_lines(&state, &call, &mut outcome).await;
-    let rendered = call.render(&outcome);
+    let mut rendered = call.render(&outcome);
+    if let (Some(handoff), Some(reply)) = (handoff, rendered.as_object_mut()) {
+        reply.insert("agentscm_handoff".into(), handoff);
+    }
     let sample = super::hook_overhead::sample(
         call.session.as_deref(),
         call.agent.name(),
@@ -1136,6 +1158,41 @@ pub(super) fn with_holder_branches(
         page.holder_intents = Some(super::work_intent::holders(store, token, ids, unix_now()));
     }
     page
+}
+
+/// The newest reply of `request` that released a path of the edit and named the commit it was
+/// pushed at, for the requester's hook client to check against its own checkout.
+fn handoff_of(
+    request: &CoordinationRequest,
+    edited: &[String],
+    page: &CoordinationInbox,
+) -> Option<Value> {
+    let covers = |entry: &str, path: &str| {
+        entry == path
+            || entry.strip_suffix("/**").is_some_and(|folder| {
+                path.strip_prefix(folder)
+                    .is_some_and(|rest| rest.starts_with('/'))
+            })
+    };
+    let (reply, paths) = request.responses.iter().find_map(|reply| {
+        reply.source_revision.as_ref()?;
+        let paths: Vec<&String> = edited
+            .iter()
+            .filter(|path| reply.released_paths.iter().any(|entry| covers(entry, path)))
+            .collect();
+        (!paths.is_empty()).then_some((reply, paths))
+    })?;
+    // Observed is final: the client has nothing more to check, and an older reply is not offered instead.
+    if reply
+        .pickup
+        .as_ref()
+        .is_some_and(|pickup| pickup.state == PickupState::Observed)
+    {
+        return None;
+    }
+    Some(json!({"request_id": request.id, "response_id": reply.id,
+        "revision": reply.source_revision, "branch": holder_branch(page, &reply.target_work_id),
+        "paths": paths, "pickup": reply.pickup.as_ref().map(|pickup| pickup.state.as_str())}))
 }
 
 pub(super) fn holder_branch<'a>(page: &'a CoordinationInbox, work_id: &str) -> Option<&'a str> {

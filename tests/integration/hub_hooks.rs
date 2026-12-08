@@ -1540,6 +1540,7 @@ async fn requests_reach_the_prompted_session_and_subagents_get_a_pointer() {
                     target_work_id: Some(target.clone()),
                     session: session.into(),
                     expected_updated_seq: open.updated_seq,
+                    pickup: None,
                 },
                 now,
             )
@@ -1591,6 +1592,7 @@ async fn requests_reach_the_prompted_session_and_subagents_get_a_pointer() {
                     target_work_id: None,
                     session: "other-session".into(),
                     expected_updated_seq: request_now.updated_seq,
+                    pickup: None,
                 },
                 now,
             )
@@ -1645,6 +1647,177 @@ async fn requests_reach_the_prompted_session_and_subagents_get_a_pointer() {
             "{answer}"
         );
     }
+}
+
+/// A client that checks the handed-off commit itself asks for it on a checked edit, and gets
+/// the reply, the commit and the files it covers; what the client reported comes back with it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_checked_edit_of_a_released_file_carries_the_handoff_for_a_client_that_asks() {
+    use agentscm::hub::coordination::{
+        CoordinationAck, CoordinationInboxQuery, CoordinationReply, CoordinationResponseKind,
+        PickupReport, PickupState,
+    };
+    let mut hub = Hub::start().await;
+    let lead = hub.agent();
+    let other = hub.agent();
+    let token_id = |secret: &str| {
+        hub.store
+            .authenticate(&agent_token_digest(secret).unwrap(), unix_now())
+            .unwrap()
+            .unwrap()
+            .token_id
+    };
+    let start = |key: &str, session: &str| WorkStart {
+        issue_choice: None,
+        work_id: None,
+        source: None,
+        request_key: Some(key.into()),
+        title: key.into(),
+        description: None,
+        session: session.into(),
+        role: WorkRole::Lead,
+        scope: vec!["src/widget.rs".into()],
+        branch: None,
+        worktree: None,
+        checkout_id: None,
+        next_action: None,
+        depends_on: Vec::new(),
+        related_work: Vec::new(),
+        takeover_generation: None,
+        preflight: None,
+    };
+    let session = "11111111-2222-3333-4444-555555555555";
+    let now = unix_now();
+    hub.store
+        .work_start(&token_id(&lead), &start("hold-widget", session), now)
+        .unwrap();
+    let request = hub
+        .store
+        .work_start(
+            &token_id(&other),
+            &start("needs-widget", "other-session"),
+            now,
+        )
+        .unwrap()
+        .coordination_request
+        .unwrap();
+    let revision = "a".repeat(40);
+    let held = hub
+        .store
+        .coordination_inbox(
+            &token_id(&lead),
+            &CoordinationInboxQuery {
+                session: Some(session.into()),
+                ..Default::default()
+            },
+            now,
+        )
+        .unwrap()
+        .requests
+        .remove(0);
+    let target = held.targets[0].work_id.clone();
+    let acknowledged = hub
+        .store
+        .coordination_ack(
+            &token_id(&lead),
+            &CoordinationAck {
+                request_id: request.id.clone(),
+                target_work_id: Some(target.clone()),
+                session: session.into(),
+                expected_updated_seq: held.updated_seq,
+                pickup: None,
+            },
+            now,
+        )
+        .unwrap();
+    let answered = hub
+        .store
+        .coordination_reply(
+            &token_id(&lead),
+            &CoordinationReply {
+                request_id: request.id.clone(),
+                operation_id: "release-widget".into(),
+                target_work_id: target,
+                session: session.into(),
+                expected_updated_seq: acknowledged.updated_seq,
+                kind: CoordinationResponseKind::Handover,
+                note: None,
+                release_paths: vec!["src/widget.rs".into()],
+                branch: Some("fix/widget".into()),
+                source_revision: Some(revision.clone()),
+                via: agentscm::hub::handoff::Via::Agent,
+            },
+            now,
+        )
+        .unwrap();
+    let mut edit = fixture("claude-PreToolUse-Write");
+    edit["session_id"] = json!("other-session");
+    let ask = |hub: &Hub, header: &str| {
+        let (status, answer) = hub.post_with(
+            "/v1/hub/hook/claude",
+            Some(&other),
+            header,
+            edit.to_string().as_bytes(),
+        );
+        assert_eq!(status, 200, "{answer}");
+        answer
+    };
+    // Without the client's header the reply is the one every client has always had.
+    assert!(ask(&hub, "").get("agentscm_handoff").is_none());
+    let asked = ask(&hub, "X-Agentscm-Hook-Pickup: 1\r\n");
+    let handoff = &asked["agentscm_handoff"];
+    assert_eq!(handoff["revision"], json!(revision), "{asked}");
+    assert_eq!(handoff["request_id"], json!(request.id));
+    assert_eq!(handoff["response_id"], json!(answered.responses[0].id));
+    assert_eq!(handoff["branch"], json!("fix/widget"));
+    assert_eq!(handoff["paths"], json!(["src/widget.rs"]));
+    assert_eq!(handoff["pickup"], Value::Null);
+    // What the client then reports comes back on the next checked edit.
+    hub.store
+        .coordination_ack(
+            &token_id(&other),
+            &CoordinationAck {
+                request_id: request.id.clone(),
+                target_work_id: None,
+                session: "other-session".into(),
+                expected_updated_seq: 0,
+                pickup: Some(PickupReport {
+                    response_id: answered.responses[0].id.clone(),
+                    source_revision: revision.clone(),
+                    state: PickupState::NotIncorporated,
+                }),
+            },
+            now,
+        )
+        .unwrap();
+    let again = ask(&hub, "X-Agentscm-Hook-Pickup: 1\r\n");
+    assert_eq!(
+        again["agentscm_handoff"]["pickup"],
+        json!("not_incorporated")
+    );
+    // Once observed there is nothing left to check, so the Hub stops sending it.
+    hub.store
+        .coordination_ack(
+            &token_id(&other),
+            &CoordinationAck {
+                request_id: request.id.clone(),
+                target_work_id: None,
+                session: "other-session".into(),
+                expected_updated_seq: 0,
+                pickup: Some(PickupReport {
+                    response_id: answered.responses[0].id.clone(),
+                    source_revision: revision.clone(),
+                    state: PickupState::Observed,
+                }),
+            },
+            now,
+        )
+        .unwrap();
+    assert!(
+        ask(&hub, "X-Agentscm-Hook-Pickup: 1\r\n")
+            .get("agentscm_handoff")
+            .is_none()
+    );
 }
 
 /// A partial release reaches the requester's prompt once per released set: an unchanged set
@@ -1745,6 +1918,7 @@ async fn a_partial_release_shows_once_per_released_set() {
                     target_work_id: None,
                     session: "other-session".into(),
                     expected_updated_seq: inbox(&other_token, "other-session").updated_seq,
+                    pickup: None,
                 },
                 now,
             )
