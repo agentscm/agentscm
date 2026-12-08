@@ -1461,6 +1461,22 @@ pub(super) fn work_transition_payload_bytes(snapshot: &str, event: &Event) -> Re
         .ok_or_else(|| invalid("work payload size is too large"))
 }
 
+/// Stored idempotency receipt row joined with the committed Work snapshot.
+#[derive(Clone, Debug)]
+pub(super) struct StoredWorkOp {
+    pub request: String,
+    pub committed_snapshot: String,
+    pub event_seq: i64,
+}
+
+pub(super) fn encode_json<T: Serialize>(value: &T) -> Result<String> {
+    serde_json::to_string(value).map_err(|error| HubError::Unavailable(error.to_string()))
+}
+
+pub(super) fn decode_json<T: serde::de::DeserializeOwned>(raw: &str) -> Result<T> {
+    serde_json::from_str(raw).map_err(|error| HubError::Unavailable(error.to_string()))
+}
+
 pub(super) fn check_work_delivery_page(page: &str) -> Result<()> {
     if work_payload_row_bytes(page.len())? > WORK_DELIVERY_RESERVATION_BYTES {
         return Err(invalid(

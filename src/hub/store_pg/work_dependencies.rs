@@ -118,7 +118,7 @@ pub(super) fn add_legacy(
         return Ok(());
     };
     tx.execute(
-        store_sql::WORK_DECLARATIONS_UPDATE_LEGACY,
+        store_sql::WORK_DECLARATIONS_UPDATE,
         &[&item.id, &write.snapshot, &seq],
     )?;
     record_work_payload_delta(tx, who, write.payload_delta, now)?;

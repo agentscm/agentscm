@@ -18,6 +18,8 @@ pub const WORK_PR_LINK_UPSERT: &str = "INSERT INTO hub_work_pr_links \
 pub const WORK_PR_LINK_DELETE: &str = "DELETE FROM hub_work_pr_links WHERE work=$1";
 pub const WORK_DECLARATIONS_SNAPSHOT_SELECT: &str =
     "SELECT snapshot FROM hub_work_declarations WHERE work=$1";
+pub const WORK_DECLARATIONS_SELECT: &str =
+    "SELECT snapshot,event_seq FROM hub_work_declarations WHERE work=$1";
 pub const WORK_OP_SELECT: &str = "SELECT o.request,v.snapshot,o.event_seq \
      FROM hub_work_checkpoint_ops o \
      JOIN hub_work_versions v ON v.work=o.work AND v.event_seq=o.event_seq \
@@ -27,7 +29,7 @@ pub const WORK_OP_INSERT: &str = "INSERT INTO hub_work_checkpoint_ops \
 
 pub const WORK_DECLARATIONS_EXISTS: &str =
     "SELECT EXISTS(SELECT 1 FROM hub_work_declarations WHERE work=$1)";
-pub const WORK_DECLARATIONS_UPDATE_LEGACY: &str =
+pub const WORK_DECLARATIONS_UPDATE: &str =
     "UPDATE hub_work_declarations SET snapshot=$2,event_seq=$3 WHERE work=$1";
 pub const WORK_DEPENDENCY_NOTICE_SELECT: &str =
     "SELECT snapshot,event_seq FROM hub_work_dependency_notices WHERE work=$1";
@@ -230,6 +232,10 @@ mod tests {
                 "SELECT snapshot FROM hub_work_declarations WHERE work=?1",
             ),
             (
+                WORK_DECLARATIONS_SELECT,
+                "SELECT snapshot,event_seq FROM hub_work_declarations WHERE work=?1",
+            ),
+            (
                 WORK_OP_SELECT,
                 "SELECT o.request,v.snapshot,o.event_seq FROM hub_work_checkpoint_ops o
                  JOIN hub_work_versions v ON v.work=o.work AND v.event_seq=o.event_seq
@@ -245,7 +251,7 @@ mod tests {
                 "SELECT EXISTS(SELECT 1 FROM hub_work_declarations WHERE work=?1)",
             ),
             (
-                WORK_DECLARATIONS_UPDATE_LEGACY,
+                WORK_DECLARATIONS_UPDATE,
                 "UPDATE hub_work_declarations SET snapshot=?2,event_seq=?3 WHERE work=?1",
             ),
             (

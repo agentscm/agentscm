@@ -426,7 +426,7 @@ pub(super) fn declaration_view(
     item: &WorkItem,
 ) -> Result<WorkDeclarationsView> {
     let (snapshot, seq): (String, i64) = tx.query_row(
-        "SELECT snapshot,event_seq FROM hub_work_declarations WHERE work=?1",
+        &store_sql::sqlite(store_sql::WORK_DECLARATIONS_SELECT),
         [&item.id],
         |r| Ok((r.get(0)?, r.get(1)?)),
     )?;
@@ -441,7 +441,7 @@ pub(super) fn declaration_view(
     Ok(declarations::view(
         item,
         seq,
-        json_value(&snapshot)?,
+        crate::hub::work_declarations::decode_declarations(&snapshot)?,
         compatibility,
     ))
 }

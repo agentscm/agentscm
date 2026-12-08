@@ -380,10 +380,7 @@ pub(super) fn declaration_view(
     tx: &mut postgres::Transaction<'_>,
     item: &WorkItem,
 ) -> Result<WorkDeclarationsView> {
-    let row = tx.query_one(
-        "SELECT snapshot,event_seq FROM hub_work_declarations WHERE work=$1",
-        &[&item.id],
-    )?;
+    let row = tx.query_one(store_sql::WORK_DECLARATIONS_SELECT, &[&item.id])?;
     let snapshot: String = row.get(0);
     let seq: i64 = row.get(1);
     let link: Option<String> = tx
@@ -393,7 +390,7 @@ pub(super) fn declaration_view(
     Ok(declarations::view(
         item,
         seq,
-        json_value(&snapshot)?,
+        crate::hub::work_declarations::decode_declarations(&snapshot)?,
         compatibility,
     ))
 }

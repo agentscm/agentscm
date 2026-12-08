@@ -124,7 +124,7 @@ pub(super) fn add_legacy(
         return Ok(());
     };
     tx.execute(
-        &store_sql::sqlite(store_sql::WORK_DECLARATIONS_UPDATE_LEGACY),
+        &store_sql::sqlite(store_sql::WORK_DECLARATIONS_UPDATE),
         params![item.id, write.snapshot, seq],
     )?;
     record_work_payload_delta(tx, who, write.payload_delta, now)?;

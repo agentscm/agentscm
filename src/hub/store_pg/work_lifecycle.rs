@@ -1888,105 +1888,66 @@ impl PgStore {
                 return Err(HubError::Unauthorized);
             }
             lock_work_capacity(&mut tx, &who)?;
-            let repository_id = work_links::trusted_repository_id(&who)?;
-            let normalized = update
-                .declarations
-                .normalized(repository_id, &update.work_id)?;
-            let mut canonical = update.clone();
-            canonical.declarations = normalized;
-            let request = json_string(&json!({
-                "operation": "work_declarations", "update": canonical
-            }))?;
-            let mut item = scoped_work(&mut tx, &who, &update.work_id, now, true)?
+            let prepared =
+                crate::hub::work_declarations::prepare_declarations_request(&who, update)?;
+            let item = scoped_work(&mut tx, &who, &update.work_id, now, true)?
                 .ok_or_else(|| HubError::Invalid("unknown work item".into()))?;
-            if let Some(row) = tx.query_opt(
-                "SELECT o.request,v.snapshot,o.event_seq FROM hub_work_checkpoint_ops o
-                 JOIN hub_work_versions v ON v.work=o.work AND v.event_seq=o.event_seq
-                 WHERE o.work=$1 AND o.operation_id=$2",
-                &[&item.id, &update.operation_id],
-            )? {
-                let previous: String = row.get(0);
-                let snapshot: String = row.get(1);
-                let seq: i64 = row.get(2);
-                if previous != request {
-                    return Err(HubError::Invalid(
-                        "operation_id was already used for another request".into(),
-                    ));
-                }
-                let committed: WorkItem = json_value(&snapshot)?;
-                update.authorize(&who, &committed)?;
+            let existing_op = tx
+                .query_opt(store_sql::WORK_OP_SELECT, &[&item.id, &update.operation_id])?
+                .map(|row| crate::hub::work::StoredWorkOp {
+                    request: row.get(0),
+                    committed_snapshot: row.get(1),
+                    event_seq: row.get(2),
+                });
+            if let Some(op) = existing_op.as_ref() {
+                let receipt = crate::hub::work_declarations::decide_declarations_replay(
+                    &who,
+                    &item.id,
+                    op,
+                    update,
+                    &prepared.request,
+                )?;
                 let view = declaration_view(&mut tx, &item)?;
                 tx.commit()?;
-                return Ok(WorkDeclarationsResult {
-                    view,
-                    receipt: CheckpointReceipt {
-                        work_id: item.id,
-                        operation_id: update.operation_id.clone(),
-                        generation: committed.generation,
-                        event_seq: seq,
-                        replayed: true,
-                    },
-                });
+                return Ok(WorkDeclarationsResult { view, receipt });
             }
             update.authorize(&who, &item)?;
             update.check_current(&item)?;
-            relation_targets(&mut tx, &who, &canonical.declarations.targets())?;
-            let previous = tx.query_one(
-                "SELECT snapshot,event_seq FROM hub_work_declarations WHERE work=$1",
-                &[&item.id],
-            )?;
+            relation_targets(&mut tx, &who, &prepared.canonical.declarations.targets())?;
+            let previous = tx.query_one(store_sql::WORK_DECLARATIONS_SELECT, &[&item.id])?;
             let old: String = previous.get(0);
             let declaration_seq: i64 = previous.get(1);
-            let old_declarations: WorkDeclarations = json_value(&old)?;
-            if declaration_seq > 0 && old_declarations == canonical.declarations {
-                return Err(HubError::Invalid("declarations are unchanged".into()));
-            }
-            let previous_item_bytes = stored_work_item_bytes(&mut tx, &item.id)?;
-            item.updated_at = now;
-            let mut event = Event::new(
-                "work_pr_link",
-                &item.id,
-                json!({
-                    "operation": "declarations_set", "generation": item.generation,
-                    "owner": item.owner, "repository": item.repository,
-                    "repository_id": repository_id, "declarations": canonical.declarations,
-                    "author": who.owner.id, "agent": who.agent, "session": update.session
-                }),
+            let mut write = crate::hub::work_declarations::decide_declarations_set(
+                &who,
+                item,
+                &old,
+                declaration_seq,
+                &prepared,
+                now,
             )?;
-            event.at = now;
-            let seq = append(&mut tx, &event)?;
-            item.updated_seq = seq;
-            let snapshot = save_work_version(&mut tx, &item, seq)?;
-            let declared = json_string(&canonical.declarations)?;
+            let previous_item_bytes = stored_work_item_bytes(&mut tx, &write.item.id)?;
+            let seq = append(&mut tx, &write.event)?;
+            write.item.updated_seq = seq;
+            let snapshot = save_work_version(&mut tx, &write.item, seq)?;
             tx.execute(
-                "UPDATE hub_work_declarations SET snapshot=$2,event_seq=$3 WHERE work=$1",
-                &[&item.id, &declared, &seq],
+                store_sql::WORK_DECLARATIONS_UPDATE,
+                &[&write.item.id, &write.declared_snapshot, &seq],
             )?;
             tx.execute(
-                "INSERT INTO hub_work_checkpoint_ops (work,operation_id,request,event_seq)
-                 VALUES ($1,$2,$3,$4)",
-                &[&item.id, &update.operation_id, &request, &seq],
+                store_sql::WORK_OP_INSERT,
+                &[
+                    &write.item.id,
+                    &update.operation_id,
+                    &prepared.request,
+                    &seq,
+                ],
             )?;
-            let delta = work_transition_payload_bytes(&snapshot, &event)?
-                .checked_sub(previous_item_bytes)
-                .and_then(|v| v.checked_add(work_payload_row_bytes(request.len()).ok()?))
-                .and_then(|v| v.checked_add(work_payload_row_bytes(declared.len()).ok()?))
-                .and_then(|v| v.checked_sub(work_payload_row_bytes(old.len()).ok()?))
-                .ok_or_else(|| HubError::Invalid("work payload size is too large".into()))?;
-            adjust_work_payload_capacity(&mut tx, &who, delta, now)?;
-            work_dependencies::changed(&mut tx, &who, &item, now)?;
-            let view = declaration_view(&mut tx, &item)?;
+            let (payload_delta, receipt) = write.finish(update, &snapshot, previous_item_bytes)?;
+            adjust_work_payload_capacity(&mut tx, &who, payload_delta, now)?;
+            work_dependencies::changed(&mut tx, &who, &write.item, now)?;
+            let view = declaration_view(&mut tx, &write.item)?;
             tx.commit()?;
-            Ok(WorkDeclarationsResult {
-                view,
-                receipt: CheckpointReceipt {
-                    work_id: item.id,
-                    operation_id: update.operation_id.clone(),
-                    generation: update.generation,
-                    event_seq: seq,
-                    replayed: false,
-                },
-            })
+            Ok(WorkDeclarationsResult { view, receipt })
         })
     }
 
@@ -1997,62 +1958,50 @@ impl PgStore {
         now: i64,
     ) -> Result<WorkCheckpointResult> {
         update.validate()?;
-        let request = json_string(&json!({"operation": "work_issue_link", "update": update}))?;
+        let request = crate::hub::work_issues::request_envelope(update)?;
         self.run(false, |client| {
             let mut tx = client.transaction()?;
             let who = work_who(&mut tx, token, now)?;
-            if who.read_only { return Err(HubError::Unauthorized); }
-            lock_work_capacity(&mut tx, &who)?;
-            let mut item = scoped_work(&mut tx, &who, &update.work_id, now, true)?
-                .ok_or_else(|| HubError::Invalid("unknown work item".into()))?;
-            if let Some(row) = tx.query_opt(
-                "SELECT o.request,v.snapshot,o.event_seq FROM hub_work_checkpoint_ops o
-                 JOIN hub_work_versions v ON v.work=o.work AND v.event_seq=o.event_seq
-                 WHERE o.work=$1 AND o.operation_id=$2", &[&item.id, &update.operation_id],
-            )? {
-                let previous: String = row.get(0);
-                let committed_snapshot: String = row.get(1);
-                let event_seq: i64 = row.get(2);
-                if previous != request { return Err(HubError::Invalid("operation_id was already used for another request".into())); }
-                let committed: WorkItem = json_value(&committed_snapshot)?;
-                update.authorize(&who, &committed)?;
-                tx.commit()?;
-                return Ok(WorkCheckpointResult {
-                    item,
-                    receipt: CheckpointReceipt { work_id: update.work_id.clone(), operation_id: update.operation_id.clone(), generation: committed.generation, event_seq, replayed: true },
-                    reclaimed: Vec::new(),
-                });
+            if who.read_only {
+                return Err(HubError::Unauthorized);
             }
-            update.authorize(&who, &item)?;
-            if item.updated_seq != update.expected_updated_seq { return Err(HubError::Invalid("issue link receipt expired or Work changed".into())); }
-            if item.issue_link == update.link { return Err(HubError::Invalid("issue relationship is unchanged".into())); }
-            let previous_item_bytes = stored_work_item_bytes(&mut tx, &item.id)?;
-            item.issue_link = update.link.clone();
-            item.updated_at = now;
-            let mut event = Event::new("work_issue_link", &item.id, json!({
-                "operation": if update.link.is_some() { "issue_link_set" } else { "issue_link_remove" },
-                "generation": item.generation, "owner": item.owner, "repository": item.repository,
-                "repository_id": who.repository_id, "issue_link": update.link,
-                "author": who.owner.id, "token": who.token, "agent": who.agent, "session": update.session,
-                "provenance": "caller_asserted"
-            }))?;
-            event.at = now;
-            let seq = append(&mut tx, &event)?;
-            item.updated_seq = seq;
-            let snapshot = save_work_version(&mut tx, &item, seq)?;
-            tx.execute("INSERT INTO hub_work_checkpoint_ops (work,operation_id,request,event_seq) VALUES ($1,$2,$3,$4)", &[&item.id, &update.operation_id, &request, &seq])?;
-            let delta = work_transition_payload_bytes(&snapshot, &event)?
-                .checked_sub(previous_item_bytes)
-                .and_then(|v| v.checked_add(work_payload_row_bytes(request.len()).ok()?))
-                .ok_or_else(|| HubError::Invalid("work payload size is too large".into()))?;
-            adjust_work_payload_capacity(&mut tx, &who, delta, now)?;
-            work_dependencies::changed(&mut tx, &who, &item, now)?;
-            tx.commit()?;
-            Ok(WorkCheckpointResult {
+            lock_work_capacity(&mut tx, &who)?;
+            let item = scoped_work(&mut tx, &who, &update.work_id, now, true)?
+                .ok_or_else(|| HubError::Invalid("unknown work item".into()))?;
+            let existing_op = tx
+                .query_opt(store_sql::WORK_OP_SELECT, &[&item.id, &update.operation_id])?
+                .map(|row| crate::hub::work::StoredWorkOp {
+                    request: row.get(0),
+                    committed_snapshot: row.get(1),
+                    event_seq: row.get(2),
+                });
+            let mut write = match crate::hub::work_issues::decide_issue_link_set(
+                &who,
                 item,
-                receipt: CheckpointReceipt { work_id: update.work_id.clone(), operation_id: update.operation_id.clone(), generation: update.generation, event_seq: seq, replayed: false },
-                reclaimed: Vec::new(),
-            })
+                existing_op.as_ref(),
+                update,
+                &request,
+                now,
+            )? {
+                crate::hub::work_issues::IssueLinkDecision::Replay(result) => {
+                    tx.commit()?;
+                    return Ok(*result);
+                }
+                crate::hub::work_issues::IssueLinkDecision::Apply(write) => write,
+            };
+            let previous_item_bytes = stored_work_item_bytes(&mut tx, &write.item.id)?;
+            let seq = append(&mut tx, &write.event)?;
+            write.item.updated_seq = seq;
+            let snapshot = save_work_version(&mut tx, &write.item, seq)?;
+            tx.execute(
+                store_sql::WORK_OP_INSERT,
+                &[&write.item.id, &update.operation_id, &request, &seq],
+            )?;
+            let (payload_delta, result) = write.finish(update, &snapshot, previous_item_bytes)?;
+            adjust_work_payload_capacity(&mut tx, &who, payload_delta, now)?;
+            work_dependencies::changed(&mut tx, &who, &result.item, now)?;
+            tx.commit()?;
+            Ok(result)
         })
     }
 
