@@ -25,6 +25,135 @@ pub const WORK_OP_SELECT: &str = "SELECT o.request,v.snapshot,o.event_seq \
 pub const WORK_OP_INSERT: &str = "INSERT INTO hub_work_checkpoint_ops \
      (work,operation_id,request,event_seq) VALUES ($1,$2,$3,$4)";
 
+pub const WORK_DECLARATIONS_EXISTS: &str =
+    "SELECT EXISTS(SELECT 1 FROM hub_work_declarations WHERE work=$1)";
+pub const WORK_DECLARATIONS_UPDATE_LEGACY: &str =
+    "UPDATE hub_work_declarations SET snapshot=$2,event_seq=$3 WHERE work=$1";
+pub const WORK_DEPENDENCY_NOTICE_SELECT: &str =
+    "SELECT snapshot,event_seq FROM hub_work_dependency_notices WHERE work=$1";
+pub const WORK_DEPENDENCY_NOTICE_UPSERT: &str = "INSERT INTO hub_work_dependency_notices(work,event_seq,snapshot) VALUES ($1,$2,$3) \
+     ON CONFLICT(work) DO UPDATE SET event_seq=excluded.event_seq,snapshot=excluded.snapshot";
+pub const SESSION_DEPENDENCY_CURSOR_UPDATE: &str =
+    "UPDATE hub_sessions SET dependency_notice_cursor=$3 WHERE token=$1 AND session=$2";
+
+/// Minimal backend SQL dialect differences for shared statements.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SqlDialect {
+    Sqlite,
+    Postgres,
+}
+
+impl SqlDialect {
+    /// Renders PostgreSQL-form `$N` placeholders for this dialect.
+    pub fn render(self, sql: &str) -> Cow<'_, str> {
+        match self {
+            Self::Sqlite => sqlite(sql),
+            Self::Postgres => Cow::Borrowed(sql),
+        }
+    }
+
+    /// Null-safe equality operator (`IS` in SQLite, `IS NOT DISTINCT FROM` in PostgreSQL).
+    pub fn is_eq(self) -> &'static str {
+        match self {
+            Self::Sqlite => "IS",
+            Self::Postgres => "IS NOT DISTINCT FROM",
+        }
+    }
+
+    /// Row-lock clause on `SELECT` (`""` in SQLite, `" FOR UPDATE"` in PostgreSQL).
+    pub fn for_update(self) -> &'static str {
+        match self {
+            Self::Sqlite => "",
+            Self::Postgres => " FOR UPDATE",
+        }
+    }
+
+    /// Table expression iterating a JSON array of text values as `(value)`.
+    pub fn json_array_text(self, col: &str, key: &str, alias: &str) -> String {
+        match self {
+            Self::Sqlite => format!("json_each({col},'$.{key}') {alias}"),
+            Self::Postgres => format!("jsonb_array_elements_text({col}::jsonb->'{key}') {alias}"),
+        }
+    }
+
+    /// Predicate checking that a JSON boolean field equals `false`.
+    pub fn json_bool_is_false(self, col: &str, key: &str) -> String {
+        match self {
+            Self::Sqlite => format!("json_extract({col},'$.{key}')=0"),
+            Self::Postgres => format!("{col}::jsonb->>'{key}'='false'"),
+        }
+    }
+}
+
+pub fn session_dependency_cursor_select(dialect: SqlDialect) -> String {
+    let sql = format!(
+        "SELECT dependency_notice_cursor FROM hub_sessions WHERE token=$1 AND session=$2{}",
+        dialect.for_update()
+    );
+    dialect.render(&sql).into_owned()
+}
+
+pub fn work_dependents(dialect: SqlDialect) -> String {
+    let prereq_match = match dialect {
+        SqlDialect::Sqlite => {
+            "json_each(d.snapshot,'$.prerequisites') p WHERE json_extract(p.value,'$.requirement.work_id')=$1"
+        }
+        SqlDialect::Postgres => {
+            "jsonb_array_elements(d.snapshot::jsonb->'prerequisites') p WHERE p->'requirement'->>'work_id'=$1"
+        }
+    };
+    let sql = format!(
+        "SELECT DISTINCT w.id FROM hub_work_items w \
+         LEFT JOIN hub_work_declarations d ON d.work=w.id \
+         WHERE w.state<>'finished' AND ((d.work IS NULL AND EXISTS(\
+         SELECT 1 FROM hub_work_relations r WHERE r.work=w.id AND r.related=$1 AND r.kind='depends_on')) \
+         OR EXISTS(SELECT 1 FROM {prereq_match})) \
+         ORDER BY w.id LIMIT 101"
+    );
+    dialect.render(&sql).into_owned()
+}
+
+pub fn work_dependency_notice_high_water(dialect: SqlDialect) -> String {
+    let sql = format!(
+        "SELECT COALESCE(MAX(n.event_seq),0) FROM hub_work_dependency_notices n \
+         JOIN hub_work_items w ON w.id=n.work \
+         WHERE w.provider=$1 AND w.host=$2 AND w.repository=$3 AND w.repository_id {} $4",
+        dialect.is_eq()
+    );
+    dialect.render(&sql).into_owned()
+}
+
+pub fn work_dependency_notice_page(dialect: SqlDialect) -> String {
+    let recipients = dialect.json_array_text("n.snapshot", "recipients", "r");
+    let sql = format!(
+        "SELECT n.event_seq,n.snapshot,w.snapshot FROM hub_work_dependency_notices n \
+         JOIN hub_work_items w ON w.id=n.work \
+         WHERE n.event_seq>$1 AND n.event_seq<=$2 \
+         AND w.provider=$3 AND w.host=$4 AND w.repository=$5 \
+         AND w.repository_id {} $6 \
+         AND (NOT $10 OR w.state<>'finished') \
+         AND EXISTS(SELECT 1 FROM {recipients} \
+         JOIN hub_work_items recipient ON recipient.id=r.value \
+         WHERE (($10 AND recipient.owner=$11 AND recipient.id<>n.work) \
+         OR (NOT $10 AND recipient.lead_token=$7 AND recipient.lead_session=$8))) \
+         ORDER BY n.event_seq LIMIT $9",
+        dialect.is_eq()
+    );
+    dialect.render(&sql).into_owned()
+}
+
+pub fn work_dependency_notice_incomplete(dialect: SqlDialect) -> String {
+    let incomplete = dialect.json_bool_is_false("n.snapshot", "notification_fanout_complete");
+    let sql = format!(
+        "SELECT EXISTS(SELECT 1 FROM hub_work_dependency_notices n \
+         JOIN hub_work_items w ON w.id=n.work \
+         WHERE w.provider=$1 AND w.host=$2 AND w.repository=$3 \
+         AND w.repository_id {} $4 AND {incomplete})",
+        dialect.is_eq()
+    );
+    dialect.render(&sql).into_owned()
+}
+
 /// The statement for SQLite: each `$N` placeholder outside a string literal becomes `?N`.
 pub fn sqlite(sql: &str) -> Cow<'_, str> {
     if !sql.contains('$') {
@@ -111,8 +240,91 @@ mod tests {
                 "INSERT INTO hub_work_checkpoint_ops (work,operation_id,request,event_seq)
                         VALUES (?1,?2,?3,?4)",
             ),
+            (
+                WORK_DECLARATIONS_EXISTS,
+                "SELECT EXISTS(SELECT 1 FROM hub_work_declarations WHERE work=?1)",
+            ),
+            (
+                WORK_DECLARATIONS_UPDATE_LEGACY,
+                "UPDATE hub_work_declarations SET snapshot=?2,event_seq=?3 WHERE work=?1",
+            ),
+            (
+                WORK_DEPENDENCY_NOTICE_SELECT,
+                "SELECT snapshot,event_seq FROM hub_work_dependency_notices WHERE work=?1",
+            ),
+            (
+                WORK_DEPENDENCY_NOTICE_UPSERT,
+                "INSERT INTO hub_work_dependency_notices(work,event_seq,snapshot) VALUES (?1,?2,?3)
+                 ON CONFLICT(work) DO UPDATE SET event_seq=excluded.event_seq,snapshot=excluded.snapshot",
+            ),
+            (
+                SESSION_DEPENDENCY_CURSOR_UPDATE,
+                "UPDATE hub_sessions SET dependency_notice_cursor=?3 WHERE token=?1 AND session=?2",
+            ),
         ] {
             assert_eq!(words(&sqlite(shared)), words(old));
+        }
+    }
+
+    #[test]
+    fn dialect_builders_render_exact_sqlite_and_postgres_text() {
+        let words = |sql: &str| sql.split_whitespace().collect::<Vec<_>>().join(" ");
+        for (rendered_sqlite, old_sqlite, rendered_pg, old_pg) in [
+            (
+                session_dependency_cursor_select(SqlDialect::Sqlite),
+                "SELECT dependency_notice_cursor FROM hub_sessions WHERE token=?1 AND session=?2",
+                session_dependency_cursor_select(SqlDialect::Postgres),
+                "SELECT dependency_notice_cursor FROM hub_sessions WHERE token=$1 AND session=$2 FOR UPDATE",
+            ),
+            (
+                work_dependents(SqlDialect::Sqlite),
+                "SELECT DISTINCT w.id FROM hub_work_items w LEFT JOIN hub_work_declarations d ON d.work=w.id
+                 WHERE w.state<>'finished' AND ((d.work IS NULL AND EXISTS(SELECT 1 FROM hub_work_relations r WHERE r.work=w.id AND r.related=?1 AND r.kind='depends_on'))
+                 OR EXISTS(SELECT 1 FROM json_each(d.snapshot,'$.prerequisites') p WHERE json_extract(p.value,'$.requirement.work_id')=?1))
+                 ORDER BY w.id LIMIT 101",
+                work_dependents(SqlDialect::Postgres),
+                "SELECT DISTINCT w.id FROM hub_work_items w LEFT JOIN hub_work_declarations d ON d.work=w.id
+                 WHERE w.state<>'finished' AND ((d.work IS NULL AND EXISTS(SELECT 1 FROM hub_work_relations r WHERE r.work=w.id AND r.related=$1 AND r.kind='depends_on'))
+                 OR EXISTS(SELECT 1 FROM jsonb_array_elements(d.snapshot::jsonb->'prerequisites') p WHERE p->'requirement'->>'work_id'=$1))
+                 ORDER BY w.id LIMIT 101",
+            ),
+            (
+                work_dependency_notice_high_water(SqlDialect::Sqlite),
+                "SELECT COALESCE(MAX(n.event_seq),0) FROM hub_work_dependency_notices n JOIN hub_work_items w ON w.id=n.work
+                 WHERE w.provider=?1 AND w.host=?2 AND w.repository=?3 AND w.repository_id IS ?4",
+                work_dependency_notice_high_water(SqlDialect::Postgres),
+                "SELECT COALESCE(MAX(n.event_seq),0) FROM hub_work_dependency_notices n JOIN hub_work_items w ON w.id=n.work
+                 WHERE w.provider=$1 AND w.host=$2 AND w.repository=$3 AND w.repository_id IS NOT DISTINCT FROM $4",
+            ),
+            (
+                work_dependency_notice_page(SqlDialect::Sqlite),
+                "SELECT n.event_seq,n.snapshot,w.snapshot FROM hub_work_dependency_notices n JOIN hub_work_items w ON w.id=n.work
+                 WHERE n.event_seq>?1 AND n.event_seq<=?2 AND w.provider=?3 AND w.host=?4 AND w.repository=?5 AND w.repository_id IS ?6
+                 AND (NOT ?10 OR w.state<>'finished')
+                 AND EXISTS(SELECT 1 FROM json_each(n.snapshot,'$.recipients') r JOIN hub_work_items recipient ON recipient.id=r.value
+                 WHERE ((?10 AND recipient.owner=?11 AND recipient.id<>n.work) OR (NOT ?10 AND recipient.lead_token=?7 AND recipient.lead_session=?8)))
+                 ORDER BY n.event_seq LIMIT ?9",
+                work_dependency_notice_page(SqlDialect::Postgres),
+                "SELECT n.event_seq,n.snapshot,w.snapshot FROM hub_work_dependency_notices n JOIN hub_work_items w ON w.id=n.work
+                 WHERE n.event_seq>$1 AND n.event_seq<=$2 AND w.provider=$3 AND w.host=$4 AND w.repository=$5 AND w.repository_id IS NOT DISTINCT FROM $6
+                 AND (NOT $10 OR w.state<>'finished')
+                 AND EXISTS(SELECT 1 FROM jsonb_array_elements_text(n.snapshot::jsonb->'recipients') r JOIN hub_work_items recipient ON recipient.id=r.value
+                 WHERE (($10 AND recipient.owner=$11 AND recipient.id<>n.work) OR (NOT $10 AND recipient.lead_token=$7 AND recipient.lead_session=$8)))
+                 ORDER BY n.event_seq LIMIT $9",
+            ),
+            (
+                work_dependency_notice_incomplete(SqlDialect::Sqlite),
+                "SELECT EXISTS(SELECT 1 FROM hub_work_dependency_notices n JOIN hub_work_items w ON w.id=n.work
+                 WHERE w.provider=?1 AND w.host=?2 AND w.repository=?3 AND w.repository_id IS ?4
+                 AND json_extract(n.snapshot,'$.notification_fanout_complete')=0)",
+                work_dependency_notice_incomplete(SqlDialect::Postgres),
+                "SELECT EXISTS(SELECT 1 FROM hub_work_dependency_notices n JOIN hub_work_items w ON w.id=n.work
+                 WHERE w.provider=$1 AND w.host=$2 AND w.repository=$3 AND w.repository_id IS NOT DISTINCT FROM $4
+                 AND n.snapshot::jsonb->>'notification_fanout_complete'='false')",
+            ),
+        ] {
+            assert_eq!(words(&rendered_sqlite), words(old_sqlite));
+            assert_eq!(words(&rendered_pg), words(old_pg));
         }
     }
 }

@@ -3317,3 +3317,160 @@ fn postgres_dependency_summary_delivery() {
 fn work_reconcile_branch_inference() {
     run_both(branch_inference);
 }
+
+fn dependency_owner_notices_respect_readers_scope_and_finished_state(fixture: &StoreFixture) {
+    use agentscm::hub::HubError;
+    use agentscm::hub::work_dependencies::WorkDependencyNoticeQuery;
+    use agentscm::hub::work_transition::WorkLifecycleReader;
+
+    let ctx = setup(fixture);
+    let now = unix_now();
+    let alice_user = ctx.principal.owner.clone();
+    let mut disabled_alice = alice_user.clone();
+    disabled_alice.disabled = true;
+
+    let bob_id = user(&*ctx.store, 202, "bob");
+    let (bob_token, _, _) = mint_bound_agent_token(
+        &*ctx.store,
+        &bob_id,
+        "bob-agent",
+        REPOSITORY,
+        REPOSITORY_ID,
+        3600,
+        false,
+    )
+    .unwrap();
+    let bob_user = ctx.store.user_by_id(&bob_id).unwrap().unwrap();
+
+    let charlie_id = user(&*ctx.store, 203, "charlie");
+    let charlie_user = ctx.store.user_by_id(&charlie_id).unwrap().unwrap();
+
+    let prerequisite = ctx.start("owner-prereq", "src/prereq.rs", &[]);
+    let dependent = ctx
+        .store
+        .work_start(
+            &bob_token,
+            &start("owner-dep", "docs/dep.md", &[&prerequisite]),
+            now,
+        )
+        .unwrap()
+        .item;
+
+    let alice_token_reader = WorkLifecycleReader::Token(ctx.token());
+    let alice_person_reader = WorkLifecycleReader::Person {
+        owner: &alice_user,
+        repository: REPOSITORY,
+        repository_id: REPOSITORY_ID,
+    };
+    let alice_disabled_reader = WorkLifecycleReader::Person {
+        owner: &disabled_alice,
+        repository: REPOSITORY,
+        repository_id: REPOSITORY_ID,
+    };
+    let alice_foreign_reader = WorkLifecycleReader::Person {
+        owner: &alice_user,
+        repository: "acme/other",
+        repository_id: REPOSITORY_ID + 1,
+    };
+    let bob_person_reader = WorkLifecycleReader::Person {
+        owner: &bob_user,
+        repository: REPOSITORY,
+        repository_id: REPOSITORY_ID,
+    };
+    let charlie_person_reader = WorkLifecycleReader::Person {
+        owner: &charlie_user,
+        repository: REPOSITORY,
+        repository_id: REPOSITORY_ID,
+    };
+
+    // Alice owns the prerequisite, so both Token and Person readers see the dependent's notice.
+    for reader in [&alice_token_reader, &alice_person_reader] {
+        let page = ctx
+            .store
+            .work_dependency_owner_notices(reader, now)
+            .unwrap();
+        assert!(page.complete);
+        assert!(page.coverage_complete);
+        assert_eq!(page.notices.len(), 1);
+        assert_eq!(page.notices[0].recorded.work_id, dependent.id);
+    }
+
+    // Bob only owns the dependent itself (recipient.id <> n.work), Charlie is unrelated,
+    // and foreign repo has no matching notices.
+    for reader in [
+        &bob_person_reader,
+        &charlie_person_reader,
+        &alice_foreign_reader,
+    ] {
+        let page = ctx
+            .store
+            .work_dependency_owner_notices(reader, now)
+            .unwrap();
+        assert!(page.notices.is_empty());
+    }
+
+    assert!(matches!(
+        ctx.store
+            .work_dependency_owner_notices(&alice_disabled_reader, now),
+        Err(HubError::Unauthorized)
+    ));
+
+    // Finishing the dependent hides it from the owner queue while preserving session history.
+    let current_dep = ctx
+        .store
+        .work_get(&bob_token, &dependent.id, now)
+        .unwrap()
+        .unwrap();
+    ctx.store
+        .work_checkpoint(
+            &bob_token,
+            &WorkCheckpoint {
+                work_id: current_dep.id,
+                operation_id: "finish-owner-dep".into(),
+                generation: current_dep.generation,
+                session: current_dep.lead_session,
+                expected_updated_seq: Some(current_dep.updated_seq),
+                kind: CheckpointKind::Finish,
+                summary: "done".into(),
+                next_action: None,
+                scope: None,
+                finished_paths: None,
+                branch: None,
+                branches: None,
+                worktree: None,
+                checkout_id: None,
+                depends_on: current_dep.depends_on,
+                related_work: Vec::new(),
+                source_refs: Vec::new(),
+                resolve_blocker: false,
+            },
+            now + 1,
+        )
+        .unwrap();
+    assert!(
+        ctx.store
+            .work_dependency_owner_notices(&alice_person_reader, now + 1)
+            .unwrap()
+            .notices
+            .is_empty()
+    );
+    let history = ctx
+        .store
+        .work_dependency_notices(
+            ctx.token(),
+            &WorkDependencyNoticeQuery {
+                session: prerequisite.lead_session,
+                after: 0,
+                through: None,
+                limit: 20,
+            },
+            now + 1,
+        )
+        .unwrap();
+    assert_eq!(history.notices.len(), 1);
+}
+
+#[test]
+fn work_dependency_owner_notices_conformance() {
+    run_both(dependency_owner_notices_respect_readers_scope_and_finished_state);
+}
