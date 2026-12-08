@@ -79,6 +79,21 @@ pub enum EvidenceKind {
 }
 
 impl EvidenceKind {
+    /// Wire name of this evidence kind, matching its `snake_case` serialization.
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::TaskBranch => "task_branch",
+            Self::RevisionTests => "revision_tests",
+            Self::IndependentReview => "independent_review",
+            Self::FindingsResolved => "findings_resolved",
+            Self::HostedCi => "hosted_ci",
+            Self::HumanApproval => "human_approval",
+            Self::Merged => "merged",
+            Self::PostMergeCheck => "post_merge_check",
+            Self::WorkflowReceipt => "workflow_receipt",
+        }
+    }
+
     /// Evidence that does not belong to one head commit: it never goes stale and does not
     /// advance the head (a merge commit and the post-merge default branch are not the branch head).
     fn head_bound(self) -> bool {
@@ -1127,18 +1142,102 @@ pub struct RunIdentity {
 
 // ---- Evaluation -------------------------------------------------------------------------
 
-/// The head is set by the latest head-bound author evidence, else the latest evidence.
+fn author_head_kind(gate: &GateDefinition) -> Option<EvidenceKind> {
+    (gate.by == Role::Author)
+        .then(|| {
+            gate.evidence
+                .iter()
+                .map(EvidenceSpec::kind)
+                .find(|k| k.head_bound())
+        })
+        .flatten()
+}
+
+fn prior_author_head_gate<'a>(
+    manifest: &'a SupportedManifest,
+    gate: &GateDefinition,
+) -> Option<&'a GateDefinition> {
+    manifest
+        .gates
+        .iter()
+        .take_while(|g| g.id != gate.id)
+        .find(|g| author_head_kind(g).is_some())
+}
+
+/// Author head-bound gates always advance the head; an `independent_review` also advances it when
+/// the skill has no earlier head-bound author gate (such as `ponytail-review`).
+fn can_advance_head(
+    manifest: &SupportedManifest,
+    gate: &GateDefinition,
+    kind: EvidenceKind,
+) -> bool {
+    kind.head_bound()
+        && (gate.by == Role::Author
+            || (kind == EvidenceKind::IndependentReview
+                && prior_author_head_gate(manifest, gate).is_none()))
+}
+
+fn fix_gate(manifest: &SupportedManifest) -> Option<&GateDefinition> {
+    manifest.gates.iter().find(|g| {
+        g.evidence
+            .iter()
+            .any(|s| s.kind() == EvidenceKind::FindingsResolved)
+    })
+}
+
+fn has_open_blocking_findings(
+    manifest: &SupportedManifest,
+    existing: &[StoredEvidence],
+    head: &str,
+) -> bool {
+    fix_gate(manifest).is_some()
+        && counted_review(existing, head)
+            .is_some_and(|at| !unaddressed(existing, at, head).is_empty())
+}
+
+/// Actionable `stale_head` refusal for a non-author gate on an unseen commit.
+fn stale_head_message(
+    manifest: &SupportedManifest,
+    gate: &GateDefinition,
+    head: &str,
+    new_head: &str,
+    open_blocking: bool,
+) -> String {
+    if open_blocking && let Some(fix) = fix_gate(manifest) {
+        return format!(
+            "the run head is {head}, not {new_head}; {head} still has unresolved blocking findings: the author must record {} (gate {}) on {head} (or on {new_head} to move the run head) first",
+            EvidenceKind::FindingsResolved.as_str(),
+            fix.id,
+        );
+    }
+    let author_step = prior_author_head_gate(manifest, gate)
+        .or_else(|| {
+            manifest
+                .gates
+                .iter()
+                .find(|g| author_head_kind(g).is_some())
+        })
+        .and_then(|g| author_head_kind(g).map(|k| (g.id.as_str(), k.as_str())));
+    if let Some((gate_id, kind)) = author_step {
+        return format!(
+            "the run head is {head}, not {new_head}; the author must record {kind} (gate {gate_id}) on {new_head} first"
+        );
+    }
+    format!("the run head is {head}, not {new_head}")
+}
+
+/// The head is set by the latest head-bound evidence whose gate may advance the head, else the
+/// latest head-bound evidence, else the latest evidence.
 fn head_of(manifest: &SupportedManifest, evidence: &[StoredEvidence]) -> String {
-    let by_author = |e: &&StoredEvidence| {
-        e.evidence.kind.head_bound()
-            && manifest
-                .gate(&e.evidence.gate)
-                .is_some_and(|g| g.by == Role::Author)
+    let advances = |e: &&StoredEvidence| {
+        manifest
+            .gate(&e.evidence.gate)
+            .is_some_and(|g| can_advance_head(manifest, g, e.evidence.kind))
     };
     evidence
         .iter()
         .rev()
-        .find(by_author)
+        .find(advances)
         .or_else(|| evidence.iter().rev().find(|e| e.evidence.kind.head_bound()))
         .or(evidence.last())
         .map_or_else(String::new, |e| e.evidence.head_sha.clone())
@@ -1513,10 +1612,14 @@ pub fn admit(
                     format!("head {} is older than the run head {head}", new.head_sha),
                 ));
             }
-            if gate.by != Role::Author {
+            let can_advance = can_advance_head(manifest, gate, new.kind);
+            let open_blocking = can_advance
+                && gate.by != Role::Author
+                && has_open_blocking_findings(manifest, existing, &head);
+            if !can_advance || open_blocking {
                 return Err(refuse(
                     "stale_head",
-                    format!("the run head is {head}, not {}", new.head_sha),
+                    stale_head_message(manifest, gate, &head, &new.head_sha, open_blocking),
                 ));
             }
         }
@@ -2383,3 +2486,7 @@ pub(crate) mod tests {
         assert_eq!(local_skills(&many).len(), MAX_LOCAL_SKILLS);
     }
 }
+
+#[cfg(test)]
+#[path = "supported_head_test.rs"]
+mod head_tests;

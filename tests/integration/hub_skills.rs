@@ -387,7 +387,10 @@ async fn refusals_are_explicit_and_readers_cannot_record() {
         (StatusCode::CONFLICT, json!("stale_head")),
         "{stale}"
     );
-    assert!(stale["message"].as_str().unwrap().contains(H1));
+    let stale_msg = stale["message"].as_str().unwrap();
+    assert!(stale_msg.contains(H1), "{stale_msg}");
+    assert!(stale_msg.contains("revision_tests"), "{stale_msg}");
+    assert!(stale_msg.contains("gate tests"), "{stale_msg}");
     // A kind the gate does not take.
     let (status, unknown) = hub.record("author", "tests", "hosted_ci", H1).await;
     assert_eq!(
