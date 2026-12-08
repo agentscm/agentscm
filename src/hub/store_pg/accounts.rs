@@ -1,15 +1,29 @@
 use super::*;
 
+fn user_from_row(row: &postgres::Row) -> User {
+    User {
+        id: row.get(0),
+        identity: ForgeIdentity {
+            provider: row.get(1),
+            host: row.get(2),
+            user_id: row.get(3),
+        },
+        login: row.get(4),
+        name: row.get(6),
+        disabled: row.get(5),
+    }
+}
+
 impl PgStore {
     pub(super) fn upsert_user(&self, identity: &ForgeIdentity, login: &str) -> Result<User> {
         identity.validate()?;
         validate_login(login)?;
+        let select_sql = store_sql::user_for_upsert_select(store_sql::SqlDialect::Postgres);
         self.run(false, |client| {
             let mut tx = client.transaction()?;
             let id = new_id("usr")?;
             let inserted = tx.execute(
-                "INSERT INTO hub_users (id, provider, host, forge_user_id, login, created_at)
-                 VALUES ($1, $2, $3, $4, $5, $6) ON CONFLICT DO NOTHING",
+                store_sql::USER_INSERT,
                 &[
                     &id,
                     &identity.provider,
@@ -25,19 +39,15 @@ impl PgStore {
             } else {
                 // The lock serializes concurrent logins for the same identity.
                 let row = tx.query_one(
-                    "SELECT id, login, disabled, display_name FROM hub_users
-                     WHERE provider = $1 AND host = $2 AND forge_user_id = $3 FOR UPDATE",
+                    &select_sql,
                     &[&identity.provider, &identity.host, &identity.user_id],
                 )?;
                 let (id, previous): (String, String) = (row.get(0), row.get(1));
                 if previous != login {
-                    tx.execute(
-                        "UPDATE hub_users SET login = $2 WHERE id = $1",
-                        &[&id, &login],
-                    )?;
+                    tx.execute(store_sql::USER_UPDATE_LOGIN, &[&id, &login])?;
                     append(&mut tx, &Event::user_login_changed(&id, &previous, login)?)?;
                 }
-                (id, row.get(3), row.get(2))
+                (id, row.get(2), row.get(3))
             };
             tx.commit()?;
             Ok(User {
@@ -53,10 +63,7 @@ impl PgStore {
     pub(super) fn set_user_name(&self, user: &str, name: Option<&str>) -> Result<()> {
         validate_display_name(name)?;
         self.run(false, |client| {
-            let changed = client.execute(
-                "UPDATE hub_users SET display_name = $2 WHERE id = $1",
-                &[&user, &name],
-            )?;
+            let changed = client.execute(store_sql::USER_UPDATE_NAME, &[&user, &name])?;
             if changed == 0 {
                 return Err(HubError::Invalid("unknown user".into()));
             }
@@ -77,12 +84,11 @@ impl PgStore {
         let now = unix_now();
         token.validate(now)?;
         let id = new_id("tok")?;
+        let sql = store_sql::agent_token_insert(store_sql::SqlDialect::Postgres);
         self.run(false, |client| {
             let mut tx = client.transaction()?;
             let inserted = tx.execute(
-                "INSERT INTO hub_agent_tokens
-                     (id, owner, name, repository, digest, expires_at, created_at, repository_id, read_only)
-                 SELECT $1, id, $3, $4, $5, $6, $7, $8, $9 FROM hub_users WHERE id = $2 AND NOT disabled FOR SHARE",
+                &sql,
                 &[
                     &id,
                     &token.owner,
@@ -110,12 +116,7 @@ impl PgStore {
 
     pub(super) fn list_agent_tokens(&self, owner: &str) -> Result<Vec<AgentToken>> {
         self.run(true, |client| {
-            let rows = client.query(
-                "SELECT id, name, repository, repository_id, expires_at, revoked, created_at, read_only
-                 FROM hub_agent_tokens WHERE owner = $1
-                 ORDER BY created_at DESC, id DESC LIMIT $2",
-                &[&owner, &LIST_LIMIT],
-            )?;
+            let rows = client.query(store_sql::AGENT_TOKEN_LIST, &[&owner, &LIST_LIMIT])?;
             Ok(rows
                 .iter()
                 .map(|row| AgentToken {
@@ -134,45 +135,24 @@ impl PgStore {
 
     pub(super) fn list_users(&self) -> Result<Vec<User>> {
         self.run(true, |client| {
-            let rows = client.query(
-                "SELECT id, provider, host, forge_user_id, login, disabled, display_name FROM hub_users
-                 ORDER BY created_at, id LIMIT $1",
-                &[&LIST_LIMIT],
-            )?;
-            Ok(rows
-                .iter()
-                .map(|row| User {
-                    id: row.get(0),
-                    identity: ForgeIdentity {
-                        provider: row.get(1),
-                        host: row.get(2),
-                        user_id: row.get(3),
-                    },
-                    login: row.get(4),
-                    name: row.get(6),
-                    disabled: row.get(5),
-                })
-                .collect())
+            let rows = client.query(store_sql::USER_LIST, &[&LIST_LIMIT])?;
+            Ok(rows.iter().map(user_from_row).collect())
         })
     }
 
     pub(super) fn user_by_id(&self, id: &str) -> Result<Option<User>> {
         self.run(true, |client| {
-            Ok(client.query_opt(
-                "SELECT id, provider, host, forge_user_id, login, disabled, display_name FROM hub_users WHERE id = $1",
-                &[&id],
-            )?.map(|row| User {
-                id: row.get(0),
-                identity: ForgeIdentity { provider: row.get(1), host: row.get(2), user_id: row.get(3) },
-                login: row.get(4), name: row.get(6), disabled: row.get(5),
-            }))
+            Ok(client
+                .query_opt(store_sql::USER_BY_ID, &[&id])?
+                .as_ref()
+                .map(user_from_row))
         })
     }
 
     pub(super) fn user_created_at(&self, id: &str) -> Result<Option<i64>> {
         self.run(true, |client| {
             Ok(client
-                .query_opt("SELECT created_at FROM hub_users WHERE id = $1", &[&id])?
+                .query_opt(store_sql::USER_CREATED_AT, &[&id])?
                 .map(|row| row.get(0)))
         })
     }
@@ -180,20 +160,21 @@ impl PgStore {
     pub(super) fn user_for_identity(&self, identity: &ForgeIdentity) -> Result<Option<User>> {
         identity.validate()?;
         self.run(true, |client| {
-            Ok(client.query_opt(
-                "SELECT id, provider, host, forge_user_id, login, disabled, display_name FROM hub_users WHERE provider=$1 AND host=$2 AND forge_user_id=$3",
-                &[&identity.provider,&identity.host,&identity.user_id],
-            )?.map(|row|User { id:row.get(0),identity:ForgeIdentity{provider:row.get(1),host:row.get(2),user_id:row.get(3)},login:row.get(4),name:row.get(6),disabled:row.get(5) }))
+            Ok(client
+                .query_opt(
+                    store_sql::USER_BY_IDENTITY,
+                    &[&identity.provider, &identity.host, &identity.user_id],
+                )?
+                .as_ref()
+                .map(user_from_row))
         })
     }
 
     pub(super) fn record_sign_in(&self, user: &str, method: &str, admin: bool) -> Result<()> {
+        let exists_sql = store_sql::user_exists_select(store_sql::SqlDialect::Postgres);
         self.run(false, |client| {
             let mut tx = client.transaction()?;
-            if tx
-                .query_opt("SELECT 1 FROM hub_users WHERE id = $1 FOR SHARE", &[&user])?
-                .is_none()
-            {
+            if tx.query_opt(&exists_sql, &[&user])?.is_none() {
                 return Err(HubError::Invalid("unknown user".into()));
             }
             append(&mut tx, &Event::user_signed_in(user, method, admin)?)?;
@@ -202,15 +183,9 @@ impl PgStore {
     }
 
     pub(super) fn authenticate(&self, digest: &TokenDigest, now: i64) -> Result<Option<Principal>> {
+        let sql = store_sql::authenticate_select(store_sql::SqlDialect::Postgres);
         self.run(true, |client| {
-            let row = client.query_opt(
-                "SELECT t.id, t.name, t.repository, t.expires_at,
-                        u.id, u.provider, u.host, u.forge_user_id, u.login, t.repository_id,
-                        t.read_only
-                 FROM hub_agent_tokens t JOIN hub_users u ON u.id = t.owner
-                 WHERE t.digest = $1 AND NOT t.revoked AND t.expires_at > $2 AND NOT u.disabled",
-                &[&digest.as_str(), &now],
-            )?;
+            let row = client.query_opt(&sql, &[&digest.as_str(), &now])?;
             Ok(row.map(|row| Principal {
                 token_id: row.get(0),
                 name: row.get(1),
@@ -240,24 +215,17 @@ impl PgStore {
         expires_at: i64,
         now: i64,
     ) -> Result<()> {
+        let insert_sql = store_sql::browser_session_insert(store_sql::SqlDialect::Postgres);
         self.run(false, |client| {
             let mut tx = client.transaction()?;
-            tx.execute(
-                "DELETE FROM hub_browser_sessions WHERE expires_at <= $1",
-                &[&now],
-            )?;
-            let inserted = tx.execute(
-                "INSERT INTO hub_browser_sessions (digest, owner, created_at, expires_at)
-                 SELECT $1, id, $3, $4 FROM hub_users WHERE id = $2 AND NOT disabled FOR SHARE",
-                &[&digest.as_str(), &owner, &now, &expires_at],
-            )?;
+            tx.execute(store_sql::BROWSER_SESSION_PRUNE_EXPIRED, &[&now])?;
+            let inserted =
+                tx.execute(&insert_sql, &[&digest.as_str(), &owner, &now, &expires_at])?;
             if inserted == 0 {
                 return Err(HubError::Invalid("unknown or disabled owner".into()));
             }
             tx.execute(
-                "DELETE FROM hub_browser_sessions WHERE owner = $1 AND digest NOT IN
-                     (SELECT digest FROM hub_browser_sessions WHERE owner = $1
-                      ORDER BY created_at DESC, digest LIMIT $2)",
+                store_sql::BROWSER_SESSION_PRUNE_EXCESS,
                 &[&owner, &MAX_BROWSER_SESSIONS],
             )?;
             tx.commit()?;
@@ -273,9 +241,7 @@ impl PgStore {
     ) -> Result<Option<(User, i64)>> {
         self.run(false, |client| {
             let Some(row) = client.query_opt(
-                "SELECT u.id, u.provider, u.host, u.forge_user_id, u.login, u.disabled, s.expires_at, u.display_name
-                 FROM hub_browser_sessions s JOIN hub_users u ON u.id = s.owner
-                 WHERE s.digest = $1 AND s.expires_at > $2 AND s.created_at > $3",
+                store_sql::BROWSER_SESSION_SELECT,
                 &[&digest.as_str(), &now, &(now - BROWSER_SESSION_MAX_SECONDS)],
             )?
             else {
@@ -297,7 +263,7 @@ impl PgStore {
                 return Ok(Some((user, expires_at)));
             }
             client.execute(
-                "UPDATE hub_browser_sessions SET expires_at = $2 WHERE digest = $1",
+                store_sql::BROWSER_SESSION_SLIDE,
                 &[&digest.as_str(), &slide_to],
             )?;
             Ok(Some((user, slide_to)))
@@ -306,10 +272,7 @@ impl PgStore {
 
     pub(super) fn delete_browser_session(&self, digest: &TokenDigest) -> Result<bool> {
         self.run(false, |client| {
-            Ok(client.execute(
-                "DELETE FROM hub_browser_sessions WHERE digest = $1",
-                &[&digest.as_str()],
-            )? > 0)
+            Ok(client.execute(store_sql::BROWSER_SESSION_DELETE, &[&digest.as_str()])? > 0)
         })
     }
 }

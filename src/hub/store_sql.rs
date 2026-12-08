@@ -38,6 +38,55 @@ pub const WORK_DEPENDENCY_NOTICE_UPSERT: &str = "INSERT INTO hub_work_dependency
 pub const SESSION_DEPENDENCY_CURSOR_UPDATE: &str =
     "UPDATE hub_sessions SET dependency_notice_cursor=$3 WHERE token=$1 AND session=$2";
 
+pub const SKILL_ADOPTION_SELECT: &str = "SELECT repository, source, lock_json, default_branch, observed_at, reported_by, \
+     local_skills, repository_scope \
+     FROM hub_skill_adoptions WHERE repository_scope = $1";
+pub const SKILL_ADOPTION_UPSERT: &str = "INSERT INTO hub_skill_adoptions \
+     (repository, source, lock_json, default_branch, observed_at, reported_by, \
+      local_skills, repository_scope) \
+     VALUES ($1, $2, $3, $4, $5, $6, $7, $8) \
+     ON CONFLICT (repository_scope) DO UPDATE SET repository = excluded.repository, \
+      source = excluded.source, \
+      lock_json = excluded.lock_json, default_branch = excluded.default_branch, \
+      observed_at = excluded.observed_at, reported_by = excluded.reported_by, \
+      local_skills = excluded.local_skills \
+     WHERE excluded.source = 'default_branch' \
+        OR hub_skill_adoptions.source <> 'default_branch'";
+pub const SKILL_EVIDENCE_INSERT: &str = "INSERT INTO hub_skill_evidence (id, repository, branch, run_id, skill, skill_sha256, \
+     gate, kind, head_sha, assurance, summary, url, pull_request, detail, token_id, \
+     session, agent, recorded_at, repository_scope) \
+     VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19)";
+pub const SKILL_EVIDENCE_SELECT: &str = "SELECT id, repository, branch, run_id, skill, skill_sha256, gate, kind, head_sha, \
+     assurance, summary, url, pull_request, detail, token_id, session, agent, \
+     recorded_at, repository_scope \
+     FROM hub_skill_evidence WHERE repository_scope = $1 AND run_id = $2 ORDER BY seq";
+
+pub const USER_INSERT: &str = "INSERT INTO hub_users (id, provider, host, forge_user_id, login, created_at) \
+     VALUES ($1, $2, $3, $4, $5, $6) ON CONFLICT DO NOTHING";
+pub const USER_UPDATE_LOGIN: &str = "UPDATE hub_users SET login = $2 WHERE id = $1";
+pub const USER_UPDATE_NAME: &str = "UPDATE hub_users SET display_name = $2 WHERE id = $1";
+pub const USER_LIST: &str = "SELECT id, provider, host, forge_user_id, login, disabled, display_name FROM hub_users \
+     ORDER BY created_at, id LIMIT $1";
+pub const USER_BY_ID: &str = "SELECT id, provider, host, forge_user_id, login, disabled, display_name FROM hub_users \
+     WHERE id = $1";
+pub const USER_CREATED_AT: &str = "SELECT created_at FROM hub_users WHERE id = $1";
+pub const USER_BY_IDENTITY: &str = "SELECT id, provider, host, forge_user_id, login, disabled, display_name FROM hub_users \
+     WHERE provider=$1 AND host=$2 AND forge_user_id=$3";
+pub const AGENT_TOKEN_LIST: &str = "SELECT id, name, repository, repository_id, expires_at, revoked, created_at, read_only \
+     FROM hub_agent_tokens WHERE owner = $1 \
+     ORDER BY created_at DESC, id DESC LIMIT $2";
+pub const BROWSER_SESSION_PRUNE_EXPIRED: &str =
+    "DELETE FROM hub_browser_sessions WHERE expires_at <= $1";
+pub const BROWSER_SESSION_PRUNE_EXCESS: &str = "DELETE FROM hub_browser_sessions WHERE owner = $1 AND digest NOT IN \
+     (SELECT digest FROM hub_browser_sessions WHERE owner = $1 \
+      ORDER BY created_at DESC, digest LIMIT $2)";
+pub const BROWSER_SESSION_SELECT: &str = "SELECT u.id, u.provider, u.host, u.forge_user_id, u.login, u.disabled, s.expires_at, u.display_name \
+     FROM hub_browser_sessions s JOIN hub_users u ON u.id = s.owner \
+     WHERE s.digest = $1 AND s.expires_at > $2 AND s.created_at > $3";
+pub const BROWSER_SESSION_SLIDE: &str =
+    "UPDATE hub_browser_sessions SET expires_at = $2 WHERE digest = $1";
+pub const BROWSER_SESSION_DELETE: &str = "DELETE FROM hub_browser_sessions WHERE digest = $1";
+
 /// Minimal backend SQL dialect differences for shared statements.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SqlDialect {
@@ -67,6 +116,30 @@ impl SqlDialect {
         match self {
             Self::Sqlite => "",
             Self::Postgres => " FOR UPDATE",
+        }
+    }
+
+    /// Shared row-lock clause on `SELECT` (`""` in SQLite, `" FOR SHARE"` in PostgreSQL).
+    pub fn for_share(self) -> &'static str {
+        match self {
+            Self::Sqlite => "",
+            Self::Postgres => " FOR SHARE",
+        }
+    }
+
+    /// Boolean false predicate (`col = 0` in SQLite, `NOT col` in PostgreSQL).
+    pub fn is_false(self, col: &str) -> String {
+        match self {
+            Self::Sqlite => format!("{col} = 0"),
+            Self::Postgres => format!("NOT {col}"),
+        }
+    }
+
+    /// Nullable text parameter expression (`?N` in SQLite, `$N::text` in PostgreSQL).
+    pub fn nullable_text_param(self, index: usize) -> String {
+        match self {
+            Self::Sqlite => format!("?{index}"),
+            Self::Postgres => format!("${index}::text"),
         }
     }
 
@@ -152,6 +225,79 @@ pub fn work_dependency_notice_incomplete(dialect: SqlDialect) -> String {
          WHERE w.provider=$1 AND w.host=$2 AND w.repository=$3 \
          AND w.repository_id {} $4 AND {incomplete})",
         dialect.is_eq()
+    );
+    dialect.render(&sql).into_owned()
+}
+
+pub fn skill_adoption_clear(dialect: SqlDialect) -> String {
+    let p2 = dialect.nullable_text_param(2);
+    let sql = format!(
+        "DELETE FROM hub_skill_adoptions \
+         WHERE repository_scope = $1 AND ({p2} IS NULL OR source = $2)"
+    );
+    dialect.render(&sql).into_owned()
+}
+
+pub fn skill_run_heads(dialect: SqlDialect) -> String {
+    let p2 = dialect.nullable_text_param(2);
+    let p3 = dialect.nullable_text_param(3);
+    let sql = format!(
+        "SELECT run_id, branch, skill, skill_sha256 FROM hub_skill_evidence \
+         WHERE seq IN (SELECT MAX(seq) FROM hub_skill_evidence WHERE repository_scope = $1 \
+                       GROUP BY run_id) \
+           AND ({p2} IS NULL OR branch = $2) AND ({p3} IS NULL OR run_id = $3) \
+         ORDER BY seq DESC LIMIT $4"
+    );
+    dialect.render(&sql).into_owned()
+}
+
+pub fn user_for_upsert_select(dialect: SqlDialect) -> String {
+    let sql = format!(
+        "SELECT id, login, display_name, disabled FROM hub_users \
+         WHERE provider = $1 AND host = $2 AND forge_user_id = $3{}",
+        dialect.for_update()
+    );
+    dialect.render(&sql).into_owned()
+}
+
+pub fn user_exists_select(dialect: SqlDialect) -> String {
+    let sql = format!(
+        "SELECT 1 FROM hub_users WHERE id = $1{}",
+        dialect.for_share()
+    );
+    dialect.render(&sql).into_owned()
+}
+
+pub fn agent_token_insert(dialect: SqlDialect) -> String {
+    let active = dialect.is_false("disabled");
+    let sql = format!(
+        "INSERT INTO hub_agent_tokens \
+         (id, owner, name, repository, digest, expires_at, created_at, repository_id, read_only) \
+         SELECT $1, id, $3, $4, $5, $6, $7, $8, $9 FROM hub_users \
+         WHERE id = $2 AND {active}{}",
+        dialect.for_share()
+    );
+    dialect.render(&sql).into_owned()
+}
+
+pub fn authenticate_select(dialect: SqlDialect) -> String {
+    let not_revoked = dialect.is_false("t.revoked");
+    let not_disabled = dialect.is_false("u.disabled");
+    let sql = format!(
+        "SELECT t.id, t.name, t.repository, t.expires_at, \
+         u.id, u.provider, u.host, u.forge_user_id, u.login, t.repository_id, t.read_only \
+         FROM hub_agent_tokens t JOIN hub_users u ON u.id = t.owner \
+         WHERE t.digest = $1 AND {not_revoked} AND t.expires_at > $2 AND {not_disabled}"
+    );
+    dialect.render(&sql).into_owned()
+}
+
+pub fn browser_session_insert(dialect: SqlDialect) -> String {
+    let active = dialect.is_false("disabled");
+    let sql = format!(
+        "INSERT INTO hub_browser_sessions (digest, owner, created_at, expires_at) \
+         SELECT $1, id, $3, $4 FROM hub_users WHERE id = $2 AND {active}{}",
+        dialect.for_share()
     );
     dialect.render(&sql).into_owned()
 }
@@ -267,6 +413,92 @@ mod tests {
                 SESSION_DEPENDENCY_CURSOR_UPDATE,
                 "UPDATE hub_sessions SET dependency_notice_cursor=?3 WHERE token=?1 AND session=?2",
             ),
+            (
+                SKILL_ADOPTION_SELECT,
+                "SELECT repository, source, lock_json, default_branch, observed_at, reported_by,
+                        local_skills, repository_scope
+                 FROM hub_skill_adoptions WHERE repository_scope = ?1",
+            ),
+            (
+                SKILL_ADOPTION_UPSERT,
+                "INSERT INTO hub_skill_adoptions
+                     (repository, source, lock_json, default_branch, observed_at, reported_by,
+                      local_skills, repository_scope)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
+                 ON CONFLICT (repository_scope) DO UPDATE SET repository = excluded.repository,
+                     source = excluded.source,
+                     lock_json = excluded.lock_json, default_branch = excluded.default_branch,
+                     observed_at = excluded.observed_at, reported_by = excluded.reported_by,
+                     local_skills = excluded.local_skills
+                 WHERE excluded.source = 'default_branch'
+                    OR hub_skill_adoptions.source <> 'default_branch'",
+            ),
+            (
+                SKILL_EVIDENCE_INSERT,
+                "INSERT INTO hub_skill_evidence (id, repository, branch, run_id, skill, skill_sha256,
+                     gate, kind, head_sha, assurance, summary, url, pull_request, detail, token_id,
+                     session, agent, recorded_at, repository_scope)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18,
+                     ?19)",
+            ),
+            (
+                SKILL_EVIDENCE_SELECT,
+                "SELECT id, repository, branch, run_id, skill, skill_sha256, gate, kind, head_sha,
+                        assurance, summary, url, pull_request, detail, token_id, session, agent,
+                        recorded_at, repository_scope
+                 FROM hub_skill_evidence WHERE repository_scope = ?1 AND run_id = ?2 ORDER BY seq",
+            ),
+            (
+                USER_INSERT,
+                "INSERT INTO hub_users (id, provider, host, forge_user_id, login, created_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6) ON CONFLICT DO NOTHING",
+            ),
+            (USER_UPDATE_LOGIN, "UPDATE hub_users SET login = ?2 WHERE id = ?1"),
+            (USER_UPDATE_NAME, "UPDATE hub_users SET display_name = ?2 WHERE id = ?1"),
+            (
+                USER_LIST,
+                "SELECT id, provider, host, forge_user_id, login, disabled, display_name FROM hub_users
+                 ORDER BY created_at, id LIMIT ?1",
+            ),
+            (
+                USER_BY_ID,
+                "SELECT id, provider, host, forge_user_id, login, disabled, display_name FROM hub_users WHERE id = ?1",
+            ),
+            (USER_CREATED_AT, "SELECT created_at FROM hub_users WHERE id = ?1"),
+            (
+                USER_BY_IDENTITY,
+                "SELECT id, provider, host, forge_user_id, login, disabled, display_name FROM hub_users WHERE provider=?1 AND host=?2 AND forge_user_id=?3",
+            ),
+            (
+                AGENT_TOKEN_LIST,
+                "SELECT id, name, repository, repository_id, expires_at, revoked, created_at, read_only
+                 FROM hub_agent_tokens WHERE owner = ?1
+                 ORDER BY created_at DESC, id DESC LIMIT ?2",
+            ),
+            (
+                BROWSER_SESSION_PRUNE_EXPIRED,
+                "DELETE FROM hub_browser_sessions WHERE expires_at <= ?1",
+            ),
+            (
+                BROWSER_SESSION_PRUNE_EXCESS,
+                "DELETE FROM hub_browser_sessions WHERE owner = ?1 AND digest NOT IN
+                     (SELECT digest FROM hub_browser_sessions WHERE owner = ?1
+                      ORDER BY created_at DESC, digest LIMIT ?2)",
+            ),
+            (
+                BROWSER_SESSION_SELECT,
+                "SELECT u.id, u.provider, u.host, u.forge_user_id, u.login, u.disabled, s.expires_at, u.display_name
+                 FROM hub_browser_sessions s JOIN hub_users u ON u.id = s.owner
+                 WHERE s.digest = ?1 AND s.expires_at > ?2 AND s.created_at > ?3",
+            ),
+            (
+                BROWSER_SESSION_SLIDE,
+                "UPDATE hub_browser_sessions SET expires_at = ?2 WHERE digest = ?1",
+            ),
+            (
+                BROWSER_SESSION_DELETE,
+                "DELETE FROM hub_browser_sessions WHERE digest = ?1",
+            ),
         ] {
             assert_eq!(words(&sqlite(shared)), words(old));
         }
@@ -327,6 +559,62 @@ mod tests {
                 "SELECT EXISTS(SELECT 1 FROM hub_work_dependency_notices n JOIN hub_work_items w ON w.id=n.work
                  WHERE w.provider=$1 AND w.host=$2 AND w.repository=$3 AND w.repository_id IS NOT DISTINCT FROM $4
                  AND n.snapshot::jsonb->>'notification_fanout_complete'='false')",
+            ),
+            (
+                skill_adoption_clear(SqlDialect::Sqlite),
+                "DELETE FROM hub_skill_adoptions WHERE repository_scope = ?1 AND (?2 IS NULL OR source = ?2)",
+                skill_adoption_clear(SqlDialect::Postgres),
+                "DELETE FROM hub_skill_adoptions WHERE repository_scope = $1 AND ($2::text IS NULL OR source = $2)",
+            ),
+            (
+                skill_run_heads(SqlDialect::Sqlite),
+                "SELECT run_id, branch, skill, skill_sha256 FROM hub_skill_evidence
+                 WHERE seq IN (SELECT MAX(seq) FROM hub_skill_evidence WHERE repository_scope = ?1 GROUP BY run_id)
+                   AND (?2 IS NULL OR branch = ?2) AND (?3 IS NULL OR run_id = ?3)
+                 ORDER BY seq DESC LIMIT ?4",
+                skill_run_heads(SqlDialect::Postgres),
+                "SELECT run_id, branch, skill, skill_sha256 FROM hub_skill_evidence
+                 WHERE seq IN (SELECT MAX(seq) FROM hub_skill_evidence WHERE repository_scope = $1 GROUP BY run_id)
+                   AND ($2::text IS NULL OR branch = $2) AND ($3::text IS NULL OR run_id = $3)
+                 ORDER BY seq DESC LIMIT $4",
+            ),
+            (
+                user_for_upsert_select(SqlDialect::Sqlite),
+                "SELECT id, login, display_name, disabled FROM hub_users WHERE provider = ?1 AND host = ?2 AND forge_user_id = ?3",
+                user_for_upsert_select(SqlDialect::Postgres),
+                "SELECT id, login, display_name, disabled FROM hub_users WHERE provider = $1 AND host = $2 AND forge_user_id = $3 FOR UPDATE",
+            ),
+            (
+                user_exists_select(SqlDialect::Sqlite),
+                "SELECT 1 FROM hub_users WHERE id = ?1",
+                user_exists_select(SqlDialect::Postgres),
+                "SELECT 1 FROM hub_users WHERE id = $1 FOR SHARE",
+            ),
+            (
+                agent_token_insert(SqlDialect::Sqlite),
+                "INSERT INTO hub_agent_tokens (id, owner, name, repository, digest, expires_at, created_at, repository_id, read_only)
+                 SELECT ?1, id, ?3, ?4, ?5, ?6, ?7, ?8, ?9 FROM hub_users WHERE id = ?2 AND disabled = 0",
+                agent_token_insert(SqlDialect::Postgres),
+                "INSERT INTO hub_agent_tokens (id, owner, name, repository, digest, expires_at, created_at, repository_id, read_only)
+                 SELECT $1, id, $3, $4, $5, $6, $7, $8, $9 FROM hub_users WHERE id = $2 AND NOT disabled FOR SHARE",
+            ),
+            (
+                authenticate_select(SqlDialect::Sqlite),
+                "SELECT t.id, t.name, t.repository, t.expires_at, u.id, u.provider, u.host, u.forge_user_id, u.login, t.repository_id, t.read_only
+                 FROM hub_agent_tokens t JOIN hub_users u ON u.id = t.owner
+                 WHERE t.digest = ?1 AND t.revoked = 0 AND t.expires_at > ?2 AND u.disabled = 0",
+                authenticate_select(SqlDialect::Postgres),
+                "SELECT t.id, t.name, t.repository, t.expires_at, u.id, u.provider, u.host, u.forge_user_id, u.login, t.repository_id, t.read_only
+                 FROM hub_agent_tokens t JOIN hub_users u ON u.id = t.owner
+                 WHERE t.digest = $1 AND NOT t.revoked AND t.expires_at > $2 AND NOT u.disabled",
+            ),
+            (
+                browser_session_insert(SqlDialect::Sqlite),
+                "INSERT INTO hub_browser_sessions (digest, owner, created_at, expires_at)
+                 SELECT ?1, id, ?3, ?4 FROM hub_users WHERE id = ?2 AND disabled = 0",
+                browser_session_insert(SqlDialect::Postgres),
+                "INSERT INTO hub_browser_sessions (digest, owner, created_at, expires_at)
+                 SELECT $1, id, $3, $4 FROM hub_users WHERE id = $2 AND NOT disabled FOR SHARE",
             ),
         ] {
             assert_eq!(words(&rendered_sqlite), words(old_sqlite));

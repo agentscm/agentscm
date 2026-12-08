@@ -5,9 +5,7 @@ impl SqliteStore {
         Ok(self
             .conn()
             .query_row(
-                "SELECT repository, source, lock_json, default_branch, observed_at, reported_by,
-                        local_skills, repository_scope
-                 FROM hub_skill_adoptions WHERE repository_scope = ?1",
+                &store_sql::sqlite(store_sql::SKILL_ADOPTION_SELECT),
                 [scope],
                 |row| {
                     Ok(SkillAdoption {
@@ -27,17 +25,7 @@ impl SqliteStore {
 
     pub(super) fn skill_adoption_put(&self, a: &SkillAdoption) -> Result<SkillAdoption> {
         self.conn().execute(
-            "INSERT INTO hub_skill_adoptions
-                 (repository, source, lock_json, default_branch, observed_at, reported_by,
-                  local_skills, repository_scope)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
-             ON CONFLICT (repository_scope) DO UPDATE SET repository = excluded.repository,
-                 source = excluded.source,
-                 lock_json = excluded.lock_json, default_branch = excluded.default_branch,
-                 observed_at = excluded.observed_at, reported_by = excluded.reported_by,
-                 local_skills = excluded.local_skills
-             WHERE excluded.source = 'default_branch'
-                OR hub_skill_adoptions.source <> 'default_branch'",
+            &store_sql::sqlite(store_sql::SKILL_ADOPTION_UPSERT),
             params![
                 a.repository,
                 a.source,
@@ -54,21 +42,14 @@ impl SqliteStore {
     }
 
     pub(super) fn skill_adoption_clear(&self, scope: &str, source: Option<&str>) -> Result<()> {
-        self.conn().execute(
-            "DELETE FROM hub_skill_adoptions
-             WHERE repository_scope = ?1 AND (?2 IS NULL OR source = ?2)",
-            params![scope, source],
-        )?;
+        let sql = store_sql::skill_adoption_clear(store_sql::SqlDialect::Sqlite);
+        self.conn().execute(&sql, params![scope, source])?;
         Ok(())
     }
 
     pub(super) fn skill_evidence_add(&self, r: &EvidenceRow) -> Result<()> {
         self.conn().execute(
-            "INSERT INTO hub_skill_evidence (id, repository, branch, run_id, skill, skill_sha256,
-                 gate, kind, head_sha, assurance, summary, url, pull_request, detail, token_id,
-                 session, agent, recorded_at, repository_scope)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18,
-                 ?19)",
+            &store_sql::sqlite(store_sql::SKILL_EVIDENCE_INSERT),
             params![
                 r.id,
                 r.repository,
@@ -96,12 +77,7 @@ impl SqliteStore {
 
     pub(super) fn skill_evidence(&self, scope: &str, run_id: &str) -> Result<Vec<EvidenceRow>> {
         let conn = self.conn();
-        let mut statement = conn.prepare(
-            "SELECT id, repository, branch, run_id, skill, skill_sha256, gate, kind, head_sha,
-                    assurance, summary, url, pull_request, detail, token_id, session, agent,
-                    recorded_at, repository_scope
-             FROM hub_skill_evidence WHERE repository_scope = ?1 AND run_id = ?2 ORDER BY seq",
-        )?;
+        let mut statement = conn.prepare(&store_sql::sqlite(store_sql::SKILL_EVIDENCE_SELECT))?;
         let rows = statement
             .query_map(params![scope, run_id], |row| {
                 Ok(EvidenceRow {
@@ -138,13 +114,8 @@ impl SqliteStore {
         limit: usize,
     ) -> Result<Vec<RunHead>> {
         let conn = self.conn();
-        let mut statement = conn.prepare(
-            "SELECT run_id, branch, skill, skill_sha256 FROM hub_skill_evidence
-             WHERE seq IN (SELECT MAX(seq) FROM hub_skill_evidence WHERE repository_scope = ?1
-                           GROUP BY run_id)
-               AND (?2 IS NULL OR branch = ?2) AND (?3 IS NULL OR run_id = ?3)
-             ORDER BY seq DESC LIMIT ?4",
-        )?;
+        let sql = store_sql::skill_run_heads(store_sql::SqlDialect::Sqlite);
+        let mut statement = conn.prepare(&sql)?;
         let rows = statement
             .query_map(params![scope, branch, run_id, limit as i64], |row| {
                 Ok(RunHead {

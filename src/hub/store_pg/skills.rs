@@ -4,12 +4,7 @@ impl PgStore {
     pub(super) fn skill_adoption(&self, scope: &str) -> Result<Option<SkillAdoption>> {
         self.run(true, |client| {
             Ok(client
-                .query_opt(
-                    "SELECT repository, source, lock_json, default_branch, observed_at, reported_by,
-                            local_skills, repository_scope
-                     FROM hub_skill_adoptions WHERE repository_scope = $1",
-                    &[&scope],
-                )?
+                .query_opt(store_sql::SKILL_ADOPTION_SELECT, &[&scope])?
                 .map(|row| SkillAdoption {
                     repository: row.get(0),
                     repository_scope: row.get(7),
@@ -26,17 +21,7 @@ impl PgStore {
     pub(super) fn skill_adoption_put(&self, a: &SkillAdoption) -> Result<SkillAdoption> {
         self.run(false, |client| {
             client.execute(
-                "INSERT INTO hub_skill_adoptions
-                     (repository, source, lock_json, default_branch, observed_at, reported_by,
-                      local_skills, repository_scope)
-                 VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
-                 ON CONFLICT (repository_scope) DO UPDATE SET repository = excluded.repository,
-                     source = excluded.source,
-                     lock_json = excluded.lock_json, default_branch = excluded.default_branch,
-                     observed_at = excluded.observed_at, reported_by = excluded.reported_by,
-                     local_skills = excluded.local_skills
-                 WHERE excluded.source = 'default_branch'
-                    OR hub_skill_adoptions.source <> 'default_branch'",
+                store_sql::SKILL_ADOPTION_UPSERT,
                 &[
                     &a.repository,
                     &a.source,
@@ -55,12 +40,9 @@ impl PgStore {
     }
 
     pub(super) fn skill_adoption_clear(&self, scope: &str, source: Option<&str>) -> Result<()> {
+        let sql = store_sql::skill_adoption_clear(store_sql::SqlDialect::Postgres);
         self.run(false, |client| {
-            client.execute(
-                "DELETE FROM hub_skill_adoptions
-                 WHERE repository_scope = $1 AND ($2::TEXT IS NULL OR source = $2)",
-                &[&scope, &source],
-            )?;
+            client.execute(&sql, &[&scope, &source])?;
             Ok(())
         })
     }
@@ -68,11 +50,7 @@ impl PgStore {
     pub(super) fn skill_evidence_add(&self, r: &EvidenceRow) -> Result<()> {
         self.run(false, |client| {
             client.execute(
-                "INSERT INTO hub_skill_evidence (id, repository, branch, run_id, skill,
-                     skill_sha256, gate, kind, head_sha, assurance, summary, url, pull_request,
-                     detail, token_id, session, agent, recorded_at, repository_scope)
-                 VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17,
-                     $18, $19)",
+                store_sql::SKILL_EVIDENCE_INSERT,
                 &[
                     &r.id,
                     &r.repository,
@@ -102,14 +80,7 @@ impl PgStore {
     pub(super) fn skill_evidence(&self, scope: &str, run_id: &str) -> Result<Vec<EvidenceRow>> {
         self.run(true, |client| {
             Ok(client
-                .query(
-                    "SELECT id, repository, branch, run_id, skill, skill_sha256, gate, kind,
-                            head_sha, assurance, summary, url, pull_request, detail, token_id,
-                            session, agent, recorded_at, repository_scope
-                     FROM hub_skill_evidence WHERE repository_scope = $1 AND run_id = $2
-                     ORDER BY seq",
-                    &[&scope, &run_id],
-                )?
+                .query(store_sql::SKILL_EVIDENCE_SELECT, &[&scope, &run_id])?
                 .iter()
                 .map(|row| EvidenceRow {
                     id: row.get(0),
@@ -143,17 +114,11 @@ impl PgStore {
         run_id: Option<&str>,
         limit: usize,
     ) -> Result<Vec<RunHead>> {
+        let sql = store_sql::skill_run_heads(store_sql::SqlDialect::Postgres);
         self.run(true, |client| {
             let limit = limit as i64;
             Ok(client
-                .query(
-                    "SELECT run_id, branch, skill, skill_sha256 FROM hub_skill_evidence
-                     WHERE seq IN (SELECT MAX(seq) FROM hub_skill_evidence
-                                   WHERE repository_scope = $1 GROUP BY run_id)
-                       AND ($2::text IS NULL OR branch = $2) AND ($3::text IS NULL OR run_id = $3)
-                     ORDER BY seq DESC LIMIT $4",
-                    &[&scope, &branch, &run_id, &limit],
-                )?
+                .query(&sql, &[&scope, &branch, &run_id, &limit])?
                 .iter()
                 .map(|row| RunHead {
                     run_id: row.get(0),

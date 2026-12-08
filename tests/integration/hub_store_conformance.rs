@@ -3117,6 +3117,31 @@ fn skill_adoption_and_evidence(db: &Db) {
     assert!(runs(Some("feat/b"), Some("run_a"), 10).is_empty());
 }
 
+fn user_for_identity_lookup(db: &Db) {
+    let store = db.open();
+    let alice_id = identity(77);
+    assert_eq!(store.user_for_identity(&alice_id).unwrap(), None);
+    let created = store.upsert_user(&alice_id, "alice").unwrap();
+    store.set_user_name(&created.id, Some("Alice A")).unwrap();
+    let found = store.user_for_identity(&alice_id).unwrap().unwrap();
+    assert_eq!(found.id, created.id);
+    assert_eq!(found.identity, alice_id);
+    assert_eq!(found.login, "alice");
+    assert_eq!(found.name.as_deref(), Some("Alice A"));
+    assert!(!found.disabled);
+
+    // Different forge user_id returns None.
+    assert_eq!(store.user_for_identity(&identity(78)).unwrap(), None);
+
+    // Invalid identity is rejected identically on both backends.
+    let mut bad = alice_id;
+    bad.provider = String::new();
+    assert!(matches!(
+        store.user_for_identity(&bad),
+        Err(agentscm::hub::HubError::Invalid(_))
+    ));
+}
+
 const CI_LABEL: &str = "github.com/acme/widgets";
 
 /// The administrator who acts in the device tests; not the device owner.
@@ -5255,6 +5280,7 @@ conformance!(
     upgrade_from_migration_14_with_publication,
     url_errors,
     skill_adoption_and_evidence,
+    user_for_identity_lookup,
     same_name_repositories_stay_apart,
     repository_scope_backfill,
     repository_settings_scope_preserves_unambiguous_rows,
