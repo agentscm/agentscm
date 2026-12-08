@@ -6,7 +6,7 @@ use std::thread;
 use agentscm::Error;
 use agentscm::backend::{
     ImmutableBackend, LocalBackend, MAX_RANGE_BYTES, ObjectKey, ObjectMetadata, PutOutcome,
-    SOURCE_PROFILE_V1, SOURCE_PROFILE_V2,
+    SOURCE_PROFILE_V1, SOURCE_PROFILE_V2, ScopedBackend,
 };
 use agentscm::model::FileChange;
 use agentscm::store::{EncodedObjectReader, Engine, MAX_OBJECT_BYTES, SourceReader, digest};
@@ -563,4 +563,103 @@ fn delete_default_is_explicitly_unsupported() {
         Err(Error::Invalid(message))
             if message == "backend does not support deleting an object incarnation"
     ));
+}
+
+/// Scope "7" for work-a, "8" for work-b, none for work-none, and an error for any other domain.
+fn scoped(local: &Arc<LocalBackend>) -> ScopedBackend {
+    ScopedBackend::new(
+        local.clone(),
+        Arc::new(|key: &ObjectKey| {
+            if key.trust_domain() != "hub-conversation" {
+                return Err(Error::Invalid("unknown object kind".into()));
+            }
+            Ok(match key.repository() {
+                "work-a" => Some("7".into()),
+                "work-b" => Some("8".into()),
+                _ => None,
+            })
+        }),
+    )
+}
+
+fn scoped_path(directory: &TempDir, scope: &str, key: &ObjectKey) -> std::path::PathBuf {
+    let hex: String = scope.bytes().map(|b| format!("{b:02x}")).collect();
+    let legacy = object_path(directory, key, "v1");
+    directory
+        .path()
+        .join(hex)
+        .join("_")
+        .join(legacy.strip_prefix(directory.path()).unwrap())
+}
+
+#[test]
+fn scoped_writes_go_under_the_scope_and_unscoped_objects_stay_readable() {
+    let directory = TempDir::new().unwrap();
+    let local = Arc::new(LocalBackend::open(directory.path()).unwrap());
+    let backend = scoped(&local);
+    let old = key("hub-conversation", "work-a", b"old body");
+    put(&local, &old, "v1", b"old body").unwrap();
+    assert_eq!(
+        backend.get_verified(&old, "v1").unwrap(),
+        b"old body",
+        "an object from before scopes is still read"
+    );
+    assert_eq!(backend.inspect_verified(&old, "v1").unwrap().size, 8);
+    assert_eq!(
+        backend.get_range_verified(&old, "v1", 4, 4).unwrap(),
+        b"body"
+    );
+
+    let new = key("hub-conversation", "work-a", b"new body");
+    backend.prepare_publication(&new, "v1").unwrap();
+    backend.put_if_absent(&new, "v1", b"new body").unwrap();
+    assert!(scoped_path(&directory, "7", &new).is_file());
+    assert!(!object_path(&directory, &new, "v1").exists());
+    assert_eq!(backend.get_verified(&new, "v1").unwrap(), b"new body");
+    assert!(matches!(
+        local.get_verified(&new, "v1"),
+        Err(Error::NotFound(_))
+    ));
+
+    let other = key("hub-conversation", "work-b", b"new body");
+    backend.prepare_publication(&other, "v1").unwrap();
+    backend.put_if_absent(&other, "v1", b"new body").unwrap();
+    assert!(
+        scoped_path(&directory, "8", &other).is_file(),
+        "another scope, another prefix"
+    );
+
+    // Delete removes the scoped and the unscoped object.
+    put(&local, &new, "v1", b"new body").unwrap();
+    backend.delete_incarnation(&new, "v1").unwrap();
+    assert!(!scoped_path(&directory, "7", &new).exists());
+    assert!(!object_path(&directory, &new, "v1").exists());
+    backend.delete_incarnation(&old, "v1").unwrap();
+    assert!(!object_path(&directory, &old, "v1").exists());
+}
+
+#[test]
+fn a_key_without_a_scope_is_never_written() {
+    let directory = TempDir::new().unwrap();
+    let local = Arc::new(LocalBackend::open(directory.path()).unwrap());
+    let backend = scoped(&local);
+    let none = key("hub-conversation", "work-none", b"body");
+    assert!(backend.prepare_publication(&none, "v1").is_err());
+    assert!(backend.put_if_absent(&none, "v1", b"body").is_err());
+    put(&local, &none, "v1", b"body").unwrap();
+    assert_eq!(
+        backend.get_verified(&none, "v1").unwrap(),
+        b"body",
+        "read unscoped, as before scopes"
+    );
+    assert!(
+        backend.delete_incarnation(&none, "v1").is_err(),
+        "a scoped copy may remain, so it is not reported removed"
+    );
+    assert!(object_path(&directory, &none, "v1").exists());
+
+    let unknown = key("team", "repository", b"body");
+    assert!(backend.prepare_publication(&unknown, "v1").is_err());
+    assert!(backend.put_if_absent(&unknown, "v1", b"body").is_err());
+    assert!(backend.get_verified(&unknown, "v1").is_err());
 }

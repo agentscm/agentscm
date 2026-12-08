@@ -6,6 +6,7 @@
 use std::fmt;
 use std::future::Future;
 use std::net::IpAddr;
+use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use axum::body::Bytes;
@@ -127,12 +128,25 @@ fn parse_endpoint(endpoint: &str) -> Option<(String, String)> {
     Some((format!("{}://{host}", url.scheme()), host))
 }
 
+#[derive(Clone)]
 pub struct S3Backend {
     config: S3Config,
     base: String,
     host: String,
     client: Client,
-    runtime: Option<Runtime>,
+    /// Shared with this backend's scoped copies.
+    runtime: Arc<OwnRuntime>,
+}
+
+struct OwnRuntime(Option<Runtime>);
+
+impl Drop for OwnRuntime {
+    fn drop(&mut self) {
+        // Dropping a Runtime inside an async context panics; this does not.
+        if let Some(runtime) = self.0.take() {
+            runtime.shutdown_background();
+        }
+    }
 }
 
 impl S3Backend {
@@ -159,7 +173,7 @@ impl S3Backend {
             base,
             host,
             client,
-            runtime: Some(runtime),
+            runtime: Arc::new(OwnRuntime(Some(runtime))),
         })
     }
 
@@ -191,6 +205,7 @@ impl S3Backend {
 
     fn block<T>(&self, future: impl Future<Output = T>) -> T {
         self.runtime
+            .0
             .as_ref()
             .expect("runtime lives until drop")
             .block_on(future)
@@ -367,15 +382,6 @@ impl S3Backend {
     }
 }
 
-impl Drop for S3Backend {
-    fn drop(&mut self) {
-        // Dropping a Runtime inside an async context panics; this does not.
-        if let Some(runtime) = self.runtime.take() {
-            runtime.shutdown_background();
-        }
-    }
-}
-
 impl ImmutableBackend for S3Backend {
     /// S3 has no directories, so there is nothing to prepare.
     fn prepare_publication(&self, key: &ObjectKey, incarnation: &str) -> Result<()> {
@@ -505,6 +511,19 @@ impl ImmutableBackend for S3Backend {
             return Err(Error::Invalid("range exceeds object bounds".into()));
         }
         Ok(kept)
+    }
+
+    /// The scope becomes one more prefix segment; at most 128 bytes past the 256-byte prefix,
+    /// so keys stay well under S3's limit.
+    fn scoped(&self, scope: &str) -> Result<Arc<dyn ImmutableBackend>> {
+        validate_identifier("object scope", scope)?;
+        let mut scoped = self.clone();
+        scoped.config.prefix = if self.config.prefix.is_empty() {
+            scope.to_owned()
+        } else {
+            format!("{}/{scope}", self.config.prefix)
+        };
+        Ok(Arc::new(scoped))
     }
 }
 

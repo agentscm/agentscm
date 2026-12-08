@@ -50,7 +50,7 @@ const MAX_ERROR_CHARS: usize = 300;
 /// Blob bytes live under this trust domain, keyed by their SHA-256. The key's repository
 /// is the publication id (a valid identifier, unlike `owner/name`), its profile must be one
 /// the backend knows, so the source profile is used for what are plain blobs.
-const BLOB_DOMAIN: &str = "hub-publish";
+pub const BLOB_DOMAIN: &str = "hub-publish";
 const BLOB_INCARNATION: &str = "v1";
 
 /// The file modes git-export and this publisher carry; "000000" marks a deletion.

@@ -27,7 +27,8 @@ use super::work_http::actionable_status;
 use super::{HubError, HubState, Principal};
 use serde::Deserialize;
 
-const SHARED_BODY_DOMAIN: &str = "hub-conversation";
+/// The trust domain of shared-body object keys, whose repository component is the work id.
+pub const SHARED_BODY_DOMAIN: &str = "hub-conversation";
 const SHARED_BODY_INCARNATION: &str = "v1";
 /// Rows handled per sweep batch; a pass repeats batches until one comes back short.
 const SWEEP_BATCH: usize = 100;

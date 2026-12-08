@@ -9,6 +9,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use agentscm::Error;
 use agentscm::backend::{
     ImmutableBackend, MAX_RANGE_BYTES, ObjectKey, PutOutcome, SOURCE_PROFILE_V1, SOURCE_PROFILE_V2,
+    ScopedBackend,
 };
 use agentscm::backend_s3::{S3Backend, S3Config, sign};
 use agentscm::model::FileChange;
@@ -592,6 +593,59 @@ fn scripted_backend(endpoint: String) -> S3Backend {
         secret_access_key: ["synthetic", "secret"].join("-"),
     })
     .unwrap()
+}
+
+#[test]
+fn a_scope_prefixes_new_keys_and_reads_fall_back_to_the_unscoped_key() {
+    const BODY: &str = "shared body";
+    let (endpoint, server) = scripted_s3(&[
+        (200, ""),
+        (404, "<Error><Code>NoSuchKey</Code></Error>"),
+        (200, BODY),
+        (403, "<Error><Code>AccessDenied</Code></Error>"),
+        (204, ""),
+        (204, ""),
+        (200, ""),
+    ]);
+    let inner: Arc<dyn ImmutableBackend> = Arc::new(scripted_backend(endpoint));
+    let backend = ScopedBackend::new(
+        inner.clone(),
+        Arc::new(|_: &ObjectKey| Ok(Some("7".into()))),
+    );
+    let key = key("hub-conversation", "work-1", BODY.as_bytes());
+    backend.prepare_publication(&key, "v1").unwrap();
+    assert_eq!(
+        backend.put_if_absent(&key, "v1", BODY.as_bytes()).unwrap(),
+        PutOutcome::Created
+    );
+    assert_eq!(backend.get_verified(&key, "v1").unwrap(), BODY.as_bytes());
+    assert!(
+        backend.get_verified(&key, "v1").is_err(),
+        "only a missing object falls back"
+    );
+    backend.delete_incarnation(&key, "v1").unwrap();
+    // No scope: the key is exactly what it was before scopes.
+    inner.put_if_absent(&key, "v1", BODY.as_bytes()).unwrap();
+
+    let path = |method: &str, scope: &str| {
+        format!(
+            "{method} /bucket/pfx/{scope}hub-conversation/work-1/{}/v1/{} HTTP/1.1",
+            SOURCE_PROFILE_V1,
+            key.id()
+        )
+    };
+    assert_eq!(
+        server.join().unwrap(),
+        [
+            path("PUT", "7/"),
+            path("GET", "7/"),
+            path("GET", ""),
+            path("GET", "7/"),
+            path("DELETE", "7/"),
+            path("DELETE", ""),
+            path("PUT", ""),
+        ]
+    );
 }
 
 #[test]

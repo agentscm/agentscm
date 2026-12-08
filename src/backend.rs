@@ -6,6 +6,7 @@
 use std::fs::{self, File, OpenOptions};
 use std::io::{ErrorKind, Read, Write};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use crate::error::{Error, Result};
@@ -127,6 +128,100 @@ pub trait ImmutableBackend: Send + Sync {
         offset: u64,
         length: u64,
     ) -> Result<Vec<u8>>;
+
+    /// This store with every key under `scope`, one more path component before the trust
+    /// domain. Implementations without scopes must reject it explicitly.
+    fn scoped(&self, _scope: &str) -> Result<Arc<dyn ImmutableBackend>> {
+        Err(Error::Invalid(
+            "backend does not support object scopes".into(),
+        ))
+    }
+}
+
+/// Names the scope of one object key, or `None` when it has none. Called on blocking threads.
+pub type ScopeResolver = Arc<dyn Fn(&ObjectKey) -> Result<Option<String>> + Send + Sync>;
+
+/// Writes every object under the scope an embedding program resolves from its key, and still
+/// reads and deletes the object an unscoped write left at the same key before. A key with no
+/// scope is never written or deleted, and is read only unscoped. Raw streams are not offered.
+pub struct ScopedBackend {
+    inner: Arc<dyn ImmutableBackend>,
+    resolve: ScopeResolver,
+}
+
+impl ScopedBackend {
+    pub fn new(inner: Arc<dyn ImmutableBackend>, resolve: ScopeResolver) -> Self {
+        Self { inner, resolve }
+    }
+
+    fn scope(&self, key: &ObjectKey) -> Result<Option<Arc<dyn ImmutableBackend>>> {
+        (self.resolve)(key)?
+            .map(|scope| self.inner.scoped(&scope))
+            .transpose()
+    }
+
+    fn writable(&self, key: &ObjectKey) -> Result<Arc<dyn ImmutableBackend>> {
+        self.scope(key)?
+            .ok_or_else(|| Error::Invalid(format!("no object scope for {}", key.repository())))
+    }
+
+    /// The scoped object, else the unscoped one: the key's repository component names the same
+    /// owner either way, so the fallback never reaches another scope's object.
+    fn read<T>(
+        &self,
+        key: &ObjectKey,
+        read: impl Fn(&dyn ImmutableBackend) -> Result<T>,
+    ) -> Result<T> {
+        if let Some(scoped) = self.scope(key)? {
+            match read(&*scoped) {
+                Err(Error::NotFound(_) | Error::MissingObject(_)) => {}
+                found => return found,
+            }
+        }
+        read(&*self.inner)
+    }
+}
+
+impl ImmutableBackend for ScopedBackend {
+    fn prepare_publication(&self, key: &ObjectKey, incarnation: &str) -> Result<()> {
+        self.writable(key)?.prepare_publication(key, incarnation)
+    }
+
+    fn put_if_absent(
+        &self,
+        key: &ObjectKey,
+        incarnation: &str,
+        bytes: &[u8],
+    ) -> Result<PutOutcome> {
+        self.writable(key)?.put_if_absent(key, incarnation, bytes)
+    }
+
+    fn get_verified(&self, key: &ObjectKey, incarnation: &str) -> Result<Vec<u8>> {
+        self.read(key, |backend| backend.get_verified(key, incarnation))
+    }
+
+    fn inspect_verified(&self, key: &ObjectKey, incarnation: &str) -> Result<ObjectMetadata> {
+        self.read(key, |backend| backend.inspect_verified(key, incarnation))
+    }
+
+    /// Removes both the scoped and the unscoped object. A key with no scope fails rather than
+    /// report removed: a scoped copy may still exist, so the caller keeps it pending and retries.
+    fn delete_incarnation(&self, key: &ObjectKey, incarnation: &str) -> Result<()> {
+        self.writable(key)?.delete_incarnation(key, incarnation)?;
+        self.inner.delete_incarnation(key, incarnation)
+    }
+
+    fn get_range_verified(
+        &self,
+        key: &ObjectKey,
+        incarnation: &str,
+        offset: u64,
+        length: u64,
+    ) -> Result<Vec<u8>> {
+        self.read(key, |backend| {
+            backend.get_range_verified(key, incarnation, offset, length)
+        })
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -388,6 +483,13 @@ impl ImmutableBackend for LocalBackend {
     ) -> Result<Vec<u8>> {
         let end = range_end(offset, length)?;
         slice_range(self.read_verified(key, incarnation)?, offset, end)
+    }
+
+    fn scoped(&self, scope: &str) -> Result<Arc<dyn ImmutableBackend>> {
+        validate_identifier("object scope", scope)?;
+        let mut root = self.root.clone();
+        append_component(&mut root, scope);
+        Ok(Arc::new(Self { root }))
     }
 }
 
