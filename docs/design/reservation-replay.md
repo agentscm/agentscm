@@ -4,6 +4,8 @@ title: "Replaying same-file changes against Rust regions"
 
 # Replaying same-file changes against Rust regions
 
+> **Superseded direction.** The Hub is moving from hard file reservations to advisory coordination: warnings about overlapping work instead of exclusive holds, leases and consent handshakes. This page records an experiment within that model; do not build further on it.
+
 Could two Works reserve different parts of a file? The offline experiment for [#689](https://github.com/agentscm/agentscm/issues/689) compares the final edits in three pairs of pull requests. The motivating case in [#618](https://github.com/agentscm/agentscm/issues/618) provides a collision the experiment must preserve.
 
 ## Reproduce the comparison

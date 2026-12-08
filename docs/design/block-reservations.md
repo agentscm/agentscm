@@ -4,6 +4,8 @@ title: "Reservations of code blocks within a file"
 
 # Reservations of code blocks within a file
 
+> **Superseded direction.** The Hub is moving from hard file reservations to advisory coordination: warnings about overlapping work instead of exclusive holds, leases and consent handshakes. This page records a proposal within that model; do not build further on it.
+
 > **Decision: not adopted.** Reservations stay whole files. This note records why, and what evidence would reopen the question. Nothing here is implemented.
 
 Reservations are whole files. [Agreed overlaps](work-overlaps.md) ([#324](https://github.com/agentscm/agentscm/issues/324)) let two leads share a named file, and #324 left reservations below file level out "unless a design shows they can stay honest about what was checked". This note evaluates the proposal of [#618](https://github.com/agentscm/agentscm/issues/618): reserve syntax blocks (functions, `impl` items, modules) found with tree-sitter, and fall back to the whole file where no grammar applies.

@@ -4,6 +4,8 @@ title: "Agreed Work overlaps and behavior dependencies"
 
 # Agreed Work overlaps and behavior dependencies
 
+> **Superseded direction.** The Hub is moving from hard file reservations to advisory coordination: warnings about overlapping work instead of exclusive holds, leases and consent handshakes. This page describes the reservation model as it works today; do not build further on it.
+
 > **Experimental.** Synthetic fixtures cover SQLite and PostgreSQL, public HTTP/MCP/CLI requests and hook edit-check payloads. Installed agent sessions, two-machine delivery, live forges and deployed Hub operation remain unqualified. Git conflicts and review are separate checks.
 
 Declare every file the task intends to edit, including a shared store file. A path overlap says where reservations meet; it does not prove conflicting changes or equivalent intent. Two leads can explicitly agree to work on named files while each retains its own reservation and responsibility. A declaration about another Work's behavior is independent of file overlap.
