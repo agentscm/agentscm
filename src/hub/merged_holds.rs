@@ -332,6 +332,16 @@ pub fn closed_issue(item: &WorkItem, facts: &MergedFacts) -> Option<(u64, i64)> 
 /// How long Work must be quiet before the Hub proposes abandoning it.
 pub const QUIET_WEEK_SECONDS: i64 = 7 * 24 * 60 * 60;
 
+/// How long merged Work the Hub could not end on its merge stays open after it went quiet. For
+/// active or paused Work whose owner has an idle session, `settle_shipped` asks after a week, and
+/// the owner has a second week to answer. Blocked or handed-over Work, and Work of an owner with
+/// no idle session, is not asked and simply waits the two weeks.
+pub const UNSETTLED_SECONDS: i64 = 2 * QUIET_WEEK_SECONDS;
+
+/// Pages of unfinished Work, of each list, one merged-facts read takes: 2,000 Work. A
+/// repository with more is read in part, and the read logs it.
+const MAX_FACT_PAGES: usize = 20;
+
 /// When active or paused Work was last heard from (check-in or checkpoint), if that was at least
 /// a week before `now` and nothing says it shipped: its read settled with no pull request open,
 /// merged or unknown (`facts.working`), it declares no pull request (`declared`), and its source
@@ -430,7 +440,6 @@ fn repository_principal(provider: &str, repo: &ConnectedRepository) -> Principal
 /// Merged facts for every unfinished Work in `repo` that the repository overview lists: Work
 /// holding a reservation, and Work whose branch has not merged. `provider` is the connection's
 /// provider (`github`). Callers run this in the Hub, where the repository scope needs no token.
-// ponytail: one overview page (100 newest Work); upgrade: continue by `after` cursor.
 pub fn repository_facts(
     store: &dyn Store,
     provider: &str,
@@ -450,33 +459,58 @@ pub fn repository_facts_where(
     keep: impl Fn(&WorkItem) -> bool,
 ) -> super::Result<RepositoryFacts> {
     let principal = repository_principal(provider, repo);
-    let overview = store.repository_work_overview(
-        &principal.owner,
-        &repo.full_name,
-        repo.repository_id,
-        &WorkOverviewQuery {
-            recent_since: None,
-            limit: MAX_WORK_PAGE,
-            after: None,
-        },
-        now,
-    )?;
+    let mut all = Vec::new();
+    let mut after = None;
+    let mut complete = false;
+    for _ in 0..MAX_FACT_PAGES {
+        let page = store.repository_work_overview(
+            &principal.owner,
+            &repo.full_name,
+            repo.repository_id,
+            &WorkOverviewQuery {
+                recent_since: None,
+                limit: MAX_WORK_PAGE,
+                after: after.take(),
+            },
+            now,
+        )?;
+        let last = page.current.last().map(|item| item.id.clone());
+        all.extend(page.current);
+        if page.current_complete || last.is_none() {
+            complete = true;
+            break;
+        }
+        after = last;
+    }
+    after = None;
     // The overview hides unreserved Work whose branch merged; the merged facts are about it.
-    // ponytail: at most 100 such Work are read, oldest id first, so a repository with more
-    // unreserved merged Work than that leaves the rest unconsidered; upgrade: a cursor.
-    let hidden = store.repository_unreserved_merged_work(
-        &principal.owner,
-        &repo.full_name,
-        repo.repository_id,
-        MAX_WORK_PAGE,
-        now,
-    )?;
-    let listed: Vec<&WorkItem> = overview
-        .current
-        .iter()
-        .chain(&hidden)
-        .filter(|item| keep(item))
-        .collect();
+    let mut hidden = BTreeSet::new();
+    let mut hidden_complete = false;
+    for _ in 0..MAX_FACT_PAGES {
+        let page = store.repository_unreserved_merged_work(
+            &principal.owner,
+            &repo.full_name,
+            repo.repository_id,
+            MAX_WORK_PAGE,
+            after.as_deref(),
+            now,
+        )?;
+        let full = page.len() == MAX_WORK_PAGE;
+        after = page.last().map(|item| item.id.clone());
+        hidden.extend(page.iter().map(|item| item.id.clone()));
+        all.extend(page);
+        if !full {
+            hidden_complete = true;
+            break;
+        }
+    }
+    if !complete || !hidden_complete {
+        super::error_envelope::log_internal(&format!(
+            "merged facts for {} read only the first {MAX_FACT_PAGES} pages of Work",
+            repo.full_name
+        ));
+    }
+    let listed: Vec<&WorkItem> = all.iter().filter(|item| keep(item)).collect();
     let items: Vec<_> = listed
         .iter()
         .map(|item| (*item, OutcomeValue::None))
@@ -500,7 +534,7 @@ pub fn repository_facts_where(
                 (&repo.full_name, repo.repository_id),
                 now,
             );
-            facts.unreserved = hidden.iter().any(|h| h.id == item.id);
+            facts.unreserved = hidden.contains(&item.id);
             ((*item).clone(), facts)
         })
         .collect();
@@ -761,13 +795,18 @@ fn completes_on_merge(facts: &MergedFacts) -> Option<u64> {
 /// was read in this poll (`fresh`), so an issue reopened since an older read is not trusted.
 /// Returns the ids completed.
 ///
-/// A Work is completed when `completes_on_merge` accepts its facts, it is active or paused (a
-/// blocked Work waits on someone and a handed-over Work on its next lead), and no live session
-/// holds it: its reservation lapsed or it holds none. While its lead's lease is live the Hub
+/// A Work is completed when `completes_on_merge` accepts its facts, it is unfinished, and no
+/// live session holds it: its reservation lapsed or it holds none. A blocked or handed-over Work
+/// whose pull requests all merged is completed too: the change shipped, and otherwise it waits
+/// on a person or a next lead who may never come. While its lead's lease is live the Hub
 /// leaves it to the lead, whom the merged prompt tells to complete it, and completes it after
 /// the lease lapses. The Hub completes a Work at most once ever (the `hub_complete` marker), so a
 /// lead who reopens it keeps it open, and it leaves alone a Work its lead resumed after the
 /// opted-in policy released it.
+///
+/// A Work whose pull requests all merged but that `completes_on_merge` declines (a "Part of"
+/// pull request, or an issue closed another way) is completed once it has been quiet for
+/// [`UNSETTLED_SECONDS`], whether or not `settle_shipped` could ask its owner in between.
 ///
 /// The completion is a `complete` transition by the policy actor for the Work's owner, fenced
 /// by the Work's generation and sequence, with an operation id naming both, so a lead finishing
@@ -782,13 +821,15 @@ pub fn complete_merged(
     now: i64,
 ) -> super::Result<Vec<String>> {
     let found = repository_facts_where(store, provider, repo, now, |item| {
-        matches!(item.state, WorkState::Active | WorkState::Paused)
+        item.state != WorkState::Finished
     })?;
     let mut completed = Vec::new();
     for (item, facts) in &found.work {
-        let cause = match completes_on_merge(facts) {
-            Some(pull) => Completion::Merge(pull),
-            None => match closed_issue(item, facts) {
+        let long_quiet = facts.all_merged && quiet_since(item) <= now - UNSETTLED_SECONDS;
+        let cause = match (completes_on_merge(facts), facts.merged_pull) {
+            (Some(pull), _) => Completion::Merge(pull),
+            (None, Some(pull)) if long_quiet => Completion::Merge(pull),
+            (None, _) => match closed_issue(item, facts) {
                 Some((issue, _)) if fresh.contains(&issue) => Completion::IssueClose(issue),
                 _ => continue,
             },
@@ -862,7 +903,7 @@ pub fn lapse_quiet(
 /// request, the issue's close and when the Work went quiet), never about Work it already ended
 /// once, never about Work a live session or a lease renewed within the week holds, and only the
 /// Work's own owner. With no idle session, or a message not sent, nothing is claimed, so a later
-/// poll asks again.
+/// poll asks again. Merged Work still open after [`UNSETTLED_SECONDS`] `complete_merged` ends.
 pub fn settle_shipped(
     store: &dyn Store,
     provider: &str,
@@ -1124,8 +1165,12 @@ fn complete_one(
             repository_id: repo.repository_id,
         };
         let overview = store.work_operational(&reader, &OperationalSelect::One(&item.id), now)?;
+        let lapse = matches!(cause, Completion::Lapse(_));
+        // Quiet Work lapses only while active or paused; a merge ends blocked and handed-over
+        // Work too.
         let open = |w: &super::work_lifecycle::WorkOperationalV1| {
             matches!(w.state, WorkState::Active | WorkState::Paused)
+                || (!lapse && w.state != WorkState::Finished)
         };
         let Some(current) = overview
             .work
@@ -1134,7 +1179,6 @@ fn complete_one(
         else {
             return Ok(false);
         };
-        let lapse = matches!(cause, Completion::Lapse(_));
         // A Work its lead resumed after the policy released it holds again on purpose; a week of
         // quiet since is new evidence.
         if !lapse

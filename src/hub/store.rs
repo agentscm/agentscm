@@ -2064,6 +2064,7 @@ pub trait Store: Send + Sync + std::any::Any {
         repository: &str,
         repository_id: i64,
         limit: usize,
+        after: Option<&str>,
         now: i64,
     ) -> Result<Vec<WorkItem>>;
     /// The unfinished Work that `session` of `token` leads, by id, at most five.

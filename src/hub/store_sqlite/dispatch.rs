@@ -2113,6 +2113,7 @@ impl Store for SqliteStore {
         repository: &str,
         repository_id: i64,
         limit: usize,
+        after: Option<&str>,
         now: i64,
     ) -> Result<Vec<WorkItem>> {
         SqliteStore::repository_unreserved_merged_work(
@@ -2121,6 +2122,7 @@ impl Store for SqliteStore {
             repository,
             repository_id,
             limit,
+            after,
             now,
         )
     }

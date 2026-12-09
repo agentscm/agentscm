@@ -14,9 +14,9 @@ use agentscm::hub::catchup::{
 use agentscm::hub::connection::{ConnectedRepository, NewConnection};
 use agentscm::hub::login::{Login, LoginConfig};
 use agentscm::hub::merged_holds::{
-    CloseReason, IssueClosure, IssueState, OBSERVATION_KIND, complete_merged,
-    merged_release_enabled, observation_key, release_settled, set_merged_release,
-    settle_refused_release,
+    CloseReason, IssueClosure, IssueState, OBSERVATION_KIND, QUIET_WEEK_SECONDS, UNSETTLED_SECONDS,
+    complete_merged, merged_release_enabled, observation_key, release_settled, repository_facts,
+    set_merged_release, settle_refused_release,
 };
 use agentscm::hub::planned_issues::IssueIdentity;
 use agentscm::hub::store::{
@@ -2538,4 +2538,150 @@ fn postgres_the_hub_asks_an_idle_session_to_settle_shipped_work() {
         return;
     };
     the_hub_asks_an_idle_session_to_settle_shipped_work(&db);
+}
+
+/// The lead checkpoints `kind` (`blocker` or `handover`), so the Work is blocked or handed over.
+fn checkpoint_kind(db: &Db, w: &World, kind: &str) {
+    let item = db
+        .store
+        .work_get(&w.token, &w.work, unix_now())
+        .unwrap()
+        .unwrap();
+    let checkpoint = serde_json::from_value::<WorkCheckpoint>(json!({
+        "work_id": w.work, "operation_id": format!("{kind}-{}", item.updated_seq),
+        "generation": item.generation, "expected_updated_seq": item.updated_seq,
+        "session": SESSION, "kind": kind, "summary": "Waiting on someone"
+    }))
+    .unwrap();
+    db.store
+        .work_checkpoint(&w.token, &checkpoint, unix_now())
+        .unwrap();
+}
+
+fn merged_blocked_or_handed_over_work_completes(db_with: impl Fn() -> Db) {
+    for (kind, state) in [
+        ("blocker", WorkState::Blocked),
+        ("handover", WorkState::Handover),
+    ] {
+        let db = db_with();
+        let w = world(&db, Some(completed_by(41)));
+        checkpoint_kind(&db, &w, kind);
+        assert_eq!(held(&db, &w).1.state, state, "{kind}");
+        assert_eq!(complete(&db, &w, lapsed()), vec![w.work.clone()], "{kind}");
+    }
+}
+
+/// Merged Work the Hub could not end on its merge ("Part of", or an issue closed another way)
+/// stays open for a quiet week and is completed once nobody settled it for two.
+fn unsettled_merged_work_completes_after_two_quiet_weeks(db_with: impl Fn() -> Db) {
+    let cases = [
+        (
+            "part of",
+            Some(closure(IssueState::Open, CloseReason::Other, None)),
+        ),
+        ("closed by another pull request", Some(completed_by(42))),
+        ("no closure observation", None),
+    ];
+    for (name, stored) in cases {
+        let db = db_with();
+        let w = world(&db, stored);
+        let unsettled = unix_now() + UNSETTLED_SECONDS + 300;
+        assert!(
+            complete(&db, &w, unsettled - QUIET_WEEK_SECONDS).is_empty(),
+            "{name}: one quiet week keeps it"
+        );
+        assert_eq!(complete(&db, &w, unsettled), vec![w.work.clone()], "{name}");
+    }
+}
+
+/// The hidden merged-Work read continues after the id it is given.
+fn the_unreserved_merged_read_pages_by_id(db: &Db) {
+    let w = world(db, Some(completed_by(41)));
+    set_merged_release(&*db.store, "github.com", REPO_ID, true, &w.owner).unwrap();
+    assert_eq!(release(db, &w), vec![w.work.clone()]);
+    let owner = db.store.user_by_id(&w.owner).unwrap().unwrap();
+    let page = |after: Option<&str>| -> Vec<String> {
+        db.store
+            .repository_unreserved_merged_work(&owner, REPO, REPO_ID, 1, after, unix_now() + 20)
+            .unwrap()
+            .into_iter()
+            .map(|item| item.id)
+            .collect()
+    };
+    assert_eq!(page(None), vec![w.work.clone()]);
+    assert!(page(Some(&w.work)).is_empty());
+}
+
+/// The merge scan reads every unfinished Work, past the first overview page of 100, and still
+/// completes the merged one.
+fn merged_work_past_the_first_page_completes(db: &Db) {
+    let w = world(db, Some(completed_by(41)));
+    for i in 0..100 {
+        db.store
+            .work_start(
+                &w.token,
+                &serde_json::from_value::<WorkStart>(json!({
+                    "request_key": format!("newer-{i}"), "title": "Newer Work",
+                    "session": format!("s-{i}"), "scope": [format!("src/n{i}.rs")]
+                }))
+                .unwrap(),
+                unix_now(),
+            )
+            .unwrap();
+    }
+    let read = repository_facts(&*db.store, "github", &w.repo, lapsed()).unwrap();
+    assert_eq!(read.work.len(), 101, "every unfinished Work is read");
+    assert_eq!(complete(db, &w, lapsed()), vec![w.work.clone()]);
+}
+
+#[test]
+fn sqlite_merged_work_past_the_first_page_completes() {
+    merged_work_past_the_first_page_completes(&Db::sqlite());
+}
+
+#[test]
+fn postgres_merged_work_past_the_first_page_completes() {
+    let Some(db) = Db::postgres() else {
+        return;
+    };
+    merged_work_past_the_first_page_completes(&db);
+}
+
+#[test]
+fn sqlite_merged_blocked_or_handed_over_work_completes() {
+    merged_blocked_or_handed_over_work_completes(Db::sqlite);
+}
+
+#[test]
+fn postgres_merged_blocked_or_handed_over_work_completes() {
+    if Db::postgres().is_none() {
+        return;
+    }
+    merged_blocked_or_handed_over_work_completes(|| Db::postgres().unwrap());
+}
+
+#[test]
+fn sqlite_unsettled_merged_work_completes_after_two_quiet_weeks() {
+    unsettled_merged_work_completes_after_two_quiet_weeks(Db::sqlite);
+}
+
+#[test]
+fn postgres_unsettled_merged_work_completes_after_two_quiet_weeks() {
+    if Db::postgres().is_none() {
+        return;
+    }
+    unsettled_merged_work_completes_after_two_quiet_weeks(|| Db::postgres().unwrap());
+}
+
+#[test]
+fn sqlite_the_unreserved_merged_read_pages_by_id() {
+    the_unreserved_merged_read_pages_by_id(&Db::sqlite());
+}
+
+#[test]
+fn postgres_the_unreserved_merged_read_pages_by_id() {
+    let Some(db) = Db::postgres() else {
+        return;
+    };
+    the_unreserved_merged_read_pages_by_id(&db);
 }

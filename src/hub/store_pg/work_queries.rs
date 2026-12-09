@@ -1883,6 +1883,7 @@ impl PgStore {
         repository: &str,
         repository_id: i64,
         limit: usize,
+        after: Option<&str>,
         now: i64,
     ) -> Result<Vec<WorkItem>> {
         self.run(true, |client| {
@@ -1899,6 +1900,7 @@ impl PgStore {
                          WHERE w.provider = $1 AND w.host = $2 AND w.repository = $3
                            AND w.repository_id = $4 AND w.state <> 'finished'
                            AND w.reservation_basis IS NULL AND {settled}
+                         AND ($9::text IS NULL OR w.id COLLATE \"C\" > $9)
                          ORDER BY w.id COLLATE \"C\" LIMIT $8"
                     ),
                     &[
@@ -1910,6 +1912,7 @@ impl PgStore {
                         &catchup_key,
                         &AUTO_PAUSE_SUMMARY,
                         &limit,
+                        &after,
                     ],
                 )?
                 .into_iter()

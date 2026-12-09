@@ -1975,6 +1975,7 @@ impl SqliteStore {
         repository: &str,
         repository_id: i64,
         limit: usize,
+        after: Option<&str>,
         now: i64,
     ) -> Result<Vec<WorkItem>> {
         let mut conn = self.conn();
@@ -1987,6 +1988,7 @@ impl SqliteStore {
                 "SELECT w.snapshot FROM hub_work_items w
                  WHERE w.provider = ?1 AND w.host = ?2 AND w.repository = ?3 AND w.repository_id = ?4
                    AND w.state <> 'finished' AND w.reservation_basis IS NULL AND {settled}
+                 AND (?9 IS NULL OR w.id > ?9)
                  ORDER BY w.id LIMIT ?8"
             ))?;
             statement
@@ -1999,7 +2001,8 @@ impl SqliteStore {
                         catchup_repository,
                         catchup_key,
                         AUTO_PAUSE_SUMMARY,
-                        i64::try_from(limit).unwrap_or(i64::MAX)
+                        i64::try_from(limit).unwrap_or(i64::MAX),
+                        after
                     ],
                     |row| row.get::<_, String>(0),
                 )?
