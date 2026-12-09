@@ -243,9 +243,12 @@ pub(super) fn evaluate(
                 }
                 if !observed.paths_complete && !included(request, &observed) {
                     push_reason(&mut reasons, WorkPreflightReason::MergePathsIncomplete);
-                } else if !scope_overlap_reasons(scope, &observed.paths).is_empty()
-                    && request.source_revision != observed.merge_commit
+                }
+                // Reported absent from the source: missing if it touches the scope or may.
+                if request.source_revision != observed.merge_commit
                     && !candidate.in_source
+                    && (!observed.paths_complete
+                        || !scope_overlap_reasons(scope, &observed.paths).is_empty())
                 {
                     push_reason(&mut reasons, WorkPreflightReason::SourceMergeMissing);
                 }
@@ -311,6 +314,10 @@ pub(super) fn evaluate(
     for merge in &merges {
         if !merge.paths_complete && !included(request, merge) {
             push_reason(&mut reasons, WorkPreflightReason::MergePathsIncomplete);
+            // Its paths may touch the scope, so a merge the caller did not check stays a problem.
+            if !checked(request, merge) {
+                push_reason(&mut reasons, WorkPreflightReason::UncheckedMerge);
+            }
             continue;
         }
         if scope_overlap_reasons(scope, &merge.paths).is_empty() {

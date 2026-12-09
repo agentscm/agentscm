@@ -132,7 +132,7 @@ use super::work_lifecycle::{OperationalRow, WorkLifecycleState, operational_page
 use super::work_links::{
     self, WorkPrLinkQuery, WorkPrLinkResult, WorkPrLinkUpdate, WorkPrLinkView,
 };
-use super::work_preflight::{WorkPreflightResult, WorkPreflightStatus};
+use super::work_preflight::WorkPreflightResult;
 use super::work_reconciliation::{
     self as declarations, WorkDeclarations, WorkDeclarationsResult, WorkDeclarationsUpdate,
     WorkDeclarationsView,
@@ -214,9 +214,8 @@ fn require_clear_preflight(
     start: &WorkStart,
     result: &WorkPreflightResult,
 ) -> Result<()> {
-    if start.preflight.is_none()
-        || (result.status == WorkPreflightStatus::ClearWithinCheckedWindow && result.complete)
-    {
+    // A carried preflight refuses only a problem it found; what it could not check is reported.
+    if start.preflight.is_none() || result.no_known_problem() {
         return Ok(());
     }
     let own_explicit_resume = result.subject_match.as_ref().is_some_and(|item| {

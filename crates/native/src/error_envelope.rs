@@ -116,7 +116,7 @@ error_codes! {
     WorkScopeOverlap => ("work_scope_overlap", 409, false, InspectWork, "Declared scope overlaps an existing assignment; split the scope, join or arrange a handover."),
     WorkCoordinationRequired => ("work_coordination_required", 409, false, InspectWork, "Scope was not changed; inspect the durable coordination request and coordinate with its leads."),
     WorkOverlapIncomplete => ("work_overlap_incomplete", 503, true, Retry, "Overlap coverage is incomplete (more than 100 items to compare); no scope was claimed, so retry the same request before relying on scope coverage."),
-    WorkPreflightRequired => ("work_preflight_required", 409, false, InspectWork, "Source preflight is changed, incomplete or conflicting; inspect it before claiming Work."),
+    WorkPreflightRequired => ("work_preflight_required", 409, false, InspectWork, "Source preflight is changed or conflicting; inspect it before claiming Work."),
     WorkCheckpointSequenceConflict => ("work_checkpoint_sequence_conflict", 409, false, InspectWork, "The Work sequence changed and the checkpoint was not committed; inspect current Work before preparing a new request."),
     SessionRequired => ("session_required", 400, false, StartSession, "A session is required; pass your own native session ID on every AgentSCM call."),
     LeadSessionMismatch => ("lead_session_mismatch", 400, false, InspectWork, "The current session does not lead this Work; inspect Work before joining or taking over."),

@@ -4278,6 +4278,11 @@ async fn a_same_lead_start_on_released_work_is_not_ready_for_work() {
         first["structuredContent"]["ready_for_work"], true,
         "{first}"
     );
+    // A clear and complete preflight also reads the source itself as ready.
+    assert_eq!(
+        first["structuredContent"]["source_preflight_ready"], true,
+        "{first}"
+    );
     let started = &first["structuredContent"]["work"]["item"];
     let work_id = started["id"].as_str().unwrap().to_owned();
     // A release keeps Blocked work Blocked, so it stays unfinished without holding a reservation.
@@ -6124,10 +6129,11 @@ async fn mcp_notices_reach_structured_content_and_mcp_ack_rejects_pickup() {
             .is_some_and(|text| text.contains("agentscm_hub_message")),
         "{delivered}"
     );
+    // This repository retains nothing to brief, so the Hub answers it and asks no agent.
     assert!(
-        delivered["structuredContent"]["briefing_guidance"]
-            .as_str()
-            .is_some_and(|text| text.contains("agentscm_briefing_pending")),
+        delivered["structuredContent"]
+            .get("briefing_guidance")
+            .is_none(),
         "{delivered}"
     );
 }

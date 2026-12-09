@@ -338,6 +338,10 @@ The Hub does not launch a model provider. An eligible connected agent claims a
 pending window with `agentscm_briefing_prepare`, retrieves the bounded source facts,
 generates the structured narrative and submits it through
 `agentscm_briefing_submit`.
+A window with nothing to synthesize asks no agent: the Hub answers it at once. That is a window
+holding only the status and planned-issue coverage summaries, or only those and the Work the reading
+`agentscm_start` just created. Another session's Work, any event about it, a merge, a coordination
+event or a planned issue still asks.
 A reader can request task-specific implications through the optional `task` query parameter. Connected agents
 discover and prepare those pending requests through the same bounded workflow.
 Concurrent snapshot requests for the same owner and repository fail fast while
@@ -385,17 +389,28 @@ after inspecting it, and `in_source` for each exact checked merge. For Git,
 from a definite non-ancestor; missing objects or command errors are unknown.
 A different SHA alone is not proof of staleness. Missing objects, missing scope, unavailable
 coverage or an unverified source relationship remain unknown. Current claim,
-generation and deliberate handover rules continue to apply. An explicit stale or
-incomplete preflight refuses a new lead claim with `work_preflight_required` and
-its typed evidence. Scope overlap alone does not block preflight or admission:
+generation and deliberate handover rules continue to apply. A carried preflight refuses a new
+lead claim with `work_preflight_required` and its typed evidence only for a problem it found: a
+merge window that moved, a merge the caller did not check or reported missing from the source that
+touches the scope or may (its paths are incomplete), an already-merged source head or a renamed
+repository identity. What it could not check
+(`missing_scope`, `missing_source`, `missing_highwater`, `merge_history_gap`,
+`merge_coverage_unknown`, `merge_window_incomplete`, `merge_paths_incomplete`,
+`checked_merge_unknown` and `source_relation_unknown`) is reported in the admitted start's
+`preflight`, not refused. Scope overlap alone does not block preflight or admission:
 a new-subject start that overlaps active Work is admitted, returns the overlapping
 Work in `overlaps` (with an advisory note in MCP), and emits a factual notice to
 each overlapping peer without queuing a coordination request. Inspecting preflight
 alone does not notify or mutate other Work. An explicit retry/resume of already-owned Work still passes
 through the existing identity and generation checks. Applicable Work retained under
 a former repository name requires explicit review rather than a false clear result.
-Legacy starts without
-preflight evidence retain compatibility admission and return unknown readiness. Native startup hooks
+Starts without
+preflight evidence retain compatibility admission. An MCP start reports `ready_for_work: true`
+when it holds its claim and its preflight found no problem over a declared scope. Without a merge
+window that holds only in a repository where the Hub has recorded no merge, so there is nothing to
+check the source against; elsewhere it reads not ready and points to catch-up.
+`source_preflight_ready` is narrower: it is true only when the preflight is clear and complete, so
+a start that reports unknowns can be ready for work while its source is not. Native startup hooks
 and MCP start show a bounded catch-up preview without creating a delivery or
 acknowledgement. A preview cannot be continued or acknowledged: call the explicit
 catch-up tool to begin a fixed-window delivery, read every page and deliberately
@@ -403,7 +418,7 @@ acknowledge that agent subscriber. Opening new agent sessions therefore does not
 consume delivery quotas or pin retained history. MCP is advisory and cannot
 intercept arbitrary edits outside a supported hook.
 
-An incomplete merge path inventory does not block source freshness when the source revision is the exact merge commit, or an exact typed checked observation reports that merge as included with `source_relation_checked`. Unknown ancestry and an exact already-merged proposal head remain blocked.
+An incomplete merge path inventory does not block source freshness when the source revision is the exact merge commit, or an exact typed checked observation reports that merge as included with `source_relation_checked`. An exact already-merged proposal head still blocks; unknown ancestry is reported.
 
 ## Before work and after an overlap
 

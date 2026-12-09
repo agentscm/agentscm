@@ -48,7 +48,9 @@ use super::work::{
     WorkConflictKind, WorkItem, WorkOverviewQuery, WorkRole, WorkSource, WorkStart,
     WorkStartResult, WorkState,
 };
-use super::work_preflight::{WorkPreflightRequest, WorkPreflightResult, WorkPreflightStatus};
+use super::work_preflight::{
+    WorkPreflightReason, WorkPreflightRequest, WorkPreflightResult, WorkPreflightStatus,
+};
 use super::work_transition::{
     OperationalSelect, WorkLifecycleReader, WorkTransitionActor, WorkTransitionRequest,
 };
@@ -721,7 +723,7 @@ fn tool_list(read_only: bool, all: bool, skills: bool) -> Value {
     let source_preflight_schema = json!({
         "type": "object",
         "additionalProperties": false,
-        "description": "Exact source and fixed durable merge window inspected before admission. Omit only when source freshness is unknown; the response will not report readiness.",
+        "description": "Exact source and merge window inspected before admission. Unknowns are reported; a found problem refuses the claim. If omitted, ready only where no merge is recorded.",
         "properties": {
             "source_revision": {"type": "string", "pattern": "^(?:[0-9a-f]{40}|[0-9a-f]{64})$"},
             "merge_after": {"type": "integer", "minimum": 0},
@@ -1728,8 +1730,12 @@ async fn call(
             paths: paths.into_iter().take(32).collect(),
             ..Default::default()
         };
+        let work = &value["structuredContent"]["work"];
+        let created = (name == "agentscm_start" && work["created"] == true)
+            .then(|| work["item"]["id"].as_str().map(str::to_owned))
+            .flatten();
         // Optional synthesis cannot change admission or fail an otherwise successful start.
-        let narrative = match super::narrative::read(state, principal, query).await {
+        let narrative = match super::narrative::read(state, principal, query, created).await {
             Ok(narrative) if !full => {
                 let brief = compact::narrative(&narrative);
                 if narrative.output.is_some()
@@ -3420,7 +3426,7 @@ async fn call_inner(
                 Err(error) => hub_failure(&error),
             }
         } else {
-            match super::narrative::read(state, principal, query).await {
+            match super::narrative::read(state, principal, query, None).await {
                 Ok(value) => narrative_result(&value),
                 Err(error) => hub_failure(&error),
             }
@@ -5235,11 +5241,21 @@ fn start_result(
             work.item.state,
             WorkState::Paused | WorkState::Finished | WorkState::Handover
         );
-    let preflight_ready = work.preflight.as_ref().is_some_and(|preflight| {
+    // The source itself is ready only when the preflight checked all of it and found nothing.
+    let source_ready = work.preflight.as_ref().is_some_and(|preflight| {
         preflight.status == WorkPreflightStatus::ClearWithinCheckedWindow && preflight.complete
     });
+    // Work may go ahead when the preflight found no problem and the scope is declared. Without a
+    // merge window that holds only where the Hub has never recorded a merge: nothing to check.
+    let work_ready = work.preflight.as_ref().is_some_and(|preflight| {
+        preflight.no_known_problem()
+            && !preflight
+                .reasons
+                .contains(&WorkPreflightReason::MissingScope)
+            && (preflight.source_revision.is_some() || preflight.current_merge_through == 0)
+    });
     let claim_blocked = work.conflict.is_some() || work.coordination_request.is_some() || paused;
-    let blocked = claim_blocked || !preflight_ready;
+    let blocked = claim_blocked || !work_ready;
     let alternatives: &[&str] = match work.conflict.as_ref().map(|conflict| conflict.kind) {
         Some(WorkConflictKind::ClaimHeld) => &[
             "Choose distinct work or join this work as helper or reviewer.",
@@ -5273,7 +5289,7 @@ fn start_result(
             "Paused work needs an explicit generation-checked resume; pass takeover_generation with the observed current generation.",
             "For finished work, reopen it with agentscm_work_transition or use a new stable work identity. For handover, inspect the current lead and generation before claiming it.",
         ],
-        None if !preflight_ready => &[
+        None if !work_ready => &[
             "Inspect work.preflight reasons, exact merge identities and completeness before editing.",
             "Read or continue agentscm_work_catchup, inspect the source and retry agentscm_start with its fixed merge window and checked merge identities.",
             "A source revision mismatch alone does not prove ancestry or equivalence.",
@@ -5302,7 +5318,7 @@ fn start_result(
         "alternatives": alternatives,
         "acknowledged": false,
         "claim_acquired": !claim_blocked,
-        "source_preflight_ready": preflight_ready,
+        "source_preflight_ready": source_ready,
         "ready_for_work": !blocked,
     });
     if detail == Detail::Compact {
@@ -5376,8 +5392,18 @@ fn start_result(
             " was reused or joined before coordinated paths were announced"
         }
     ));
-    if !claim_blocked && !preflight_ready {
+    if !claim_blocked && !work_ready {
         text.push_str("\nThe claim succeeded, but source readiness remains unknown or requires review. Inspect work.preflight and the exact source before editing; a successful claim does not establish source freshness.");
+    } else if !claim_blocked
+        && !source_ready
+        && let Some(preflight) = &work.preflight
+    {
+        let unchecked = serde_json::to_string(&preflight.reasons).unwrap_or_default();
+        if preflight.source_revision.is_none() {
+            text.push_str(&format!("\nThe preflight found no problem: the Hub has recorded no merge in this repository, so there is none to check the source against. The source itself is unchecked ({unchecked}), so source_preflight_ready is false; merges the Hub did not observe remain unknown."));
+        } else {
+            text.push_str(&format!("\nThe preflight found no problem. It could not check {unchecked}, so source_preflight_ready is false; that is reported in work.preflight, not refused."));
+        }
     }
     json!({
         "content": [{"type": "text", "text": text}],

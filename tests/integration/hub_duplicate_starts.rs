@@ -133,12 +133,13 @@ fn lead(issue: &str, session: &str) -> WorkStart {
     start(Some(issue), None, session, WorkRole::Lead)
 }
 
-/// The start with a preflight the Hub cannot call clear, so it is refused before `start_in`.
+/// The start with a preflight whose merge window moved, a known problem, so it is refused before
+/// `start_in`.
 fn not_clear(mut start: WorkStart) -> WorkStart {
     start.preflight = Some(WorkPreflightRequest {
         source_revision: format!("{:040x}", 7),
         merge_after: 0,
-        merge_through: 0,
+        merge_through: 1,
         source_relation_checked: false,
         checked_merges: Vec::new(),
     });

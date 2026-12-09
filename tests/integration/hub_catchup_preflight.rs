@@ -12,7 +12,9 @@ use agentscm::hub::catchup::{
 };
 use agentscm::hub::coordination::CoordinationInboxQuery;
 use agentscm::hub::store::{self, ForgeIdentity, Store, mint_bound_agent_token};
-use agentscm::hub::work::{CheckpointKind, WorkCheckpoint, WorkRole, WorkStart, WorkState};
+use agentscm::hub::work::{
+    CheckpointKind, WorkCheckpoint, WorkConflictKind, WorkRole, WorkStart, WorkState,
+};
 use agentscm::hub::work_preflight::{
     WorkPreflightReason, WorkPreflightRequest, WorkPreflightStatus,
 };
@@ -221,6 +223,45 @@ impl Hub {
         let status = response.status().as_u16();
         let body = serde_json::from_str(&response.text().await.unwrap()).unwrap();
         (status, body)
+    }
+
+    async fn record_merge(&self, pull_number: i64, path: &str) {
+        let store = self.store.clone();
+        let path = path.to_owned();
+        tokio::task::spawn_blocking(move || {
+            store
+                .record_catchup_merge(
+                    &repository_scope(),
+                    &NewCatchupMerge {
+                        same_repository_head: true,
+                        source: CatchupMergeSource::ForgePull,
+                        source_id: format!("forge-pr-{pull_number}"),
+                        occurred_at: Some(20),
+                        title: None,
+                        branch: format!("feature/{pull_number}"),
+                        base: "main".into(),
+                        head_commit: "dddddddddddddddddddddddddddddddddddddddd".into(),
+                        merge_commit: "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee".into(),
+                        pull_number,
+                        paths: vec![path],
+                        paths_complete: true,
+                    },
+                    20,
+                )
+                .unwrap();
+        })
+        .await
+        .unwrap();
+    }
+
+    async fn tool(&self, secret: &str, name: &str, arguments: Value) -> Value {
+        self.mcp(
+            secret,
+            1,
+            "tools/call",
+            json!({"name": name, "arguments": arguments}),
+        )
+        .await
     }
 
     async fn mcp(&self, secret: &str, id: i64, method: &str, params: Value) -> Value {
@@ -725,6 +766,8 @@ async fn only_explicit_work_id_can_retry_already_owned_work_with_unknown_preflig
 async fn legacy_mcp_claim_succeeds_while_source_readiness_stays_unknown() {
     let hub = Hub::start().await;
     let token = hub.token(false).await;
+    // With a merge recorded, a start that checked no merge window is not ready.
+    hub.record_merge(22, "src/elsewhere.rs").await;
     let arguments = json!({
         "task":"Inspect the exact source", "session":"legacy-start",
         "request_key":"legacy-start", "paths":["src/example.rs"]
@@ -746,6 +789,12 @@ async fn legacy_mcp_claim_succeeds_while_source_readiness_stays_unknown() {
     assert_eq!(content["ready_for_work"], false);
     assert_eq!(content["work"]["created"], true);
     assert_eq!(content["work"]["preflight"]["status"], "unknown");
+    assert!(
+        content["alternatives"]
+            .to_string()
+            .contains("agentscm_work_catchup"),
+        "{first}"
+    );
     let retry = hub
         .mcp(
             &token,
@@ -762,6 +811,128 @@ async fn legacy_mcp_claim_succeeds_while_source_readiness_stays_unknown() {
         content["work"]["item"]["id"]
     );
     assert_eq!(retry["structuredContent"]["work"]["created"], false);
+}
+
+fn text_of(result: &Value) -> String {
+    result["content"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|part| part["text"].as_str())
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+/// The first start in a repository with no recorded merge is ready and asks for no briefing; the
+/// documented catch-up, preflight and start order is never worse off than skipping the preflight.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn first_start_on_a_merge_free_repository_is_ready_and_unknowns_do_not_refuse() {
+    const ASK: &str = "Produce or reuse the return-to-work briefing now";
+    let hub = Hub::start().await;
+    let token = hub.token(false).await;
+
+    let first = hub
+        .tool(
+            &token,
+            "agentscm_start",
+            json!({"task": "Fix the widget", "session": "first-session",
+                "request_key": "first-start", "paths": ["src/widget.rs"]}),
+        )
+        .await;
+    assert_eq!(first["isError"], false, "{first}");
+    let content = &first["structuredContent"];
+    assert_eq!(content["claim_acquired"], true, "{first}");
+    assert_eq!(content["ready_for_work"], true, "{first}");
+    // The source itself was not checked, and the reply says so.
+    assert_eq!(content["source_preflight_ready"], false, "{first}");
+    assert_eq!(
+        content["work"]["preflight"]["reasons"],
+        json!(["missing_source", "missing_highwater"])
+    );
+    assert!(
+        text_of(&first).contains("none to check the source against"),
+        "{first}"
+    );
+    // The only retained fact is the Work this start created: nothing to brief.
+    assert!(content.get("briefing_guidance").is_none(), "{first}");
+    assert!(!text_of(&first).contains(ASK), "{first}");
+    assert_eq!(
+        content["agent_briefing"]["briefing"]["status"], "ready",
+        "{first}"
+    );
+
+    // The documented order: catch-up, preflight with its fixed window, start with that window.
+    let catchup = hub
+        .tool(
+            &token,
+            "agentscm_work_catchup",
+            json!({"session": "second-session", "subscriber": "agent:second",
+                "delivery_client": "agent:second"}),
+        )
+        .await;
+    assert_eq!(
+        catchup["structuredContent"]["merge_through"], 0,
+        "{catchup}"
+    );
+    let preflight = json!({"source_revision": "a".repeat(40), "merge_after": 0,
+        "merge_through": 0, "source_relation_checked": true, "checked_merges": []});
+    let second_start = json!({"task": "Fix the gadget", "session": "second-session",
+        "request_key": "second-start", "paths": ["src/gadget.rs"], "preflight": preflight});
+    let read = hub
+        .tool(&token, "agentscm_work_preflight", second_start.clone())
+        .await;
+    assert_eq!(read["structuredContent"]["status"], "unknown", "{read}");
+    assert_eq!(
+        read["structuredContent"]["reasons"],
+        json!(["merge_coverage_unknown"])
+    );
+    let second = hub.tool(&token, "agentscm_start", second_start).await;
+    assert_eq!(second["isError"], false, "{second}");
+    let content = &second["structuredContent"];
+    assert_eq!(content["claim_acquired"], true, "{second}");
+    assert_eq!(content["ready_for_work"], true, "{second}");
+    assert_eq!(content["source_preflight_ready"], false, "{second}");
+    assert_eq!(
+        content["work"]["preflight"]["reasons"],
+        json!(["merge_coverage_unknown"])
+    );
+    assert!(
+        text_of(&second).contains("merge_coverage_unknown"),
+        "{second}"
+    );
+    // Another session's Work is retained now, so a briefing is asked for.
+    assert!(content["briefing_guidance"].is_string(), "{second}");
+    assert!(text_of(&second).contains(ASK), "{second}");
+
+    // A window that moved is a known problem and still refuses the claim.
+    let mut moved = preflight.clone();
+    moved["merge_through"] = json!(5);
+    let refused = hub
+        .tool(
+            &token,
+            "agentscm_start",
+            json!({"task": "Fix the sprocket", "session": "third-session",
+                "request_key": "third-start", "paths": ["src/sprocket.rs"], "preflight": moved}),
+        )
+        .await;
+    assert_eq!(refused["isError"], true, "{refused}");
+    assert!(
+        text_of(&refused).contains("changed or conflicting"),
+        "{refused}"
+    );
+
+    // Once a merge is recorded, a start without a preflight reads not ready, as before.
+    hub.record_merge(30, "src/elsewhere.rs").await;
+    let bare = hub
+        .tool(
+            &token,
+            "agentscm_start",
+            json!({"task": "Fix the lever", "session": "fourth-session",
+                "request_key": "fourth-start", "paths": ["src/lever.rs"]}),
+        )
+        .await;
+    assert_eq!(bare["structuredContent"]["claim_acquired"], true, "{bare}");
+    assert_eq!(bare["structuredContent"]["ready_for_work"], false, "{bare}");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -1017,9 +1188,8 @@ fn explicit_preflight_overlap_coordinates_without_claiming(fixture: &StoreFixtur
     assert!(live.iter().any(|hold| hold.id == incumbent_work.id));
     assert!(live.iter().any(|hold| hold.id == first.item.id));
 
-    // This reaches the defensive postcondition: the overlap preflight selects the coordination
-    // path, while start_in's existing same-session rule returns SessionGoalChanged first. Only an
-    // actual scope-overlap coordination result may escape the transaction.
+    // Overlap is advisory and this preflight holds only unknowns, so the start is admitted past
+    // preflight and start_in's same-session rule answers: the incumbent, unchanged.
     let same_session_overlap = direct_start(
         "preflight-own-session-divergence",
         "Do not replace own active work through overlap coordination",
@@ -1030,15 +1200,16 @@ fn explicit_preflight_overlap_coordinates_without_claiming(fixture: &StoreFixtur
             false,
         )),
     );
-    assert!(matches!(
-        fixture
-            .store
-            .work_start(&incumbent, &same_session_overlap, now + 4),
-        Err(HubError::WorkPreflight(result))
-            if result.status == WorkPreflightStatus::Unknown
-                && result.subject_match.is_none()
-                && !result.scope_overlaps.is_empty()
-    ));
+    let same_session = fixture
+        .store
+        .work_start(&incumbent, &same_session_overlap, now + 4)
+        .unwrap();
+    assert_eq!(
+        same_session.conflict.map(|conflict| conflict.kind),
+        Some(WorkConflictKind::SessionGoalChanged)
+    );
+    assert_eq!(same_session.item.id, incumbent_work.id);
+    assert!(!same_session.created);
     let after_same_session = fixture
         .store
         .work_get(&incumbent, &incumbent_work.id, now + 4)
@@ -1086,14 +1257,15 @@ fn explicit_preflight_overlap_coordinates_without_claiming(fixture: &StoreFixtur
             false,
         )),
     );
-    // An unchecked source relation fails preflight with `Unknown` while still reporting overlaps.
-    assert!(matches!(
-        fixture
-            .store
-            .work_start(&incumbent, &paused_overlap, now + 6),
-        Err(HubError::WorkPreflight(result))
-            if result.status == WorkPreflightStatus::Unknown && !result.scope_overlaps.is_empty()
-    ));
+    // An unchecked source relation and an overlap are both reported, not refused.
+    let admitted = fixture
+        .store
+        .work_start(&incumbent, &paused_overlap, now + 6)
+        .unwrap();
+    assert!(admitted.created);
+    let admitted_preflight = admitted.preflight.unwrap();
+    assert_eq!(admitted_preflight.status, WorkPreflightStatus::Unknown);
+    assert!(!admitted_preflight.scope_overlaps.is_empty());
 
     // Exact-subject helper and foreign takeover proposals use the generic preflight gate,
     // rather than the new-subject overlap coordination path exercised above.
@@ -1107,6 +1279,8 @@ fn explicit_preflight_overlap_coordinates_without_claiming(fixture: &StoreFixtur
             false,
         )),
     );
+    // A moved merge window is a known problem; unknowns alone would be reported, not refused.
+    helper_join.preflight.as_mut().unwrap().merge_through += 1;
     helper_join.request_key = None;
     helper_join.work_id = Some(paused_incumbent.id.clone());
     helper_join.role = WorkRole::Helper;
@@ -1141,7 +1315,7 @@ fn explicit_preflight_overlap_coordinates_without_claiming(fixture: &StoreFixtur
 
     let unrelated_unknown = direct_start(
         "preflight-unrelated-unknown",
-        "Do not claim unknown unrelated work",
+        "Claim unrelated work whose source is only unknown",
         "unknown-session",
         &["docs/unrelated-preflight.md"],
         Some(checked_window(
@@ -1149,14 +1323,14 @@ fn explicit_preflight_overlap_coordinates_without_claiming(fixture: &StoreFixtur
             false,
         )),
     );
-    assert!(matches!(
-        fixture
-            .store
-            .work_start(&requester, &unrelated_unknown, now + 9),
-        Err(HubError::WorkPreflight(result))
-            if result.status == WorkPreflightStatus::Unknown
-                && result.scope_overlaps.is_empty()
-    ));
+    let unrelated = fixture
+        .store
+        .work_start(&requester, &unrelated_unknown, now + 9)
+        .unwrap();
+    assert!(unrelated.created);
+    let reported = unrelated.preflight.unwrap();
+    assert_eq!(reported.status, WorkPreflightStatus::Unknown);
+    assert!(reported.scope_overlaps.is_empty() && reported.no_known_problem());
 
     let owned = fixture
         .store
@@ -1310,6 +1484,74 @@ fn empty_window_still_detects_exact_retained_source_head(fixture: &StoreFixture)
     );
 }
 
+fn unknown_only_preflight_is_admitted_and_a_moved_window_refused(fixture: &StoreFixture) {
+    let token = direct_token(&*fixture.store, 804, "preflight-unknown-only");
+    let now = store::unix_now();
+    // No source coverage is recorded, so merge coverage stays unknown, as on a Hub with no code host.
+    let admitted = fixture
+        .store
+        .work_start(
+            &token,
+            &direct_start(
+                "unknown-only",
+                "Start from unknown merge coverage",
+                "unknown-only-session",
+                &["src/unknown-only.rs"],
+                Some(checked_window(
+                    "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+                    true,
+                )),
+            ),
+            now,
+        )
+        .unwrap();
+    assert!(admitted.created);
+    let preflight = admitted.preflight.unwrap();
+    assert_eq!(preflight.status, WorkPreflightStatus::Unknown);
+    assert_eq!(
+        preflight.reasons,
+        vec![WorkPreflightReason::MergeCoverageUnknown]
+    );
+
+    let mut moved = checked_window("bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb", true);
+    moved.merge_through = 1;
+    let refused = fixture.store.work_start(
+        &token,
+        &direct_start(
+            "moved-window",
+            "Start from a moved merge window",
+            "moved-window-session",
+            &["src/moved-window.rs"],
+            Some(moved),
+        ),
+        now + 1,
+    );
+    assert!(matches!(
+        refused,
+        Err(HubError::WorkPreflight(result))
+            if result.reasons.contains(&WorkPreflightReason::MergeHighwaterChanged)
+    ));
+    let items = fixture
+        .store
+        .work_search(&token, None, None, 50, now + 1)
+        .unwrap()
+        .items;
+    assert_eq!(items.len(), 1);
+}
+
+#[test]
+fn sqlite_unknown_only_preflight_is_admitted_and_a_moved_window_refused() {
+    unknown_only_preflight_is_admitted_and_a_moved_window_refused(&StoreFixture::sqlite());
+}
+
+#[test]
+fn postgres_unknown_only_preflight_is_admitted_and_a_moved_window_refused() {
+    let Some(fixture) = StoreFixture::postgres() else {
+        return;
+    };
+    unknown_only_preflight_is_admitted_and_a_moved_window_refused(&fixture);
+}
+
 #[test]
 fn sqlite_explicit_preflight_overlap_coordinates_without_claiming() {
     explicit_preflight_overlap_coordinates_without_claiming(&StoreFixture::sqlite());
@@ -1428,7 +1670,8 @@ fn included_merge_does_not_require_complete_paths(fixture: &StoreFixture) {
     let result = fixture.store.work_preflight(&token, &request, now).unwrap();
     assert_eq!(result.status, WorkPreflightStatus::ClearWithinCheckedWindow);
     assert!(!result.merges[0].paths_complete);
-    // Neither an unchecked relation nor a missing merge can excuse incomplete paths.
+    // Neither an unchecked relation nor a missing merge can excuse incomplete paths. An unchecked
+    // relation is only unknown and reported; a merge reported missing may touch the scope and refuses.
     for (relation_checked, in_source) in [(false, true), (true, false)] {
         let evidence = request.preflight.as_mut().unwrap();
         evidence.source_relation_checked = relation_checked;
@@ -1439,11 +1682,23 @@ fn included_merge_does_not_require_complete_paths(fixture: &StoreFixture) {
                 .reasons
                 .contains(&WorkPreflightReason::MergePathsIncomplete)
         );
-        assert!(matches!(
-            fixture.store.work_start(&token, &request, now),
-            Err(HubError::WorkPreflight(_))
-        ));
+        assert_eq!(result.no_known_problem(), in_source, "{:?}", result.reasons);
     }
+    assert!(matches!(
+        fixture.store.work_start(&token, &request, now),
+        Err(HubError::WorkPreflight(result))
+            if result.reasons.contains(&WorkPreflightReason::SourceMergeMissing)
+    ));
+    // Left out of checked_merges, a window merge with incomplete paths may touch the scope.
+    let mut unlisted = request.clone();
+    let evidence = unlisted.preflight.as_mut().unwrap();
+    evidence.source_relation_checked = true;
+    evidence.checked_merges.clear();
+    assert!(matches!(
+        fixture.store.work_start(&token, &unlisted, now),
+        Err(HubError::WorkPreflight(result))
+            if result.reasons.contains(&WorkPreflightReason::UncheckedMerge)
+    ));
     let evidence = request.preflight.as_mut().unwrap();
     evidence.source_revision = merge.merge_commit.clone();
     evidence.source_relation_checked = false;

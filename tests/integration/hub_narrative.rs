@@ -415,6 +415,11 @@ async fn browser_tokens_can_read_narrative_but_cannot_claim_or_submit() {
 async fn valid_startup_scopes_are_normalized_and_large_scope_is_explicitly_partial() {
     let hub = Hub::start().await;
     let (_, secret) = hub.token(1, "writer", REPOSITORY);
+    // Another session's Work is retained, so each start below asks for a briefing.
+    let other = json!({"task": "Other work", "request_key": "other",
+        "session": "other-session", "paths": ["docs/other.md"]});
+    let other = hub.mcp(&secret, "agentscm_start", other).await;
+    assert_eq!(other["isError"], false, "{other}");
     for (index, paths) in [
         vec![
             "src/z.rs".to_owned(),

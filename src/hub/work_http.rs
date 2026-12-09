@@ -503,7 +503,7 @@ async fn narrative(
 ) -> Result<Json<super::narrative::NarrativeView>, ApiError> {
     let Query(query) = query.map_err(|_| ApiError::invalid())?;
     Ok(Json(
-        super::narrative::read(&state, &principal, query).await?,
+        super::narrative::read(&state, &principal, query, None).await?,
     ))
 }
 

@@ -199,6 +199,8 @@ struct Snapshot {
     warnings: Vec<String>,
     captured_at: i64,
     request: u64,
+    /// Whether any fact is worth an agent's synthesis; otherwise the Hub answers itself.
+    briefable: bool,
 }
 
 #[derive(Clone)]
@@ -220,15 +222,17 @@ struct FactSections {
     planning: Vec<Fact>,
 }
 
+/// `created` names Work the calling start just created: facts about it alone need no synthesis.
 pub async fn read(
     state: &HubState,
     principal: &Principal,
     query: NarrativeQuery,
+    created: Option<String>,
 ) -> Result<NarrativeView> {
     let query = validate_query(query)?;
     let _capture = state.narratives.capture(principal)?;
     let request = state.narratives.next_request()?;
-    let snapshot = prepare_snapshot(state, principal, &query, request).await?;
+    let snapshot = prepare_snapshot(state, principal, &query, request, created).await?;
     state
         .narratives
         .prepare(principal, query, snapshot, Instant::now())
@@ -245,7 +249,7 @@ pub async fn claim(
     let query = validate_query(query)?;
     let _capture = state.narratives.capture(principal)?;
     let request = state.narratives.next_request()?;
-    let snapshot = prepare_snapshot(state, principal, &query, request).await?;
+    let snapshot = prepare_snapshot(state, principal, &query, request, None).await?;
     state
         .narratives
         .claim(principal, query, snapshot, Instant::now())
@@ -264,7 +268,7 @@ pub async fn submit(
     let query = state
         .narratives
         .query_for_submission(principal, &submission, Instant::now())?;
-    let snapshot = prepare_snapshot(state, principal, &query, request).await?;
+    let snapshot = prepare_snapshot(state, principal, &query, request, None).await?;
     state
         .narratives
         .submit(principal, submission, snapshot, Instant::now(), unix_now())
@@ -280,6 +284,7 @@ async fn prepare_snapshot(
     principal: &Principal,
     query: &NarrativeQuery,
     request: u64,
+    created: Option<String>,
 ) -> Result<Snapshot> {
     let store = state.store.clone();
     let setup = state.onboarding.clone();
@@ -305,7 +310,15 @@ async fn prepare_snapshot(
             now,
         )?;
         let status = actionable_status::read(&*store, &setup, &principal, now)?;
-        snapshot(&query, catchup, overview, &status, now, request)
+        snapshot(
+            &query,
+            catchup,
+            overview,
+            &status,
+            now,
+            request,
+            created.as_deref(),
+        )
     })
     .await
 }
@@ -658,7 +671,7 @@ impl Cache {
             return Err(HubError::Busy);
         }
         let id = new_id("nar")?;
-        let source_free = snapshot.sources.is_empty();
+        let source_free = !snapshot.briefable;
         let job = Job {
             id: id.clone(),
             key: key.clone(),
@@ -680,7 +693,7 @@ impl Cache {
                     generated_at: snapshot.captured_at,
                     generated_by: "hub".into(),
                     output: NarrativeOutput {
-                        headline: "No retained facts in this bounded snapshot".into(),
+                        headline: "Nothing to catch up on: no other Work, events or merges are retained in this bounded snapshot".into(),
                         headline_references: Vec::new(),
                         facts: Vec::new(),
                         implications: Vec::new(),
@@ -868,7 +881,29 @@ fn snapshot(
     status: &ActionableStatus,
     snapshot_at: i64,
     request: u64,
+    created: Option<&str>,
 ) -> Result<Snapshot> {
+    // The status summary and planning coverage describe coverage, not activity, and the Work this
+    // call created is already known to its caller: neither alone is worth a synthesis.
+    let other = |work_id: &str| created != Some(work_id);
+    let planning = &overview.planned_issues;
+    let briefable = !catchup.coordination_events.is_empty()
+        || !catchup.merges.is_empty()
+        || !overview.recent.is_empty()
+        || !overview.overlaps.is_empty()
+        || catchup
+            .work_events
+            .iter()
+            .any(|event| other(&event.work_id))
+        || overview.current.iter().any(|item| other(&item.id))
+        || status.work.iter().any(|row| other(&row.work_id))
+        || status
+            .actions
+            .iter()
+            .any(|action| action.work_ids.is_empty() || action.work_ids.iter().any(|id| other(id)))
+        || !planning.unclaimed.is_empty()
+        || !planning.linked.is_empty()
+        || !planning.linkage_unknown.is_empty();
     let window = NarrativeWindow {
         event_from: catchup.event_ack,
         event_through: catchup.event_through,
@@ -879,7 +914,6 @@ fn snapshot(
     };
     let mut shortened = false;
     let mut sections = attention_sections(status, &mut shortened);
-    let planning = &overview.planned_issues;
     let source = NarrativeSource {
         id: "planned-issue-coverage".into(),
         label: "Bounded planned issue coverage".into(),
@@ -1167,6 +1201,7 @@ fn snapshot(
                 warnings,
                 captured_at: snapshot_at,
                 request,
+                briefable,
             });
         }
         if !omitted_for_size {
@@ -1598,6 +1633,7 @@ mod tests {
             warnings: vec!["agent-reported".into()],
             captured_at: 1,
             request,
+            briefable: true,
         }
     }
 
@@ -1623,6 +1659,7 @@ mod tests {
         snapshot.context = json!({"snapshot_at":1,"facts":{"sources":[]}});
         snapshot.sources.clear();
         snapshot.source_versions.clear();
+        snapshot.briefable = false;
         snapshot.warnings = vec![
             "No retained source facts were present in this bounded snapshot; this does not establish repository inactivity."
                 .into(),

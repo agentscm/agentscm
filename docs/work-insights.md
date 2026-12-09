@@ -128,7 +128,7 @@ missing identity, contradictory reports and incomplete collection are reported a
 A lead `agentscm_start` that names a forge issue whose unfinished Work another person leads is
 recorded when the Hub does not let it in: the claim is held (`claim_held`,
 `stale_takeover_required`, or `generation_changed` for an old `takeover_generation`), or a
-`preflight` that is not clear refused it (`work_preflight_required`). It is recorded once per
+`preflight` that found a problem refused it (`work_preflight_required`). It is recorded once per
 session and Work, with a `duplicate_start` activity event. The row keeps the asking token, session
 and person, the holder's Work and person, and the time.
 

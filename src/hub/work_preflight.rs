@@ -153,21 +153,33 @@ pub(super) fn included(request: &WorkPreflightRequest, merge: &CatchupMergeObser
             }))
 }
 
-pub(super) fn status(reasons: &[WorkPreflightReason]) -> WorkPreflightStatus {
-    if reasons.iter().any(|reason| {
+impl WorkPreflightReason {
+    /// Something the Hub could not check, as opposed to a problem it found.
+    pub fn is_unknown(self) -> bool {
         matches!(
-            reason,
-            WorkPreflightReason::MissingScope
-                | WorkPreflightReason::MissingSource
-                | WorkPreflightReason::MissingHighwater
-                | WorkPreflightReason::MergeHistoryGap
-                | WorkPreflightReason::MergeCoverageUnknown
-                | WorkPreflightReason::MergeWindowIncomplete
-                | WorkPreflightReason::MergePathsIncomplete
-                | WorkPreflightReason::CheckedMergeUnknown
-                | WorkPreflightReason::SourceRelationUnknown
+            self,
+            Self::MissingScope
+                | Self::MissingSource
+                | Self::MissingHighwater
+                | Self::MergeHistoryGap
+                | Self::MergeCoverageUnknown
+                | Self::MergeWindowIncomplete
+                | Self::MergePathsIncomplete
+                | Self::CheckedMergeUnknown
+                | Self::SourceRelationUnknown
         )
-    }) {
+    }
+}
+
+impl WorkPreflightResult {
+    /// No reason is a known problem: unknowns are reported, not refused.
+    pub fn no_known_problem(&self) -> bool {
+        self.reasons.iter().all(|reason| reason.is_unknown())
+    }
+}
+
+pub(super) fn status(reasons: &[WorkPreflightReason]) -> WorkPreflightStatus {
+    if reasons.iter().any(|reason| reason.is_unknown()) {
         WorkPreflightStatus::Unknown
     } else if reasons.is_empty() {
         WorkPreflightStatus::ClearWithinCheckedWindow

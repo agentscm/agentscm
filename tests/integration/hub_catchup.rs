@@ -1010,10 +1010,11 @@ fn non_lead_cannot_use_explicit_lead_retry_bypass(fixture: &Fixture) {
                 depends_on: Vec::new(),
                 related_work: Vec::new(),
                 takeover_generation: None,
+                // A moved window is a known problem, which only the lead's own retry may pass.
                 preflight: Some(WorkPreflightRequest {
                     source_revision: format!("{:040x}", 146),
                     merge_after: 0,
-                    merge_through: 0,
+                    merge_through: 1,
                     source_relation_checked: false,
                     checked_merges: Vec::new(),
                 }),
