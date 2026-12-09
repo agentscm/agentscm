@@ -13,7 +13,8 @@ use agentscm::hub::catchup::{
 use agentscm::hub::coordination::CoordinationInboxQuery;
 use agentscm::hub::store::{self, ForgeIdentity, Store, mint_bound_agent_token};
 use agentscm::hub::work::{
-    CheckpointKind, WorkCheckpoint, WorkConflictKind, WorkRole, WorkStart, WorkState,
+    CheckpointKind, WorkCheckpoint, WorkConflictKind, WorkRepositoryScope, WorkRole, WorkStart,
+    WorkState,
 };
 use agentscm::hub::work_preflight::{
     WorkPreflightReason, WorkPreflightRequest, WorkPreflightStatus,
@@ -29,6 +30,7 @@ struct Hub {
     store: Arc<dyn Store>,
     client: reqwest::Client,
     _dir: TempDir,
+    _fixture: Option<StoreFixture>,
 }
 
 const REPOSITORY: &str = "acme/widgets";
@@ -153,6 +155,15 @@ fn checked_window(source_revision: &str, relation_checked: bool) -> WorkPrefligh
     }
 }
 
+impl Drop for Hub {
+    fn drop(&mut self) {
+        // The PostgreSQL schema is dropped by a blocking client, which may not run on the runtime.
+        if let Some(fixture) = self._fixture.take() {
+            tokio::task::block_in_place(|| drop(fixture));
+        }
+    }
+}
+
 impl Hub {
     async fn start() -> Self {
         let dir = TempDir::new().unwrap();
@@ -161,6 +172,31 @@ impl Hub {
             .await
             .unwrap()
             .unwrap();
+        Self::serve(store, dir, None).await
+    }
+
+    /// A Hub on a fresh SQLite or PostgreSQL store; `None` when PostgreSQL is not configured.
+    async fn on(postgres: bool) -> Option<Self> {
+        let fixture = tokio::task::spawn_blocking(move || {
+            if postgres {
+                StoreFixture::postgres()
+            } else {
+                Some(StoreFixture::sqlite())
+            }
+        })
+        .await
+        .unwrap()?;
+        Some(
+            Self::serve(
+                fixture.store.clone(),
+                TempDir::new().unwrap(),
+                Some(fixture),
+            )
+            .await,
+        )
+    }
+
+    async fn serve(store: Arc<dyn Store>, dir: TempDir, fixture: Option<StoreFixture>) -> Self {
         let objects = LocalBackend::open(dir.path().join("objects")).unwrap();
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let base = format!("http://{}", listener.local_addr().unwrap());
@@ -171,6 +207,7 @@ impl Hub {
             store,
             client: reqwest::Client::new(),
             _dir: dir,
+            _fixture: fixture,
         }
     }
 
@@ -1097,7 +1134,7 @@ async fn native_partial_delivery_can_be_continued_through_mcp() {
     );
 }
 
-fn explicit_preflight_overlap_coordinates_without_claiming(fixture: &StoreFixture) {
+fn explicit_preflight_overlap_is_admitted_and_reported(fixture: &StoreFixture) {
     let incumbent = direct_token(&*fixture.store, 801, "preflight-incumbent");
     let requester = direct_token(&*fixture.store, 802, "preflight-requester");
     let now = store::unix_now();
@@ -1120,7 +1157,7 @@ fn explicit_preflight_overlap_coordinates_without_claiming(fixture: &StoreFixtur
         .item;
     let proposed = direct_start(
         "preflight-overlap",
-        "Coordinate the shared preflight path",
+        "Start over the shared preflight path",
         "requester-session",
         &["src/shared-preflight.rs", "src/requester-only.rs"],
         Some(checked_window(
@@ -1192,7 +1229,7 @@ fn explicit_preflight_overlap_coordinates_without_claiming(fixture: &StoreFixtur
     // preflight and start_in's same-session rule answers: the incumbent, unchanged.
     let same_session_overlap = direct_start(
         "preflight-own-session-divergence",
-        "Do not replace own active work through overlap coordination",
+        "Start own active work again over the same scope",
         "incumbent-session",
         &["src/shared-preflight.rs"],
         Some(checked_window(
@@ -1249,7 +1286,7 @@ fn explicit_preflight_overlap_coordinates_without_claiming(fixture: &StoreFixtur
         .item;
     let paused_overlap = direct_start(
         "preflight-paused-overlap",
-        "Coordinate before claiming paused overlapping scope",
+        "Start over paused overlapping scope",
         "paused-overlap-session",
         &["src/shared-preflight.rs"],
         Some(checked_window(
@@ -1553,16 +1590,16 @@ fn postgres_unknown_only_preflight_is_admitted_and_a_moved_window_refused() {
 }
 
 #[test]
-fn sqlite_explicit_preflight_overlap_coordinates_without_claiming() {
-    explicit_preflight_overlap_coordinates_without_claiming(&StoreFixture::sqlite());
+fn sqlite_explicit_preflight_overlap_is_admitted_and_reported() {
+    explicit_preflight_overlap_is_admitted_and_reported(&StoreFixture::sqlite());
 }
 
 #[test]
-fn postgres_explicit_preflight_overlap_coordinates_without_claiming() {
+fn postgres_explicit_preflight_overlap_is_admitted_and_reported() {
     let Some(fixture) = StoreFixture::postgres() else {
         return;
     };
-    explicit_preflight_overlap_coordinates_without_claiming(&fixture);
+    explicit_preflight_overlap_is_admitted_and_reported(&fixture);
 }
 
 #[test]
@@ -1754,4 +1791,167 @@ async fn the_unconnected_tool_list_matches_what_the_hub_serves_an_agent() {
             .iter()
             .any(|tool| tool["name"] == "agentscm_setup_status")
     );
+}
+
+/// A window holding more than 50 merges compared only the first 50 with the scope, and one older
+/// than retained history compared none of the dropped merges: each start is admitted, since the
+/// rest are unknown and not a found problem, but never reads ready.
+async fn cut_short_merge_window_is_admitted_but_not_ready(postgres: bool) {
+    let Some(hub) = Hub::on(postgres).await else {
+        return;
+    };
+    let token = hub.token(false).await;
+    for pull_number in 1..=51 {
+        hub.record_merge(pull_number, "src/elsewhere.rs").await;
+    }
+    let store = hub.store.clone();
+    tokio::task::spawn_blocking(move || observe_complete_sources(&*store, 20))
+        .await
+        .unwrap();
+    let mut start = json!({"task": "Fix the widget", "session": "behind-session",
+        "request_key": "behind-start", "paths": ["src/widget.rs"],
+        "preflight": {"source_revision": "a".repeat(40), "merge_after": 0, "merge_through": 0,
+            "source_relation_checked": true, "checked_merges": []}});
+    let read = hub
+        .tool(&token, "agentscm_work_preflight", start.clone())
+        .await;
+    let through = read["structuredContent"]["current_merge_through"].clone();
+    assert!(through.as_i64().is_some_and(|seq| seq > 0), "{read}");
+    start["preflight"]["merge_through"] = through.clone();
+
+    let started = hub.tool(&token, "agentscm_start", start).await;
+    assert_eq!(started["isError"], false, "{started}");
+    let content = &started["structuredContent"];
+    assert_eq!(content["claim_acquired"], true, "{started}");
+    assert_eq!(
+        content["work"]["preflight"]["reasons"],
+        json!(["merge_window_incomplete"]),
+        "{started}"
+    );
+    assert_eq!(content["ready_for_work"], false, "{started}");
+    assert_eq!(content["source_preflight_ready"], false, "{started}");
+
+    // Compaction drops every recorded merge, so a window from 0 now starts before retained history.
+    let store = hub.store.clone();
+    tokio::task::spawn_blocking(move || {
+        let now = store::unix_now();
+        let scope = WorkRepositoryScope {
+            provider: "github".into(),
+            host: "github.com".into(),
+            repository: REPOSITORY.into(),
+            repository_id: Some(REPOSITORY_ID),
+        };
+        store.work_compact(&scope, now - 86_400, true, now).unwrap();
+    })
+    .await
+    .unwrap();
+    let gap = json!({"task": "Fix the gadget", "session": "gap-session",
+        "request_key": "gap-start", "paths": ["src/gadget.rs"],
+        "preflight": {"source_revision": "a".repeat(40), "merge_after": 0,
+            "merge_through": through, "source_relation_checked": true, "checked_merges": []}});
+    let started = hub.tool(&token, "agentscm_start", gap).await;
+    assert_eq!(started["isError"], false, "{started}");
+    let content = &started["structuredContent"];
+    assert_eq!(content["claim_acquired"], true, "{started}");
+    assert_eq!(
+        content["work"]["preflight"]["reasons"],
+        json!(["merge_history_gap"]),
+        "{started}"
+    );
+    assert_eq!(content["ready_for_work"], false, "{started}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn sqlite_cut_short_merge_window_is_admitted_but_not_ready() {
+    cut_short_merge_window_is_admitted_but_not_ready(false).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn postgres_cut_short_merge_window_is_admitted_but_not_ready() {
+    cut_short_merge_window_is_admitted_but_not_ready(true).await;
+}
+
+/// A session's own Work is known to it on a later overview too, so a repository holding only
+/// that Work asks it for no briefing; another session reading the same Hub is still asked.
+async fn own_work_asks_for_no_briefing_on_a_later_overview(postgres: bool) {
+    const ASK: &str = "Produce or reuse the return-to-work briefing now";
+    let Some(hub) = Hub::on(postgres).await else {
+        return;
+    };
+    let token = hub.token(false).await;
+    let started = hub
+        .tool(
+            &token,
+            "agentscm_start",
+            json!({"task": "Fix the widget", "session": "own-session",
+                "request_key": "own-start", "paths": ["src/widget.rs"]}),
+        )
+        .await;
+    assert_eq!(
+        started["structuredContent"]["claim_acquired"], true,
+        "{started}"
+    );
+    assert!(!text_of(&started).contains(ASK), "{started}");
+
+    let own = hub
+        .tool(
+            &token,
+            "agentscm_work_overview",
+            json!({"session": "own-session"}),
+        )
+        .await;
+    assert_eq!(own["isError"], false, "{own}");
+    assert!(
+        own["structuredContent"].get("briefing_guidance").is_none(),
+        "{own}"
+    );
+    assert!(!text_of(&own).contains(ASK), "{own}");
+
+    let other = hub
+        .tool(
+            &token,
+            "agentscm_work_overview",
+            json!({"session": "other-session"}),
+        )
+        .await;
+    assert_eq!(other["isError"], false, "{other}");
+    assert!(
+        other["structuredContent"]["briefing_guidance"].is_string(),
+        "{other}"
+    );
+    assert!(text_of(&other).contains(ASK), "{other}");
+    let shared = &other["structuredContent"]["agent_briefing"]["briefing"];
+    assert_eq!(shared["status"], "pending", "{other}");
+
+    // The owner-wide briefing others are asked for survives the lead session's own reads.
+    let own = hub
+        .tool(
+            &token,
+            "agentscm_work_overview",
+            json!({"session": "own-session"}),
+        )
+        .await;
+    let answered = &own["structuredContent"]["agent_briefing"]["briefing"];
+    assert_eq!(answered["status"], "ready", "{own}");
+    assert_ne!(answered["id"], shared["id"], "{own}");
+    let again = hub
+        .tool(
+            &token,
+            "agentscm_work_overview",
+            json!({"session": "other-session"}),
+        )
+        .await;
+    let kept = &again["structuredContent"]["agent_briefing"]["briefing"];
+    assert_eq!(kept["id"], shared["id"], "{again}");
+    assert_eq!(kept["status"], "pending", "{again}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn sqlite_own_work_asks_for_no_briefing_on_a_later_overview() {
+    own_work_asks_for_no_briefing_on_a_later_overview(false).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn postgres_own_work_asks_for_no_briefing_on_a_later_overview() {
+    own_work_asks_for_no_briefing_on_a_later_overview(true).await;
 }

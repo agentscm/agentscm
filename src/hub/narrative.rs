@@ -201,6 +201,9 @@ struct Snapshot {
     request: u64,
     /// Whether any fact is worth an agent's synthesis; otherwise the Hub answers itself.
     briefable: bool,
+    /// Not briefable only because the reader's own Work is left out: another reader of the same
+    /// facts would be briefed, so the answer is this reader's alone and never cached.
+    own_only: bool,
 }
 
 #[derive(Clone)]
@@ -222,17 +225,19 @@ struct FactSections {
     planning: Vec<Fact>,
 }
 
-/// `created` names Work the calling start just created: facts about it alone need no synthesis.
+/// `created` names Work the calling start just created and `session` the reading session: facts
+/// about that Work, or about Work this session leads, alone need no synthesis.
 pub async fn read(
     state: &HubState,
     principal: &Principal,
     query: NarrativeQuery,
     created: Option<String>,
+    session: Option<String>,
 ) -> Result<NarrativeView> {
     let query = validate_query(query)?;
     let _capture = state.narratives.capture(principal)?;
     let request = state.narratives.next_request()?;
-    let snapshot = prepare_snapshot(state, principal, &query, request, created).await?;
+    let snapshot = prepare_snapshot(state, principal, &query, request, created, session).await?;
     state
         .narratives
         .prepare(principal, query, snapshot, Instant::now())
@@ -249,7 +254,7 @@ pub async fn claim(
     let query = validate_query(query)?;
     let _capture = state.narratives.capture(principal)?;
     let request = state.narratives.next_request()?;
-    let snapshot = prepare_snapshot(state, principal, &query, request, None).await?;
+    let snapshot = prepare_snapshot(state, principal, &query, request, None, None).await?;
     state
         .narratives
         .claim(principal, query, snapshot, Instant::now())
@@ -268,7 +273,7 @@ pub async fn submit(
     let query = state
         .narratives
         .query_for_submission(principal, &submission, Instant::now())?;
-    let snapshot = prepare_snapshot(state, principal, &query, request, None).await?;
+    let snapshot = prepare_snapshot(state, principal, &query, request, None, None).await?;
     state
         .narratives
         .submit(principal, submission, snapshot, Instant::now(), unix_now())
@@ -285,6 +290,7 @@ async fn prepare_snapshot(
     query: &NarrativeQuery,
     request: u64,
     created: Option<String>,
+    session: Option<String>,
 ) -> Result<Snapshot> {
     let store = state.store.clone();
     let setup = state.onboarding.clone();
@@ -310,15 +316,14 @@ async fn prepare_snapshot(
             now,
         )?;
         let status = actionable_status::read(&*store, &setup, &principal, now)?;
-        snapshot(
-            &query,
-            catchup,
-            overview,
-            &status,
-            now,
-            request,
-            created.as_deref(),
-        )
+        let led = overview.current.iter().filter(|item| {
+            item.lead_token == token && session.as_deref() == Some(item.lead_session.as_str())
+        });
+        let own = created
+            .into_iter()
+            .chain(led.map(|item| item.id.clone()))
+            .collect::<Vec<_>>();
+        snapshot(&query, catchup, overview, &status, now, request, &own)
     })
     .await
 }
@@ -415,6 +420,10 @@ impl Narratives {
         cache.maintain(now);
         let identity = Identity::new(principal, &query.subscriber);
         let key = cache_key(&identity, &query, &snapshot.digest)?;
+        if snapshot.own_only {
+            // Inserting would supersede the shared job (even a ready or leased one) for everyone.
+            return Ok(Job::new(new_id("nar")?, key, identity, query, snapshot, now).view());
+        }
         if let Some(id) = cache.by_key.get(&key).cloned() {
             let job = cache.jobs.get_mut(&id).ok_or_else(cache_inconsistent)?;
             job.advance_expired(now);
@@ -671,38 +680,7 @@ impl Cache {
             return Err(HubError::Busy);
         }
         let id = new_id("nar")?;
-        let source_free = !snapshot.briefable;
-        let job = Job {
-            id: id.clone(),
-            key: key.clone(),
-            audience: identity.audience,
-            owner_repository: identity.owner_repository,
-            query,
-            digest: snapshot.digest,
-            context: snapshot.context,
-            window: snapshot.window,
-            sources: snapshot.sources,
-            source_versions: snapshot.source_versions,
-            warnings: snapshot.warnings,
-            created: now,
-            last_access: now,
-            request: snapshot.request,
-            attempts: 0,
-            state: if source_free {
-                JobState::Ready {
-                    generated_at: snapshot.captured_at,
-                    generated_by: "hub".into(),
-                    output: NarrativeOutput {
-                        headline: "Nothing to catch up on: no other Work, events or merges are retained in this bounded snapshot".into(),
-                        headline_references: Vec::new(),
-                        facts: Vec::new(),
-                        implications: Vec::new(),
-                    },
-                }
-            } else {
-                JobState::Pending
-            },
-        };
+        let job = Job::new(id.clone(), key.clone(), identity, query, snapshot, now);
         self.by_key.insert(key, id.clone());
         self.jobs.insert(id.clone(), job);
         self.jobs.get_mut(&id).ok_or_else(cache_inconsistent)
@@ -760,6 +738,48 @@ impl Cache {
 }
 
 impl Job {
+    fn new(
+        id: String,
+        key: String,
+        identity: Identity,
+        query: NarrativeQuery,
+        snapshot: Snapshot,
+        now: Instant,
+    ) -> Self {
+        let source_free = !snapshot.briefable;
+        Self {
+            id,
+            key,
+            audience: identity.audience,
+            owner_repository: identity.owner_repository,
+            query,
+            digest: snapshot.digest,
+            context: snapshot.context,
+            window: snapshot.window,
+            sources: snapshot.sources,
+            source_versions: snapshot.source_versions,
+            warnings: snapshot.warnings,
+            created: now,
+            last_access: now,
+            request: snapshot.request,
+            attempts: 0,
+            state: if source_free {
+                JobState::Ready {
+                    generated_at: snapshot.captured_at,
+                    generated_by: "hub".into(),
+                    output: NarrativeOutput {
+                        headline: "Nothing to catch up on: no other Work, events or merges are retained in this bounded snapshot".into(),
+                        headline_references: Vec::new(),
+                        facts: Vec::new(),
+                        implications: Vec::new(),
+                    },
+                }
+            } else {
+                JobState::Pending
+            },
+        }
+    }
+
     fn advance_expired(&mut self, now: Instant) {
         if let JobState::Generating { expires, .. } = &self.state
             && now >= *expires
@@ -881,29 +901,32 @@ fn snapshot(
     status: &ActionableStatus,
     snapshot_at: i64,
     request: u64,
-    created: Option<&str>,
+    own: &[String],
 ) -> Result<Snapshot> {
-    // The status summary and planning coverage describe coverage, not activity, and the Work this
-    // call created is already known to its caller: neither alone is worth a synthesis.
-    let other = |work_id: &str| created != Some(work_id);
+    // The status summary and planning coverage describe coverage, not activity, and the reader's
+    // own Work (created by this call or led by its session) is already known to it: neither alone
+    // is worth a synthesis.
     let planning = &overview.planned_issues;
-    let briefable = !catchup.coordination_events.is_empty()
-        || !catchup.merges.is_empty()
-        || !overview.recent.is_empty()
-        || !overview.overlaps.is_empty()
-        || catchup
-            .work_events
-            .iter()
-            .any(|event| other(&event.work_id))
-        || overview.current.iter().any(|item| other(&item.id))
-        || status.work.iter().any(|row| other(&row.work_id))
-        || status
-            .actions
-            .iter()
-            .any(|action| action.work_ids.is_empty() || action.work_ids.iter().any(|id| other(id)))
-        || !planning.unclaimed.is_empty()
-        || !planning.linked.is_empty()
-        || !planning.linkage_unknown.is_empty();
+    let worth = |other: &dyn Fn(&str) -> bool| {
+        !catchup.coordination_events.is_empty()
+            || !catchup.merges.is_empty()
+            || !overview.recent.is_empty()
+            || !overview.overlaps.is_empty()
+            || catchup
+                .work_events
+                .iter()
+                .any(|event| other(&event.work_id))
+            || overview.current.iter().any(|item| other(&item.id))
+            || status.work.iter().any(|row| other(&row.work_id))
+            || status.actions.iter().any(|action| {
+                action.work_ids.is_empty() || action.work_ids.iter().any(|id| other(id))
+            })
+            || !planning.unclaimed.is_empty()
+            || !planning.linked.is_empty()
+            || !planning.linkage_unknown.is_empty()
+    };
+    let briefable = worth(&|work_id| !own.iter().any(|id| id == work_id));
+    let own_only = !briefable && worth(&|_| true);
     let window = NarrativeWindow {
         event_from: catchup.event_ack,
         event_through: catchup.event_through,
@@ -1202,6 +1225,7 @@ fn snapshot(
                 captured_at: snapshot_at,
                 request,
                 briefable,
+                own_only,
             });
         }
         if !omitted_for_size {
@@ -1634,6 +1658,7 @@ mod tests {
             captured_at: 1,
             request,
             briefable: true,
+            own_only: false,
         }
     }
 

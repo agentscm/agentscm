@@ -339,8 +339,9 @@ pending window with `agentscm_briefing_prepare`, retrieves the bounded source fa
 generates the structured narrative and submits it through
 `agentscm_briefing_submit`.
 A window with nothing to synthesize asks no agent: the Hub answers it at once. That is a window
-holding only the status and planned-issue coverage summaries, or only those and the Work the reading
-`agentscm_start` just created. Another session's Work, any event about it, a merge, a coordination
+holding only the status and planned-issue coverage summaries, or only those and the reader's own
+Work: the Work the reading `agentscm_start` just created, or Work the session named in a reading
+`agentscm_work_overview` leads. Another session's Work, any event about it, a merge, a coordination
 event or a planned issue still asks.
 A reader can request task-specific implications through the optional `task` query parameter. Connected agents
 discover and prepare those pending requests through the same bounded workflow.
@@ -408,7 +409,10 @@ Starts without
 preflight evidence retain compatibility admission. An MCP start reports `ready_for_work: true`
 when it holds its claim and its preflight found no problem over a declared scope. Without a merge
 window that holds only in a repository where the Hub has recorded no merge, so there is nothing to
-check the source against; elsewhere it reads not ready and points to catch-up.
+check the source against; elsewhere it reads not ready and points to catch-up. A window cut short
+(`merge_window_incomplete`, more than 50 merges, or `merge_history_gap`, older than retained
+history) is admitted but reads not ready, since merges past the cut were never compared with the
+scope.
 `source_preflight_ready` is narrower: it is true only when the preflight is clear and complete, so
 a start that reports unknowns can be ready for work while its source is not. Native startup hooks
 and MCP start show a bounded catch-up preview without creating a delivery or

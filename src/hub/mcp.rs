@@ -1734,8 +1734,14 @@ async fn call(
         let created = (name == "agentscm_start" && work["created"] == true)
             .then(|| work["item"]["id"].as_str().map(str::to_owned))
             .flatten();
+        // The overview's reader already knows the Work its own session leads.
+        let session = (name == "agentscm_work_overview")
+            .then(|| arguments.and_then(|arguments| arguments["session"].as_str()))
+            .flatten()
+            .map(str::to_owned);
         // Optional synthesis cannot change admission or fail an otherwise successful start.
-        let narrative = match super::narrative::read(state, principal, query, created).await {
+        let read = super::narrative::read(state, principal, query, created, session);
+        let narrative = match read.await {
             Ok(narrative) if !full => {
                 let brief = compact::narrative(&narrative);
                 if narrative.output.is_some()
@@ -3426,7 +3432,7 @@ async fn call_inner(
                 Err(error) => hub_failure(&error),
             }
         } else {
-            match super::narrative::read(state, principal, query, None).await {
+            match super::narrative::read(state, principal, query, None, None).await {
                 Ok(value) => narrative_result(&value),
                 Err(error) => hub_failure(&error),
             }
@@ -5247,11 +5253,18 @@ fn start_result(
     });
     // Work may go ahead when the preflight found no problem and the scope is declared. Without a
     // merge window that holds only where the Hub has never recorded a merge: nothing to check.
+    // A window cut short (over 50 merges, or older than retained history) left merges uncompared
+    // with the scope: still admitted, never ready.
     let work_ready = work.preflight.as_ref().is_some_and(|preflight| {
         preflight.no_known_problem()
-            && !preflight
-                .reasons
-                .contains(&WorkPreflightReason::MissingScope)
+            && !preflight.reasons.iter().any(|reason| {
+                matches!(
+                    reason,
+                    WorkPreflightReason::MissingScope
+                        | WorkPreflightReason::MergeWindowIncomplete
+                        | WorkPreflightReason::MergeHistoryGap
+                )
+            })
             && (preflight.source_revision.is_some() || preflight.current_merge_through == 0)
     });
     let claim_blocked = work.conflict.is_some() || work.coordination_request.is_some() || paused;
