@@ -42,6 +42,7 @@ pub mod hook_relay;
 #[doc(hidden)]
 pub mod http_listener;
 pub mod hub;
+pub mod known_secrets;
 #[doc(hidden)]
 pub use agentscm_native::lease;
 pub mod local_ci;
@@ -55,6 +56,7 @@ pub use agentscm_native::policy;
 pub mod redact;
 #[cfg(unix)]
 pub mod repo_explorer;
+pub mod secret_files;
 pub use agentscm_native::reviewer;
 pub use agentscm_native::store;
 pub use agentscm_native::sync;

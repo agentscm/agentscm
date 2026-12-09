@@ -36,6 +36,7 @@ use crate::hub::insights::{
     AttemptOutcome, AttemptPhase, UsageBasis, UsageMeasurementScope, UsageRecord,
 };
 use crate::hub::session_waiting::QuestionSnapshot;
+use crate::secret_files;
 
 pub const ADAPTER_VERSION: &str = "1.0.0";
 const MAX_HOOK_BYTES: usize = 1024 * 1024;
@@ -1255,6 +1256,25 @@ fn capture_hook_with_identity_mode(
         "SetupObserved" => (CapturedEventKindV1::SetupObserved, None, None),
         _ => return Ok(HookCaptureOutcome::Ignored),
     };
+    // A tool result's body names no input, so a call on secret files is remembered from its own
+    // input here; with no tool id to remember it by, the body is withheld at once.
+    let mut local_body = local_body;
+    if request.live_capture_mode == CaptureModeV1::SharedConversation
+        && matches!(
+            event_name,
+            "PreToolUse" | "PostToolUse" | "PostToolUseFailure"
+        )
+    {
+        let paths = secret_files::tool_input_paths(payload.get("tool_input"));
+        if !paths.is_empty() {
+            if let Some(tool_id) = provider_id {
+                spool.remember_withheld_tool(&request.canonical_session_id, tool_id, &paths)?;
+            }
+            if let Some(body) = &mut local_body {
+                *body = secret_files::withheld_body(tool_name, &paths);
+            }
+        }
+    }
     let boundary = hook_boundary(event_name, payload);
     let subagent = hook_subagent(event_name, payload);
     if subagent.is_none()
@@ -3659,7 +3679,13 @@ fn retain_selected(
     let body = match (request.live_capture_mode, event.local_body) {
         (CaptureModeV1::LocalConversation, body) => body,
         (CaptureModeV1::SharedConversation, Some(mut body)) => {
-            redactions = redact_json(&mut body);
+            redactions = usize::from(withhold_secret_files(
+                &mut body,
+                event.kind,
+                event.tool.as_ref(),
+                request,
+                spool,
+            )?) + redact_json(&mut body);
             if redactions > 0
                 && let Value::Object(map) = &mut body
             {
@@ -3741,6 +3767,45 @@ fn retain_selected(
         retention_missing,
         redacted_gap,
     })
+}
+
+/// Replaces a shared body that would carry what a tool call read from or wrote to a secret file
+/// with the action and the paths, and reports whether it did. A finished call's body names no
+/// input, so the paths its start named are remembered by tool id and looked up here.
+fn withhold_secret_files(
+    body: &mut Value,
+    kind: CapturedEventKindV1,
+    tool: Option<&ToolFactV1>,
+    request: &CaptureRequest,
+    spool: &LocalSpool,
+) -> Result<bool> {
+    if secret_files::is_withheld(body) {
+        return Ok(true);
+    }
+    let tool_id = tool.and_then(|tool| tool.request_id.as_deref());
+    let mut paths = secret_files::tool_input_paths(body.get("tool_input"));
+    if let Some(tool_id) = tool_id {
+        if !paths.is_empty() {
+            spool.remember_withheld_tool(&request.canonical_session_id, tool_id, &paths)?;
+        } else if matches!(
+            kind,
+            CapturedEventKindV1::ToolFinished | CapturedEventKindV1::CheckFinished
+        ) {
+            paths = spool
+                .withheld_tool(&request.canonical_session_id, tool_id)?
+                .unwrap_or_default();
+        }
+    }
+    if paths.is_empty() {
+        return Ok(false);
+    }
+    let tool_name = body
+        .get("tool_name")
+        .and_then(Value::as_str)
+        .map(str::to_owned)
+        .or_else(|| tool.and_then(|tool| tool.name.clone()));
+    *body = secret_files::withheld_body(tool_name.as_deref(), &paths);
+    Ok(true)
 }
 
 fn native_setup_observation(

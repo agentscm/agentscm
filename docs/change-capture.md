@@ -327,12 +327,45 @@ What leaves the machine, and when:
   (`\"password\":\"x\"`) and token shapes glued to an identifier after `_` or `-`
   (`X_ghp_...`) are recognised too. A body that needed
   redaction carries a `redactions` count and the event stream gains a separate `redacted` gap, so
-  the change record shows that a body was altered. Redaction is heuristic: it cannot recognise a
-  secret with no distinctive shape, and it does not remove personal data, proprietary code or
-  anything else a person would not want shared. The Hub does not re-check or verify redaction.
+  the change record shows that a body was altered. Redaction is heuristic: shape matching cannot
+  recognise a secret with no distinctive shape, and redaction does not remove personal data,
+  proprietary code or anything else a person would not want shared.
+- **Values the computer knows are redacted by value.** On its first redaction, each client process
+  reads the values it can see: secret-named variables of its own environment (the names the
+  `assignment` rule uses), `.env` and `.env.*` files (not templates) in its working directory and
+  in the checkout root above it, and Prismor's secret store (`~/.prismor/secrets`) when present.
+  From a `.env` file it takes values under a secret-looking name and values that look generated
+  (16 characters or more drawn from at least three of lowercase, uppercase, digits and symbols),
+  so `APP_NAME=my-app` is left alone; dates and `${OTHER}` references are skipped too. Generated-looking
+  settings that are not secrets, such as a mixed-case model or bucket name, are redacted as well. Values shorter than 12 characters (8 from Prismor's store),
+  with whitespace, or that are paths, plain URLs, numbers or placeholders such as `changeme` are
+  skipped; at most 256 values are kept. Each value is then replaced with `[REDACTED:known]`
+  wherever it appears, as is, in base64 or base64url (also inside a longer encoded text, such as
+  a Basic credential, for values of 13 bytes or more; a 12-byte value only where it falls on a
+  3-byte boundary of the encoded data, and shorter values not in base64), in hex or percent-encoded. The values stay in that process's memory and
+  are never written anywhere. Prismor's `@@SECRET:name@@` placeholders are names, not values,
+  and every rule leaves them as they are. The Hub does not re-check or verify redaction.
   `--password-file PATH` is not redacted, and neither is `mysql -p VALUE` (the value is a database
   name there). Treat `shared-conversation` as sharing the conversation with people who can read it, not as a
   guarantee that it is clean.
+- **Files named like secrets are withheld.** In `shared-conversation` mode, a tool call that names
+  one of these files keeps what it read or wrote on the computer: the shared body becomes the tool
+  name and the paths, `{"tool_name": …, "withheld": {"reason": "secret_file", "paths": […]}}`, and
+  the event gains the same `redacted` gap. A call names a file through a path field (`file_path`,
+  `path`, `notebook_path`, a Grep `glob`), a word of its shell command (`cat .env`,
+  `--env-file=.env`, `$(cat .env)`), an `apply_patch` file header or a Codex change. A result read
+  from history carries only its call's id, so the client remembers, per session, up to 64 calls
+  that named secret files and withholds their results too. The names are `.env`, `.env.*`,
+  `.envrc`, `.npmrc`, `.pypirc`, `.netrc`, `.git-credentials`, `.pgpass`, `credentials`,
+  `credentials.json`, `secrets.*` with a value-file extension (`.yml`, `.json`, `.toml`, `.env` and similar, not `.py` or `.md`), SSH private keys (`id_rsa*`, `id_ed25519*`, `id_ecdsa*`,
+  `id_dsa*`, not `.pub`), and files ending in `.pem`, `.key`, `.p12`, `.pfx`, `.jks`, `.keystore`,
+  `.tfvars`, `.tfvars.json`, `.tfstate` or `.tfstate.backup`. A name with an `example`, `sample`,
+  `template` or `dist` part (`.env.example`) is a template and is shared as usual; on a command
+  line, a bare `credentials` counts only with a directory (`~/.aws/credentials`), and a hidden name
+  ending in `.key` does not count (it reads as a jq filter such as `.data.key`). A glob counts when it
+  covers one of the suffixes (`*.tfvars`, `**/*.pem`). Matching is by
+  name only: a secret file under another name, or one a script opens without naming it on the
+  command line, is covered only by the shape redaction above.
 - **Upgrade the Hub before clients.** The new event fields and kinds are rejected by an older Hub, so
   envelopes from an upgraded client stay pending until the Hub is upgraded; metadata for a Work that
   ends first is lost. Before each upload the client asks the Hub which bodies it still lacks and sends
@@ -743,7 +776,10 @@ Before launching a command, AgentSCM durably records an action start with the so
 recipe digest, setup digest, and start time. Clean Git source is bound to immutable head, tree, and
 merge-base identities. For a dirty checkout, AgentSCM reads tracked and nonignored untracked files,
 retains their bytes and a content-addressed manifest in the private spool, and exposes only the
-manifest artifact identity in the source binding. It does not modify the index, refs, hooks, or
+manifest artifact identity in the source binding. An untracked file named like a secret (see
+[mode changes and reconnection](#mode-changes-and-reconnection)) is left out, so the spool keeps no copy of it:
+the manifest lists `untracked_secret_file` as unsupported and the snapshot is partial. Tracked
+files named like secrets, such as test certificates, are captured as before. It does not modify the index, refs, hooks, or
 working files.
 
 A clean checkout whose attributes or Git settings can transform materialized working bytes is also

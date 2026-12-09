@@ -32,6 +32,7 @@ use agentscm::change_record::{
     DriftV1, GapReasonV1, RecipeProvenanceV1, RetentionClassV1, SCHEMA_VERSION_V1,
     SessionIdentityV1, SourceBindingV1, ToolCompletionV1,
 };
+use serde_json::json;
 use sha2::{Digest, Sha256};
 use tempfile::TempDir;
 
@@ -2315,6 +2316,40 @@ fn dirty_git_snapshot_retains_permitted_bytes_without_mutating_git_state() {
     assert!(contains_bytes(&retained, b"dirty bytes"));
     assert!(contains_bytes(&retained, b"untracked bytes"));
     assert!(!contains_bytes(&retained, b"IGNORED_SECRET_881"));
+}
+
+#[test]
+fn dirty_git_snapshot_leaves_untracked_secret_files_out_and_keeps_tracked_ones() {
+    let repo = git_fixture();
+    fs::write(repo.path().join("test.pem"), "committed fixture\n").unwrap();
+    git(repo.path(), &["add", "test.pem"]);
+    git(repo.path(), &["commit", "-q", "-m", "fixture certificate"]);
+    fs::write(repo.path().join("test.pem"), "TRACKED_FIXTURE_PEM_42\n").unwrap();
+    fs::write(
+        repo.path().join(".env"),
+        format!("SALT={SHAPELESS_SECRET}\n"),
+    )
+    .unwrap();
+    fs::write(repo.path().join("notes.txt"), "untracked notes\n").unwrap();
+    let spool_dir = TempDir::new().unwrap();
+    let spool = LocalSpool::open(spool_dir.path().join("spool")).unwrap();
+
+    let source = capture_git_source(&git_request(repo.path()), &spool).unwrap();
+    let SourceBindingV1::Git {
+        captured_snapshot,
+        snapshot_coverage,
+        ..
+    } = source
+    else {
+        panic!("expected Git binding")
+    };
+    assert!(captured_snapshot.is_some());
+    assert_eq!(snapshot_coverage, CoverageV1::Partial);
+    let retained = retained_bytes(spool.root());
+    assert!(!contains_bytes(&retained, SHAPELESS_SECRET.as_bytes()));
+    assert!(contains_bytes(&retained, b"untracked_secret_file"));
+    assert!(contains_bytes(&retained, b"TRACKED_FIXTURE_PEM_42"));
+    assert!(contains_bytes(&retained, b"untracked notes"));
 }
 
 #[test]
@@ -5501,6 +5536,156 @@ fn shared_mode_switch_mid_session_keeps_bodies_local_but_redacted() {
             .as_ref()
             .is_none_or(|artifact| artifact.retention == RetentionClassV1::WorkLocal)
     }));
+}
+
+/// A shapeless value that shape-based redaction does not recognize.
+const SHAPELESS_SECRET: &str = "Plain-Shapeless-Value-4417";
+
+fn shared_bodies(spool: &LocalSpool) -> Vec<serde_json::Value> {
+    captured_events(spool)
+        .into_iter()
+        .filter_map(|(_, event)| event.artifact)
+        .map(|artifact| {
+            assert_eq!(artifact.retention, RetentionClassV1::SharedApproved);
+            serde_json::from_slice(&spool.read_artifact(&artifact).unwrap()).unwrap()
+        })
+        .collect()
+}
+
+#[test]
+fn shared_conversation_withholds_what_a_tool_read_from_a_secret_file() {
+    let temp = TempDir::new().unwrap();
+    let spool = LocalSpool::open(temp.path().join("spool")).unwrap();
+    let request = capture_request(CaptureModeV1::SharedConversation);
+    let hooks = [
+        r#"{"hook_event_name":"PreToolUse","session_id":"session_fixture","tool_name":"Read","tool_use_id":"read-env","tool_input":{"file_path":"/repo/.env"}}"#.to_owned(),
+        // A result without the call's input is matched to the call by its tool id.
+        format!(
+            r#"{{"hook_event_name":"PostToolUse","session_id":"session_fixture","tool_name":"Read","tool_use_id":"read-env","tool_response":{{"content":"SIGNUP_SALT={SHAPELESS_SECRET}"}}}}"#
+        ),
+        format!(
+            r#"{{"hook_event_name":"PostToolUse","session_id":"session_fixture","tool_name":"Bash","tool_use_id":"cat-env","tool_input":{{"command":"cat config/.env.local"}},"tool_response":{{"stdout":"{SHAPELESS_SECRET}"}}}}"#
+        ),
+        format!(
+            r#"{{"hook_event_name":"PreToolUse","session_id":"session_fixture","tool_name":"Write","tool_use_id":"write-key","tool_input":{{"file_path":"deploy/prod.tfvars","content":"db = \"{SHAPELESS_SECRET}\""}}}}"#
+        ),
+        r#"{"hook_event_name":"PostToolUse","session_id":"session_fixture","tool_name":"Read","tool_use_id":"read-src","tool_input":{"file_path":"src/main.rs"},"tool_response":{"content":"fn main() {}"}}"#.to_owned(),
+    ];
+    for hook in &hooks {
+        assert_eq!(
+            capture_hook(hook.as_bytes(), &request, &spool).unwrap(),
+            HookCaptureOutcome::Stored
+        );
+    }
+
+    let retained = retained_bytes(spool.root());
+    assert!(!contains_bytes(&retained, SHAPELESS_SECRET.as_bytes()));
+    let bodies = shared_bodies(&spool);
+    assert_eq!(bodies.len(), 5);
+    let withheld: Vec<_> = bodies
+        .iter()
+        .filter(|body| body["withheld"]["reason"] == "secret_file")
+        .map(|body| (body["tool_name"].clone(), body["withheld"]["paths"].clone()))
+        .collect();
+    assert_eq!(
+        withheld,
+        [
+            (json!("Read"), json!(["/repo/.env"])),
+            (json!("Read"), json!(["/repo/.env"])),
+            (json!("Bash"), json!(["config/.env.local"])),
+            (json!("Write"), json!(["deploy/prod.tfvars"])),
+        ]
+    );
+    assert!(
+        bodies
+            .iter()
+            .any(|body| body["tool_response"]["content"] == "fn main() {}")
+    );
+    let redacted_gaps = captured_events(&spool)
+        .iter()
+        .filter(|(_, event)| {
+            event
+                .gap
+                .as_ref()
+                .is_some_and(|gap| gap.reason == GapReasonV1::Redacted)
+        })
+        .count();
+    assert_eq!(redacted_gaps, 4);
+}
+
+#[test]
+fn local_conversation_keeps_secret_file_bodies_on_the_computer_unchanged() {
+    let temp = TempDir::new().unwrap();
+    let spool = LocalSpool::open(temp.path().join("spool")).unwrap();
+    let mut request = capture_request(CaptureModeV1::MetadataOnly);
+    request.live_capture_mode = CaptureModeV1::LocalConversation;
+    let hook = format!(
+        r#"{{"hook_event_name":"PostToolUse","session_id":"session_fixture","tool_name":"Read","tool_use_id":"read-env","tool_input":{{"file_path":".env"}},"tool_response":{{"content":"{SHAPELESS_SECRET}"}}}}"#
+    );
+    capture_hook(hook.as_bytes(), &request, &spool).unwrap();
+    // Local bodies never leave the computer, so nothing is withheld from them.
+    assert!(contains_bytes(
+        &retained_bytes(spool.root()),
+        SHAPELESS_SECRET.as_bytes()
+    ));
+}
+
+#[test]
+fn shared_history_import_withholds_a_secret_file_result_by_its_call() {
+    let temp = TempDir::new().unwrap();
+    let spool = LocalSpool::open(temp.path().join("spool")).unwrap();
+    let request = capture_request(CaptureModeV1::SharedConversation);
+    let lines = [
+        json!({"type":"assistant","sessionId":"session_fixture","timestamp":"2026-10-23T10:00:01Z","uuid":"a1",
+            "message":{"content":[{"type":"tool_use","id":"cat-env","name":"Bash","input":{"command":"cat .env | head"}}]}}),
+        json!({"type":"user","sessionId":"session_fixture","timestamp":"2026-10-23T10:00:02Z","uuid":"u1",
+            "message":{"content":[{"type":"tool_result","tool_use_id":"cat-env","content":SHAPELESS_SECRET}]}}),
+        json!({"type":"assistant","sessionId":"session_fixture","timestamp":"2026-10-23T10:00:03Z","uuid":"a2",
+            "message":{"content":[{"type":"tool_use","id":"ls","name":"Bash","input":{"command":"ls"}}]}}),
+        json!({"type":"user","sessionId":"session_fixture","timestamp":"2026-10-23T10:00:04Z","uuid":"u2",
+            "message":{"content":[{"type":"tool_result","tool_use_id":"ls","content":"README.md"}]}}),
+    ];
+    let transcript: String = lines.iter().map(|line| format!("{line}\n")).collect();
+    import_jsonl(Cursor::new(transcript), &request, &spool).unwrap();
+
+    assert!(!contains_bytes(
+        &retained_bytes(spool.root()),
+        SHAPELESS_SECRET.as_bytes()
+    ));
+    let bodies = shared_bodies(&spool);
+    let withheld = bodies
+        .iter()
+        .filter(|body| body["withheld"]["paths"] == json!([".env"]))
+        .count();
+    assert_eq!(withheld, 2, "the call and its result: {bodies:?}");
+    assert!(bodies.iter().any(|body| body["tool_result"] == "README.md"));
+}
+
+#[test]
+fn remembered_secret_file_calls_give_way_in_the_order_they_were_remembered() {
+    let temp = TempDir::new().unwrap();
+    let spool = LocalSpool::open(temp.path().join("spool")).unwrap();
+    let env = vec![".env".to_owned()];
+    // The pending call sorts first by id but is not the earliest remembered.
+    spool
+        .remember_withheld_tool("session_fixture", "toolu_zz_earliest", &env)
+        .unwrap();
+    spool
+        .remember_withheld_tool("session_fixture", "toolu_00_pending", &env)
+        .unwrap();
+    for index in 0..63 {
+        spool
+            .remember_withheld_tool("session_fixture", &format!("toolu_{index:03}_later"), &env)
+            .unwrap();
+    }
+    let lookup = |id: &str| spool.withheld_tool("session_fixture", id).unwrap();
+    assert_eq!(lookup("toolu_zz_earliest"), None);
+    assert_eq!(lookup("toolu_00_pending"), Some(env.clone()));
+    assert_eq!(
+        lookup("toolu_00_pending"),
+        Some(env),
+        "a lookup keeps the entry"
+    );
 }
 
 #[test]

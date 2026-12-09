@@ -1,5 +1,6 @@
 //! Best-effort secret redaction for text that may leave the machine: conversation bodies, and
-//! what a hook says of a wait or a permission request.
+//! what a hook says of a wait or a permission request. Values the computer knows are also
+//! replaced by value (`crate::known_secrets`).
 //!
 //! This scrubber recognizes well-known credential shapes (cloud and forge tokens, JWTs, bearer
 //! credentials, PEM private keys), values of secret-named JSON fields and `NAME=value` style
@@ -10,6 +11,8 @@
 //! panic-free on arbitrary input.
 
 use serde_json::Value;
+
+use crate::known_secrets::KnownSecrets;
 
 /// Normalized (lowercase, no `_`/`-`) name suffixes that mark a field or variable as secret.
 /// Suffix matching keeps counters such as `max_tokens` and `input_tokens` readable.
@@ -49,23 +52,40 @@ const SECRET_NAME_PARTS: [&str; 3] = ["pass", "pwd", "auth"];
 const FIELD_REPLACEMENT: &str = "[REDACTED:field]";
 const REDACTED_PREFIX: &str = "[REDACTED:";
 
-/// Redacts secrets in place and returns the number of replacements made.
+/// Redacts secrets in place and returns the number of replacements made: known credential
+/// shapes, then the values this process knows (`crate::known_secrets::process`).
 pub fn redact_json(value: &mut Value) -> usize {
+    redact_json_with(value, crate::known_secrets::process())
+}
+
+/// [`redact_json`] with an explicit set of known values.
+pub fn redact_json_with(value: &mut Value, known: &KnownSecrets) -> usize {
     match value {
-        Value::String(text) => match redact_text(text) {
-            Some((redacted, count)) => {
+        Value::String(text) => {
+            let mut count = 0;
+            if let Some((redacted, shapes)) = redact_text(text) {
                 *text = redacted;
-                count
+                count += shapes;
             }
-            None => 0,
-        },
-        Value::Array(items) => items.iter_mut().map(redact_json).sum(),
+            if let Some((redacted, values)) = known.redact(text) {
+                *text = redacted;
+                count += values;
+            }
+            count
+        }
+        Value::Array(items) => items
+            .iter_mut()
+            .map(|item| redact_json_with(item, known))
+            .sum(),
         Value::Object(map) => {
             let mut count = 0;
             for (key, item) in map.iter_mut() {
                 let secret_field = is_secret_name(key.as_bytes())
                     && match item {
-                        Value::String(text) => text != FIELD_REPLACEMENT,
+                        Value::String(text) => {
+                            text != FIELD_REPLACEMENT
+                                && placeholder_len(text.as_bytes()) != text.len()
+                        }
                         Value::Number(_) | Value::Object(_) | Value::Array(_) => true,
                         _ => false,
                     };
@@ -73,7 +93,7 @@ pub fn redact_json(value: &mut Value) -> usize {
                     *item = Value::String(FIELD_REPLACEMENT.to_owned());
                     count += 1;
                 } else {
-                    count += redact_json(item);
+                    count += redact_json_with(item, known);
                 }
             }
             count
@@ -89,6 +109,20 @@ fn redact_text(text: &str) -> Option<(String, usize)> {
     let mut copied = 0;
     let mut count = 0;
     let mut replace = |out: &mut String, copied: &mut usize, from: usize, to: usize, kind: &str| {
+        // A value that is only a placeholder (`NAME=@@SECRET:name@@`) names a secret; keep it.
+        let value = text[from..to].trim_matches(['"', '\'']);
+        if !value.is_empty() && placeholder_len(value.as_bytes()) == value.len() {
+            return;
+        }
+        // `Authorization: Bearer @@SECRET:name@@`: the scheme word is not the credential.
+        let rest = text[to..].trim_start_matches(' ');
+        if ["bearer", "basic", "token", "bot"]
+            .iter()
+            .any(|scheme| value.eq_ignore_ascii_case(scheme))
+            && placeholder_len(rest.as_bytes()) > 0
+        {
+            return;
+        }
         out.push_str(&text[*copied..from]);
         out.push_str(REDACTED_PREFIX);
         out.push_str(kind);
@@ -98,6 +132,13 @@ fn redact_text(text: &str) -> Option<(String, usize)> {
     };
     let mut i = 0;
     while i < bytes.len() {
+        if bytes[i] == b'@' {
+            let placeholder = placeholder_len(&bytes[i..]);
+            if placeholder > 0 {
+                i += placeholder;
+                continue;
+            }
+        }
         if bytes[i] == b'-'
             && bytes[i..].starts_with(b"-----BEGIN ")
             && let Some(end) = pem_block_end(bytes, i)
@@ -132,6 +173,22 @@ fn redact_text(text: &str) -> Option<(String, usize)> {
     }
     out.push_str(&text[copied..]);
     Some((out, count))
+}
+
+/// Length of a Prismor secret placeholder (`@@SECRET:name@@`) at the start of `bytes`, or 0.
+/// A placeholder names a secret that is substituted only when a tool runs, so it is not one.
+fn placeholder_len(bytes: &[u8]) -> usize {
+    const OPEN: &[u8] = b"@@SECRET:";
+    if !bytes.starts_with(OPEN) {
+        return 0;
+    }
+    let name = run_len(bytes, OPEN.len(), is_ident);
+    let end = OPEN.len() + name;
+    if name > 0 && bytes[end..].starts_with(b"@@") {
+        end + 2
+    } else {
+        0
+    }
 }
 
 fn is_ident(byte: u8) -> bool {
@@ -469,7 +526,7 @@ fn url_password(bytes: &[u8], start: usize) -> Option<(usize, usize)> {
         .then_some((colon + 1, at))
 }
 
-fn is_secret_name(name: &[u8]) -> bool {
+pub(crate) fn is_secret_name(name: &[u8]) -> bool {
     let normalized: Vec<u8> = name
         .iter()
         .filter(|byte| !matches!(byte, b'_' | b'-'))
@@ -512,6 +569,34 @@ mod tests {
         let mut value = Value::String(input.to_owned());
         let count = redact_json(&mut value);
         (value.as_str().unwrap().to_owned(), count)
+    }
+
+    #[test]
+    fn prismor_placeholders_pass_through() {
+        for text in [
+            "curl -H 'Authorization: Bearer @@SECRET:stripe@@' https://api.example",
+            "STRIPE_KEY=@@SECRET:stripe_live@@ npm start",
+            "export DB_PASSWORD='@@SECRET:db-main@@'",
+            "@@SECRET:token@@",
+        ] {
+            assert_eq!(redact(text), (text.to_owned(), 0), "{text}");
+        }
+        let mut field = json!({"password": "@@SECRET:db@@", "token": "plain-value"});
+        assert_eq!(redact_json(&mut field), 1);
+        assert_eq!(field["password"], "@@SECRET:db@@");
+        // A placeholder beside a real value does not protect the value.
+        assert_ne!(redact("DB_PASSWORD=hunter2-real @@SECRET:x@@").1, 0);
+    }
+
+    #[test]
+    fn known_values_are_redacted_after_shapes() {
+        let known = KnownSecrets::from_values(["Plain-Shapeless-Value-4417"]);
+        let mut value = json!({"output": "salt Plain-Shapeless-Value-4417 and ghp_".to_owned() + &"a1B2".repeat(9)});
+        assert_eq!(redact_json_with(&mut value, &known), 2);
+        assert_eq!(
+            value["output"],
+            "salt [REDACTED:known] and [REDACTED:github_token]"
+        );
     }
 
     fn repeat(ch: char, count: usize) -> String {

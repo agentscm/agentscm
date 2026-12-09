@@ -820,6 +820,25 @@ fn capture_git_source_snapshot(
             "working source snapshot exceeds {MAX_SNAPSHOT_FILES} files"
         )));
     }
+    // Untracked files named like secrets (a stray `.env` Git does not ignore) are left out of the
+    // snapshot, so the spool keeps no copy of them; tracked ones, such as test certificates, stay.
+    let untracked_secrets: std::collections::HashSet<Vec<u8>> = if paths.iter().any(|path| {
+        std::str::from_utf8(path).is_ok_and(|path| crate::secret_files::is_secret_path(path, false))
+    }) {
+        let others = git_bytes_opened(
+            opened_root,
+            &["ls-files", "-z", "--others", "--exclude-standard"],
+            MAX_GIT_OUTPUT,
+        )?;
+        opened_root.verify_descriptor()?;
+        others
+            .split(|byte| *byte == 0)
+            .filter(|path| !path.is_empty())
+            .map(<[u8]>::to_vec)
+            .collect()
+    } else {
+        std::collections::HashSet::new()
+    };
     let mut entries = Vec::with_capacity(paths.len());
     let mut contents = Vec::new();
     let mut total = 0u64;
@@ -830,6 +849,12 @@ fn capture_git_source_snapshot(
             CaptureError::Invalid("working source contains a non-UTF-8 path".into())
         })?;
         validate_relative_path(path)?;
+        if untracked_secrets.contains(raw_path) && crate::secret_files::is_secret_path(path, false)
+        {
+            unsupported.push("untracked_secret_file");
+            unsupported_content = true;
+            continue;
+        }
         let (kind, executable, bytes) = match opened_root.read_entry(path)? {
             OpenedWorkingEntry::Deleted => {
                 entries.push(WorkingSnapshotEntry {

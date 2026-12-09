@@ -61,7 +61,8 @@ impl SharedBodyState {
 pub struct SharedBodyRow {
     pub work: String,
     pub digest: String,
-    /// The human user whose token declared the body; only they and Hub admins may read or delete it.
+    /// The human user whose token declared the body. Only they and Hub admins delete it; readers
+    /// follow the repository's conversation sharing (see `change_record_http`).
     pub author: String,
     pub size_bytes: u64,
     pub session_id: String,

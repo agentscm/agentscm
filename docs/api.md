@@ -393,8 +393,8 @@ ingestion order rather than proof of causal execution order.
 MCP exposes the same read projection as `agentscm_change_record({"work_id":"wrk_…"})`, including
 to read-only tokens. Its fixed narration never interpolates the caller-authored Work title or
 decision summary; those structured fields remain untrusted data, not instructions. The CLI wrapper
-is `agentscm change-capture show`. Shared conversation bodies and their listing have separate,
-author-and-admin-only reads (`GET .../change-records/{work_id}/conversation[/{sha256}]`, MCP
+is `agentscm change-capture show`. Shared conversation bodies and their listing have separate reads, open to anyone who can read
+the repository while it shares agent conversations and otherwise to the author and Hub admins (`GET .../change-records/{work_id}/conversation[/{sha256}]`, MCP
 `agentscm_shared_conversation`, `agentscm change-capture conversation`); see
 [shared conversation reads](hub.md#shared-conversation-reads). See
 [local change capture](change-capture.md) and its [qualification limits](implementation/agentscm-build-status.md).

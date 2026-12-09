@@ -255,8 +255,16 @@ fn display_line(tool: &str, input: &Value, cwd: &str) -> Display {
         ),
         _ if input.is_null() => (None, None, false),
         // Any other tool, a subagent's start and an MCP server's tools included: its whole
-        // input, as indented JSON below.
-        _ => (Some(input.clone()), None, false),
+        // input, as indented JSON below, unless it names secret files: then only their paths,
+        // as for an edit.
+        _ => {
+            let secret = agentscm::secret_files::tool_input_paths(Some(input));
+            if secret.is_empty() {
+                (Some(input.clone()), None, false)
+            } else {
+                (text(Some(secret.join("\n"))), None, true)
+            }
+        }
     };
     let mut unshown: Vec<String> = match (covered, input.as_object()) {
         (Some(covered), Some(map)) => map
@@ -1417,6 +1425,23 @@ mod tests {
         assert_eq!(shown.cut_from, Some(MAX_DISPLAY_CHARS + 10));
         let exact = line("Bash", json!({"command": "a".repeat(MAX_DISPLAY_CHARS)}));
         assert_eq!(exact.cut_from, None);
+    }
+
+    #[test]
+    fn another_tool_naming_a_secret_file_shows_only_the_paths() {
+        let shown = line(
+            "mcp__files__write",
+            json!({"path": "config/.env.production", "content": "SALT=Plain-Shapeless-Value"}),
+        );
+        assert_eq!(shown.text, "config/.env.production");
+        assert!(shown.content_hidden);
+        // An ordinary input is still shown whole.
+        let ordinary = line(
+            "mcp__files__write",
+            json!({"path": "notes.md", "content": "hi"}),
+        );
+        assert!(ordinary.text.contains("\"content\": \"hi\""));
+        assert!(!ordinary.content_hidden);
     }
 
     #[test]

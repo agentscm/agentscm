@@ -2310,9 +2310,15 @@ What the hub keeps, in its database and object store:
 
 - Change capture: bounded session event facts and gaps, idempotent operation receipts,
   source-bound action starts and finishes, typed Git/native source bindings, artifact identities
-  and availability, plus the retained Work fields used by the concise handoff. The Hub does not
-  receive the private spool's conversation bodies, tool input/output, command output, source bytes
-  or host paths through this path.
+  and availability, plus the retained Work fields used by the concise handoff. These event batches
+  carry no conversation bodies, tool input/output, command output, source bytes or host paths.
+
+- Shared conversation bodies: a checkout in `shared-conversation` mode uploads its redacted
+  conversation bodies (prompts, replies, tool input and tool results) separately, to the object
+  store. While the repository shares agent conversations, anyone who can read the repository reads
+  them; see [shared conversation reads](#shared-conversation-reads). Redaction is client-side and
+  best effort, and contents of files named like secrets are withheld; see
+  [change capture](change-capture.md).
 
 - Repository memory: at most 100 live notes per repository, 25 of them per person, of at
   most 500 characters each, with the writing token's id and name, its owner's id and login, the

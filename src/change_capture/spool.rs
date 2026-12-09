@@ -27,6 +27,12 @@ const MAX_PENDING_PAGE: usize = 100;
 const MAX_DELIVERY_PAGE: usize = 10;
 const MAX_SEQUENCE_EVENTS: usize = 16_384;
 const MAX_SEQUENCE_BYTES: u64 = 2 * 1024 * 1024;
+/// Most tool calls on secret files remembered per session; see `remember_withheld_tool`.
+const MAX_WITHHELD_TOOLS: usize = 64;
+/// Paths kept per remembered call, each cut to `MAX_WITHHELD_PATH_BYTES`, so the state stays
+/// far below `MAX_SEQUENCE_BYTES`.
+const MAX_WITHHELD_PATHS: usize = 4;
+const MAX_WITHHELD_PATH_BYTES: usize = 512;
 /// Derived causal-order index of the outbox, one JSON record per line.
 const DELIVERY_INDEX: &str = "delivery-index-v1.jsonl";
 /// One session sequence-log record: 64 hex digest, space, 20 decimal digits, newline.
@@ -828,6 +834,11 @@ struct SequenceState {
     native_capture_mode: Option<crate::change_record::CaptureModeV1>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pinned_identities: BTreeMap<String, SessionAssociationV1>,
+    /// Tool calls that named secret files, as (provider tool id, paths) in the order they were
+    /// remembered, so a result read later from history (which carries only the id) is withheld
+    /// too. Bounded by `MAX_WITHHELD_TOOLS`; the earliest remembered call gives way.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    withheld_tools: Vec<(String, Vec<String>)>,
     /// Set before the session's first append-only sequence record. `next` and `events` then hold
     /// only the frozen whole-map allocations of earlier releases, and binaries that know only
     /// that format refuse the state instead of reallocating logged sequences.
@@ -4278,6 +4289,59 @@ impl LocalSpool {
         }
         state.start_observed = true;
         save_sequence_state(&path, &state, self)
+    }
+
+    /// Remembers that a session's tool call named secret files, so its result is withheld even
+    /// when it arrives without the call's input. At most `MAX_WITHHELD_TOOLS` calls are kept and
+    /// the earliest remembered gives way. Entries are kept after a lookup, so a result processed
+    /// again (a retried import) is withheld again.
+    pub fn remember_withheld_tool(
+        &self,
+        session_id: &str,
+        tool_id: &str,
+        paths: &[String],
+    ) -> Result<()> {
+        validate_session_key(session_id, "withheld-tool")?;
+        if tool_id.is_empty() || tool_id.len() > 255 || paths.is_empty() {
+            return Ok(());
+        }
+        let paths: Vec<String> = paths
+            .iter()
+            .take(MAX_WITHHELD_PATHS)
+            .map(|path| {
+                let mut end = path.len().min(MAX_WITHHELD_PATH_BYTES);
+                while !path.is_char_boundary(end) {
+                    end -= 1;
+                }
+                path[..end].to_owned()
+            })
+            .collect();
+        let path = self.session_state_path(session_id);
+        let _lock = self.lock()?;
+        let mut state = load_sequence_state(&path)?;
+        let tools = &mut state.withheld_tools;
+        if let Some(index) = tools.iter().position(|(id, _)| id == tool_id) {
+            if tools[index].1 == paths {
+                return Ok(());
+            }
+            tools.remove(index);
+        }
+        if tools.len() >= MAX_WITHHELD_TOOLS {
+            tools.drain(..=tools.len() - MAX_WITHHELD_TOOLS);
+        }
+        tools.push((tool_id.to_owned(), paths));
+        save_sequence_state(&path, &state, self)
+    }
+
+    /// The secret files a session's tool call named, if it was remembered.
+    pub fn withheld_tool(&self, session_id: &str, tool_id: &str) -> Result<Option<Vec<String>>> {
+        validate_session_key(session_id, "withheld-tool")?;
+        let path = self.session_state_path(session_id);
+        let _lock = self.lock()?;
+        Ok(load_sequence_state(&path)?
+            .withheld_tools
+            .into_iter()
+            .find_map(|(id, paths)| (id == tool_id).then_some(paths)))
     }
 
     pub fn provider_history_cursor(
