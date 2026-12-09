@@ -245,6 +245,7 @@ impl Shown for WorkStartResult {
         self.coordination_request.show(viewer);
         self.preflight.show(viewer);
         self.reclaimed.show(viewer);
+        self.overlaps.show(viewer);
     }
 }
 
@@ -252,6 +253,7 @@ impl Shown for WorkCheckpointResult {
     fn show(&mut self, viewer: Viewer<'_>) {
         self.item.show(viewer);
         self.reclaimed.show(viewer);
+        self.overlaps.show(viewer);
     }
 }
 
@@ -260,6 +262,7 @@ impl Shown for WorkTransitionResult {
         self.item.show(viewer);
         self.conflict.show(viewer);
         self.reclaimed.show(viewer);
+        self.overlaps.show(viewer);
     }
 }
 

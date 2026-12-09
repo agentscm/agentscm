@@ -1668,4 +1668,89 @@ impl PgStore {
             Ok(updated)
         })
     }
+
+    pub(crate) fn seed_start_coordination_request(
+        &self,
+        token: &str,
+        start: &WorkStart,
+        now: i64,
+    ) -> Result<CoordinationRequest> {
+        self.run(false, |client| {
+            let mut tx = client.transaction()?;
+            let who = work_who(&mut tx, token, now)?;
+            lock_work_capacity(&mut tx, &who)?;
+            let scope = start.validate(&who)?;
+            let existing = resolve_work(&mut tx, &who, start, now)?;
+            let (proposal, exclude) = match existing {
+                Some(item) => (
+                    CoordinationProposal {
+                        work_id: Some(item.id.clone()),
+                        source: None,
+                        request_key: None,
+                        title: item.title,
+                        scope: item.scope,
+                    },
+                    Some(item.id),
+                ),
+                None => (
+                    CoordinationProposal {
+                        work_id: None,
+                        source: start.source.clone(),
+                        request_key: start.request_key.clone(),
+                        title: start.title.clone(),
+                        scope,
+                    },
+                    None,
+                ),
+            };
+            let overlaps =
+                work_scope_overlaps(&mut tx, &who, &proposal.scope, exclude.as_deref(), now)?;
+            let request = create_coordination_request(
+                &mut tx,
+                &who,
+                &start.session,
+                proposal,
+                &overlaps,
+                now,
+            )?;
+            tx.commit()?;
+            Ok(request)
+        })
+    }
+
+    pub(crate) fn seed_checkpoint_coordination_request(
+        &self,
+        token: &str,
+        checkpoint: &WorkCheckpoint,
+        now: i64,
+    ) -> Result<CoordinationRequest> {
+        self.run(false, |client| {
+            let mut tx = client.transaction()?;
+            let who = work_who(&mut tx, token, now)?;
+            lock_work_capacity(&mut tx, &who)?;
+            let item = scoped_work(&mut tx, &who, &checkpoint.work_id, now, true)?
+                .ok_or_else(|| HubError::Invalid("unknown work item".into()))?;
+            let scope = checkpoint
+                .normalized_scope()?
+                .unwrap_or_else(|| item.scope.clone());
+            let overlaps = work_scope_overlaps(&mut tx, &who, &scope, Some(&item.id), now)?;
+            let proposal = CoordinationProposal {
+                work_id: Some(item.id),
+                source: None,
+                request_key: None,
+                title: item.title,
+                scope,
+            };
+            let request = create_coordination_request(
+                &mut tx,
+                &who,
+                &checkpoint.session,
+                proposal,
+                &overlaps,
+                now,
+            )?;
+            tx.commit()?;
+            Ok(request)
+        })
+    }
 }

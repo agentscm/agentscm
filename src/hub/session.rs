@@ -106,6 +106,11 @@ pub struct Advice {
     pub touched: Touched,
     /// Hub-rendered advisory text; empty when nothing overlaps.
     pub text: String,
+    /// True when `text` includes context beyond `touched` overlaps/holds/notices/handoffs
+    /// (open pull requests, pull-request read failure, lead credential notes, or recent prior
+    /// holders). Lets callers decide structurally whether `text` adds information beyond a Work
+    /// overlap summary without scanning rendered third-party strings.
+    pub has_extra_context: bool,
 }
 
 /// A call after validation: `keys` are the sorted, deduplicated index keys of its paths.
@@ -856,6 +861,10 @@ async fn announce_with<T: Send + 'static>(
             }
         }
     }
+    let has_extra_context = !pulls.is_empty()
+        || unknown.is_some()
+        || !touched.lead_notes.is_empty()
+        || !prior.is_empty();
     let mut text = advice::warn(&touched, &pulls, unix_now());
     if let Some(unknown) = unknown {
         if !text.is_empty() {
@@ -869,7 +878,14 @@ async fn announce_with<T: Send + 'static>(
         }
         text.push_str(note);
     }
-    Ok((Advice { touched, text }, read))
+    Ok((
+        Advice {
+            touched,
+            text,
+            has_extra_context,
+        },
+        read,
+    ))
 }
 
 static FAIL_OPEN: AtomicU64 = AtomicU64::new(0);

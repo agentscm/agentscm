@@ -962,33 +962,34 @@ fn explicit_preflight_overlap_coordinates_without_claiming(fixture: &StoreFixtur
         .store
         .work_start(&requester, &proposed, now + 1)
         .unwrap();
-    assert!(!first.created);
+    assert!(first.created);
     assert!(!first.joined);
     assert!(!first.took_over);
-    assert_eq!(first.item.id, incumbent_work.id);
-    assert_eq!(
-        first.conflict.as_ref().unwrap().kind,
-        agentscm::hub::work::WorkConflictKind::ScopeOverlap
-    );
+    assert_ne!(first.item.id, incumbent_work.id);
+    assert!(first.conflict.is_none());
+    assert!(first.coordination_request.is_none());
+    assert_eq!(first.overlaps.len(), 1);
+    assert_eq!(first.overlaps[0].item.id, incumbent_work.id);
     let preflight = first.preflight.as_ref().unwrap();
-    assert_eq!(preflight.status, WorkPreflightStatus::ReviewRequired);
+    assert_eq!(
+        preflight.status,
+        WorkPreflightStatus::ClearWithinCheckedWindow
+    );
     assert!(
-        preflight
+        !preflight
             .reasons
             .contains(&WorkPreflightReason::ActiveScopeOverlap)
     );
-    let coordination = first.coordination_request.as_ref().unwrap();
-    assert_eq!(coordination.targets.len(), 1);
-    assert_eq!(coordination.targets[0].work_id, incumbent_work.id);
+    assert_eq!(preflight.scope_overlaps.len(), 1);
+    assert_eq!(preflight.scope_overlaps[0].item.id, incumbent_work.id);
 
     let replay = fixture
         .store
         .work_start(&requester, &proposed, now + 2)
         .unwrap();
-    assert_eq!(
-        replay.coordination_request.as_ref().unwrap().id,
-        coordination.id
-    );
+    assert!(!replay.created);
+    assert_eq!(replay.item.id, first.item.id);
+    assert!(replay.coordination_request.is_none());
     let inbox = fixture
         .store
         .coordination_inbox(
@@ -1000,27 +1001,25 @@ fn explicit_preflight_overlap_coordinates_without_claiming(fixture: &StoreFixtur
             now + 3,
         )
         .unwrap();
-    assert_eq!(inbox.requests.len(), 1);
-    assert_eq!(inbox.requests[0].id, coordination.id);
+    assert!(inbox.requests.is_empty());
 
     let work = fixture
         .store
         .work_search(&requester, None, None, 50, now + 3)
         .unwrap();
-    assert_eq!(work.items.len(), 1);
-    assert_eq!(work.items[0].id, incumbent_work.id);
-    assert!(
-        fixture
-            .store
-            .live_intents(
-                &crate::repository_scope::github(REPOSITORY, Some(REPOSITORY_ID)),
-                now + 3,
-                100
-            )
-            .unwrap()
-            .iter()
-            .all(|hold| hold.id == incumbent_work.id)
-    );
+    assert_eq!(work.items.len(), 2);
+    assert!(work.items.iter().any(|item| item.id == incumbent_work.id));
+    assert!(work.items.iter().any(|item| item.id == first.item.id));
+    let live = fixture
+        .store
+        .live_intents(
+            &crate::repository_scope::github(REPOSITORY, Some(REPOSITORY_ID)),
+            now + 3,
+            100,
+        )
+        .unwrap();
+    assert!(live.iter().any(|hold| hold.id == incumbent_work.id));
+    assert!(live.iter().any(|hold| hold.id == first.item.id));
 
     // This reaches the defensive postcondition: the overlap preflight selects the coordination
     // path, while start_in's existing same-session rule returns SessionGoalChanged first. Only an
@@ -1091,18 +1090,14 @@ fn explicit_preflight_overlap_coordinates_without_claiming(fixture: &StoreFixtur
             false,
         )),
     );
-    let paused_coordination = fixture
-        .store
-        .work_start(&incumbent, &paused_overlap, now + 6)
-        .unwrap();
-    assert!(!paused_coordination.created);
-    assert!(!paused_coordination.joined);
-    assert!(!paused_coordination.took_over);
-    assert_eq!(
-        paused_coordination.conflict.as_ref().unwrap().kind,
-        agentscm::hub::work::WorkConflictKind::ScopeOverlap
-    );
-    assert!(paused_coordination.coordination_request.is_some());
+    // An unchecked source relation fails preflight with `Unknown` while still reporting overlaps.
+    assert!(matches!(
+        fixture
+            .store
+            .work_start(&incumbent, &paused_overlap, now + 6),
+        Err(HubError::WorkPreflight(result))
+            if result.status == WorkPreflightStatus::Unknown && !result.scope_overlaps.is_empty()
+    ));
 
     // Exact-subject helper and foreign takeover proposals use the generic preflight gate,
     // rather than the new-subject overlap coordination path exercised above.

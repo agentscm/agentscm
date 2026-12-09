@@ -115,7 +115,7 @@ fn start(key: &str) -> Value {
 
 async fn named_overlap_and_dependencies(hub: Hub) {
     let (_, a) = hub.token(701, "acme/widgets", false).await;
-    let (_, b) = hub.token(702, "acme/widgets", false).await;
+    let (b_id, b) = hub.token(702, "acme/widgets", false).await;
     let (_, reader) = hub.token(703, "acme/widgets", true).await;
     let first = json!({"request_key":"first","title":"First behavior","session":"first","scope":["src/shared.rs"]});
     let (_, target) = hub
@@ -123,17 +123,24 @@ async fn named_overlap_and_dependencies(hub: Hub) {
         .await;
     assert_eq!(target["created"], true, "{target}");
     let second = json!({"request_key":"second","title":"Second behavior","session":"second","scope":["src/shared.rs"]});
-    let (_, refused) = hub
-        .call(
-            Method::POST,
-            "/v1/hub/standup/start",
-            &b,
-            Some(second.clone()),
-        )
-        .await;
-    assert_eq!(refused["created"], false);
-    let request = &refused["coordination_request"];
-    let consent = json!({"request_id":request["id"],"target_work_id":target["item"]["id"],"operation_id":"grant","session":"first","expected_updated_seq":request["updated_seq"],"target_generation":target["item"]["generation"],"target_updated_seq":target["item"]["updated_seq"],"paths":["src/shared.rs"]});
+    let second_start: agentscm::hub::work::WorkStart =
+        serde_json::from_value(second.clone()).unwrap();
+    let seeded = {
+        let store = hub.store.clone();
+        let token = b_id.clone();
+        tokio::task::spawn_blocking(move || {
+            agentscm::hub::store::seed_start_coordination_request(
+                &*store,
+                &token,
+                &second_start,
+                unix_now(),
+            )
+            .unwrap()
+        })
+        .await
+        .unwrap()
+    };
+    let consent = json!({"request_id":seeded.id,"target_work_id":target["item"]["id"],"operation_id":"grant","session":"first","expected_updated_seq":seeded.updated_seq,"target_generation":target["item"]["generation"],"target_updated_seq":target["item"]["updated_seq"],"paths":["src/shared.rs"]});
     let (status, _) = hub
         .call(
             Method::POST,
@@ -164,7 +171,7 @@ async fn named_overlap_and_dependencies(hub: Hub) {
     assert_eq!(granted["state"], "awaiting_requester");
     let path = format!(
         "/v1/hub/standup/overlap/consents?request_id={}&session=second",
-        request["id"].as_str().unwrap()
+        seeded.id
     );
     let (status, consents) = hub.call(Method::GET, &path, &b, None).await;
     assert_eq!(status, 200, "{consents}");
@@ -915,7 +922,7 @@ async fn operational_projection_is_opt_in_and_strictly_compatible(hub: Hub) {
         );
     }
 
-    // A conflicting start always names the holder; operational details remain opt-in.
+    // An overlapping start is admitted; advisory `overlaps` and preflight `operational` remain opt-in.
     let (status, bare) = hub
         .call(
             Method::POST,
@@ -925,20 +932,35 @@ async fn operational_projection_is_opt_in_and_strictly_compatible(hub: Hub) {
         )
         .await;
     assert_eq!(status, 200, "{bare}");
-    assert_eq!(bare["conflict"]["kind"], "scope_overlap");
-    assert!(bare["conflict"].get("operational").is_none(), "{bare}");
+    assert_eq!(bare["created"], true, "{bare}");
+    assert!(bare["conflict"].is_null(), "{bare}");
+    assert!(bare.get("overlaps").is_none(), "{bare}");
     serde_json::from_value::<WorkStartResult>(bare).unwrap();
-    let (status, rich) = hub
+    let (status, rich_start) = hub
         .call(
             Method::POST,
-            "/v1/hub/standup/start?operational=1",
+            "/v1/hub/standup/start?overlaps=1",
             &other,
             Some(billing("rival", "s-b")),
         )
         .await;
+    assert_eq!(status, 200, "{rich_start}");
+    assert_eq!(rich_start["overlaps"][0]["item"]["id"], id.as_str());
+    let (status, rich) = hub
+        .call(
+            Method::POST,
+            "/v1/hub/standup/preflight?operational=1",
+            &other,
+            Some(billing("rival-preflight", "s-b2")),
+        )
+        .await;
     assert_eq!(status, 200, "{rich}");
-    let marked = &rich["conflict"]["operational"][0];
-    assert_eq!(marked["work_id"], id.as_str());
+    let marked = rich["operational"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|m| m["work_id"] == id.as_str())
+        .unwrap_or_else(|| panic!("missing {id} in {rich}"));
     assert_eq!(marked["merge"]["hidden_by_merged_pr"], true);
     assert_eq!(marked["state"], "active");
     assert_eq!(marked["outcome"]["value"], "none");
@@ -955,7 +977,7 @@ async fn operational_projection_is_opt_in_and_strictly_compatible(hub: Hub) {
     assert_eq!(one["schema_version"], 2);
     for body in [
         one.to_string(),
-        rich["conflict"]["operational"].to_string(),
+        rich["operational"].to_string(),
         listed.to_string(),
     ] {
         assert!(!body.contains(&lead_id), "{body}");
@@ -982,7 +1004,7 @@ async fn operational_projection_is_opt_in_and_strictly_compatible(hub: Hub) {
         .call(Method::GET, "/v1/hub/standup/operational", &other, None)
         .await;
     assert_eq!(status, 200, "{none}");
-    assert_eq!(none["work"].as_array().unwrap().len(), 1, "{none}");
+    assert_eq!(none["work"].as_array().unwrap().len(), 2, "{none}");
     // Preflight follows the same rule.
     let preflight = |path: &'static str| {
         let (hub, other) = (&hub, other.clone());
@@ -996,14 +1018,28 @@ async fn operational_projection_is_opt_in_and_strictly_compatible(hub: Hub) {
     assert!(bare.get("operational").is_none(), "{bare}");
     let (status, rich) = preflight("/v1/hub/standup/preflight?operational=1").await;
     assert_eq!(status, 200, "{rich}");
-    assert_eq!(rich["operational"][0]["work_id"], id.as_str());
+    assert!(
+        rich["operational"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|m| m["work_id"] == id.as_str()),
+        "{rich}"
+    );
     // Start and preflight ignored unknown query parameters before the flag existed, and still do.
     let (status, ignored) = preflight("/v1/hub/standup/preflight?unknown=1").await;
     assert_eq!(status, 200, "{ignored}");
     assert!(ignored.get("operational").is_none(), "{ignored}");
     let (status, ignored) = preflight("/v1/hub/standup/preflight?unknown=1&operational=1").await;
     assert_eq!(status, 200, "{ignored}");
-    assert_eq!(ignored["operational"][0]["work_id"], id.as_str());
+    assert!(
+        ignored["operational"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|m| m["work_id"] == id.as_str()),
+        "{ignored}"
+    );
     let (status, ignored) = hub
         .call(
             Method::POST,
@@ -1013,11 +1049,8 @@ async fn operational_projection_is_opt_in_and_strictly_compatible(hub: Hub) {
         )
         .await;
     assert_eq!(status, 200, "{ignored}");
-    assert_eq!(ignored["conflict"]["kind"], "scope_overlap");
-    assert!(
-        ignored["conflict"].get("operational").is_none(),
-        "{ignored}"
-    );
+    assert_eq!(ignored["conflict"], Value::Null, "{ignored}");
+    assert!(ignored.get("overlaps").is_none(), "{ignored}");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -1368,22 +1401,27 @@ async fn agent_transition_route(hub: Hub) {
     assert_eq!(status, 200);
     let ended = finished["item"].clone();
     let reopen = transition(&ended, "reopen-1", "reopen");
-    let (status, blocked) = hub
-        .call(Method::POST, PATH, &lead, Some(reopen.clone()))
-        .await;
-    assert_eq!(status, 200, "{blocked}");
-    assert!(blocked["receipt"].is_null(), "{blocked}");
-    assert_eq!(blocked["conflict"]["kind"], "scope_overlap");
-    assert!(blocked["conflict"].get("operational").is_none());
-    let (_, rich) = hub
+    let (status, admitted) = hub
         .call(
             Method::POST,
-            &format!("{PATH}?operational=1"),
+            &format!("{PATH}?overlaps=1"),
             &lead,
-            Some(reopen),
+            Some(reopen.clone()),
         )
         .await;
-    assert_eq!(rich["conflict"]["operational"][0]["state"], "active");
+    assert_eq!(status, 200, "{admitted}");
+    assert!(admitted["receipt"].is_object(), "{admitted}");
+    assert!(admitted["conflict"].is_null(), "{admitted}");
+    assert_eq!(admitted["overlaps"].as_array().unwrap().len(), 1);
+    let (_, finished_again) = hub
+        .call(
+            Method::POST,
+            PATH,
+            &lead,
+            Some(transition(&admitted["item"], "fin-2", "complete")),
+        )
+        .await;
+    let ended = finished_again["item"].clone();
     let batch = json!({"session":"s-a","items":[{"work_id":ended["id"],"operation_id":"reopen-batch","generation":ended["generation"],"expected_updated_seq":ended["updated_seq"],"transition":"reopen","reason":"Continue recorded work"}]});
     let (status, batch_result) = hub
         .call(
@@ -1394,7 +1432,7 @@ async fn agent_transition_route(hub: Hub) {
         )
         .await;
     assert_eq!(status, 200, "{batch_result}");
-    assert_eq!(batch_result["items"][0]["outcome"], "conflict");
+    assert_eq!(batch_result["items"][0]["outcome"], "applied");
     assert_eq!(
         batch_result["holder_intents"]["items"]
             .as_array()
@@ -1402,9 +1440,23 @@ async fn agent_transition_route(hub: Hub) {
             .len(),
         1
     );
-    let (_,mcp)=hub.call(Method::POST,"/mcp",&lead,Some(json!({"jsonrpc":"2.0","id":14,"method":"tools/call","params":{"name":"agentscm_work_transitions","arguments":batch}}))).await;
+    let (_, finished_third) = hub
+        .call(
+            Method::POST,
+            PATH,
+            &lead,
+            Some(transition(
+                &batch_result["items"][0]["result"]["item"],
+                "fin-3",
+                "complete",
+            )),
+        )
+        .await;
+    let ended = finished_third["item"].clone();
+    let batch_mcp = json!({"session":"s-a","items":[{"work_id":ended["id"],"operation_id":"reopen-batch-mcp","generation":ended["generation"],"expected_updated_seq":ended["updated_seq"],"transition":"reopen","reason":"Continue recorded work"}]});
+    let (_,mcp)=hub.call(Method::POST,"/mcp",&lead,Some(json!({"jsonrpc":"2.0","id":14,"method":"tools/call","params":{"name":"agentscm_work_transitions","arguments":batch_mcp}}))).await;
     assert_eq!(
-        mcp["result"]["structuredContent"]["items"][0]["outcome"], "conflict",
+        mcp["result"]["structuredContent"]["items"][0]["outcome"], "applied",
         "{mcp}"
     );
     assert_eq!(
@@ -1691,7 +1743,7 @@ fn recorded_intent_http_and_mcp_postgres() {
 
 async fn holder_intent_encounters(hub: Hub) {
     let (_, holder) = hub.token(1101, "acme/widgets", false).await;
-    let (_, requester) = hub.token(1102, "acme/widgets", false).await;
+    let (requester_id, requester) = hub.token(1102, "acme/widgets", false).await;
     let (_, reader) = hub.token(1103, "acme/widgets", true).await;
     let (_, mut started) = hub.call(Method::POST,"/v1/hub/standup/start",&holder,Some(json!({"request_key":"intent-holder","title":"Holder behavior","description":"Keep compatibility for callers","session":"holder","scope":["src/shared.rs"],"next_action":"Run boundary checks"}))).await;
     assert!(started.get("holder_intents").is_none());
@@ -1734,7 +1786,24 @@ async fn holder_intent_encounters(hub: Hub) {
             .contains("Hub note")
     );
     assert!(context.to_string().len() <= agentscm::hub::work_intent::MAX_ENCOUNTER_BYTES);
-    let request_id = enriched["coordination_request"]["id"].as_str().unwrap();
+    let seeded_proposal: agentscm::hub::work::WorkStart =
+        serde_json::from_value(json!({"request_key":"intent-seeded","title":"Other behavior","session":"requester","scope":["src/shared.rs"]})).unwrap();
+    let seeded = {
+        let store = hub.store.clone();
+        let token = requester_id.clone();
+        tokio::task::spawn_blocking(move || {
+            agentscm::hub::store::seed_start_coordination_request(
+                &*store,
+                &token,
+                &seeded_proposal,
+                unix_now(),
+            )
+            .unwrap()
+        })
+        .await
+        .unwrap()
+    };
+    let request_id = seeded.id.as_str();
     for path in [
         "/v1/hub/standup/inbox?session=requester&intent=1",
         "/v1/hub/standup/coordination?intent=1",
@@ -1742,12 +1811,17 @@ async fn holder_intent_encounters(hub: Hub) {
         let (status, page) = hub.call(Method::GET, path, &requester, None).await;
         assert_eq!(status, 200, "{page}");
         assert_eq!(page["requests"][0]["id"], request_id);
-        assert_eq!(page["holder_intents"]["items"][0]["work_id"], id);
+        assert!(
+            page["holder_intents"]["items"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|item| item["work_id"] == id),
+            "{page}"
+        );
     }
     // Numeric pagination must decode directly, with or without optional intent context.
-    let through = enriched["coordination_request"]["updated_seq"]
-        .as_i64()
-        .unwrap();
+    let through = seeded.updated_seq;
     for intent in ["", "&intent=0", "&intent=1"] {
         let path = format!(
             "/v1/hub/standup/coordination?after=0&through={through}&limit=100&active_only=true{intent}"
@@ -1790,7 +1864,14 @@ async fn holder_intent_encounters(hub: Hub) {
         )
         .await;
     assert_eq!(status, 200, "{preflight}");
-    assert_eq!(preflight["holder_intents"]["items"][0]["work_id"], id);
+    assert!(
+        preflight["holder_intents"]["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|item| item["work_id"] == id),
+        "{preflight}"
+    );
     let (status, _) = hub
         .call(
             Method::POST,
@@ -1803,15 +1884,25 @@ async fn holder_intent_encounters(hub: Hub) {
     // Claim-held has no overlap list; its item is still the holder's recorded identity.
     let (_,claimed)=hub.call(Method::POST,"/v1/hub/standup/start?intent=1",&requester,Some(json!({"work_id":id,"title":"Holder behavior","description":"Keep compatibility for callers","session":"other","scope":["src/shared.rs"],"next_action":"Run boundary checks"}))).await;
     assert_eq!(claimed["conflict"]["kind"], "claim_held", "{claimed}");
-    assert_eq!(claimed["holder_intents"]["items"][0]["work_id"], id);
+    assert!(
+        claimed["holder_intents"]["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|item| item["work_id"] == id),
+        "{claimed}"
+    );
     for detail in ["compact", "full"] {
         let request = json!({"jsonrpc":"2.0","id":9,"method":"tools/call","params":{"name":"agentscm_start","arguments":{"work_id":id,"task":"Holder behavior","description":"Keep compatibility for callers","session":"mcp-other","paths":["src/shared.rs"],"next_action":"Run boundary checks","detail":detail}}});
         let (_, response) = hub
             .call(Method::POST, "/mcp", &requester, Some(request))
             .await;
-        assert_eq!(
-            response["result"]["structuredContent"]["work"]["holder_intents"]["items"][0]["work_id"],
-            id,
+        assert!(
+            response["result"]["structuredContent"]["work"]["holder_intents"]["items"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|item| item["work_id"] == id),
             "{response}"
         );
         let visible = response["result"]["content"].to_string();
@@ -1825,8 +1916,12 @@ async fn holder_intent_encounters(hub: Hub) {
         );
     }
     let (_,inbox)=hub.call(Method::POST,"/mcp",&requester,Some(json!({"jsonrpc":"2.0","id":10,"method":"tools/call","params":{"name":"agentscm_coordination_inbox","arguments":{"session":"requester"}}}))).await;
-    assert_eq!(
-        inbox["result"]["structuredContent"]["holder_intents"]["items"][0]["work_id"], id,
+    assert!(
+        inbox["result"]["structuredContent"]["holder_intents"]["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|item| item["work_id"] == id),
         "{inbox}"
     );
     let (_, still) = hub
@@ -1841,17 +1936,25 @@ async fn holder_intent_encounters(hub: Hub) {
     assert_eq!(still["updated_seq"], started["item"]["updated_seq"]);
     let (_,own)=hub.call(Method::POST,"/v1/hub/standup/start",&requester,Some(json!({"request_key":"requester-own","title":"Other intent","description":"Other recorded intent","session":"expansion","scope":["src/requester.rs"]}))).await;
     assert_eq!(own["created"], true, "{own}");
-    let (_,error)=hub.call(Method::POST,"/mcp",&holder,Some(json!({"jsonrpc":"2.0","id":11,"method":"tools/call","params":{"name":"agentscm_work_checkpoint","arguments":{"work_id":id,"operation_id":"expand","generation":1,"session":"holder","expected_updated_seq":still["updated_seq"],"kind":"progress","summary":"Need both files","scope":["src/shared.rs","src/requester.rs"]}}}))).await;
-    assert_eq!(error["result"]["isError"], true, "{error}");
-    assert_eq!(
-        error["result"]["structuredContent"]["error"]["code"], "work_coordination_required",
-        "{error}"
+    let (_,expanded)=hub.call(Method::POST,"/mcp",&holder,Some(json!({"jsonrpc":"2.0","id":11,"method":"tools/call","params":{"name":"agentscm_work_checkpoint","arguments":{"work_id":id,"operation_id":"expand","generation":1,"session":"holder","expected_updated_seq":still["updated_seq"],"kind":"progress","summary":"Need both files","scope":["src/shared.rs","src/requester.rs"]}}}))).await;
+    assert_eq!(expanded["result"]["isError"], false, "{expanded}");
+    assert!(
+        expanded["result"]["structuredContent"]["overlaps"]
+            .as_array()
+            .is_some_and(|rows| rows.iter().any(|o| o["item"]["title"] == "Other intent")),
+        "{expanded}"
     );
     assert!(
-        error["result"]["content"]
+        expanded["result"]["structuredContent"]["coordination"]
+            .as_str()
+            .is_some_and(|text| text.contains("Other intent")),
+        "{expanded}"
+    );
+    assert!(
+        expanded["result"]["content"]
             .to_string()
             .contains("Other recorded intent"),
-        "{error}"
+        "{expanded}"
     );
 }
 

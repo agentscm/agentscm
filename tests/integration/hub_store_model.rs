@@ -9,7 +9,7 @@ use std::sync::Arc;
 use agentscm::hub::HubError;
 use agentscm::hub::session::SessionCall;
 use agentscm::hub::store::{self, ForgeIdentity, Store, mint_bound_agent_token, unix_now};
-use agentscm::hub::work::{CheckpointKind, WorkCheckpoint, WorkConflictKind, WorkRole, WorkStart};
+use agentscm::hub::work::{CheckpointKind, WorkCheckpoint, WorkRole, WorkStart};
 use agentscm::hub::work_lifecycle::LEASE_SECONDS;
 use agentscm::hub::work_transition::{
     WorkTransitionActor, WorkTransitionKind, WorkTransitionRequest,
@@ -359,47 +359,38 @@ fn run(db: &Db, cmds: &[Cmd]) -> Vec<String> {
                 } else {
                     let a = &mut agents[agent];
                     let start = work_start(format!("w{agent}-{step}"), &a.session, scope);
-                    let result = match store.work_start(&a.token, &start, now) {
-                        Ok(result) => result,
-                        // ponytail: the open coordination-request cap is not modeled; it only
-                        // refuses starts the model refuses anyway. Model the count if that changes.
-                        Err(HubError::WorkCapacity(capacity)) if !model.admits(agent, scope) => {
-                            trace.push(format!("capacity {:?}", capacity.limit));
-                            check(db, &model, &agents, step);
-                            continue;
-                        }
-                        Err(error) => panic!("step {step}: {cmd:?} failed: {error:?}"),
-                    };
-                    if model.admits(agent, scope) {
-                        assert!(result.created, "step {step}: {cmd:?} should be admitted");
-                        resync = model.admit(agent, scope);
-                        assert_eq!(result.reclaimed.len(), resync.len(), "step {step}");
-                        a.work_id = Some(result.item.id.clone());
-                        a.last = None;
-                        model.works[agent] = Some(ModelWork {
-                            scope,
-                            finished: false,
-                            held: true,
-                            renewed: now,
-                            expires: now + LEASE_SECONDS,
-                            generation: result.item.generation,
-                            seq: result.item.updated_seq,
-                        });
-                        "created".to_owned()
+                    let result = store
+                        .work_start(&a.token, &start, now)
+                        .unwrap_or_else(|error| panic!("step {step}: {cmd:?} failed: {error:?}"));
+                    let has_live_overlap = !model.admits(agent, scope);
+                    assert!(result.created, "step {step}: {cmd:?} should be admitted");
+                    assert!(result.conflict.is_none(), "step {step}: {cmd:?}");
+                    assert!(
+                        result.coordination_request.is_none(),
+                        "step {step}: {cmd:?}"
+                    );
+                    assert_eq!(
+                        !result.overlaps.is_empty(),
+                        has_live_overlap,
+                        "step {step}: {cmd:?} advisory overlaps mismatch"
+                    );
+                    resync = model.admit(agent, scope);
+                    assert_eq!(result.reclaimed.len(), resync.len(), "step {step}");
+                    a.work_id = Some(result.item.id.clone());
+                    a.last = None;
+                    model.works[agent] = Some(ModelWork {
+                        scope,
+                        finished: false,
+                        held: true,
+                        renewed: now,
+                        expires: now + LEASE_SECONDS,
+                        generation: result.item.generation,
+                        seq: result.item.updated_seq,
+                    });
+                    if has_live_overlap {
+                        "created_overlap".to_owned()
                     } else {
-                        assert!(
-                            !result.created && !result.took_over,
-                            "step {step}: {cmd:?} overlaps a live hold"
-                        );
-                        assert_eq!(
-                            result.conflict.as_ref().map(|conflict| conflict.kind),
-                            Some(WorkConflictKind::ScopeOverlap),
-                            "step {step}: {cmd:?}"
-                        );
-                        format!(
-                            "overlap, coordination request {}",
-                            result.coordination_request.is_some()
-                        )
+                        "created".to_owned()
                     }
                 }
             }
@@ -480,26 +471,20 @@ fn run(db: &Db, cmds: &[Cmd]) -> Vec<String> {
                     match store.work_transition(&actor, &request, now) {
                         Ok(result) => {
                             assert!(expect_ok, "step {step}: {cmd:?} should be refused");
-                            let Some(receipt) = result.receipt else {
-                                // A reopen that met a live overlapping hold changes nothing.
-                                assert!(
-                                    matches!(kind, WorkTransitionKind::Reopen)
-                                        && !model.admits(agent, work.scope),
-                                    "step {step}: {cmd:?} returned no receipt"
-                                );
-                                trace.push("reopen overlap".to_owned());
-                                check(db, &model, &agents, step);
-                                continue;
-                            };
+                            let receipt = result.receipt.unwrap_or_else(|| {
+                                panic!("step {step}: {cmd:?} returned no receipt")
+                            });
                             assert!(!receipt.replayed);
                             let w = model.works[agent].as_mut().unwrap();
                             w.seq = result.item.updated_seq;
                             w.generation = result.item.generation;
                             match kind {
                                 WorkTransitionKind::Reopen => {
-                                    assert!(
-                                        model.admits(agent, work.scope),
-                                        "step {step}: {cmd:?} reopened over a live hold"
+                                    let has_live_overlap = !model.admits(agent, work.scope);
+                                    assert_eq!(
+                                        !result.overlaps.is_empty(),
+                                        has_live_overlap,
+                                        "step {step}: {cmd:?} advisory reopen overlaps mismatch"
                                     );
                                     resync = model.admit(agent, work.scope);
                                     assert_eq!(result.reclaimed.len(), resync.len(), "step {step}");
@@ -646,14 +631,15 @@ proptest! {
     }
 }
 
-/// A sequence random runs reach rarely: refused overlapping starts until the open
-/// coordination-request cap refuses them too.
+/// Overlapping starts admit with advisory overlaps rather than refusing or queueing requests.
 #[test]
-fn refused_starts_reach_the_coordination_cap() {
-    let mut cmds = vec![Cmd::Start { agent: 0, scope: 2 }];
-    cmds.extend((0..39).map(|_| Cmd::Start { agent: 1, scope: 0 }));
+fn overlapping_starts_admit_with_advisory_overlaps() {
+    let cmds = vec![
+        Cmd::Start { agent: 0, scope: 2 },
+        Cmd::Start { agent: 1, scope: 0 },
+    ];
     let sqlite = run(&Db::sqlite(), &cmds);
-    assert!(sqlite.last().unwrap().starts_with("capacity"), "{sqlite:?}");
+    assert_eq!(sqlite, vec!["created", "created_overlap"]);
     if let Some(pg) = Db::postgres() {
         assert_eq!(sqlite, run(&pg, &cmds));
     }

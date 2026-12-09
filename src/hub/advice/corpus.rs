@@ -295,6 +295,46 @@ fn renderers() -> Vec<(&'static str, Render)> {
                 advice::warn(&touched, &[], 1_800)
             }),
         ),
+        (
+            "work scope overlaps",
+            Box::new(|s: &str, n: &str| {
+                let mut live = item(s, n);
+                live.owner_login = n.to_owned();
+                live.lead_agent = n.to_owned();
+                live.branch = Some(n.to_owned());
+                live.claim_status = ClaimStatus::Active;
+                let mut stale = item(s, n);
+                stale.id = "wrk_bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb".into();
+                stale.owner_login = n.to_owned();
+                stale.lead_agent = n.to_owned();
+                stale.branch = None;
+                stale.claim_status = ClaimStatus::Stale;
+                stale.last_checkin_at = 0;
+                let overlaps = vec![
+                    crate::hub::work::WorkScopeOverlap {
+                        agreed_paths: Vec::new(),
+                        item: live,
+                        your_scope: vec![n.to_owned()],
+                        their_scope: vec![n.to_owned()],
+                        reasons: vec![crate::hub::work::WorkPathOverlap {
+                            your_path: n.to_owned(),
+                            their_path: n.to_owned(),
+                        }],
+                    },
+                    crate::hub::work::WorkScopeOverlap {
+                        agreed_paths: Vec::new(),
+                        item: stale,
+                        your_scope: vec![n.to_owned()],
+                        their_scope: vec![n.to_owned()],
+                        reasons: vec![crate::hub::work::WorkPathOverlap {
+                            your_path: n.to_owned(),
+                            their_path: n.to_owned(),
+                        }],
+                    },
+                ];
+                advice::work_scope_overlaps("start", &overlaps, 1_800)
+            }),
+        ),
     ]
 }
 

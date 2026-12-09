@@ -209,10 +209,18 @@ fn admitted(store: &dyn Store, who: &Agent, start: &WorkStart, now: i64) -> Work
 }
 
 fn assert_overlap(result: &WorkStartResult) {
-    assert!(!result.created && !result.took_over, "{result:?}");
-    assert_eq!(
-        result.conflict.as_ref().map(|conflict| conflict.kind),
-        Some(WorkConflictKind::ScopeOverlap)
+    assert!(
+        (result.created || result.took_over) && result.conflict.is_none(),
+        "{result:?}"
+    );
+    assert!(!result.overlaps.is_empty(), "{result:?}");
+}
+
+fn assert_live_overlap(store: &dyn Store, token: &str, start: &WorkStart, now: i64) {
+    let preflight = store.work_preflight(token, start, now).unwrap();
+    assert!(
+        !preflight.scope_overlaps.is_empty(),
+        "expected active scope overlap in preflight: {preflight:?}"
     );
 }
 
@@ -328,10 +336,11 @@ fn busy_but_silent_activity_keeps_the_lease_live(db: &Db) {
         tick(&*store, at, next);
         at = next;
         touch(&*store, &alice, "s-a", &[], at).unwrap();
-        assert_overlap(
-            &store
-                .work_start(&bob.token, &start(&format!("b{step}"), "s-b", "src/**"), at)
-                .unwrap(),
+        assert_live_overlap(
+            &*store,
+            &bob.token,
+            &start(&format!("b{step}"), "s-b", "src/**"),
+            at,
         );
     }
     assert_eq!(
@@ -381,11 +390,7 @@ fn a_crashed_lead_lapses_without_a_session_end(db: &Db) {
     // The client dies: no SessionEnd, no pause, nothing more from s-a.
     let edge = now + LEASE_SECONDS;
     tick(&*store, now, edge - 1);
-    assert_overlap(
-        &store
-            .work_start(&bob.token, &start("b1", "s-b", "src/**"), edge - 1)
-            .unwrap(),
-    );
+    assert_live_overlap(&*store, &bob.token, &start("b1", "s-b", "src/**"), edge - 1);
     tick(&*store, edge - 1, edge);
     let taken = admitted(&*store, &bob, &start("b2", "s-b2", "src/**"), edge);
     assert_eq!(db.lapse_events(&held.id), 1);
@@ -434,14 +439,11 @@ fn backward_clock_skew_never_lapses_early(db: &Db) {
     // the lease lasts longer by the jump instead.
     let back = now - 3600;
     tick(&*store, back, back + LEASE_SECONDS + 60);
-    assert_overlap(
-        &store
-            .work_start(
-                &bob.token,
-                &start("b1", "s-b", "src/**"),
-                back + LEASE_SECONDS + 60,
-            )
-            .unwrap(),
+    assert_live_overlap(
+        &*store,
+        &bob.token,
+        &start("b1", "s-b", "src/**"),
+        back + LEASE_SECONDS + 60,
     );
     // Once the clock passes the stored expiry, the lease lapses as usual.
     let after = now + LEASE_SECONDS + 1;
@@ -499,9 +501,19 @@ fn two_reclaimers_have_one_winner(db: &Db) {
         })
         .collect();
     let results: Vec<WorkStartResult> = racers.into_iter().map(|r| r.join().unwrap()).collect();
-    assert_eq!(results.iter().filter(|result| result.created).count(), 1);
-    let loser = results.iter().find(|result| !result.created).unwrap();
-    assert_overlap(loser);
+    assert_eq!(results.iter().filter(|result| result.created).count(), 2);
+    assert_eq!(
+        results
+            .iter()
+            .filter(|result| !result.reclaimed.is_empty())
+            .count(),
+        1
+    );
+    let second = results
+        .iter()
+        .find(|result| result.reclaimed.is_empty())
+        .unwrap();
+    assert_overlap(second);
     assert_eq!(db.lapse_events(&held.id), 1);
 }
 
@@ -623,11 +635,7 @@ fn a_running_shell_call_stays_live_up_to_the_cap(db: &Db) {
     );
     let busy = now + 3000;
     tick(&*store, now, busy);
-    assert_overlap(
-        &store
-            .work_start(&bob.token, &start("b1", "s-b", "src/**"), busy)
-            .unwrap(),
-    );
+    assert_live_overlap(&*store, &bob.token, &start("b1", "s-b", "src/**"), busy);
     // When it ends the lease falls back to the idle lease.
     tool_call(&*store, &alice, "s-a", CallPhase::End, busy);
     assert_eq!(db.lease(&held.id).1, (busy + LEASE_SECONDS).to_string());
@@ -648,10 +656,11 @@ fn a_running_shell_call_stays_live_up_to_the_cap(db: &Db) {
     tool_call(&*store, &alice, "s-a", CallPhase::Start, busy + 70);
     let capped = busy + 70 + IN_FLIGHT_CAP_SECONDS;
     tick(&*store, busy, capped - 1);
-    assert_overlap(
-        &store
-            .work_start(&bob.token, &start("b2", "s-b", "src/**"), capped - 1)
-            .unwrap(),
+    assert_live_overlap(
+        &*store,
+        &bob.token,
+        &start("b2", "s-b", "src/**"),
+        capped - 1,
     );
     tick(&*store, capped - 1, capped);
     admitted(&*store, &bob, &start("b3", "s-b3", "src/**"), capped);
@@ -753,20 +762,18 @@ fn delegated_hook_calls_hold_until_the_cap_and_crashes_expire(db: &Db) {
         );
         let blocked = began + LEASE_SECONDS + 60;
         tick(&*store, began, blocked);
-        assert_overlap(
-            &store
-                .work_start(&bob.token, &start("blocked", "rival", &scope), blocked)
-                .unwrap(),
+        assert_live_overlap(
+            &*store,
+            &bob.token,
+            &start("blocked", "rival", &scope),
+            blocked,
         );
         tick(&*store, blocked, capped - 1);
-        assert_overlap(
-            &store
-                .work_start(
-                    &bob.token,
-                    &start("before-cap", "rival", &scope),
-                    capped - 1,
-                )
-                .unwrap(),
+        assert_live_overlap(
+            &*store,
+            &bob.token,
+            &start("before-cap", "rival", &scope),
+            capped - 1,
         );
         // No end event arrives after a crash; the cap must still release the reservation.
         tick(&*store, capped - 1, capped);
@@ -1352,17 +1359,16 @@ fn a_takeover_of_a_lapsed_hold_is_fenced_like_a_new_start(db: &Db) {
         r#"UPDATE hub_work_items SET scope = '["src/"]' WHERE id = '{}' RETURNING id"#,
         live.id
     ));
-    let refused = store
+    let admitted_takeover = store
         .work_start(
             &carol.token,
             &takeover(&held.id, "s-c", held.generation),
             after + 1,
         )
         .unwrap();
-    assert!(!refused.took_over, "{refused:?}");
-    let conflict = refused.conflict.unwrap();
-    assert_eq!(conflict.kind, WorkConflictKind::ScopeOverlap);
-    let overlap = &conflict.overlaps[0];
+    assert!(admitted_takeover.took_over, "{admitted_takeover:?}");
+    assert!(admitted_takeover.conflict.is_none());
+    let overlap = &admitted_takeover.overlaps[0];
     assert_eq!(overlap.their_scope, ["src/"]);
     assert_eq!(overlap.item.scope, ["lib/"]);
     assert!(overlap.unresolved());

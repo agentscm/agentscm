@@ -289,12 +289,30 @@ fn preflight(preflight: &WorkPreflightResult) -> Value {
 
 /// `agentscm_start`'s `work`: the caller's own item in full, the rest bounded.
 pub(super) fn start_work(work: &super::work::WorkStartResult) -> Value {
-    json!({"item": work.item, "created": work.created, "joined": work.joined,
+    let mut value = json!({"item": work.item, "created": work.created, "joined": work.joined,
         "took_over": work.took_over,
         "conflict": work.conflict.as_ref().map(conflict),
         "coordination_request": work.coordination_request.as_ref().map(coordination),
         "preflight": work.preflight.as_ref().map(preflight),
-        "reclaimed": work.reclaimed, "holder_intents": work.holder_intents})
+        "reclaimed": work.reclaimed, "holder_intents": work.holder_intents});
+    if !work.overlaps.is_empty() {
+        value["overlaps"] = json!(
+            work.overlaps
+                .iter()
+                .take(LIST)
+                .map(|o| {
+                    let mut item = brief(&o.item);
+                    item["agreed_paths"] =
+                        json!(o.agreed_paths.iter().take(LIST).collect::<Vec<_>>());
+                    item["agreed_paths_complete"] = json!(o.agreed_paths.len() <= LIST);
+                    item["unresolved"] = json!(o.unresolved());
+                    item
+                })
+                .collect::<Vec<_>>()
+        );
+        value["overlaps_listed"] = json!(work.overlaps.len());
+    }
+    value
 }
 
 /// Counts of the startup overview; `agentscm_work_overview` pages it.

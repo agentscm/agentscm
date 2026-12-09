@@ -1201,7 +1201,7 @@ fn tool_list(read_only: bool, all: bool, skills: bool) -> Value {
              "paths": {"type": "array", "minItems": 1, "maxItems": 256, "items": {"type": "string"}, "description": "release_paths: exact scope entries to free."}
          }), &["work_id", "operation_id", "generation", "expected_updated_seq", "session", "transition", "reason"])});
     let transitions = json!({"name": "agentscm_work_transitions",
-         "description": "Applies up to 25 transitions in order, each in its own transaction with the same rules as agentscm_work_transition, and reports one outcome per item: applied, replayed (already applied; nothing changed now), conflict (a reopen overlapped; nothing changed), refused (with a code and how to retry) or unavailable (retry the same item with the same operation_id). Earlier items stay applied when a later one is refused. Retrying the whole batch unchanged is safe.",
+         "description": "Applies up to 25 transitions in order, each in its own transaction with the same rules as agentscm_work_transition, and reports one outcome per item: applied, replayed (already applied; nothing changed now), conflict (nothing changed), refused (with a code and how to retry) or unavailable (retry the same item with the same operation_id). Earlier items stay applied when a later one is refused. Retrying the whole batch unchanged is safe.",
          "inputSchema": schema(json!({
              "session": {"type": "string", "description": "Your native session ID; it acts on every item."},
              "items": {"type": "array", "minItems": 1, "maxItems": super::work_recovery::MAX_BATCH_TRANSITIONS, "items": {
@@ -1556,6 +1556,7 @@ async fn overlap_call(
                     )
                     .map_err(|mut error| {
                         super::work_intent::enrich_error(&*store, &token, &mut error, unix_now());
+                        error.show(super::viewer::Viewer(&owner));
                         error
                     })
                     .map(|v| json!(shown(v, &owner)))
@@ -3775,6 +3776,13 @@ async fn call_inner(
                         super::coordination_http::CHANGED.notify_waiters();
                     }
                     let mut value = structured(&result);
+                    let batch_overlaps: Vec<_> = result
+                        .items
+                        .iter()
+                        .filter_map(|item| item.result.as_ref())
+                        .flat_map(|transition| transition.overlaps.iter().cloned())
+                        .collect();
+                    append_overlap_notice(&mut value, "reopen", &batch_overlaps);
                     value["isError"] = json!(result.not_applied > 0);
                     value
                 }
@@ -4258,7 +4266,9 @@ async fn work_checkpoint(
     .await
     {
         Ok((item, wanted)) => {
-            let mut value = structured(&shown(item, &principal.owner.id));
+            let item = shown(item, &principal.owner.id);
+            let mut value = structured(&item);
+            append_overlap_notice(&mut value, "scope update", &item.overlaps);
             if !wanted.is_empty()
                 && let Some(content) = value["content"].as_array_mut()
             {
@@ -4274,6 +4284,25 @@ async fn work_checkpoint(
             error.show(Viewer(&principal.owner.id));
             work_failure(&error)
         }
+    }
+}
+
+/// Appends advisory scope-overlap text to both `structuredContent["coordination"]` (for hosts
+/// that drop `content` whenever `structuredContent` is present) and `content`.
+fn append_overlap_notice(
+    value: &mut Value,
+    action: &str,
+    overlaps: &[super::work::WorkScopeOverlap],
+) {
+    if overlaps.is_empty() {
+        return;
+    }
+    let notice = super::advice::work_scope_overlaps(action, overlaps, unix_now());
+    if let Some(object) = value["structuredContent"].as_object_mut() {
+        object.insert("coordination".into(), json!(notice));
+    }
+    if let Some(content) = value["content"].as_array_mut() {
+        content.push(json!({"type":"text","text":notice}));
     }
 }
 
@@ -4366,7 +4395,12 @@ async fn work_transition(
     })
     .await
     {
-        Ok(result) => structured(&shown(result, &principal.owner.id)),
+        Ok(result) => {
+            let result = shown(result, &principal.owner.id);
+            let mut value = structured(&result);
+            append_overlap_notice(&mut value, "reopen", &result.overlaps);
+            value
+        }
         Err(error) => work_failure(&error),
     }
 }
@@ -5234,7 +5268,34 @@ async fn start(
         .as_ref()
         .map(|intent| intent.id.as_str());
     let mut parts = Vec::new();
-    if !advice.text.is_empty() {
+    if !work.overlaps.is_empty() {
+        parts.push(super::advice::work_scope_overlaps(
+            "start",
+            &work.overlaps,
+            unix_now(),
+        ));
+    }
+    let covered = |id: &str| work.overlaps.iter().any(|item| item.item.id == id);
+    let advice_adds_beyond_work_overlaps = work.overlaps.is_empty()
+        || advice.has_extra_context
+        || !advice.touched.notices.is_empty()
+        || !advice.touched.handoffs.is_empty()
+        || advice
+            .touched
+            .overlaps
+            .iter()
+            .any(|overlap| !covered(&overlap.intent.id))
+        || advice
+            .touched
+            .live_holds
+            .iter()
+            .any(|overlap| !covered(&overlap.intent.id))
+        || advice
+            .touched
+            .stale_holds
+            .iter()
+            .any(|overlap| !covered(&overlap.intent.id));
+    if !advice.text.is_empty() && advice_adds_beyond_work_overlaps {
         parts.push(advice.text.clone());
     }
     // The touch is committed; a failed comparison or listing must not turn the start into an error.
@@ -5519,12 +5580,9 @@ fn start_result(
             "Retry the same start identity with the original metadata.",
             "Record deliberate scope, branch, worktree or next-action changes with agentscm_work_checkpoint.",
         ],
-        Some(WorkConflictKind::ScopeOverlap) => &[
-            "Inspect the conflicting assignments and their overlapping paths.",
-            "Split the scope or join an existing work_id as helper or reviewer.",
-            "Arrange a deliberate handover with the current lead.",
-            "If the holder does not reply soon and your change leaves their lines alone (or you accept a possible conflict), do not wait out the lease: a repeated edit proceeds under stop-once.",
-        ],
+        // ponytail: `WorkConflictKind::ScopeOverlap` is no longer produced after `#782` and is
+        // retired with the overlap-consent handshake in `#783`.
+        Some(WorkConflictKind::ScopeOverlap) => &[],
         None if work.coordination_request.is_some() => &[
             "Inspect the queued coordination request and await the affected leads' replies.",
             "Make the agreed scope or participation change before continuing.",
@@ -5616,44 +5674,7 @@ fn start_result(
                 text.push_str(&format!("\nIf the agent leading {} has not acknowledged it within {} minutes of this request, it is raised to its person, {}, in the AgentSCM Hub's Needs you; agentscm_work_status says where it stands.", target.work_id, super::coordination::ACK_BOUND_SECS / 60, ThirdPartyText::name(&target.lead.login, 64)));
             }
         }
-        text.push_str(
-            "\nRead agentscm_coordination_inbox for a reply before planning to wait out a lease. If no reply arrives soon, do not wait out the lease: a repeated edit proceeds under stop-once (accepting a possible conflict).",
-        );
-    }
-    if let Some(conflict) = &work.conflict
-        && matches!(conflict.kind, WorkConflictKind::ScopeOverlap)
-    {
-        let mut hinted = false;
-        let mut requested = std::collections::BTreeSet::new();
-        for overlap in &conflict.overlaps {
-            let finished: Vec<String> = overlap
-                .item
-                .finished_paths
-                .iter()
-                .filter(|path| {
-                    !super::work::scope_overlap_reasons(
-                        std::slice::from_ref(*path),
-                        &overlap.your_scope,
-                    )
-                    .is_empty()
-                })
-                .cloned()
-                .collect();
-            if !finished.is_empty() {
-                hinted = true;
-                text.push_str(&format!(
-                    "\nThe holder of {} reports these requested files as finished (third-party report): {}.",
-                    overlap.item.id,
-                    bounded_paths(&finished)
-                ));
-            }
-            requested.extend(overlap.reasons.iter().map(|reason| &reason.your_path));
-        }
-        if hinted {
-            text.push_str(" Request those files alone with agentscm_start; the target lead can propose an overlap agreement with agentscm_work_overlap_consent. See coordination_remedies for the calls and current-fence requirements.");
-        } else if requested.len() >= 2 {
-            text.push_str("\nThe refusal covers several files: request a subset alone with agentscm_start or ask the target lead for an overlap agreement with agentscm_work_overlap_consent. See coordination_remedies for the calls.");
-        }
+        text.push_str("\nRead agentscm_coordination_inbox for replies.");
     }
     if let Some(holders) = &work.holder_intents
         && (holders.holders_listed > 0 || !holders.complete)

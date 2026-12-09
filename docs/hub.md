@@ -969,8 +969,9 @@ counter-offer.
   given (in quotes, as third-party text).
 - A file no session holds but another live Work reserves is not free: `agentscm_ask`
   says which Work reserves it and who leads it, and files no handoff (HTTP outcome
-  `reserved`). `agentscm_start` with that path files a coordination request to that
-  lead instead.
+  `reserved`). `agentscm_start` and `agentscm_work_checkpoint` admit overlapping scope with an
+  advisory note naming each overlapping holder, its task, branch and latest checkpoint, and notify
+  each overlapping peer on its next call without queuing a blocking coordination request.
 - A request lapses after 30 minutes, or when the holder no longer holds the file. When
   the holder releases the file (a release, `release_paths`, an ended session), the Hub
   marks the pending ask `lapsed` in the same transaction, unless the asked session still
@@ -983,9 +984,8 @@ counter-offer.
   that `agentscm_start` tells the requester whether it is free now; if another session
   holds it, the text says the session asked no longer holds it and another does, and
   that `agentscm_start` names the current holder. A lapsed ask is delivered once to a
-  requester that is still live. An ask does not appear in `agentscm_coordination_inbox`;
-  for a recorded request with history, use the coordination request `agentscm_start`
-  queues. A session may have 3 open requests, and a holder 3 for one file; asking again
+  requester that is still live. An ask does not appear in `agentscm_coordination_inbox`.
+  A session may have 3 open requests, and a holder 3 for one file; asking again
   for the same file only says it was already asked. A request whose requesting session
   has ended lapses when the holder answers yes. The same agent (one token, an MCP-only
   side) is never asked.
@@ -1077,7 +1077,7 @@ Tools:
 
 | Tool | Arguments | Use |
 |---|---|---|
-| `agentscm_start` | `task`, `description?`, `paths?`, `session?` | Once at the start of a task: records the task (a short plain title) and, for new Work, a description of what it changes and why ([details](standup.md#work-identity-and-claims)); returns who else is working in the repository. In a hook-connected session it says that edits are checked automatically. |
+| `agentscm_start` | `task`, `description?`, `paths?`, `session?` | Once at the start of a task: records the task (a short plain title) and, for new Work, a description of what it changes and why ([details](standup.md#work-identity-and-claims)); returns who else is working in the repository. Overlapping scope is admitted with an advisory note carrying each overlapping peer's task, branch and latest checkpoint (and peers are told on their next call) instead of refusing. In a hook-connected session it says that edits are checked automatically. |
 | `agentscm_check` | `paths` (1 to 50), `session?` | Before editing a file not yet edited in this session: who else is working on it, as a note. It never refuses. |
 | `agentscm_status` | `session?` | The other agents and the repository's open pull requests. |
 | `agentscm_done` | `session?`, `outcome?`, `summary?`, `branch?` | Releases the session's files and, in the same step, pauses the active Work the session leads; the paused Work holds no files unless its owner retained them. When `branch` is passed, records it on the led Work (best-effort; a failure never blocks release). With `outcome: complete` it first completes the unfinished Work the session leads (active, blocked or paused), recording `summary` as the reason; the Hub reads its generation and sequence, so the agent passes no `work_id` or fences. |

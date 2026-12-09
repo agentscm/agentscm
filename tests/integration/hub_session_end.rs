@@ -731,19 +731,19 @@ fn a_session_that_ends_without_done_lets_its_hold_lapse_after_a_short_lease(db: 
         .unwrap();
     assert!(end.ended && !end.paused);
 
-    // Inside the short lease the files are still held.
+    // Inside the short lease the files are still held (advisory overlap, not reclaimed).
     let inside = now + 10 + SESSION_END_LEASE_SECONDS - 1;
     walk(&*store, now, inside);
     let early = store
         .work_start(&bob.token, &start("bob-early", "s-b", "src/**"), inside)
         .unwrap();
-    assert!(early.conflict.is_some() && !early.created);
+    assert!(early.created && !early.overlaps.is_empty() && early.reclaimed.is_empty());
 
-    // After it they are free: the waiter's start takes them and is told whose hold lapsed.
+    // After it they are free: another start reclaims the lapsed hold.
     let late = now + 10 + SESSION_END_LEASE_SECONDS + 1;
     walk(&*store, inside, late);
     let next = store
-        .work_start(&bob.token, &start("bob-late", "s-b", "src/**"), late)
+        .work_start(&bob.token, &start("bob-late", "s-b2", "src/**"), late)
         .unwrap();
     assert!(next.created && next.conflict.is_none());
     assert_eq!(next.reclaimed.len(), 1);
@@ -773,7 +773,7 @@ fn a_holder_that_resumes_inside_the_short_lease_keeps_its_hold(db: &Db) {
     let waiter = store
         .work_start(&bob.token, &start("bob", "s-b", "src/**"), late)
         .unwrap();
-    assert!(waiter.conflict.is_some() && waiter.reclaimed.is_empty());
+    assert!(waiter.created && !waiter.overlaps.is_empty() && waiter.reclaimed.is_empty());
     assert_eq!(
         work(&*store, &alice, &item.id, late).state,
         WorkState::Active
@@ -823,7 +823,7 @@ fn a_holder_that_returns_after_the_short_lease_with_no_taker_takes_its_hold_back
     let waiter = store
         .work_start(&bob.token, &start("bob", "s-b", "src/**"), back + 1)
         .unwrap();
-    assert!(waiter.conflict.is_some() && waiter.reclaimed.is_empty());
+    assert!(waiter.created && !waiter.overlaps.is_empty() && waiter.reclaimed.is_empty());
 }
 
 /// #613 A16: once another session took the files, the returning holder is refused and the Work
@@ -1825,11 +1825,13 @@ fn batch_and_overlap_consent_keep_the_native_fence(db: &Db) {
     let bob = agent(&*store, 2);
     let now = unix_now();
     let item = leading(&*store, &alice, "s-a", "src", now);
-    let proposal = store
-        .work_start(&bob.token, &start("requester", "s-b", "src/**"), now + 1)
-        .unwrap()
-        .coordination_request
-        .unwrap();
+    let proposal = agentscm::hub::store::seed_start_coordination_request(
+        &*store,
+        &bob.token,
+        &start("requester", "s-b", "src/**"),
+        now + 1,
+    )
+    .unwrap();
     let first = store
         .lifecycle_register(
             &alice.token,

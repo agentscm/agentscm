@@ -2699,14 +2699,15 @@ fn value_handoff_pickup_linkage_keeps_claim_and_observation_distinct(db: &Db) {
         .unwrap()
         .item;
 
-    // Waiter hits scope_overlap -> coordination request created.
     let mut waiter_start = start("handoff-waiter", "Waiter change", "sess-waiter");
     waiter_start.scope = vec!["src/cart.rs".into()];
-    let request = store
-        .work_start(&waiter.token, &waiter_start, now + 1)
-        .unwrap()
-        .coordination_request
-        .expect("overlap opens a coordination request");
+    let request = agentscm::hub::store::seed_start_coordination_request(
+        &*store,
+        &waiter.token,
+        &waiter_start,
+        now + 1,
+    )
+    .expect("seed coordination request");
 
     // Holder replies with branch + source_revision and releases src/cart.rs.
     let rev = "d".repeat(40);

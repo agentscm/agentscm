@@ -170,6 +170,7 @@ pub(super) fn decide_issue_link_set(
                 replayed: true,
             },
             reclaimed: Vec::new(),
+            overlaps: Vec::new(),
         })));
     }
     update.authorize(who, &item)?;
@@ -232,6 +233,7 @@ impl IssueLinkWrite {
                     replayed: false,
                 },
                 reclaimed: Vec::new(),
+                overlaps: Vec::new(),
             },
         ))
     }

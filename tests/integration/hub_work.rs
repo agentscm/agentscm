@@ -780,7 +780,7 @@ fn concurrent_disjoint_writers_reserve_one_checkout(db: &Db) {
     );
     next.checkout_id = Some(checkout_id('b'));
     next.scope.clone_from(&initial.scope);
-    assert_scope_overlap(&setup.work_start(&waiting.token, &next, now + 1).unwrap());
+    assert_live_overlap(&*setup, &waiting.token, &next, now + 1);
     next.scope = vec![next.title.clone()];
     let assigned = setup.work_start(&waiting.token, &next, now + 2).unwrap();
     assert!(assigned.created);
@@ -2918,6 +2918,7 @@ conformance!(
     release_paths_releases_a_directory_entry_exactly,
     finished_paths_follow_the_scope_and_never_change_admission,
     finished_paths_survive_a_carry_and_a_resume_but_not_another_lead,
+    advisory_start_checkpoint_and_reopen_admit_overlap_and_notify_peers,
     finished_paths_clear_when_another_session_of_the_owner_takes_over,
 );
 
@@ -4039,10 +4040,23 @@ fn lead_checkpoint(
 }
 
 fn assert_scope_overlap(result: &agentscm::hub::work::WorkStartResult) {
-    assert!(!result.created);
-    assert_eq!(
-        result.conflict.as_ref().map(|conflict| conflict.kind),
-        Some(WorkConflictKind::ScopeOverlap)
+    assert!(
+        (result.created || result.took_over) && result.conflict.is_none(),
+        "{result:?}"
+    );
+    assert!(!result.overlaps.is_empty(), "{result:?}");
+}
+
+fn assert_live_overlap(
+    store: &dyn Store,
+    token: &str,
+    start: &agentscm::hub::work::WorkStart,
+    now: i64,
+) {
+    let preflight = store.work_preflight(token, start, now).unwrap();
+    assert!(
+        !preflight.scope_overlaps.is_empty(),
+        "expected active scope overlap in preflight: {preflight:?}"
     );
 }
 
@@ -4146,10 +4160,11 @@ fn finish_frees_scope_for_a_new_start_and_pause_keeps_blocking(db: &Db) {
         .unwrap()
         .item;
     assert_eq!(db.reservation(&first.id), (None, Some("admitted".into())));
-    assert_scope_overlap(
-        &store
-            .work_start(&bob.token, &native_start("b1", "b", "s-b"), now + 1)
-            .unwrap(),
+    assert_live_overlap(
+        &*store,
+        &bob.token,
+        &native_start("b1", "b", "s-b"),
+        now + 1,
     );
 
     let finished = lead_checkpoint(
@@ -4395,24 +4410,48 @@ fn unreserved_work_needs_fresh_admission_to_be_taken_over(db: &Db) {
     )
     .item;
     assert_eq!(db.reservation(&released.id), (None, None));
-    let blocked = store
+    let admitted = store
         .work_start(
             &carol.token,
             &takeover(&released.id, "s-c", Some(handover.generation)),
             now + 4,
         )
         .unwrap();
-    assert_scope_overlap(&blocked);
-    assert!(!blocked.took_over);
-    let unchanged = store
-        .work_get(&alice.token, &released.id, now + 5)
-        .unwrap()
-        .unwrap();
-    assert_eq!(unchanged.generation, handover.generation);
-    assert_eq!(unchanged.lead_session, "s-a");
-    assert_eq!(db.reservation(&released.id), (None, None));
+    assert_scope_overlap(&admitted);
+    assert!(admitted.took_over);
+    assert_eq!(admitted.item.generation, handover.generation + 1);
+    assert_eq!(admitted.item.lead_session, "s-c");
+    assert_eq!(
+        db.reservation(&released.id),
+        (None, Some("admitted".into()))
+    );
 
-    // Once the holder finishes, the same takeover is admitted.
+    // Releasing again and finishing the holder lets another takeover succeed with no overlaps.
+    let re_released = store
+        .work_transition(
+            &by_agent(&carol),
+            &transition_request(
+                &admitted.item,
+                "rel-2",
+                WorkTransitionKind::Release,
+                Some("s-c"),
+            ),
+            now + 5,
+        )
+        .unwrap()
+        .item;
+    let handover = lead_checkpoint(
+        &*store,
+        &carol,
+        &re_released,
+        "handover-2",
+        "s-c",
+        CheckpointKind::Handover,
+        now + 5,
+    )
+    .item;
+
+    // Once the holder finishes, the same takeover is admitted with no overlaps.
     lead_checkpoint(
         &*store,
         &bob,
@@ -4949,15 +4988,13 @@ fn release_alone_leaves_no_outcome_and_frees_the_scope(db: &Db) {
     let still = current_item(&*store, &alice, &item.id, now + 3);
     assert_eq!(still.state, WorkState::Paused);
     assert_eq!(db.reservation(&item.id), (None, None));
-    // Fresh admission of the released Work is now an overlap with bob.
+    // Fresh admission of the released Work succeeds with an advisory overlap against bob.
     let resume = store
         .work_start(&alice.token, &takeover(&item.id, "s-a", Some(2)), now + 4)
         .unwrap();
-    assert_eq!(
-        resume.conflict.map(|conflict| conflict.kind),
-        Some(WorkConflictKind::ScopeOverlap)
-    );
-    assert_eq!(db.reservation(&item.id), (None, None));
+    assert!(resume.took_over && resume.conflict.is_none());
+    assert!(!resume.overlaps.is_empty());
+    assert_eq!(db.reservation(&item.id), (None, Some("admitted".into())));
 }
 
 fn old_session_after_release_is_fenced_and_not_reacquired(db: &Db) {
@@ -5229,23 +5266,27 @@ fn reopen_conflicts_on_overlap_and_fences_the_old_session(db: &Db) {
     .item;
     let blocker = start_in(&*store, &bob, "b", "s-b", "src/**", now + 2);
 
-    let before = serde_json::to_value(&finished).unwrap();
-    let seq = store.latest_event_seq().unwrap();
     let request = transition_request(&finished, "reopen", Reopen, Some("s-a"));
     let result = store
         .work_transition(&by_agent(&alice), &request, now + 3)
         .unwrap();
-    assert!(result.receipt.is_none());
-    assert_eq!(
-        result.conflict.as_ref().map(|c| c.kind),
-        Some(WorkConflictKind::ScopeOverlap)
-    );
-    assert_eq!(result.conflict.unwrap().overlaps[0].item.id, blocker.id);
-    assert_eq!(serde_json::to_value(&result.item).unwrap(), before);
-    assert_eq!(db.reservation(&item.id), (Some("completed".into()), None));
-    assert_eq!(store.latest_event_seq().unwrap(), seq);
+    assert!(result.receipt.is_some());
+    assert!(result.conflict.is_none());
+    assert_eq!(result.overlaps[0].item.id, blocker.id);
+    assert_eq!(result.item.state, WorkState::Active);
+    assert_eq!(db.reservation(&item.id), (None, Some("admitted".into())));
 
-    // Once the overlap is gone, the owner's other agent reopens and leads under a new session.
+    // Finish again and finish the overlap; another agent of the owner reopens cleanly with no overlaps.
+    let finished = lead_checkpoint(
+        &*store,
+        &alice,
+        &result.item,
+        "fin-again",
+        "s-a",
+        CheckpointKind::Finish,
+        now + 4,
+    )
+    .item;
     lead_checkpoint(
         &*store,
         &bob,
@@ -5260,10 +5301,11 @@ fn reopen_conflicts_on_overlap_and_fences_the_old_session(db: &Db) {
         .work_transition(&by_agent(&alice_b), &request, now + 5)
         .unwrap();
     assert!(reopened.conflict.is_none());
+    assert!(reopened.overlaps.is_empty());
     let item_after = reopened.item;
     assert_eq!(
         (item_after.state, item_after.generation),
-        (WorkState::Active, 2)
+        (WorkState::Active, 3)
     );
     assert_eq!(item_after.lead_session, "s-new");
     assert_eq!(item_after.lead_token, alice_b.token);
@@ -5287,10 +5329,10 @@ fn reopen_conflicts_on_overlap_and_fences_the_old_session(db: &Db) {
     let later = now + LEASE + 20;
     tick(&*store, now, later);
     let taken = store
-        .work_start(&bob.token, &takeover(&item.id, "s-bob", Some(2)), later)
+        .work_start(&bob.token, &takeover(&item.id, "s-bob", Some(3)), later)
         .unwrap();
     assert!(taken.took_over);
-    assert_eq!(taken.item.generation, 3);
+    assert_eq!(taken.item.generation, 4);
     assert_eq!(db.reservation(&item.id), (None, Some("admitted".into())));
 }
 
@@ -5305,10 +5347,7 @@ fn responded_request_stays_responded_after_release(db: &Db) {
     let ask = |who: &Agent, key: &str, at: i64| {
         let mut start = native_start(key, key, &format!("s-{key}"));
         start.scope = vec!["src/**".into()];
-        store
-            .work_start(&who.token, &start, at)
-            .unwrap()
-            .coordination_request
+        agentscm::hub::store::seed_start_coordination_request(&*store, &who.token, &start, at)
             .unwrap()
     };
     let first = ask(&bob, "b", now + 1);
@@ -5449,11 +5488,9 @@ fn compaction_runs_after_transition_events_exist(db: &Db) {
     let item = start_in(&*store, &alice, "a", "s-a", "src/**", old);
     let mut start = native_start("b", "b", "s-b");
     start.scope = vec!["src/**".into()];
-    let request = store
-        .work_start(&bob.token, &start, old + 1)
-        .unwrap()
-        .coordination_request
-        .unwrap();
+    let request =
+        agentscm::hub::store::seed_start_coordination_request(&*store, &bob.token, &start, old + 1)
+            .unwrap();
     let current = current_item(&*store, &alice, &item.id, old + 2);
     let released = store
         .work_transition(
@@ -5786,10 +5823,7 @@ fn finish_checkpoint_cleans_up_like_a_terminal_transition(db: &Db) {
     let ask = |who: &Agent, key: &str, at: i64| {
         let mut start = native_start(key, key, &format!("s-{key}"));
         start.scope = vec!["src/**".into()];
-        store
-            .work_start(&who.token, &start, at)
-            .unwrap()
-            .coordination_request
+        agentscm::hub::store::seed_start_coordination_request(&*store, &who.token, &start, at)
             .unwrap()
     };
     let pending = ask(&dave, "d", now + 5);
@@ -5879,11 +5913,7 @@ fn open_request_on(
 ) -> agentscm::hub::coordination::CoordinationRequest {
     let mut start = native_start("b", "b", "s-b");
     start.scope = vec![scope.into()];
-    store
-        .work_start(&bob.token, &start, now)
-        .unwrap()
-        .coordination_request
-        .unwrap()
+    agentscm::hub::store::seed_start_coordination_request(store, &bob.token, &start, now).unwrap()
 }
 
 fn finish_at_payload_quota_succeeds_in_its_cleanup(db: &Db) {
@@ -6158,21 +6188,17 @@ fn resuming_released_work_conflicts_on_overlap_without_mutation(db: &Db) {
         .unwrap()
         .item;
     start_in(&*store, &bob, "b", "s-b", "src/**", now + 2);
-    let seq = store.latest_event_seq().unwrap();
-    let blocked = store
+    let resumed = store
         .work_start(
             &alice.token,
             &takeover(&item.id, "s-a", Some(released.generation)),
             now + 3,
         )
         .unwrap();
-    assert_scope_overlap(&blocked);
-    assert!(!blocked.took_over);
-    assert_eq!(store.latest_event_seq().unwrap(), seq);
-    let unchanged = current_item(&*store, &alice, &item.id, now + 4);
-    assert_eq!(unchanged.generation, released.generation);
-    assert_eq!(unchanged.updated_seq, released.updated_seq);
-    assert_eq!(db.reservation(&item.id), (None, None));
+    assert_scope_overlap(&resumed);
+    assert!(resumed.took_over);
+    assert_eq!(resumed.item.generation, released.generation + 1);
+    assert_eq!(db.reservation(&item.id), (None, Some("admitted".into())));
 }
 
 fn resuming_released_work_retargets_requests_only_when_the_lead_changes(db: &Db) {
@@ -6278,11 +6304,9 @@ fn reopen_by_another_session_retargets_open_requests(db: &Db) {
     let item = start_in(&*store, &alice, "a", "s-a", "src/**", now);
     let mut start = native_start("b", "b", "s-b");
     start.scope = vec!["src/**".into()];
-    let request = store
-        .work_start(&bob.token, &start, now + 1)
-        .unwrap()
-        .coordination_request
-        .unwrap();
+    let request =
+        agentscm::hub::store::seed_start_coordination_request(&*store, &bob.token, &start, now + 1)
+            .unwrap();
     let acked = store
         .coordination_ack(
             &alice.token,
@@ -6438,11 +6462,9 @@ fn requests_that_propose_ended_work_are_marked_released_too(db: &Db) {
     let first = start_in(&*store, &alice, "a", "s-a", "src/**", now);
     let mut start = native_start("b", "b", "s-b");
     start.scope = vec!["src/**".into()];
-    let request = store
-        .work_start(&bob.token, &start, now + 1)
-        .unwrap()
-        .coordination_request
-        .unwrap();
+    let request =
+        agentscm::hub::store::seed_start_coordination_request(&*store, &bob.token, &start, now + 1)
+            .unwrap();
     // Alice's release frees the scope; bob's retried start then creates the Work the request
     // proposed, and the request is bound to it.
     store
@@ -6686,11 +6708,7 @@ fn an_idle_lease_lapses_and_the_next_admission_clears_it(db: &Db) {
     // Within the lease the reservation blocks.
     let edge = now + LEASE_SECONDS - 1;
     tick(&*store, now, edge);
-    assert_scope_overlap(
-        &store
-            .work_start(&bob.token, &scoped("b1", "s-b", "src/**"), edge)
-            .unwrap(),
-    );
+    assert_live_overlap(&*store, &bob.token, &scoped("b1", "s-b", "src/**"), edge);
     let after = now + LEASE_SECONDS + 1;
     tick(&*store, edge, after);
     assert_eq!(
@@ -6790,14 +6808,11 @@ fn lead_activity_renews_the_lease_without_reviving_it(db: &Db) {
         tick(&*store, at, next);
         at = next;
         announce(&*store, &alice, "s-a", "src/x.rs", at);
-        assert_scope_overlap(
-            &store
-                .work_start(
-                    &bob.token,
-                    &scoped(&format!("b{step}"), "s-b", "src/**"),
-                    at,
-                )
-                .unwrap(),
+        assert_live_overlap(
+            &*store,
+            &bob.token,
+            &scoped(&format!("b{step}"), "s-b", "src/**"),
+            at,
         );
     }
     let renewed = at;
@@ -6899,11 +6914,7 @@ fn every_basis_lapses_and_retain_is_capped(db: &Db) {
             .created
     );
     assert_eq!(db.reservation(&paused.id), (None, None));
-    assert_scope_overlap(
-        &store
-            .work_start(&bob.token, &scoped("br1", "s-br", "kept/**"), idle)
-            .unwrap(),
-    );
+    assert_live_overlap(&*store, &bob.token, &scoped("br1", "s-br", "kept/**"), idle);
     // The retain is capped; it never holds indefinitely.
     let capped = now + RETAIN_CAP_SECONDS + 1;
     tick(&*store, idle, capped);
@@ -6928,11 +6939,7 @@ fn a_gap_in_the_clock_grants_one_lease_of_grace(db: &Db) {
     // The Hub is down for two hours. Before its first heartbeat the clock is stale, so a request
     // lapses nothing.
     let restart = now + 7200;
-    assert_scope_overlap(
-        &store
-            .work_start(&bob.token, &scoped("b1", "s-b", "src/**"), restart)
-            .unwrap(),
-    );
+    assert_live_overlap(&*store, &bob.token, &scoped("b1", "s-b", "src/**"), restart);
     // The first heartbeat grants the reservation that was live one lease of grace.
     store.observe_lease_clock(restart).unwrap();
     assert_eq!(
@@ -6941,11 +6948,7 @@ fn a_gap_in_the_clock_grants_one_lease_of_grace(db: &Db) {
     );
     let edge = restart + LEASE_SECONDS - 1;
     tick(&*store, restart, edge);
-    assert_scope_overlap(
-        &store
-            .work_start(&bob.token, &scoped("b2", "s-b", "src/**"), edge)
-            .unwrap(),
-    );
+    assert_live_overlap(&*store, &bob.token, &scoped("b2", "s-b", "src/**"), edge);
     let after = restart + LEASE_SECONDS + 1;
     tick(&*store, edge, after);
     assert!(
@@ -7226,13 +7229,20 @@ fn release_one_of_three(db: &Db) {
     )
     .item;
     announce(&*store, &alice, "s-a", "src/a.rs", now + 1);
-    let wants_a = start_scope(&*store, &bob, "b", "s-b", &["src/a.rs"], now + 2);
-    assert_scope_overlap(&wants_a);
-    let wants_b = start_scope(&*store, &carol, "c", "s-c", &["src/b.rs"], now + 2);
-    assert_scope_overlap(&wants_b);
+    let mut req_a = native_start("b", "b", "s-b");
+    req_a.scope = vec!["src/a.rs".into()];
+    let mut req_b = native_start("c", "c", "s-c");
+    req_b.scope = vec!["src/b.rs".into()];
     let (ask_a, ask_b) = (
-        wants_a.coordination_request.unwrap(),
-        wants_b.coordination_request.unwrap(),
+        agentscm::hub::store::seed_start_coordination_request(&*store, &bob.token, &req_a, now + 2)
+            .unwrap(),
+        agentscm::hub::store::seed_start_coordination_request(
+            &*store,
+            &carol.token,
+            &req_b,
+            now + 2,
+        )
+        .unwrap(),
     );
 
     let before = current_item(&*store, &alice, &a.id, now + 3);
@@ -7291,8 +7301,9 @@ fn release_one_of_three(db: &Db) {
     let taken = start_scope(&*store, &bob, "b", "s-b", &["src/a.rs"], now + 5);
     assert!(taken.created, "{:?}", taken.conflict);
     for path in ["src/b.rs", "src/c.rs"] {
-        let refused = start_scope(&*store, &carol, "c", "s-c", &[path], now + 6);
-        assert_scope_overlap(&refused);
+        let mut probe = native_start("c-probe", "c-probe", "s-c-probe");
+        probe.scope = vec![path.into()];
+        assert_live_overlap(&*store, &carol.token, &probe, now + 6);
     }
     let live = current_item(&*store, &alice, &a.id, now + 7);
     assert_eq!(live.scope, ["src/b.rs", "src/c.rs"]);
@@ -7624,4 +7635,301 @@ fn finished_paths_follow_the_scope_and_never_change_admission(db: &Db) {
         .unwrap();
     assert_eq!(released.item.scope, ["src/a.rs"]);
     assert!(released.item.finished_paths.is_empty());
+}
+
+fn advisory_start_checkpoint_and_reopen_admit_overlap_and_notify_peers(db: &Db) {
+    use agentscm::hub::work_preflight::{WorkPreflightReason, WorkPreflightStatus};
+    use agentscm::hub::work_transition::WorkTransitionKind::Reopen;
+
+    let store = db.open();
+    let now = unix_now();
+    let alice = agent(&*store, 601);
+    let bob = agent(&*store, 602);
+    let carol = agent(&*store, 603);
+    let dave = agent(&*store, 604);
+
+    let intent_notices_for = |target_work_id: &str| {
+        store
+            .events_after(0, 1000)
+            .unwrap()
+            .into_iter()
+            .filter(|e| e.kind == "intent_notice" && e.subject == target_work_id)
+            .collect::<Vec<_>>()
+    };
+
+    // Alice holds an exact file and a folder glob.
+    let alice_work = start_scope(
+        &*store,
+        &alice,
+        "alice-hold",
+        "s-alice",
+        &["src/shared.rs", "src/dir/**"],
+        now,
+    )
+    .item;
+    assert!(intent_notices_for(&alice_work.id).is_empty());
+
+    // 1. Preflight reports scope_overlaps without blocking on ActiveScopeOverlap.
+    let mut bob_preflight_req = native_start("bob-overlap", "bob-overlap", "s-bob");
+    bob_preflight_req.scope = vec!["src/shared.rs".into(), "src/dir/nested.rs".into()];
+    bob_preflight_req.preflight = Some(agentscm::hub::work_preflight::WorkPreflightRequest {
+        source_revision: "1".repeat(40),
+        merge_after: 0,
+        merge_through: 0,
+        source_relation_checked: true,
+        checked_merges: Vec::new(),
+    });
+    let preflight = store
+        .work_preflight(&bob.token, &bob_preflight_req, now + 1)
+        .unwrap();
+    assert_ne!(
+        preflight.status,
+        WorkPreflightStatus::ReviewRequired,
+        "{preflight:?}"
+    );
+    assert!(
+        !preflight
+            .reasons
+            .contains(&WorkPreflightReason::ActiveScopeOverlap),
+        "{preflight:?}"
+    );
+    assert!(
+        preflight
+            .scope_overlaps
+            .iter()
+            .any(|o| o.item.id == alice_work.id),
+        "{preflight:?}"
+    );
+
+    let bob_req = {
+        let mut s = native_start("bob-overlap", "bob-overlap", "s-bob");
+        s.scope = vec!["src/shared.rs".into(), "src/dir/nested.rs".into()];
+        s
+    };
+
+    // 2. New Work start overlapping exact file + dir/** glob admits, returns overlaps, and emits
+    //    one factual intent_notice to Alice (with no duplicate on idempotent replay).
+    let bob_started = store.work_start(&bob.token, &bob_req, now + 1).unwrap();
+    assert!(bob_started.created);
+    assert!(bob_started.conflict.is_none());
+    assert!(bob_started.coordination_request.is_none());
+    let alice_overlap = bob_started
+        .overlaps
+        .iter()
+        .find(|o| o.item.id == alice_work.id)
+        .expect("bob start should report alice overlap");
+    assert!(
+        alice_overlap
+            .reasons
+            .iter()
+            .any(|r| r.your_path == "src/shared.rs" && r.their_path == "src/shared.rs")
+            && alice_overlap
+                .reasons
+                .iter()
+                .any(|r| r.your_path == "src/dir/nested.rs" && r.their_path == "src/dir/**"),
+        "{alice_overlap:?}"
+    );
+    let notices_after_bob = intent_notices_for(&alice_work.id);
+    assert_eq!(notices_after_bob.len(), 1, "{notices_after_bob:?}");
+    let replay = store.work_start(&bob.token, &bob_req, now + 2).unwrap();
+    assert!(!replay.created);
+    assert_eq!(replay.item.id, bob_started.item.id);
+    assert_eq!(intent_notices_for(&alice_work.id).len(), 1);
+
+    // 3. Checkpoint scope widening onto exact file + dir/** glob admits with overlaps and emits
+    //    an intent_notice only for newly overlapped paths (not on subsequent unchanged scope).
+    let carol_work = start_scope(
+        &*store,
+        &carol,
+        "carol-init",
+        "s-carol",
+        &["src/c.rs"],
+        now + 3,
+    )
+    .item;
+    let mut widen = checkpoint(
+        &carol_work.id,
+        "widen-1",
+        1,
+        "s-carol",
+        CheckpointKind::Progress,
+        "widen",
+    );
+    widen.expected_updated_seq = Some(carol_work.updated_seq);
+    widen.scope = Some(vec!["src/c.rs".into(), "src/dir/sub.rs".into()]);
+    let widened = store
+        .work_checkpoint(&carol.token, &widen, now + 4)
+        .unwrap();
+    assert!(widened.overlaps.iter().any(|o| o.item.id == alice_work.id));
+    let notices_after_widen = intent_notices_for(&alice_work.id);
+    assert_eq!(notices_after_widen.len(), 2, "{notices_after_widen:?}");
+
+    // Re-checkpointing with the same already-overlapped scope emits no duplicate notice.
+    let mut same_scope = checkpoint(
+        &carol_work.id,
+        "widen-2",
+        1,
+        "s-carol",
+        CheckpointKind::Progress,
+        "same",
+    );
+    same_scope.expected_updated_seq = Some(widened.item.updated_seq);
+    same_scope.scope = Some(vec!["src/c.rs".into(), "src/dir/sub.rs".into()]);
+    let kept = store
+        .work_checkpoint(&carol.token, &same_scope, now + 5)
+        .unwrap();
+    assert!(kept.overlaps.iter().any(|o| o.item.id == alice_work.id));
+    assert_eq!(intent_notices_for(&alice_work.id).len(), 2);
+
+    // 4. Reopen on overlapping scope admits with overlaps and notifies peer.
+    let carol_finished = lead_checkpoint(
+        &*store,
+        &carol,
+        &kept.item,
+        "carol-fin",
+        "s-carol",
+        CheckpointKind::Finish,
+        now + 6,
+    )
+    .item;
+    let reopened = store
+        .work_transition(
+            &by_agent(&carol),
+            &transition_request(&carol_finished, "carol-reopen", Reopen, Some("s-carol")),
+            now + 7,
+        )
+        .unwrap();
+    assert!(reopened.conflict.is_none());
+    assert!(reopened.overlaps.iter().any(|o| o.item.id == alice_work.id));
+    assert_eq!(intent_notices_for(&alice_work.id).len(), 3);
+
+    // 5. Same-lead lapsed re-admission and takeover on overlapping scope both admit with overlaps.
+    let dave_work = start_scope(
+        &*store,
+        &dave,
+        "dave-lapse",
+        "s-dave",
+        &["src/shared.rs"],
+        now + 8,
+    )
+    .item;
+    let notices_before_lapse = intent_notices_for(&alice_work.id).len();
+    // Advance clock past Dave's lease while renewing Alice's lease so Alice stays live.
+    let mut t = now + 9;
+    let lapsed = now + 8 + LEASE + 10;
+    let mut alice_cur = current_item(&*store, &alice, &alice_work.id, now + 8);
+    let mut op_n = 0;
+    while t < lapsed {
+        store.observe_lease_clock(t).unwrap();
+        if t - alice_cur.updated_at >= LEASE / 2 {
+            op_n += 1;
+            alice_cur = lead_checkpoint(
+                &*store,
+                &alice,
+                &alice_cur,
+                &format!("keep-alice-{op_n}"),
+                "s-alice",
+                CheckpointKind::Progress,
+                t,
+            )
+            .item;
+        }
+        t += 60;
+    }
+    store.observe_lease_clock(lapsed).unwrap();
+
+    // Same-lead lapsed re-admission for Dave:
+    let mut dave_readmit = native_start("dave-lapse", "dave-lapse", "s-dave");
+    dave_readmit.scope = vec!["src/shared.rs".into()];
+    let readmitted = store
+        .work_start(&dave.token, &dave_readmit, lapsed)
+        .unwrap();
+    assert!(readmitted.conflict.is_none());
+    assert!(readmitted.coordination_request.is_none());
+    assert!(
+        readmitted
+            .overlaps
+            .iter()
+            .any(|o| o.item.id == alice_work.id)
+    );
+    assert!(intent_notices_for(&alice_work.id).len() > notices_before_lapse);
+
+    // Handover + takeover for Dave onto Carol's session while Alice still holds src/shared.rs:
+    let dave_handover = lead_checkpoint(
+        &*store,
+        &dave,
+        &readmitted.item,
+        "dave-ho",
+        "s-dave",
+        CheckpointKind::Handover,
+        lapsed + 1,
+    )
+    .item;
+    let notices_before_takeover = intent_notices_for(&alice_work.id).len();
+    let taken = store
+        .work_start(
+            &carol.token,
+            &takeover(
+                &dave_work.id,
+                "s-carol-take",
+                Some(dave_handover.generation),
+            ),
+            lapsed + 2,
+        )
+        .unwrap();
+    assert!(taken.took_over);
+    assert!(taken.conflict.is_none());
+    assert!(taken.overlaps.iter().any(|o| o.item.id == alice_work.id));
+    assert!(intent_notices_for(&alice_work.id).len() > notices_before_takeover);
+
+    // 6. Widening past 5 already-overlapping paths still notifies the peer for the newly added path.
+    let many_a = start_scope(
+        &*store,
+        &alice,
+        "many-a",
+        "s-many-a",
+        &[
+            "m/0.rs", "m/1.rs", "m/2.rs", "m/3.rs", "m/4.rs", "m/5.rs", "m/6.rs",
+        ],
+        lapsed + 3,
+    )
+    .item;
+    let many_b = start_scope(
+        &*store,
+        &bob,
+        "many-b",
+        "s-many-b",
+        &["m/0.rs", "m/1.rs", "m/2.rs", "m/3.rs", "m/4.rs", "m/5.rs"],
+        lapsed + 4,
+    )
+    .item;
+    assert_eq!(intent_notices_for(&many_a.id).len(), 1);
+    let mut widen_many = checkpoint(
+        &many_b.id,
+        "widen-many",
+        1,
+        "s-many-b",
+        CheckpointKind::Progress,
+        "add seventh overlapping path",
+    );
+    widen_many.expected_updated_seq = Some(many_b.updated_seq);
+    widen_many.scope = Some(vec![
+        "m/0.rs".into(),
+        "m/1.rs".into(),
+        "m/2.rs".into(),
+        "m/3.rs".into(),
+        "m/4.rs".into(),
+        "m/5.rs".into(),
+        "m/6.rs".into(),
+    ]);
+    store
+        .work_checkpoint(&bob.token, &widen_many, lapsed + 5)
+        .unwrap();
+    let many_notices = intent_notices_for(&many_a.id);
+    assert_eq!(many_notices.len(), 2, "{many_notices:?}");
+    assert!(
+        many_notices[1].data.contains("m/6.rs"),
+        "expected notice for newly overlapped m/6.rs: {}",
+        many_notices[1].data
+    );
 }

@@ -501,6 +501,12 @@ pub(super) fn for_start(
     if let Some(request) = &result.coordination_request {
         ids.extend(request.targets.iter().map(|target| target.work_id.clone()));
     }
+    ids.extend(
+        result
+            .overlaps
+            .iter()
+            .map(|overlap| overlap.item.id.clone()),
+    );
     if let Some(preflight) = &result.preflight {
         ids.extend(
             preflight
@@ -670,12 +676,16 @@ pub(super) fn for_transition(
     holders(
         store,
         token,
-        result.conflict.iter().flat_map(|conflict| {
-            conflict
-                .overlaps
-                .iter()
-                .map(|overlap| overlap.item.id.clone())
-        }),
+        result
+            .overlaps
+            .iter()
+            .map(|overlap| overlap.item.id.clone())
+            .chain(result.conflict.iter().flat_map(|conflict| {
+                conflict
+                    .overlaps
+                    .iter()
+                    .map(|overlap| overlap.item.id.clone())
+            })),
         now,
     )
 }
@@ -690,8 +700,14 @@ pub(super) fn for_batch(
         .items
         .iter()
         .filter_map(|item| item.result.as_ref())
-        .flat_map(|result| result.conflict.iter())
-        .flat_map(|conflict| conflict.overlaps.iter())
+        .flat_map(|result| {
+            result.overlaps.iter().chain(
+                result
+                    .conflict
+                    .iter()
+                    .flat_map(|conflict| conflict.overlaps.iter()),
+            )
+        })
         .map(|overlap| overlap.item.id.clone());
     holders(store, token, ids, now)
 }

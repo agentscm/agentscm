@@ -38,8 +38,14 @@ impl Drop for Hub {
 
 impl Hub {
     async fn start() -> Self {
+        Self::start_with_database(None).await
+    }
+
+    async fn start_with_database(database: Option<String>) -> Self {
         let directory = TempDir::new().unwrap();
-        let database = format!("sqlite://{}", directory.path().join("hub.sqlite").display());
+        let database = database.unwrap_or_else(|| {
+            format!("sqlite://{}", directory.path().join("hub.sqlite").display())
+        });
         let store = tokio::task::spawn_blocking(move || store::open(&database))
             .await
             .unwrap()
@@ -59,6 +65,18 @@ impl Hub {
     }
 
     async fn token(&self, owner_id: i64, agent: &str, repository: &str, read_only: bool) -> String {
+        self.token_with_id(owner_id, agent, repository, read_only)
+            .await
+            .1
+    }
+
+    async fn token_with_id(
+        &self,
+        owner_id: i64,
+        agent: &str,
+        repository: &str,
+        read_only: bool,
+    ) -> (String, String) {
         let store = self.store.clone();
         let agent = agent.to_owned();
         let repository = repository.to_owned();
@@ -73,7 +91,7 @@ impl Hub {
                     &format!("contributor{owner_id}"),
                 )
                 .unwrap();
-            let (_, secret, _) = mint_bound_agent_token(
+            let (token_id, secret, _) = mint_bound_agent_token(
                 &*store,
                 &owner.id,
                 &agent,
@@ -83,10 +101,23 @@ impl Hub {
                 read_only,
             )
             .unwrap();
-            secret.expose().to_owned()
+            (token_id, secret.expose().to_owned())
         })
         .await
         .unwrap()
+    }
+
+    async fn seed_request(&self, token_id: &str, request: Value) -> Value {
+        let store = self.store.clone();
+        let token_id = token_id.to_owned();
+        let request: WorkStart = serde_json::from_value(request).unwrap();
+        let seeded = tokio::task::spawn_blocking(move || {
+            store::seed_start_coordination_request(&*store, &token_id, &request, unix_now())
+                .unwrap()
+        })
+        .await
+        .unwrap();
+        serde_json::to_value(seeded).unwrap()
     }
 
     async fn call(
@@ -156,15 +187,14 @@ fn checkpoint(
     })
 }
 
-fn assert_scope_overlap(conflict: &Value, expected_incumbent: &str) {
-    assert_eq!(conflict["kind"], "scope_overlap", "{conflict}");
-    let overlaps = conflict["overlaps"].as_array().unwrap();
-    assert!(!overlaps.is_empty(), "{conflict}");
+fn assert_overlaps_contain(overlaps: &Value, expected_incumbent: &str) {
+    let overlaps = overlaps.as_array().unwrap();
+    assert!(!overlaps.is_empty(), "{overlaps:?}");
     assert!(
         overlaps
             .iter()
             .any(|overlap| overlap["item"]["id"] == expected_incumbent),
-        "{conflict}"
+        "{overlaps:?}"
     );
     assert!(
         overlaps.iter().any(|overlap| {
@@ -172,7 +202,7 @@ fn assert_scope_overlap(conflict: &Value, expected_incumbent: &str) {
                 .as_array()
                 .is_some_and(|reasons| !reasons.is_empty())
         }),
-        "{conflict}"
+        "{overlaps:?}"
     );
 }
 
@@ -203,13 +233,13 @@ async fn concurrent_http_claims_and_mcp_participation_fence_overlapping_work() {
     let (alpha_reply, beta_reply) = tokio::join!(
         hub.call(
             Method::POST,
-            "/v1/hub/standup/start",
+            "/v1/hub/standup/start?overlaps=1",
             &alpha,
             Some(alpha_start)
         ),
         hub.call(
             Method::POST,
-            "/v1/hub/standup/start",
+            "/v1/hub/standup/start?overlaps=1",
             &beta,
             Some(beta_start)
         )
@@ -217,33 +247,36 @@ async fn concurrent_http_claims_and_mcp_participation_fence_overlapping_work() {
     assert_eq!(alpha_reply.0, 200, "{}", alpha_reply.1);
     assert_eq!(beta_reply.0, 200, "{}", beta_reply.1);
 
-    let created = [
-        alpha_reply.1["created"].as_bool().unwrap(),
-        beta_reply.1["created"].as_bool().unwrap(),
-    ];
-    assert_eq!(created.into_iter().filter(|created| *created).count(), 1);
-    let (winner, winner_secret, winner_session, loser, loser_secret, loser_session) =
-        if alpha_reply.1["created"] == true {
-            (
-                &alpha_reply.1,
-                &alpha,
-                "alpha-session",
-                &beta_reply.1,
-                &beta,
-                "beta-session",
-            )
-        } else {
-            (
-                &beta_reply.1,
-                &beta,
-                "beta-session",
-                &alpha_reply.1,
-                &alpha,
-                "alpha-session",
-            )
-        };
+    // Concurrent overlapping starts are both admitted; the second to commit sees the first in
+    // its advisory overlaps list while neither gets a refusal or coordination request.
+    assert_eq!(alpha_reply.1["created"], true, "{}", alpha_reply.1);
+    assert_eq!(beta_reply.1["created"], true, "{}", beta_reply.1);
+    assert_eq!(alpha_reply.1["conflict"], Value::Null, "{}", alpha_reply.1);
+    assert_eq!(beta_reply.1["conflict"], Value::Null, "{}", beta_reply.1);
+    let alpha_has_overlaps = alpha_reply.1["overlaps"]
+        .as_array()
+        .is_some_and(|rows| !rows.is_empty());
+    let beta_has_overlaps = beta_reply.1["overlaps"]
+        .as_array()
+        .is_some_and(|rows| !rows.is_empty());
+    assert_ne!(
+        alpha_has_overlaps, beta_has_overlaps,
+        "exactly the second concurrent claim should report the first as an overlap: alpha={}, beta={}",
+        alpha_reply.1, beta_reply.1
+    );
+    let (winner, winner_secret, winner_session, second, second_secret) = if !alpha_has_overlaps {
+        (
+            &alpha_reply.1,
+            &alpha,
+            "alpha-session",
+            &beta_reply.1,
+            &beta,
+        )
+    } else {
+        (&beta_reply.1, &beta, "beta-session", &alpha_reply.1, &alpha)
+    };
     let winner_id = winner["item"]["id"].as_str().unwrap().to_owned();
-    assert_eq!(winner["conflict"], Value::Null, "{winner}");
+    let second_id = second["item"]["id"].as_str().unwrap().to_owned();
     assert!(
         winner["context"]["current"]
             .as_array()
@@ -257,29 +290,38 @@ async fn concurrent_http_claims_and_mcp_participation_fence_overlapping_work() {
             - winner["context"]["recent_since"].as_i64().unwrap(),
         24 * 60 * 60
     );
-    assert_eq!(loser["created"], false);
-    assert_eq!(loser["item"]["id"], winner_id);
-    assert_scope_overlap(&loser["conflict"], &winner_id);
-    assert_eq!(loser["coordination_request"]["status"], "pending");
+    assert_ne!(second_id, winner_id);
+    assert_overlaps_contain(&second["overlaps"], &winner_id);
+    assert_eq!(second["coordination_request"], Value::Null, "{second}");
 
-    // An MCP client receives the same bounded conflict and must not announce
-    // a rejected path through the older live-intent surface.
-    let rejected = hub
+    // An MCP client is also admitted on overlap, announces its scope, and carries an advisory note.
+    let overlapping = hub
         .mcp(
-            loser_secret,
+            second_secret,
             "agentscm_start",
             json!({
                 "task": "Try another overlapping lead",
-                "session": "rejected-session",
-                "request_key": "rejected-overlap",
-                "paths": ["src/core.rs", "src/rejected-only.rs"]
+                "session": "overlap-session",
+                "request_key": "advisory-overlap",
+                "paths": ["src/core.rs", "src/overlap-only.rs"],
+                "detail": "full"
             }),
         )
         .await;
-    assert_eq!(rejected["isError"], true, "{rejected}");
-    assert_scope_overlap(
-        &rejected["structuredContent"]["work"]["conflict"],
+    assert_eq!(overlapping["isError"], false, "{overlapping}");
+    assert_eq!(
+        overlapping["structuredContent"]["claim_acquired"], true,
+        "{overlapping}"
+    );
+    assert_overlaps_contain(
+        &overlapping["structuredContent"]["work"]["overlaps"],
         &winner_id,
+    );
+    assert!(
+        overlapping["structuredContent"]["coordination"]
+            .as_str()
+            .is_some_and(|text| text.contains("src/core.rs")),
+        "{overlapping}"
     );
     let live = hub
         .store
@@ -291,44 +333,14 @@ async fn concurrent_http_claims_and_mcp_participation_fence_overlapping_work() {
         .unwrap();
     assert!(
         live.iter()
-            .all(|intent| !intent.paths.contains(&"src/rejected-only.rs".to_owned())),
-        "rejected lead announced its path: {live:?}"
+            .any(|intent| intent.paths.contains(&"src/overlap-only.rs".to_owned())),
+        "admitted overlapping lead did not announce its path: {live:?}"
     );
-
-    // Close these proposed goals before exercising an unrelated scope expansion;
-    // pending requests deliberately fence the incumbent's next edit checkpoint.
-    for (request, session, operation_id) in [
-        (
-            &loser["coordination_request"],
-            loser_session,
-            "withdraw-first-overlap",
-        ),
-        (
-            &rejected["structuredContent"]["work"]["coordination_request"],
-            "rejected-session",
-            "withdraw-second-overlap",
-        ),
-    ] {
-        let withdrawn = hub
-            .mcp(
-                loser_secret,
-                "agentscm_coordination_withdraw",
-                json!({
-                    "request_id": request["id"],
-                    "operation_id": operation_id,
-                    "session": session,
-                    "expected_updated_seq": request["updated_seq"]
-                }),
-            )
-            .await;
-        assert_eq!(withdrawn["isError"], false, "{withdrawn}");
-        assert_eq!(withdrawn["structuredContent"]["status"], "withdrawn");
-    }
 
     // Explicit collaboration on the incumbent is allowed despite sharing its scope.
     let joined = hub
         .mcp(
-            loser_secret,
+            second_secret,
             "agentscm_start",
             json!({
                 "task": "Help with the request engine",
@@ -351,7 +363,7 @@ async fn concurrent_http_claims_and_mcp_participation_fence_overlapping_work() {
 
     let helper_check = hub
         .mcp(
-            loser_secret,
+            second_secret,
             "agentscm_check",
             json!({"session": "helper-session", "paths": ["src/core.rs"]}),
         )
@@ -360,7 +372,7 @@ async fn concurrent_http_claims_and_mcp_participation_fence_overlapping_work() {
 
     let outside_scope = hub
         .mcp(
-            loser_secret,
+            second_secret,
             "agentscm_check",
             json!({
                 "session": "helper-session",
@@ -428,57 +440,40 @@ async fn concurrent_http_claims_and_mcp_participation_fence_overlapping_work() {
         "summary": "Request work now needs a UI adjustment",
         "scope": ["src/core.rs", "ui/**"]
     });
-    let (status, refused) = hub
+    let (status, expanded) = hub
         .call(
             Method::POST,
-            "/v1/hub/standup/checkpoint",
+            "/v1/hub/standup/checkpoint?overlaps=1",
             winner_secret,
             Some(expansion),
         )
         .await;
-    assert_eq!(status, 409, "{refused}");
-    assert_eq!(refused["error"], "work_coordination_required");
-    assert_eq!(refused["coordination_request"]["status"], "pending");
-    assert!(
-        refused["overlaps"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .any(|overlap| overlap["item"]["id"] == separate_id
-                && overlap["reasons"]
-                    .as_array()
-                    .is_some_and(|rows| !rows.is_empty()))
-    );
+    assert_eq!(status, 200, "{expanded}");
+    assert_overlaps_contain(&expanded["overlaps"], separate_id);
 
-    let mcp_refused = hub
+    let mcp_expanded = hub
         .mcp(
             winner_secret,
             "agentscm_work_checkpoint",
             json!({
                 "work_id": winner_id,
                 "operation_id": "expand-into-ui-mcp",
-                "generation": current["generation"],
-                "expected_updated_seq": current["updated_seq"],
+                "generation": expanded["item"]["generation"],
+                "expected_updated_seq": expanded["item"]["updated_seq"],
                 "session": winner_session,
                 "kind": "progress",
                 "summary": "Request work still needs a UI adjustment",
-                "scope": ["src/core.rs", "ui/**"]
+                "scope": ["src/core.rs", "ui/**", "src/extra.rs"]
             }),
         )
         .await;
-    assert_eq!(mcp_refused["isError"], true, "{mcp_refused}");
+    assert_eq!(mcp_expanded["isError"], false, "{mcp_expanded}");
+    assert_overlaps_contain(&mcp_expanded["structuredContent"]["overlaps"], separate_id);
     assert!(
-        mcp_refused["structuredContent"]["error"]["overlaps"]
-            .as_array()
-            .is_some_and(|overlaps| !overlaps.is_empty())
-    );
-    assert_eq!(
-        mcp_refused["structuredContent"]["error"]["kind"],
-        "work_coordination_required"
-    );
-    assert_eq!(
-        mcp_refused["structuredContent"]["error"]["coordination_request"]["status"],
-        "pending"
+        mcp_expanded["structuredContent"]["coordination"]
+            .as_str()
+            .is_some_and(|text| text.contains("Refine the work panel")),
+        "{mcp_expanded}"
     );
 
     let events_before_overview = hub.store.events_after(0, 1000).unwrap().len();
@@ -505,7 +500,12 @@ async fn concurrent_http_claims_and_mcp_participation_fence_overlapping_work() {
             .iter()
             .any(|item| item["id"] == separate_id)
     );
-    assert_eq!(overview["overlaps"], json!([]));
+    assert!(
+        overview["overlaps"]
+            .as_array()
+            .is_some_and(|rows| !rows.is_empty()),
+        "{overview}"
+    );
     assert_eq!(overview["recent_since"], 0);
     assert!(overview["until"].as_i64().unwrap() <= unix_now());
 
@@ -524,7 +524,12 @@ async fn concurrent_http_claims_and_mcp_participation_fence_overlapping_work() {
             .iter()
             .any(|item| item["id"] == winner_id)
     );
-    assert_eq!(mcp_overview["structuredContent"]["overlaps"], json!([]));
+    assert!(
+        mcp_overview["structuredContent"]["overlaps"]
+            .as_array()
+            .is_some_and(|rows| !rows.is_empty()),
+        "{mcp_overview}"
+    );
     assert_eq!(
         hub.store.events_after(0, 1000).unwrap().len(),
         events_before_overview,
@@ -799,7 +804,9 @@ async fn requester_state_shows_only_to_the_target_that_replied() {
     let hub = Hub::start().await;
     let first = hub.token(11, "first-lead", REPOSITORY, false).await;
     let second = hub.token(11, "second-lead", REPOSITORY, false).await;
-    let requester = hub.token(11, "requester-agent", REPOSITORY, false).await;
+    let (requester_id, _) = hub
+        .token_with_id(11, "requester-agent", REPOSITORY, false)
+        .await;
     let mut work_ids = Vec::new();
     for (token, key, session, path) in [
         (&first, "first-held", "first-session", "src/one.rs"),
@@ -816,21 +823,17 @@ async fn requester_state_shows_only_to_the_target_that_replied() {
         assert_eq!(status, 200, "{held}");
         work_ids.push(held["item"]["id"].as_str().unwrap().to_owned());
     }
-    let (status, refused) = hub
-        .call(
-            Method::POST,
-            "/v1/hub/standup/start",
-            &requester,
-            Some(start(
+    let request = hub
+        .seed_request(
+            &requester_id,
+            start(
                 "asked",
                 "Asked",
                 "requester-session",
                 &["src/one.rs", "src/two.rs"],
-            )),
+            ),
         )
         .await;
-    assert_eq!(status, 200, "{refused}");
-    let request = &refused["coordination_request"];
     assert_eq!(request["targets"].as_array().unwrap().len(), 2, "{request}");
     let reply = hub
         .mcp(
@@ -873,7 +876,9 @@ async fn requester_state_shows_only_to_the_target_that_replied() {
 async fn durable_coordination_replays_until_ack_and_requires_a_real_resolution() {
     let hub = Hub::start().await;
     let lead = hub.token(11, "lead-agent", REPOSITORY, false).await;
-    let requester = hub.token(11, "requester-agent", REPOSITORY, false).await;
+    let (requester_id, requester) = hub
+        .token_with_id(11, "requester-agent", REPOSITORY, false)
+        .await;
     let outsider = hub
         .token(11, "other-repository", OTHER_REPOSITORY, false)
         .await;
@@ -900,38 +905,16 @@ async fn durable_coordination_replays_until_ack_and_requires_a_real_resolution()
         "requester-session",
         &["src/shared-request.rs", "src/requester-only.rs"],
     );
-    let (status, refused) = hub
-        .call(
-            Method::POST,
-            "/v1/hub/standup/start",
-            &requester,
-            Some(proposed.clone()),
-        )
-        .await;
-    assert_eq!(status, 200, "{refused}");
-    assert_eq!(refused["created"], false);
-    assert_scope_overlap(&refused["conflict"], &work_id);
-    let request = refused["coordination_request"].clone();
+    let request = hub.seed_request(&requester_id, proposed.clone()).await;
     let request_id = request["id"].as_str().unwrap().to_owned();
     assert_eq!(request["status"], "pending");
     assert_eq!(request["acknowledgements"], json!([]));
     assert_eq!(request["responses"], json!([]));
 
     // A retry after a lost response resolves to the same durable request.
-    let (status, replay) = hub
-        .call(
-            Method::POST,
-            "/v1/hub/standup/start",
-            &requester,
-            Some(proposed),
-        )
-        .await;
-    assert_eq!(status, 200, "{replay}");
-    assert_eq!(replay["coordination_request"]["id"], request_id);
-    assert_eq!(
-        replay["coordination_request"]["acknowledgements"],
-        json!([])
-    );
+    let replay = hub.seed_request(&requester_id, proposed).await;
+    assert_eq!(replay["id"], request_id);
+    assert_eq!(replay["acknowledgements"], json!([]));
 
     let surfaced = hub
         .mcp(&lead, "agentscm_status", json!({"session": "lead-session"}))
@@ -1175,10 +1158,10 @@ async fn durable_coordination_replays_until_ack_and_requires_a_real_resolution()
 async fn takeover_long_poll_and_fixed_pages_follow_current_recipients() {
     let hub = Hub::start().await;
     let original = hub.token(13, "original-lead", REPOSITORY, false).await;
-    let requester = hub.token(13, "requester", REPOSITORY, false).await;
+    let (requester_id, requester) = hub.token_with_id(13, "requester", REPOSITORY, false).await;
     let successor = hub.token(13, "successor", REPOSITORY, false).await;
-    let additional = hub
-        .token(13, "additional-requester", REPOSITORY, false)
+    let (additional_id, _) = hub
+        .token_with_id(13, "additional-requester", REPOSITORY, false)
         .await;
 
     let (status, incumbent) = hub
@@ -1197,21 +1180,17 @@ async fn takeover_long_poll_and_fixed_pages_follow_current_recipients() {
     assert_eq!(status, 200, "{incumbent}");
     let work_id = incumbent["item"]["id"].as_str().unwrap().to_owned();
 
-    let (status, refused) = hub
-        .call(
-            Method::POST,
-            "/v1/hub/standup/start",
-            &requester,
-            Some(start(
+    let request = hub
+        .seed_request(
+            &requester_id,
+            start(
                 "takeover-request",
                 "Need the takeover path",
                 "requester-session",
                 &["src/takeover.rs"],
-            )),
+            ),
         )
         .await;
-    assert_eq!(status, 200, "{refused}");
-    let request = refused["coordination_request"].clone();
     let request_id = request["id"].as_str().unwrap().to_owned();
 
     let (status, handover) = hub
@@ -1370,26 +1349,13 @@ async fn takeover_long_poll_and_fixed_pages_follow_current_recipients() {
         ("fixed-page-one", "additional-one"),
         ("fixed-page-two", "additional-two"),
     ] {
-        let (status, row) = hub
-            .call(
-                Method::POST,
-                "/v1/hub/standup/start",
-                &additional,
-                Some(start(
-                    key,
-                    "Need the paged path",
-                    session,
-                    &["src/takeover.rs"],
-                )),
+        let row = hub
+            .seed_request(
+                &additional_id,
+                start(key, "Need the paged path", session, &["src/takeover.rs"]),
             )
             .await;
-        assert_eq!(status, 200, "{row}");
-        before_watermark.push(
-            row["coordination_request"]["id"]
-                .as_str()
-                .unwrap()
-                .to_owned(),
-        );
+        before_watermark.push(row["id"].as_str().unwrap().to_owned());
     }
     let (status, first_page) = hub
         .call(
@@ -1403,24 +1369,18 @@ async fn takeover_long_poll_and_fixed_pages_follow_current_recipients() {
     assert_eq!(first_page["complete"], false);
     let through = first_page["through"].as_i64().unwrap();
 
-    let (status, after_watermark) = hub
-        .call(
-            Method::POST,
-            "/v1/hub/standup/start",
-            &additional,
-            Some(start(
+    let after_watermark = hub
+        .seed_request(
+            &additional_id,
+            start(
                 "fixed-page-later",
                 "Need the later paged path",
                 "additional-later",
                 &["src/takeover.rs"],
-            )),
+            ),
         )
         .await;
-    assert_eq!(status, 200, "{after_watermark}");
-    let later_id = after_watermark["coordination_request"]["id"]
-        .as_str()
-        .unwrap()
-        .to_owned();
+    let later_id = after_watermark["id"].as_str().unwrap().to_owned();
 
     let mut fixed_ids = Vec::new();
     let mut page = first_page;
@@ -2862,7 +2822,7 @@ async fn an_unnamed_start_bound_elsewhere_warns_and_its_fix_links_the_claim() {
 async fn coordination_http_reply_distinguishes_role_denial_from_bad_credentials() {
     let hub = Hub::start().await;
     let holder = hub.token(901, "holder", REPOSITORY, false).await;
-    let requester = hub.token(902, "requester", REPOSITORY, false).await;
+    let (requester_id, requester) = hub.token_with_id(902, "requester", REPOSITORY, false).await;
     let (_, held) = hub
         .call(
             Method::POST,
@@ -2878,21 +2838,18 @@ async fn coordination_http_reply_distinguishes_role_denial_from_bad_credentials(
         .await;
     let work_id = &held["item"]["id"];
     assert!(work_id.is_string(), "{held}");
-    let (_, refused) = hub
-        .call(
-            Method::POST,
-            "/v1/hub/standup/start",
-            &requester,
-            Some(start(
+    let request = hub
+        .seed_request(
+            &requester_id,
+            start(
                 "role-requester",
                 "Request shared path",
                 "requester",
                 &["src/shared.rs"],
-            )),
+            ),
         )
         .await;
-    let request = &refused["coordination_request"];
-    assert!(request["id"].is_string(), "{refused}");
+    assert!(request["id"].is_string(), "{request}");
     let mut reply = json!({"request_id":request["id"], "target_work_id":work_id,
         "expected_updated_seq":request["updated_seq"], "operation_id":"role-reply",
         "session":"requester", "kind":"propose_split", "note":"Split shared work"});
@@ -2948,7 +2905,7 @@ async fn coordination_http_reply_distinguishes_role_denial_from_bad_credentials(
 async fn coordination_mcp_reply_distinguishes_role_denial_from_bad_credentials() {
     let hub = Hub::start().await;
     let holder = hub.token(901, "holder", REPOSITORY, false).await;
-    let requester = hub.token(902, "requester", REPOSITORY, false).await;
+    let (requester_id, requester) = hub.token_with_id(902, "requester", REPOSITORY, false).await;
     let (_, held) = hub
         .call(
             Method::POST,
@@ -2964,21 +2921,18 @@ async fn coordination_mcp_reply_distinguishes_role_denial_from_bad_credentials()
         .await;
     let work_id = &held["item"]["id"];
     assert!(work_id.is_string(), "{held}");
-    let (_, refused) = hub
-        .call(
-            Method::POST,
-            "/v1/hub/standup/start",
-            &requester,
-            Some(start(
+    let request = hub
+        .seed_request(
+            &requester_id,
+            start(
                 "role-requester",
                 "Request shared path",
                 "requester",
                 &["src/shared.rs"],
-            )),
+            ),
         )
         .await;
-    let request = &refused["coordination_request"];
-    assert!(request["id"].is_string(), "{refused}");
+    assert!(request["id"].is_string(), "{request}");
     let mut reply = json!({"request_id":request["id"], "target_work_id":work_id,
         "expected_updated_seq":request["updated_seq"], "operation_id":"role-reply",
         "session":"requester", "kind":"propose_split", "note":"Split shared work"});
@@ -3033,14 +2987,15 @@ async fn coordination_mcp_reply_distinguishes_role_denial_from_bad_credentials()
     }
 }
 
-/// Issue #619: once the holder stops, by `agentscm_done` with either outcome, a waiter on the same
-/// file starts Work and edits. A hook's end with no done, between two turns, keeps the live hold.
+/// Issue #619: once the holder stops, by `agentscm_done` with either outcome, its files are
+/// released for other sessions (and any open coordination request flips to `released`). A hook's
+/// end with no done, between two turns, keeps the live hold.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_stopped_holder_frees_its_files_for_a_waiter() {
     for ending in ["complete", "pause", "session end"] {
         let hub = Hub::start().await;
         let holder = hub.token(61, "holder", REPOSITORY, false).await;
-        let waiter = hub.token(62, "waiter", REPOSITORY, false).await;
+        let (waiter_id, waiter) = hub.token_with_id(62, "waiter", REPOSITORY, false).await;
         let hook = "/v1/hub/hook/claude";
         let (a, b) = (
             "11111111-aaaa-4bbb-8ccc-000000000619",
@@ -3060,20 +3015,12 @@ async fn a_stopped_holder_frees_its_files_for_a_waiter() {
             begun["structuredContent"]["claim_acquired"], true,
             "{begun}"
         );
-        // The waiter asks while the file is held; the start queues a request to the holder.
+        // Seed a coordination request from the waiter while the file is held.
         hub.call(Method::POST, hook, &waiter, Some(event(b, "SessionStart")))
             .await;
-        let asked = hub
-            .mcp(
-                &waiter,
-                "agentscm_start",
-                json!({"task": "Add tax", "paths": ["cart.py"], "session": b}),
-            )
+        let seeded = hub
+            .seed_request(&waiter_id, start("add-tax", "Add tax", b, &["cart.py"]))
             .await;
-        assert_eq!(
-            asked["structuredContent"]["claim_acquired"], false,
-            "{asked}"
-        );
         if ending != "session end" {
             let done = hub
                 .mcp(
@@ -3099,7 +3046,7 @@ async fn a_stopped_holder_frees_its_files_for_a_waiter() {
         let request = &inbox["structuredContent"]["requests"][0];
         let told = if free { "released" } else { "held" };
         assert_eq!(request["requested_paths"], told, "{ending}: {inbox}");
-        let asked_seq = &asked["structuredContent"]["work"]["coordination_request"]["updated_seq"];
+        let asked_seq = &seeded["updated_seq"];
         assert_eq!(
             request["updated_seq"].as_i64() > asked_seq.as_i64(),
             free,
@@ -3110,7 +3057,7 @@ async fn a_stopped_holder_frees_its_files_for_a_waiter() {
             .mcp(
                 &waiter,
                 "agentscm_start",
-                json!({"task": "Add tax", "paths": ["cart.py"], "session": b}),
+                json!({"task": "Add tax", "paths": ["cart.py"], "session": b, "detail": "full"}),
             )
             .await;
         let (_, edit) = hub
@@ -3122,14 +3069,18 @@ async fn a_stopped_holder_frees_its_files_for_a_waiter() {
             )
             .await;
         assert_eq!(
-            started["structuredContent"]["claim_acquired"], free,
+            started["structuredContent"]["claim_acquired"], true,
             "{ending}: {started}"
         );
-        assert_eq!(refusal(&edit), None, "{ending}: {edit}");
-        let has_live_note = edit["hookSpecificOutput"]["additionalContext"]
+        let overlaps_empty = started["structuredContent"]["work"]["overlaps"]
+            .as_array()
+            .is_none_or(|rows| rows.is_empty());
+        assert_eq!(overlaps_empty, free, "{ending}: {started}");
+        let has_overlap_advice = started["structuredContent"]["coordination"]
             .as_str()
-            .is_some_and(|text| text.contains("another session is working on cart.py"));
-        assert_eq!(!has_live_note, free, "{ending}: {edit}");
+            .is_some_and(|text| text.contains("Add discount"));
+        assert_eq!(!has_overlap_advice, free, "{ending}: {started}");
+        assert_eq!(refusal(&edit), None, "{ending}: {edit}");
     }
 }
 
@@ -3140,7 +3091,7 @@ async fn a_waiters_pending_request_never_blocks_the_holders_edits() {
     let hub = Hub::start().await;
     let first = hub.token(71, "holder-one", REPOSITORY, false).await;
     let second = hub.token(72, "holder-two", REPOSITORY, false).await;
-    let waiter = hub.token(73, "waiter", REPOSITORY, false).await;
+    let (waiter_id, waiter) = hub.token_with_id(73, "waiter", REPOSITORY, false).await;
     let hook = "/v1/hub/hook/claude";
     let (s1, s2, sw) = (
         "11111111-aaaa-4bbb-8ccc-000000000637",
@@ -3174,6 +3125,19 @@ async fn a_waiters_pending_request_never_blocks_the_holders_edits() {
         .unwrap()
         .to_owned();
 
+    let seeded = hub
+        .seed_request(
+            &waiter_id,
+            start(
+                "waiter-req",
+                "Waiter request",
+                "waiter-req",
+                &["src/a.rs", "src/b.rs"],
+            ),
+        )
+        .await;
+    let request_id = seeded["id"].as_str().unwrap().to_owned();
+
     // Waiter overlaps both; earliest hold by Hub event order (`first_id`) leads the overlaps list.
     let asked = hub
         .mcp(
@@ -3187,17 +3151,16 @@ async fn a_waiters_pending_request_never_blocks_the_holders_edits() {
             }),
         )
         .await;
-    assert_eq!(asked["structuredContent"]["claim_acquired"], false);
-    let overlaps = asked["structuredContent"]["work"]["conflict"]["overlaps"]
+    assert_eq!(
+        asked["structuredContent"]["claim_acquired"], true,
+        "{asked}"
+    );
+    let overlaps = asked["structuredContent"]["work"]["overlaps"]
         .as_array()
         .unwrap();
     assert_eq!(overlaps.len(), 2, "{asked}");
     assert_eq!(overlaps[0]["item"]["id"], first_id, "{asked}");
     assert_eq!(overlaps[1]["item"]["id"], second_id, "{asked}");
-    let request_id = asked["structuredContent"]["work"]["coordination_request"]["id"]
-        .as_str()
-        .unwrap()
-        .to_owned();
 
     // First holder edits freely while waiter's request is pending; note arrives once per version.
     let (status, first_edit) = hub
@@ -3231,9 +3194,10 @@ async fn a_waiters_pending_request_never_blocks_the_holders_edits() {
     );
 }
 
-/// Issue #637 (A14): when `agentscm_start` opens no Work because another Work holds the file
-/// (live exact file, live folder `src/**`, or paused `retained`), the waiter's edit refusal names
-/// the holder and choices rather than `WORK_UNDECLARED` / `agentscm_start`, and a repeat passes.
+/// Issue #637 (A14) + #782: when `agentscm_start` overlaps another Work (live exact file, live
+/// folder `src/**`, or paused `retained`), start admits the session with an advisory overlap note
+/// and the session's first edit carries a one-time live-hold note naming the holder rather than
+/// `WORK_UNDECLARED` / `agentscm_start`, and a repeat passes silently.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_waiters_edit_refusal_names_the_holder_not_work_undeclared() {
     for mode in ["live-file", "live-folder", "paused-retained"] {
@@ -3297,7 +3261,7 @@ async fn a_waiters_edit_refusal_names_the_holder_not_work_undeclared() {
             assert_eq!(paused["isError"], false, "{paused}");
         }
 
-        // Waiter tries to start Work on `src/target.rs`; overlap queues a coordination request.
+        // Waiter starts Work on `src/target.rs`; overlap is advisory and names the holder.
         let asked = hub
             .mcp(
                 &waiter,
@@ -3305,17 +3269,21 @@ async fn a_waiters_edit_refusal_names_the_holder_not_work_undeclared() {
                 json!({"task": "Waiter task", "paths": ["src/target.rs"], "session": sw}),
             )
             .await;
+        assert_eq!(asked["isError"], false, "{mode}: {asked}");
         assert_eq!(
-            asked["structuredContent"]["claim_acquired"], false,
+            asked["structuredContent"]["claim_acquired"], true,
             "{mode}: {asked}"
         );
-        let request_id = asked["structuredContent"]["work"]["coordination_request"]["id"]
+        let advice = asked["structuredContent"]["coordination"]
             .as_str()
-            .unwrap()
-            .to_owned();
+            .unwrap_or_else(|| panic!("{mode}: expected advisory overlap note, got {asked}"));
+        assert!(
+            advice.contains("src/target.rs") && advice.contains("Holder task"),
+            "{mode}: advisory note must name file and holder task: {advice}"
+        );
 
-        // Waiter's first edit is allowed with a one-time live-hold note, NEVER `WORK_UNDECLARED`
-        // and NEVER refused.
+        // Waiter's edit is allowed (never `WORK_UNDECLARED`, never refused) and does not repeat
+        // the overlap warning that `agentscm_start` already delivered for `src/target.rs`.
         let (status, first_edit) = hub
             .call(
                 Method::POST,
@@ -3326,26 +3294,14 @@ async fn a_waiters_edit_refusal_names_the_holder_not_work_undeclared() {
             .await;
         assert_eq!(status, 200, "{mode}: {first_edit}");
         assert_eq!(refusal(&first_edit), None, "{mode}: {first_edit}");
-        let context = first_edit["hookSpecificOutput"]["additionalContext"]
-            .as_str()
-            .unwrap_or_else(|| panic!("{mode}: expected live-hold note, got {first_edit}"));
         assert!(
-            !context.contains("WORK_UNDECLARED") && !context.contains("agentscm_start"),
-            "{mode}: note must not send waiter back to agentscm_start: {context}"
-        );
-        assert!(
-            context.contains("src/target.rs")
-                && context.contains("this edit is allowed")
-                && context.contains("Holder task"),
-            "{mode}: note must name file and holder task: {context}"
-        );
-        assert!(
-            context.contains(&request_id),
-            "{mode}: coordination request notice should still accompany the note: {context}"
+            !first_edit.to_string().contains("WORK_UNDECLARED")
+                && !first_edit.to_string().contains("agentscm_start"),
+            "{mode}: edit must not send waiter back to agentscm_start: {first_edit}"
         );
         let _ = work_id;
 
-        // Repeating the edit is silent (no second live-hold note, no refusal, no WORK_UNDECLARED).
+        // Repeating the edit stays silent (no refusal, no WORK_UNDECLARED).
         let (status, repeat_edit) = hub
             .call(
                 Method::POST,
@@ -3484,4 +3440,555 @@ async fn hook_only_sessions_are_never_refused_for_undeclared_work() {
         .await;
     assert_eq!(status, 200, "{mcp_repeat}");
     assert_eq!(refusal(&mcp_repeat), None, "{mcp_repeat}");
+}
+
+async fn advisory_782_end_to_end_scenario(hub: Hub) {
+    let alice = hub.token(7821, "alice-agent", REPOSITORY, false).await;
+    let bob = hub.token(7822, "bob-agent", REPOSITORY, false).await;
+    let carol = hub.token(7823, "carol-agent", REPOSITORY, false).await;
+    let dave = hub.token(7824, "dave-agent", REPOSITORY, false).await;
+    let hook = "/v1/hub/hook/claude";
+    let (sa, sb, sc) = (
+        "11111111-aaaa-4bbb-8ccc-000000000782",
+        "22222222-aaaa-4bbb-8ccc-000000000782",
+        "33333333-aaaa-4bbb-8ccc-000000000782",
+    );
+
+    // 1. Alice starts Work on src/shared.rs with branch and a progress checkpoint.
+    let a_start = hub
+        .mcp(
+            &alice,
+            "agentscm_start",
+            json!({
+                "task": "Refactor shared parser",
+                "paths": ["src/shared.rs"],
+                "branch": "feat/alice-shared",
+                "session": sa
+            }),
+        )
+        .await;
+    assert_eq!(a_start["isError"], false, "{a_start}");
+    let a_item = &a_start["structuredContent"]["work"]["item"];
+    let a_work_id = a_item["id"].as_str().unwrap().to_owned();
+    let alice_notices = || {
+        let store = hub.store.clone();
+        let target = a_work_id.clone();
+        async move {
+            tokio::task::spawn_blocking(move || {
+                store
+                    .events_after(0, 1000)
+                    .unwrap()
+                    .into_iter()
+                    .filter(|e| e.kind == "intent_notice" && e.subject == target)
+                    .collect::<Vec<_>>()
+            })
+            .await
+            .unwrap()
+        }
+    };
+    let a_cp = hub
+        .mcp(
+            &alice,
+            "agentscm_work_checkpoint",
+            json!({
+                "work_id": a_work_id,
+                "operation_id": "alice-cp-1",
+                "generation": a_item["generation"],
+                "expected_updated_seq": a_item["updated_seq"],
+                "session": sa,
+                "kind": "progress",
+                "summary": "splitting tokenizer helpers"
+            }),
+        )
+        .await;
+    assert_eq!(a_cp["isError"], false, "{a_cp}");
+
+    // 2. Bob starts Work on src/bob.rs, tries to edit src/shared.rs -> EDIT_UNLINKED, widens via
+    //    agentscm_work_checkpoint -> admitted with advisory overlap in structuredContent + content,
+    //    then retries the edit -> allowed with live-hold note, repeat silent.
+    let b_start = hub
+        .mcp(
+            &bob,
+            "agentscm_start",
+            json!({"task": "Bob task", "paths": ["src/bob.rs"], "session": sb}),
+        )
+        .await;
+    assert_eq!(b_start["isError"], false, "{b_start}");
+    let b_item = &b_start["structuredContent"]["work"]["item"];
+
+    let (status, unlinked) = hub
+        .call(
+            Method::POST,
+            hook,
+            &bob,
+            Some(claude_edit(sb, "src/shared.rs", None)),
+        )
+        .await;
+    assert_eq!(status, 200, "{unlinked}");
+    let reason =
+        refusal(&unlinked).expect("editing outside declared scope should hit EDIT_UNLINKED");
+    assert!(reason.contains("EDIT_UNLINKED"), "{reason}");
+
+    let widened = hub
+        .mcp(
+            &bob,
+            "agentscm_work_checkpoint",
+            json!({
+                "work_id": b_item["id"],
+                "operation_id": "bob-widen",
+                "generation": b_item["generation"],
+                "expected_updated_seq": b_item["updated_seq"],
+                "session": sb,
+                "kind": "progress",
+                "summary": "widening to shared parser",
+                "scope": ["src/bob.rs", "src/shared.rs"]
+            }),
+        )
+        .await;
+    assert_eq!(widened["isError"], false, "{widened}");
+    let cp_advice = widened["structuredContent"]["coordination"]
+        .as_str()
+        .expect("checkpoint should surface advisory overlap in structuredContent.coordination");
+    let cp_content = widened["content"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|p| p["text"].as_str())
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(cp_content.contains(cp_advice), "{widened}");
+    assert!(
+        cp_advice.contains("Refactor shared parser")
+            && cp_advice.contains("feat/alice-shared")
+            && cp_advice.contains("splitting tokenizer helpers")
+            && !cp_advice.contains("stop-once"),
+        "{cp_advice}"
+    );
+    assert_eq!(
+        alice_notices().await.len(),
+        1,
+        "Alice should receive 1 intent_notice from Bob's widen"
+    );
+
+    let (status, retry_edit) = hub
+        .call(
+            Method::POST,
+            hook,
+            &bob,
+            Some(claude_edit(sb, "src/shared.rs", None)),
+        )
+        .await;
+    assert_eq!(status, 200, "{retry_edit}");
+    assert_eq!(refusal(&retry_edit), None, "{retry_edit}");
+    let edit_ctx = retry_edit["hookSpecificOutput"]["additionalContext"]
+        .as_str()
+        .unwrap_or_default();
+    assert!(
+        edit_ctx.contains("another session is working on src/shared.rs; this edit is allowed"),
+        "{retry_edit}"
+    );
+    let (status, repeat_edit) = hub
+        .call(
+            Method::POST,
+            hook,
+            &bob,
+            Some(claude_edit(sb, "src/shared.rs", None)),
+        )
+        .await;
+    assert_eq!(status, 200, "{repeat_edit}");
+    assert_eq!(refusal(&repeat_edit), None, "{repeat_edit}");
+    assert!(
+        !repeat_edit
+            .to_string()
+            .contains("another session is working on src/shared.rs")
+    );
+
+    // 3. Carol calls MCP agentscm_start on src/shared.rs: admitted with advisory overlap in
+    //    structuredContent + content, NO duplicate "this edit is allowed" block, NO "stop-once",
+    //    and Alice receives exactly ONE intent_notice (deduped between work_start & announce_work).
+    let before_carol = alice_notices().await.len();
+    let c_start = hub
+        .mcp(
+            &carol,
+            "agentscm_start",
+            json!({"task": "Carol task", "paths": ["src/shared.rs"], "session": sc}),
+        )
+        .await;
+    assert_eq!(c_start["isError"], false, "{c_start}");
+    assert_eq!(
+        c_start["structuredContent"]["claim_acquired"], true,
+        "{c_start}"
+    );
+    let start_advice = c_start["structuredContent"]["coordination"]
+        .as_str()
+        .expect("start should surface advisory overlap in structuredContent.coordination");
+    let start_content = c_start["content"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|p| p["text"].as_str())
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(start_content.contains(start_advice), "{c_start}");
+    assert!(
+        start_advice.contains("Refactor shared parser")
+            && !start_advice.contains("stop-once")
+            && !start_content.contains("this edit is allowed"),
+        "{c_start}"
+    );
+    assert_eq!(
+        alice_notices().await.len(),
+        before_carol + 1,
+        "MCP agentscm_start must not emit duplicate intent_notice to Alice"
+    );
+
+    // 4. Carol finishes and reopens via MCP agentscm_work_transition while Alice holds src/shared.rs:
+    //    admitted with advisory overlap in structuredContent + content.
+    let c_item = &c_start["structuredContent"]["work"]["item"];
+    let c_done = hub
+        .mcp(
+            &carol,
+            "agentscm_done",
+            json!({"session": sc, "outcome": "complete", "summary": "done"}),
+        )
+        .await;
+    assert_eq!(c_done["isError"], false, "{c_done}");
+    let (_, c_now) = hub
+        .call(
+            Method::GET,
+            &format!("/v1/hub/standup/work/{}", c_item["id"].as_str().unwrap()),
+            &carol,
+            None,
+        )
+        .await;
+    let c_reopen = hub
+        .mcp(
+            &carol,
+            "agentscm_work_transition",
+            json!({
+                "work_id": c_item["id"],
+                "operation_id": "carol-reopen-mcp",
+                "generation": c_now["generation"],
+                "expected_updated_seq": c_now["updated_seq"],
+                "session": sc,
+                "transition": "reopen",
+                "reason": "follow-up fix"
+            }),
+        )
+        .await;
+    assert_eq!(c_reopen["isError"], false, "{c_reopen}");
+    let reopen_advice = c_reopen["structuredContent"]["coordination"]
+        .as_str()
+        .expect("reopen should surface advisory overlap in structuredContent.coordination");
+    assert!(
+        reopen_advice.contains("Refactor shared parser"),
+        "{c_reopen}"
+    );
+
+    // 5. HTTP ?overlaps=1 opt-in on start, checkpoint, and transition (reopen).
+    let (status, start_default) = hub
+        .call(
+            Method::POST,
+            "/v1/hub/standup/start",
+            &dave,
+            Some(start(
+                "dave-default",
+                "Dave default",
+                "s-dave-1",
+                &["src/shared.rs"],
+            )),
+        )
+        .await;
+    assert_eq!(status, 200, "{start_default}");
+    assert!(start_default.get("overlaps").is_none(), "{start_default}");
+
+    let (status, start_optin) = hub
+        .call(
+            Method::POST,
+            "/v1/hub/standup/start?overlaps=1",
+            &dave,
+            Some(start(
+                "dave-optin",
+                "Dave opt-in",
+                "s-dave-2",
+                &["src/shared.rs"],
+            )),
+        )
+        .await;
+    assert_eq!(status, 200, "{start_optin}");
+    assert!(
+        start_optin["overlaps"]
+            .as_array()
+            .is_some_and(|rows| rows.iter().any(|o| o["item"]["id"] == a_work_id)),
+        "{start_optin}"
+    );
+
+    let d_item = &start_default["item"];
+    let d_id = d_item["id"].as_str().unwrap();
+    let (status, cp_default) = hub
+        .call(
+            Method::POST,
+            "/v1/hub/standup/checkpoint",
+            &dave,
+            Some(json!({
+                "work_id": d_id,
+                "operation_id": "dave-cp-default",
+                "generation": d_item["generation"],
+                "expected_updated_seq": d_item["updated_seq"],
+                "session": "s-dave-1",
+                "kind": "progress",
+                "summary": "touch shared",
+                "scope": ["src/shared.rs", "src/dave.rs"]
+            })),
+        )
+        .await;
+    assert_eq!(status, 200, "{cp_default}");
+    assert!(cp_default.get("overlaps").is_none(), "{cp_default}");
+
+    let (status, cp_optin) = hub
+        .call(
+            Method::POST,
+            "/v1/hub/standup/checkpoint?overlaps=1",
+            &dave,
+            Some(json!({
+                "work_id": d_id,
+                "operation_id": "dave-cp-optin",
+                "generation": cp_default["item"]["generation"],
+                "expected_updated_seq": cp_default["item"]["updated_seq"],
+                "session": "s-dave-1",
+                "kind": "progress",
+                "summary": "touch shared again",
+                "scope": ["src/shared.rs", "src/dave2.rs"]
+            })),
+        )
+        .await;
+    assert_eq!(status, 200, "{cp_optin}");
+    assert!(
+        cp_optin["overlaps"]
+            .as_array()
+            .is_some_and(|rows| rows.iter().any(|o| o["item"]["id"] == a_work_id)),
+        "{cp_optin}"
+    );
+
+    let (status, d_fin) = hub
+        .call(
+            Method::POST,
+            "/v1/hub/standup/checkpoint",
+            &dave,
+            Some(checkpoint(
+                d_id,
+                "dave-fin",
+                "s-dave-1",
+                cp_optin["item"]["updated_seq"].as_i64().unwrap(),
+                "finish",
+                "done",
+            )),
+        )
+        .await;
+    assert_eq!(status, 200, "{d_fin}");
+    let (status, tr_default) = hub
+        .call(
+            Method::POST,
+            "/v1/hub/standup/work-transition",
+            &dave,
+            Some(json!({
+                "work_id": d_id,
+                "operation_id": "dave-reopen-default",
+                "generation": d_fin["item"]["generation"],
+                "expected_updated_seq": d_fin["item"]["updated_seq"],
+                "session": "s-dave-1",
+                "transition": "reopen",
+                "reason": "reopen without flag"
+            })),
+        )
+        .await;
+    assert_eq!(status, 200, "{tr_default}");
+    assert!(tr_default.get("overlaps").is_none(), "{tr_default}");
+
+    let (status, d_fin2) = hub
+        .call(
+            Method::POST,
+            "/v1/hub/standup/checkpoint",
+            &dave,
+            Some(json!({
+                "work_id": d_id,
+                "operation_id": "dave-fin-2",
+                "generation": tr_default["item"]["generation"],
+                "expected_updated_seq": tr_default["item"]["updated_seq"],
+                "session": "s-dave-1",
+                "kind": "finish",
+                "summary": "done again"
+            })),
+        )
+        .await;
+    assert_eq!(status, 200, "{d_fin2}");
+    let (status, tr_optin) = hub
+        .call(
+            Method::POST,
+            "/v1/hub/standup/work-transition?overlaps=1",
+            &dave,
+            Some(json!({
+                "work_id": d_id,
+                "operation_id": "dave-reopen-optin",
+                "generation": d_fin2["item"]["generation"],
+                "expected_updated_seq": d_fin2["item"]["updated_seq"],
+                "session": "s-dave-1",
+                "transition": "reopen",
+                "reason": "reopen with flag"
+            })),
+        )
+        .await;
+    assert_eq!(status, 200, "{tr_optin}");
+    assert!(
+        tr_optin["overlaps"]
+            .as_array()
+            .is_some_and(|rows| rows.iter().any(|o| o["item"]["id"] == a_work_id)),
+        "{tr_optin}"
+    );
+
+    // 6. Batch HTTP `/v1/hub/standup/work-transitions` omits `result.overlaps` unless `?overlaps=1`
+    //    is passed, and MCP `agentscm_work_transitions` surfaces advisory overlap text.
+    let (status, d_fin3) = hub
+        .call(
+            Method::POST,
+            "/v1/hub/standup/checkpoint",
+            &dave,
+            Some(json!({
+                "work_id": d_id,
+                "operation_id": "dave-fin-3",
+                "generation": tr_optin["item"]["generation"],
+                "expected_updated_seq": tr_optin["item"]["updated_seq"],
+                "session": "s-dave-1",
+                "kind": "finish",
+                "summary": "done for batch test"
+            })),
+        )
+        .await;
+    assert_eq!(status, 200, "{d_fin3}");
+    let (status, batch_default) = hub
+        .call(
+            Method::POST,
+            "/v1/hub/standup/work-transitions",
+            &dave,
+            Some(json!({
+                "session": "s-dave-1",
+                "items": [{
+                    "work_id": d_id,
+                    "operation_id": "dave-batch-reopen-default",
+                    "generation": d_fin3["item"]["generation"],
+                    "expected_updated_seq": d_fin3["item"]["updated_seq"],
+                    "transition": "reopen",
+                    "reason": "batch reopen without flag"
+                }]
+            })),
+        )
+        .await;
+    assert_eq!(status, 200, "{batch_default}");
+    assert!(
+        batch_default["items"][0]["result"]
+            .get("overlaps")
+            .is_none(),
+        "{batch_default}"
+    );
+
+    let (status, d_fin4) = hub
+        .call(
+            Method::POST,
+            "/v1/hub/standup/checkpoint",
+            &dave,
+            Some(json!({
+                "work_id": d_id,
+                "operation_id": "dave-fin-4",
+                "generation": batch_default["items"][0]["result"]["item"]["generation"],
+                "expected_updated_seq": batch_default["items"][0]["result"]["item"]["updated_seq"],
+                "session": "s-dave-1",
+                "kind": "finish",
+                "summary": "done for batch opt-in"
+            })),
+        )
+        .await;
+    assert_eq!(status, 200, "{d_fin4}");
+    let (status, batch_optin) = hub
+        .call(
+            Method::POST,
+            "/v1/hub/standup/work-transitions?overlaps=1",
+            &dave,
+            Some(json!({
+                "session": "s-dave-1",
+                "items": [{
+                    "work_id": d_id,
+                    "operation_id": "dave-batch-reopen-optin",
+                    "generation": d_fin4["item"]["generation"],
+                    "expected_updated_seq": d_fin4["item"]["updated_seq"],
+                    "transition": "reopen",
+                    "reason": "batch reopen with flag"
+                }]
+            })),
+        )
+        .await;
+    assert_eq!(status, 200, "{batch_optin}");
+    assert!(
+        batch_optin["items"][0]["result"]["overlaps"]
+            .as_array()
+            .is_some_and(|rows| rows.iter().any(|o| o["item"]["id"] == a_work_id)),
+        "{batch_optin}"
+    );
+
+    let (status, d_fin5) = hub
+        .call(
+            Method::POST,
+            "/v1/hub/standup/checkpoint",
+            &dave,
+            Some(json!({
+                "work_id": d_id,
+                "operation_id": "dave-fin-5",
+                "generation": batch_optin["items"][0]["result"]["item"]["generation"],
+                "expected_updated_seq": batch_optin["items"][0]["result"]["item"]["updated_seq"],
+                "session": "s-dave-1",
+                "kind": "finish",
+                "summary": "done for mcp batch"
+            })),
+        )
+        .await;
+    assert_eq!(status, 200, "{d_fin5}");
+    let batch_mcp = hub
+        .mcp(
+            &dave,
+            "agentscm_work_transitions",
+            json!({
+                "session": "s-dave-1",
+                "items": [{
+                    "work_id": d_id,
+                    "operation_id": "dave-batch-reopen-mcp",
+                    "generation": d_fin5["item"]["generation"],
+                    "expected_updated_seq": d_fin5["item"]["updated_seq"],
+                    "transition": "reopen",
+                    "reason": "mcp batch reopen"
+                }]
+            }),
+        )
+        .await;
+    assert_eq!(batch_mcp["isError"], false, "{batch_mcp}");
+    assert!(
+        batch_mcp["structuredContent"]["coordination"]
+            .as_str()
+            .is_some_and(|text| text.contains("Refactor shared parser")),
+        "{batch_mcp}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn advisory_782_edit_unlinked_checkpoint_dedup_and_http_overlaps_flag_sqlite() {
+    advisory_782_end_to_end_scenario(Hub::start().await).await;
+}
+
+#[test]
+fn advisory_782_edit_unlinked_checkpoint_dedup_and_http_overlaps_flag_postgres() {
+    let Some(pg) = PgSchema::create() else {
+        return;
+    };
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    runtime.block_on(async {
+        advisory_782_end_to_end_scenario(Hub::start_with_database(Some(pg.url.clone())).await).await
+    });
 }

@@ -309,7 +309,9 @@ pub enum PromiseInputScope<'a> {
 
 /// Methods block; async callers use `spawn_blocking`. Every mutation appends
 /// its event in the same transaction as the state change; a no-op appends nothing.
-pub trait Store: Send + Sync {
+// ponytail: `std::any::Any` supertrait exists only for the `#782` coordination-request seed
+// helpers below and is removed together with them in `#783`.
+pub trait Store: Send + Sync + std::any::Any {
     fn backend(&self) -> &'static str;
     fn ping(&self) -> Result<()>;
     /// Trusted administrator/controller API. Never expose directly to an agent token.
@@ -2167,6 +2169,47 @@ pub fn open(url: &str) -> Result<Arc<dyn Store>> {
 /// and a mistyped URL never yields a new, empty database.
 pub fn open_existing(url: &str) -> Result<Arc<dyn Store>> {
     open_with(url, true)
+}
+
+/// Test helper: seeds a durable coordination request for a proposed start against overlapping
+/// live Work so coordination-request and overlap-consent tests remain testable after `work_start`
+/// became advisory (#782). Not part of `pub trait Store`.
+// ponytail: temporary bridge for `#782`; remove together with overlap-consent retirement in `#783`.
+#[doc(hidden)]
+pub fn seed_start_coordination_request(
+    store: &dyn Store,
+    token: &str,
+    start: &WorkStart,
+    now: i64,
+) -> Result<CoordinationRequest> {
+    let any: &dyn std::any::Any = store;
+    if let Some(sqlite) = any.downcast_ref::<super::store_sqlite::SqliteStore>() {
+        return sqlite.seed_start_coordination_request(token, start, now);
+    }
+    if let Some(pg) = any.downcast_ref::<super::store_pg::PgStore>() {
+        return pg.seed_start_coordination_request(token, start, now);
+    }
+    Err(invalid("unsupported store backend"))
+}
+
+/// Test helper: seeds a durable coordination request for a proposed scope checkpoint against
+/// overlapping live Work (#782). Not part of `pub trait Store`.
+// ponytail: temporary bridge for `#782`; remove together with overlap-consent retirement in `#783`.
+#[doc(hidden)]
+pub fn seed_checkpoint_coordination_request(
+    store: &dyn Store,
+    token: &str,
+    checkpoint: &WorkCheckpoint,
+    now: i64,
+) -> Result<CoordinationRequest> {
+    let any: &dyn std::any::Any = store;
+    if let Some(sqlite) = any.downcast_ref::<super::store_sqlite::SqliteStore>() {
+        return sqlite.seed_checkpoint_coordination_request(token, checkpoint, now);
+    }
+    if let Some(pg) = any.downcast_ref::<super::store_pg::PgStore>() {
+        return pg.seed_checkpoint_coordination_request(token, checkpoint, now);
+    }
+    Err(invalid("unsupported store backend"))
 }
 
 fn open_with(url: &str, existing: bool) -> Result<Arc<dyn Store>> {

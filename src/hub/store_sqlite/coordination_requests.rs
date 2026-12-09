@@ -1699,4 +1699,72 @@ impl SqliteStore {
         tx.commit()?;
         Ok(updated)
     }
+
+    pub(crate) fn seed_start_coordination_request(
+        &self,
+        token: &str,
+        start: &WorkStart,
+        now: i64,
+    ) -> Result<CoordinationRequest> {
+        let mut conn = self.conn();
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let who = work_who(&tx, token, now)?;
+        let scope = start.validate(&who)?;
+        let existing = resolve_work(&tx, &who, start, now)?;
+        let (proposal, exclude) = match existing {
+            Some(item) => (
+                CoordinationProposal {
+                    work_id: Some(item.id.clone()),
+                    source: None,
+                    request_key: None,
+                    title: item.title,
+                    scope: item.scope,
+                },
+                Some(item.id),
+            ),
+            None => (
+                CoordinationProposal {
+                    work_id: None,
+                    source: start.source.clone(),
+                    request_key: start.request_key.clone(),
+                    title: start.title.clone(),
+                    scope,
+                },
+                None,
+            ),
+        };
+        let overlaps = work_scope_overlaps(&tx, &who, &proposal.scope, exclude.as_deref(), now)?;
+        let request =
+            create_coordination_request(&tx, &who, &start.session, proposal, &overlaps, now)?;
+        tx.commit()?;
+        Ok(request)
+    }
+
+    pub(crate) fn seed_checkpoint_coordination_request(
+        &self,
+        token: &str,
+        checkpoint: &WorkCheckpoint,
+        now: i64,
+    ) -> Result<CoordinationRequest> {
+        let mut conn = self.conn();
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let who = work_who(&tx, token, now)?;
+        let item = scoped_work(&tx, &who, &checkpoint.work_id, now)?
+            .ok_or_else(|| HubError::Invalid("unknown work item".into()))?;
+        let scope = checkpoint
+            .normalized_scope()?
+            .unwrap_or_else(|| item.scope.clone());
+        let overlaps = work_scope_overlaps(&tx, &who, &scope, Some(&item.id), now)?;
+        let proposal = CoordinationProposal {
+            work_id: Some(item.id),
+            source: None,
+            request_key: None,
+            title: item.title,
+            scope,
+        };
+        let request =
+            create_coordination_request(&tx, &who, &checkpoint.session, proposal, &overlaps, now)?;
+        tx.commit()?;
+        Ok(request)
+    }
 }

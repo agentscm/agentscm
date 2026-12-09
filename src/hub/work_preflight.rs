@@ -3,7 +3,7 @@
 use serde::{Deserialize, Serialize};
 
 use super::catchup::{CatchupMergeObservation, CatchupMergeSource};
-use super::work::{WorkConflictKind, WorkItem, WorkScopeOverlap, WorkStartResult};
+use super::work::{WorkItem, WorkScopeOverlap};
 use super::{HubError, Result};
 
 pub const MAX_PREFLIGHT_MERGES: usize = 50;
@@ -64,6 +64,7 @@ pub enum WorkPreflightReason {
     CheckedMergeUnknown,
     SourceMergeMissing,
     SourceRelationUnknown,
+    // ponytail: no longer produced after `#782`; kept for wire compatibility until `#783`.
     ActiveScopeOverlap,
     /// The stable repository ID has unfinished or explicitly requested Work under an older name.
     RepositoryIdentityRenamed,
@@ -174,45 +175,6 @@ pub(super) fn status(reasons: &[WorkPreflightReason]) -> WorkPreflightStatus {
         WorkPreflightStatus::ClearWithinCheckedWindow
     } else {
         WorkPreflightStatus::ReviewRequired
-    }
-}
-
-/// An explicit new-lead start with a scope overlap must preserve the existing durable
-/// coordination path even when its source preflight is not clear. The caller still receives the
-/// non-clear preflight and no Work claim; exact existing-subject and resume paths retain their
-/// normal admission rules.
-pub(super) fn coordinates_active_scope_overlap(
-    start: &super::work::WorkStart,
-    result: &WorkPreflightResult,
-) -> bool {
-    start.preflight.is_some()
-        && result.status != WorkPreflightStatus::ClearWithinCheckedWindow
-        && result.subject_match.is_none()
-        && result
-            .scope_overlaps
-            .iter()
-            .any(WorkScopeOverlap::unresolved)
-}
-
-/// A non-clear preflight may enter `start_in` only to use its existing coordination protocol.
-/// Refuse every other result before commit, including a future rule change that creates, joins or
-/// takes over Work while the preflight still requires review.
-pub(super) fn require_overlap_coordination(
-    result: &WorkStartResult,
-    preflight: &WorkPreflightResult,
-) -> Result<()> {
-    let scope_conflict = result.conflict.as_ref().is_some_and(|conflict| {
-        conflict.kind == WorkConflictKind::ScopeOverlap && !conflict.overlaps.is_empty()
-    });
-    if !result.created
-        && !result.joined
-        && !result.took_over
-        && scope_conflict
-        && result.coordination_request.is_some()
-    {
-        Ok(())
-    } else {
-        Err(HubError::WorkPreflight(Box::new(preflight.clone())))
     }
 }
 

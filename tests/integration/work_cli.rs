@@ -321,11 +321,16 @@ fn named_overlap_cli_roundtrip_and_dependency_projection() {
     assert!(first.status.success(), "{first:?}");
     let target: serde_json::Value = serde_json::from_slice(&first.stdout).unwrap();
     let second = serde_json::json!({"request_key":"second","title":"Second behavior","session":"second","scope":["src/shared.rs"]});
-    let refused = b.start(&second.to_string());
-    assert!(!refused.status.success());
-    let refused: serde_json::Value = serde_json::from_slice(&refused.stdout).unwrap();
-    let request = &refused["coordination_request"];
-    let grant=a.request("overlap-consent",&serde_json::json!({"request_id":request["id"],"target_work_id":target["item"]["id"],"operation_id":"grant","session":"first","expected_updated_seq":request["updated_seq"],"target_generation":target["item"]["generation"],"target_updated_seq":target["item"]["updated_seq"],"paths":["src/shared.rs"]}).to_string());
+    let second_start: agentscm::hub::work::WorkStart =
+        serde_json::from_value(second.clone()).unwrap();
+    let request = agentscm::hub::store::seed_start_coordination_request(
+        &*hub.store,
+        &b.token_id,
+        &second_start,
+        agentscm::hub::store::unix_now(),
+    )
+    .unwrap();
+    let grant=a.request("overlap-consent",&serde_json::json!({"request_id":request.id,"target_work_id":target["item"]["id"],"operation_id":"grant","session":"first","expected_updated_seq":request.updated_seq,"target_generation":target["item"]["generation"],"target_updated_seq":target["item"]["updated_seq"],"paths":["src/shared.rs"]}).to_string());
     assert!(grant.status.success(), "{grant:?}");
     let grant: serde_json::Value = serde_json::from_slice(&grant.stdout).unwrap();
     let envelope = serde_json::json!({"start":second,"consent_ids":[grant["consent"]["id"]]});

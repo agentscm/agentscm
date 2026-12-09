@@ -262,11 +262,7 @@ struct DependenciesFlag {
 }
 impl DependenciesFlag {
     fn requested(&self) -> Result<bool, ApiError> {
-        match self.dependencies {
-            None | Some(0) => Ok(false),
-            Some(1) => Ok(true),
-            Some(_) => Err(ApiError::invalid()),
-        }
+        parse_flag(self.dependencies)
     }
 }
 
@@ -401,6 +397,7 @@ async fn overlap_start(
                 error
             })
             .map(|mut v| {
+                v.overlaps.clear();
                 if intent {
                     v.holder_intents = Some(work_intent::for_start(
                         &*store,
@@ -443,7 +440,10 @@ async fn overlap_checkpoint(
                 }
                 error
             })
-            .map(|v| shown(v, &principal.owner.id))
+            .map(|mut v| {
+                v.overlaps.clear();
+                shown(v, &principal.owner.id)
+            })
     })
     .await
     .map_err(|mut e| {
@@ -474,11 +474,7 @@ async fn dependency_notices(
 
 impl OperationalFlag {
     fn requested(&self) -> Result<bool, ApiError> {
-        match self.operational {
-            None | Some(0) => Ok(false),
-            Some(1) => Ok(true),
-            Some(_) => Err(ApiError::invalid()),
-        }
+        parse_flag(self.operational)
     }
 }
 
@@ -494,11 +490,41 @@ impl ReclaimedFlag {
     pub(super) fn requested(
         flag: std::result::Result<Query<ReclaimedFlag>, QueryRejection>,
     ) -> Result<bool, ApiError> {
-        match flag.map_err(|_| ApiError::invalid())?.0.reclaimed {
-            None | Some(0) => Ok(false),
-            Some(1) => Ok(true),
-            Some(_) => Err(ApiError::invalid()),
-        }
+        parse_flag(flag.map_err(|_| ApiError::invalid())?.0.reclaimed)
+    }
+}
+
+fn parse_flag(value: Option<u8>) -> Result<bool, ApiError> {
+    match value {
+        None | Some(0) => Ok(false),
+        Some(1) => Ok(true),
+        Some(_) => Err(ApiError::invalid()),
+    }
+}
+
+/// Optional query flags accepted by `/v1/hub/standup/start`.
+#[derive(serde::Deserialize)]
+struct StartFlags {
+    operational: Option<u8>,
+    reclaimed: Option<u8>,
+    overlaps: Option<u8>,
+    dependencies: Option<u8>,
+    intent: Option<u8>,
+}
+
+/// `?overlaps=1` asks for advisory overlapping live Work on `start`, `checkpoint` or `transition`.
+/// Without it the response has no `overlaps` key, so a strict older client decodes it unchanged,
+/// and an older Hub ignores the parameter.
+#[derive(serde::Deserialize)]
+pub(super) struct OverlapsFlag {
+    overlaps: Option<u8>,
+}
+
+impl OverlapsFlag {
+    pub(super) fn requested(
+        flag: std::result::Result<Query<OverlapsFlag>, QueryRejection>,
+    ) -> Result<bool, ApiError> {
+        parse_flag(flag.map_err(|_| ApiError::invalid())?.0.overlaps)
     }
 }
 
@@ -575,19 +601,21 @@ async fn operational_overview(
 }
 
 /// Release, retain, finish or reopen Work as its lead, its owner's agent or, for a reopen,
-/// a session that takes it. A scope overlap on reopen is a result with a conflict and no
-/// receipt, like a start.
+/// a session that takes it. A scope overlap on reopen is admitted and reported in `overlaps`
+/// when `?overlaps=1` is requested.
 async fn work_transition(
     State(state): State<HubState>,
     Authenticated(principal): Authenticated,
     flag: std::result::Result<Query<OperationalFlag>, QueryRejection>,
     reclaimed: std::result::Result<Query<ReclaimedFlag>, QueryRejection>,
+    overlaps: std::result::Result<Query<OverlapsFlag>, QueryRejection>,
     intent: std::result::Result<Query<IntentFlag>, QueryRejection>,
     JsonBody(request): JsonBody<WorkTransitionRequest>,
 ) -> Result<Json<WorkTransitionResult>, ApiError> {
     let intent = intent.map_err(|_| ApiError::invalid())?.0.requested()?;
     let operational = flag.map_err(|_| ApiError::invalid())?.0.requested()?;
     let reclaimed = ReclaimedFlag::requested(reclaimed)?;
+    let overlaps = OverlapsFlag::requested(overlaps)?;
     let store = state.store.clone();
     let result = blocking(&state, move || {
         let now = unix_now();
@@ -612,6 +640,9 @@ async fn work_transition(
                 &result,
                 now,
             ));
+        }
+        if !overlaps {
+            result.overlaps.clear();
         }
         result.show(Viewer(&principal.owner.id));
         Ok(result)
@@ -682,9 +713,11 @@ async fn work_transitions(
     State(state): State<HubState>,
     Authenticated(principal): Authenticated,
     intent: std::result::Result<Query<IntentFlag>, QueryRejection>,
+    overlaps: std::result::Result<Query<OverlapsFlag>, QueryRejection>,
     JsonBody(batch): JsonBody<super::work_recovery::WorkTransitionBatch>,
 ) -> Result<Json<super::work_recovery::WorkTransitionBatchV1>, ApiError> {
     let intent = intent.map_err(|_| ApiError::invalid())?.0.requested()?;
+    let overlaps = OverlapsFlag::requested(overlaps)?;
     let store = state.store.clone();
     let result = blocking(&state, move || {
         super::work_recovery::apply_batch(
@@ -703,6 +736,13 @@ async fn work_transitions(
                     &result,
                     unix_now(),
                 ));
+            }
+            if !overlaps {
+                for item in &mut result.items {
+                    if let Some(transition) = &mut item.result {
+                        transition.overlaps.clear();
+                    }
+                }
             }
             shown(result, &principal.owner.id)
         })
@@ -1056,38 +1096,24 @@ async fn work(
 async fn start(
     State(state): State<HubState>,
     WriterCheckout(principal, checkout_id): WriterCheckout,
-    flag: std::result::Result<Query<OperationalFlag>, QueryRejection>,
-    reclaimed: std::result::Result<Query<ReclaimedFlag>, QueryRejection>,
-    dependencies: std::result::Result<Query<DependenciesFlag>, QueryRejection>,
-    intent: std::result::Result<Query<IntentFlag>, QueryRejection>,
+    flags: std::result::Result<Query<StartFlags>, QueryRejection>,
     JsonBody(mut request): JsonBody<WorkStart>,
 ) -> Response {
     request.checkout_id = checkout_id;
-    let intent = match intent
-        .map_err(|_| ApiError::invalid())
-        .and_then(|f| f.0.requested())
-    {
-        Ok(v) => v,
-        Err(e) => return e.into_response(),
-    };
-    let dependencies = match dependencies
-        .map_err(|_| ApiError::invalid())
-        .and_then(|f| f.0.requested())
-    {
-        Ok(value) => value,
-        Err(error) => return error.into_response(),
-    };
-    let operational = match flag
-        .map_err(|_| ApiError::invalid())
-        .and_then(|f| f.0.requested())
-    {
-        Ok(operational) => operational,
-        Err(error) => return error.into_response(),
-    };
-    let reclaimed = match ReclaimedFlag::requested(reclaimed) {
-        Ok(reclaimed) => reclaimed,
-        Err(error) => return error.into_response(),
-    };
+    let (intent, dependencies, operational, reclaimed, overlaps) =
+        match (|| -> Result<_, ApiError> {
+            let Query(f) = flags.map_err(|_| ApiError::invalid())?;
+            Ok((
+                parse_flag(f.intent)?,
+                parse_flag(f.dependencies)?,
+                parse_flag(f.operational)?,
+                parse_flag(f.reclaimed)?,
+                parse_flag(f.overlaps)?,
+            ))
+        })() {
+            Ok(parsed) => parsed,
+            Err(error) => return error.into_response(),
+        };
     let store = state.store.clone();
     let viewer = principal.owner.id.clone();
     match blocking(&state, move || {
@@ -1122,6 +1148,9 @@ async fn start(
                 now,
             ));
         }
+        if !overlaps {
+            result.overlaps.clear();
+        }
         result.show(Viewer(&principal.owner.id));
         Ok(result)
     })
@@ -1143,6 +1172,7 @@ async fn checkpoint(
     WriterCheckout(principal, checkout_id): WriterCheckout,
     headers: HeaderMap,
     reclaimed: std::result::Result<Query<ReclaimedFlag>, QueryRejection>,
+    overlaps: std::result::Result<Query<OverlapsFlag>, QueryRejection>,
     intent: std::result::Result<Query<IntentFlag>, QueryRejection>,
     JsonBody(mut request): JsonBody<WorkCheckpoint>,
 ) -> Result<Json<WorkCheckpointResult>, Response> {
@@ -1152,6 +1182,7 @@ async fn checkpoint(
         .and_then(|f| f.0.requested())
         .map_err(IntoResponse::into_response)?;
     let reclaimed = ReclaimedFlag::requested(reclaimed).map_err(IntoResponse::into_response)?;
+    let overlaps = OverlapsFlag::requested(overlaps).map_err(IntoResponse::into_response)?;
     let store = state.store.clone();
     let viewer = principal.owner.id.clone();
     let completion =
@@ -1168,6 +1199,9 @@ async fn checkpoint(
             })?;
         if !reclaimed {
             result.reclaimed.clear();
+        }
+        if !overlaps {
+            result.overlaps.clear();
         }
         if completion
             && result.item.generation == request.generation

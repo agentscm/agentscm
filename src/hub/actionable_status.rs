@@ -4814,11 +4814,20 @@ mod tests {
             .unwrap()
             .item;
         report(&blocked, CheckpointKind::Blocker, "blocker");
-        let to_viewer = start(&other, "Other asks viewer", "src/paused.rs");
-        assert!(to_viewer.coordination_request.is_some());
+        let seed_start = |who: &Principal, title: &str, path: &str| {
+            let request: WorkStart = serde_json::from_value(json!({
+                "request_key": format!("{title}-{}", who.owner.login),
+                "title": title,
+                "session": format!("{}-session", who.owner.login),
+                "scope": [path],
+            }))
+            .unwrap();
+            crate::hub::store::seed_start_coordination_request(store, &who.token_id, &request, now)
+                .unwrap()
+        };
+        let to_viewer = seed_start(&other, "Other asks viewer", "src/paused.rs");
         start(&third, "Third's work", "src/third.rs");
-        let between_others = start(&other, "Other asks third", "src/third.rs");
-        assert!(between_others.coordination_request.is_some());
+        let _between_others = seed_start(&other, "Other asks third", "src/third.rs");
         let intent = |who: &Principal, id: char, path: &str| {
             store
                 .touch_session(
@@ -4919,9 +4928,7 @@ mod tests {
         personal.sort();
         let request = format!(
             "request:{}:{}:{}",
-            to_viewer.coordination_request.unwrap().id,
-            paused.id,
-            paused.generation
+            to_viewer.id, paused.id, paused.generation
         );
         let mut expected = vec![blocked.id.clone(), request.clone()];
         expected.sort();
@@ -5408,10 +5415,18 @@ mod tests {
             store.work_start(&who.token_id, &request, now).unwrap()
         };
         let release = start(&lead, "release", &["src/client_plugin.rs", "CHANGELOG.md"]).item;
-        let refused = start(&asker, "fix", &["src/client_plugin.rs"]);
-        let request = refused
-            .coordination_request
-            .expect("the start files a request");
+        let fix_req: WorkStart = serde_json::from_value(json!({
+            "request_key": "fix", "title": "fix", "session": "fix-session",
+            "scope": ["src/client_plugin.rs"]
+        }))
+        .unwrap();
+        let request = crate::hub::store::seed_start_coordination_request(
+            store,
+            &asker.token_id,
+            &fix_req,
+            now,
+        )
+        .unwrap();
         let id = format!(
             "request:{}:{}:{}",
             request.id, release.id, release.generation
@@ -6207,11 +6222,9 @@ mod tests {
         let before = read(store, &a, now).unwrap();
         assert!(before.actions.iter().any(|a| a.kind == "file_conflict"));
         let proposal = start("second");
-        let request = store
-            .work_start(&b.token_id, &proposal, now)
-            .unwrap()
-            .coordination_request
-            .unwrap();
+        let request =
+            crate::hub::store::seed_start_coordination_request(store, &b.token_id, &proposal, now)
+                .unwrap();
         let consent = store
             .work_overlap_consent(
                 &a.token_id,

@@ -3413,11 +3413,14 @@ fn repository_namespace_repair(fixture: &Fixture, collision: bool) {
             .unwrap();
     }
     // An outstanding proposal must retain its identity and target after migration.
-    let blocked = fixture
-        .store
-        .work_start(&old_token, &start("proposal", "src/retained.rs"), now)
-        .unwrap();
-    let request_id = blocked.coordination_request.unwrap().id;
+    let request_id = agentscm::hub::store::seed_start_coordination_request(
+        &*fixture.store,
+        &old_token,
+        &start("proposal", "src/retained.rs"),
+        now,
+    )
+    .unwrap()
+    .id;
     let connection = fixture
         .store
         .insert_connection(
@@ -3587,7 +3590,7 @@ fn repository_namespace_repair(fixture: &Fixture, collision: bool) {
         resolved.conflict.is_some(),
         "rename must not transfer claim authority"
     );
-    let blocked = fixture
+    let overlapped = fixture
         .store
         .work_start(
             &new_token,
@@ -3595,7 +3598,8 @@ fn repository_namespace_repair(fixture: &Fixture, collision: bool) {
             now + 3,
         )
         .unwrap();
-    assert!(blocked.coordination_request.is_some());
+    assert!(overlapped.created);
+    assert!(overlapped.overlaps.iter().any(|o| o.item.id == original.id));
     let inbox = fixture
         .store
         .coordination_list(&new_token, &Default::default(), now + 3)
@@ -3712,11 +3716,14 @@ fn rename_repairs_work_namespace(fixture: &Fixture, collision: bool) {
         .work_start(&old_token, &start("retained", "src/retained.rs"), now)
         .unwrap()
         .item;
-    let blocked = fixture
-        .store
-        .work_start(&old_token, &start("proposal", "src/retained.rs"), now)
-        .unwrap();
-    let request_id = blocked.coordination_request.unwrap().id;
+    let request_id = agentscm::hub::store::seed_start_coordination_request(
+        &*fixture.store,
+        &old_token,
+        &start("proposal", "src/retained.rs"),
+        now,
+    )
+    .unwrap()
+    .id;
     if collision {
         fixture
             .store
@@ -4516,14 +4523,14 @@ fn a_hidden_item_still_conflicts_with_a_new_start(fixture: &Fixture) {
             t0 + 500,
         )
         .unwrap();
-    let conflict = result
-        .conflict
-        .expect("admission still sees the hidden item");
+    assert!(result.created);
+    assert!(result.conflict.is_none());
     assert!(
-        conflict
+        result
             .overlaps
             .iter()
-            .any(|overlap| overlap.item.id == item.id)
+            .any(|overlap| overlap.item.id == item.id),
+        "admission still sees the hidden item"
     );
 }
 

@@ -373,16 +373,6 @@ fn mark_preflight(
     consents: &[WorkOverlapConsent],
 ) {
     contract::annotate(&mut result.scope_overlaps, consents);
-    if !result
-        .scope_overlaps
-        .iter()
-        .any(WorkScopeOverlap::unresolved)
-    {
-        result
-            .reasons
-            .retain(|r| *r != crate::hub::work_preflight::WorkPreflightReason::ActiveScopeOverlap);
-        result.status = crate::hub::work_preflight::status(&result.reasons);
-    }
 }
 
 impl SqliteStore {
@@ -519,6 +509,23 @@ impl SqliteStore {
             &proposal,
             now,
         )?;
+        let mut unresolved = work_scope_overlaps(&tx, &who, &proposal.scope, Some(&item.id), now)?;
+        contract::annotate(&mut unresolved, &consents);
+        unresolved.retain(WorkScopeOverlap::unresolved);
+        if !unresolved.is_empty() {
+            let request = create_coordination_request(
+                &tx,
+                &who,
+                &checkpoint.session,
+                proposal,
+                &unresolved,
+                now,
+            )?;
+            return Err(HubError::WorkCoordinationRequired {
+                overlaps: unresolved,
+                request: Box::new(request),
+            });
+        }
         let result = checkpoint_overlap_in(&tx, token, checkpoint, &consents, now)?;
         bind(&tx, &who, &consents, &result.item, now)?;
         tx.commit()?;

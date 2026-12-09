@@ -83,12 +83,6 @@ pub(super) fn evaluate(
         if scope.is_empty() {
             reasons.insert(0, WorkPreflightReason::MissingScope);
         }
-        if scope_overlaps
-            .iter()
-            .any(crate::hub::work::WorkScopeOverlap::unresolved)
-        {
-            reasons.push(WorkPreflightReason::ActiveScopeOverlap);
-        }
         return Ok(WorkPreflightResult {
             holder_intents: None,
             dependencies: super::work_dependencies::for_start(
@@ -160,12 +154,6 @@ pub(super) fn evaluate(
     }
     if request.merge_through != current_merge_through {
         push_reason(&mut reasons, WorkPreflightReason::MergeHighwaterChanged);
-    }
-    if scope_overlaps
-        .iter()
-        .any(crate::hub::work::WorkScopeOverlap::unresolved)
-    {
-        push_reason(&mut reasons, WorkPreflightReason::ActiveScopeOverlap);
     }
 
     // A recent-window cursor is caller-selected. Resolve an exact retained source head across

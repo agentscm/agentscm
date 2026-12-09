@@ -1396,17 +1396,14 @@ async fn requests_reach_the_prompted_session_and_subagents_get_a_pointer() {
     hub.store
         .work_start(&token_id(&lead), &start("hold-widget", session), unix_now())
         .unwrap();
-    let request = hub
-        .store
-        .work_start(
-            &token_id(&other),
-            &start("needs-widget", "other-session"),
-            unix_now(),
-        )
-        .unwrap()
-        .coordination_request
-        .expect("an overlapping start queues a request")
-        .id;
+    let request = agentscm::hub::store::seed_start_coordination_request(
+        &*hub.store,
+        &token_id(&other),
+        &start("needs-widget", "other-session"),
+        unix_now(),
+    )
+    .expect("seed coordination request")
+    .id;
 
     let mut prompt = json!({"hook_event_name":"UserPromptSubmit", "session_id":session,
         "cwd":"/work/acme-widgets", "prompt":"not read"});
@@ -1634,16 +1631,13 @@ async fn a_checked_edit_of_a_released_file_carries_the_handoff_for_a_client_that
     hub.store
         .work_start(&token_id(&lead), &start("hold-widget", session), now)
         .unwrap();
-    let request = hub
-        .store
-        .work_start(
-            &token_id(&other),
-            &start("needs-widget", "other-session"),
-            now,
-        )
-        .unwrap()
-        .coordination_request
-        .unwrap();
+    let request = agentscm::hub::store::seed_start_coordination_request(
+        &*hub.store,
+        &token_id(&other),
+        &start("needs-widget", "other-session"),
+        now,
+    )
+    .unwrap();
     let revision = "a".repeat(40);
     let held = hub
         .store
@@ -1828,16 +1822,13 @@ async fn handoff_tracks_branch_movement_disappeared_holder_and_abandoned_wait() 
             now,
         )
         .unwrap();
-    let request = hub
-        .store
-        .work_start(
-            &other_token,
-            &start("needs-widget", "other-session", "src/widget.rs"),
-            now,
-        )
-        .unwrap()
-        .coordination_request
-        .unwrap();
+    let request = agentscm::hub::store::seed_start_coordination_request(
+        &*hub.store,
+        &other_token,
+        &start("needs-widget", "other-session", "src/widget.rs"),
+        now,
+    )
+    .unwrap();
     let held = hub
         .store
         .coordination_inbox(
@@ -1980,13 +1971,13 @@ async fn handoff_tracks_branch_movement_disappeared_holder_and_abandoned_wait() 
         )
         .unwrap()
         .item;
-    hub.store
-        .work_start(
-            &other_token,
-            &start("needs-checkpoint", "other-session", "src/checkpoint.rs"),
-            begun,
-        )
-        .unwrap();
+    agentscm::hub::store::seed_start_coordination_request(
+        &*hub.store,
+        &other_token,
+        &start("needs-checkpoint", "other-session", "src/checkpoint.rs"),
+        begun,
+    )
+    .unwrap();
     hub.store
         .work_checkpoint(
             &lead_token,
@@ -2077,12 +2068,13 @@ async fn http_pickup_uses_its_own_denial_text_and_does_not_wake_inbox() {
     hub.store
         .work_start(&token_id(&lead), &start("hold-w", "lead-s"), now)
         .unwrap();
-    let req = hub
-        .store
-        .work_start(&token_id(&other), &start("wait-w", "wait-s"), now)
-        .unwrap()
-        .coordination_request
-        .unwrap();
+    let req = agentscm::hub::store::seed_start_coordination_request(
+        &*hub.store,
+        &token_id(&other),
+        &start("wait-w", "wait-s"),
+        now,
+    )
+    .unwrap();
     let held = hub
         .store
         .coordination_inbox(
@@ -2242,12 +2234,13 @@ async fn a_partial_release_shows_once_per_released_set() {
     hub.store
         .work_start(&lead_token, &start("hold-files", session), now)
         .unwrap();
-    let request = hub
-        .store
-        .work_start(&other_token, &start("needs-files", "other-session"), now)
-        .unwrap()
-        .coordination_request
-        .unwrap();
+    let request = agentscm::hub::store::seed_start_coordination_request(
+        &*hub.store,
+        &other_token,
+        &start("needs-files", "other-session"),
+        now,
+    )
+    .unwrap();
     let prompt = json!({"hook_event_name":"UserPromptSubmit", "session_id":"other-session",
         "cwd":"/work/acme-widgets", "prompt":"not read"});
     let inbox = |token: &str, session: &str| {
@@ -3805,8 +3798,11 @@ mod stale_holds {
             .work_start(&editor_p.token_id, &waiter_start, now)
             .unwrap();
         assert!(
-            waiter_result.conflict.is_some() && waiter_result.coordination_request.is_some(),
-            "agentscm_start is unchanged and still opens coordination request: {waiter_result:?}"
+            waiter_result.created
+                && waiter_result.conflict.is_none()
+                && waiter_result.coordination_request.is_none()
+                && !waiter_result.overlaps.is_empty(),
+            "agentscm_start admits overlapping scope with advisory overlaps: {waiter_result:?}"
         );
         let folder_first = hub.hook_raw(
             "claude",
@@ -4011,7 +4007,9 @@ mod stale_holds {
             .work_start(&editor_p.token_id, &waiter_after_hold, now)
             .unwrap();
         assert!(
-            waiter_after_result.coordination_request.is_some(),
+            waiter_after_result.created
+                && waiter_after_result.coordination_request.is_none()
+                && !waiter_after_result.overlaps.is_empty(),
             "{waiter_after_result:?}"
         );
         let after_prior = hub.hook_raw(

@@ -173,7 +173,8 @@ fn busy(hub: &Hub) -> Vec<(String, String)> {
             preflight: None,
             issue_choice: None,
         };
-        hub.store.work_start(token, &start, now + 2).unwrap();
+        agentscm::hub::store::seed_start_coordination_request(&*hub.store, token, &start, now + 2)
+            .unwrap();
     }
     tokens
 }

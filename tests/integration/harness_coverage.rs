@@ -260,16 +260,14 @@ impl Bench {
             "start",
             &serde_json::to_value(start("hold-widget", SESSION)).unwrap(),
         );
-        self.store
-            .work_start(
-                &token_id(&self.other),
-                &start("needs-widget", "other-session"),
-                unix_now(),
-            )
-            .unwrap()
-            .coordination_request
-            .expect("an overlapping start queues a request")
-            .id
+        agentscm::hub::store::seed_start_coordination_request(
+            &*self.store,
+            &token_id(&self.other),
+            &start("needs-widget", "other-session"),
+            unix_now(),
+        )
+        .unwrap()
+        .id
     }
 
     /// The text of one MCP tool call's result, for a client that has only the Hub's MCP server.

@@ -297,26 +297,21 @@ fn durable_refusal_replays_on_both_stores(db: &Db) {
     store
         .work_start(&incumbent, &start("incumbent", "incumbent-session"), now)
         .unwrap();
-    let first = store
-        .work_start(
-            &requester,
-            &start("requester", "requester-session"),
-            now + 1,
-        )
-        .unwrap();
-    let request = first.coordination_request.unwrap();
-    assert!(!first.created);
-    assert!(first.conflict.is_some());
+    let request = store::seed_start_coordination_request(
+        &*store,
+        &requester,
+        &start("requester", "requester-session"),
+        now + 1,
+    )
+    .unwrap();
 
-    let replay = store
-        .work_start(
-            &requester,
-            &start("requester", "requester-session"),
-            now + 2,
-        )
-        .unwrap()
-        .coordination_request
-        .unwrap();
+    let replay = store::seed_start_coordination_request(
+        &*store,
+        &requester,
+        &start("requester", "requester-session"),
+        now + 2,
+    )
+    .unwrap();
     assert_eq!(replay.id, request.id);
     let inbox = store
         .coordination_inbox(
@@ -431,15 +426,13 @@ fn durable_refusal_replays_on_both_stores(db: &Db) {
     assert_eq!(resolved.status, CoordinationStatus::Resolved);
 
     let withdrawing = token(&*store, 3, "withdrawing");
-    let withdraw_request = store
-        .work_start(
-            &withdrawing,
-            &start("withdraw-request", "withdraw-session"),
-            now + 11,
-        )
-        .unwrap()
-        .coordination_request
-        .unwrap();
+    let withdraw_request = store::seed_start_coordination_request(
+        &*store,
+        &withdrawing,
+        &start("withdraw-request", "withdraw-session"),
+        now + 11,
+    )
+    .unwrap();
     let withdrawn = store
         .coordination_withdraw(
             &withdrawing,
@@ -457,15 +450,13 @@ fn durable_refusal_replays_on_both_stores(db: &Db) {
     assert_eq!(withdrawn.status, CoordinationStatus::Withdrawn);
 
     let splitting = token(&*store, 4, "splitting");
-    let split_request = store
-        .work_start(
-            &splitting,
-            &start("split-request", "split-session"),
-            now + 13,
-        )
-        .unwrap()
-        .coordination_request
-        .unwrap();
+    let split_request = store::seed_start_coordination_request(
+        &*store,
+        &splitting,
+        &start("split-request", "split-session"),
+        now + 13,
+    )
+    .unwrap();
     let split_work = store
         .work_start(
             &splitting,
@@ -558,7 +549,8 @@ fn queued_expansion_requires_the_proposed_scope(db: &Db) {
         )
         .unwrap()
         .item;
-    let request = match store.work_checkpoint(
+    let request = store::seed_checkpoint_coordination_request(
+        &*store,
         &requester,
         &checkpoint(
             &proposed.id,
@@ -569,10 +561,8 @@ fn queued_expansion_requires_the_proposed_scope(db: &Db) {
             Some(&["ui/**", "src/**"]),
         ),
         now + 2,
-    ) {
-        Err(HubError::WorkCoordinationRequired { request, .. }) => *request,
-        other => panic!("expected durable expansion refusal, got {other:?}"),
-    };
+    )
+    .unwrap();
     let premature = store.coordination_resolve(
         &requester,
         &CoordinationResolve {
@@ -673,21 +663,19 @@ fn response_projection_does_not_change_status(db: &Db) {
             now + 1,
         )
         .unwrap();
-    let request = store
-        .work_start(
-            &requester,
-            &start_scope(
-                "many-replies",
-                "request-session",
-                WorkRole::Lead,
-                None,
-                &["src/**"],
-            ),
-            now + 2,
-        )
-        .unwrap()
-        .coordination_request
-        .unwrap();
+    let request = store::seed_start_coordination_request(
+        &*store,
+        &requester,
+        &start_scope(
+            "many-replies",
+            "request-session",
+            WorkRole::Lead,
+            None,
+            &["src/**"],
+        ),
+        now + 2,
+    )
+    .unwrap();
     let first_target = request
         .targets
         .iter()
@@ -861,19 +849,18 @@ fn quotas_and_unavailable_requester_cleanup_are_enforced(db: &Db) {
     let mut requests = Vec::new();
     for index in 0..8 {
         requests.push(
-            store
-                .work_start(
-                    &requester,
-                    &start(&format!("quota-request-{index}"), "requester-session"),
-                    now + index + 1,
-                )
-                .unwrap()
-                .coordination_request
-                .unwrap(),
+            store::seed_start_coordination_request(
+                &*store,
+                &requester,
+                &start(&format!("quota-request-{index}"), "requester-session"),
+                now + index + 1,
+            )
+            .unwrap(),
         );
     }
     assert!(matches!(
-        store.work_start(
+        store::seed_start_coordination_request(
+            &*store,
             &requester,
             &start("quota-request-8", "requester-session"),
             now + 9,
@@ -963,15 +950,13 @@ fn quotas_and_unavailable_requester_cleanup_are_enforced(db: &Db) {
     );
 
     let expired = token(&*store, 32, "expired-requester");
-    let expired_request = store
-        .work_start(
-            &expired,
-            &start("expired-request", "expired-session"),
-            now + 17,
-        )
-        .unwrap()
-        .coordination_request
-        .unwrap();
+    let expired_request = store::seed_start_coordination_request(
+        &*store,
+        &expired,
+        &start("expired-request", "expired-session"),
+        now + 17,
+    )
+    .unwrap();
     db.expire_token(&expired);
     assert_eq!(
         store
@@ -993,15 +978,13 @@ fn quotas_and_unavailable_requester_cleanup_are_enforced(db: &Db) {
     );
 
     let disabled = token(&*store, 33, "disabled-requester");
-    let disabled_request = store
-        .work_start(
-            &disabled,
-            &start("disabled-request", "disabled-session"),
-            now + 19,
-        )
-        .unwrap()
-        .coordination_request
-        .unwrap();
+    let disabled_request = store::seed_start_coordination_request(
+        &*store,
+        &disabled,
+        &start("disabled-request", "disabled-session"),
+        now + 19,
+    )
+    .unwrap();
     db.disable_token_owner(&disabled);
     assert_eq!(
         store
@@ -1079,19 +1062,20 @@ fn quotas_and_unavailable_requester_cleanup_are_enforced(db: &Db) {
         .collect::<Vec<_>>();
     for index in 0..25 {
         let request_token = &owner_requesters[index / 8];
-        store
-            .work_start(
-                request_token,
-                &start(
-                    &format!("owner-request-{index}"),
-                    &format!("owner-session-{}", index / 8),
-                ),
-                now + 50 + index as i64,
-            )
-            .unwrap();
+        store::seed_start_coordination_request(
+            &*store,
+            request_token,
+            &start(
+                &format!("owner-request-{index}"),
+                &format!("owner-session-{}", index / 8),
+            ),
+            now + 50 + index as i64,
+        )
+        .unwrap();
     }
     assert!(matches!(
-        store.work_start(
+        store::seed_start_coordination_request(
+            &*store,
             &owner_requesters[3],
             &start("owner-request-25", "owner-session-3"),
             now + 75,
@@ -1114,24 +1098,20 @@ fn compacted_coordination_reports_a_gap_and_reclaims_capacity(db: &Db) {
             old,
         )
         .unwrap();
-    let active = store
-        .work_start(
-            &active_requester,
-            &start("compact-active", "active-session"),
-            old + 1,
-        )
-        .unwrap()
-        .coordination_request
-        .unwrap();
-    let closed = store
-        .work_start(
-            &closed_requester,
-            &start("compact-closed", "closed-session"),
-            old + 2,
-        )
-        .unwrap()
-        .coordination_request
-        .unwrap();
+    let active = store::seed_start_coordination_request(
+        &*store,
+        &active_requester,
+        &start("compact-active", "active-session"),
+        old + 1,
+    )
+    .unwrap();
+    let closed = store::seed_start_coordination_request(
+        &*store,
+        &closed_requester,
+        &start("compact-closed", "closed-session"),
+        old + 2,
+    )
+    .unwrap();
     let withdrawal = CoordinationWithdraw {
         request_id: closed.id.clone(),
         operation_id: "compact-withdraw".into(),
@@ -1460,15 +1440,13 @@ fn a_person_reply_through_the_hub_is_marked_and_delivered(db: &Db) {
     store
         .work_start(&incumbent, &start("incumbent", "incumbent-session"), now)
         .unwrap();
-    let request = store
-        .work_start(
-            &requester,
-            &start("requester", "requester-session"),
-            now + 1,
-        )
-        .unwrap()
-        .coordination_request
-        .unwrap();
+    let request = store::seed_start_coordination_request(
+        &*store,
+        &requester,
+        &start("requester", "requester-session"),
+        now + 1,
+    )
+    .unwrap();
     let target = request.targets[0].work_id.clone();
     let reply = |operation: &str, seq: i64, via_hub: bool| CoordinationReply {
         release_paths: Vec::new(),
@@ -1558,21 +1536,19 @@ fn a_lead_closes_a_request_whose_requester_is_gone(db: &Db) {
         .iter()
         .enumerate()
         .map(|(index, requester)| {
-            store
-                .work_start(
-                    requester,
-                    &start_scope(
-                        &format!("requester-{index}"),
-                        "requester-session",
-                        WorkRole::Lead,
-                        None,
-                        &[&format!("src/area{index}/**")],
-                    ),
-                    now + 1 + index as i64,
-                )
-                .unwrap()
-                .coordination_request
-                .unwrap()
+            store::seed_start_coordination_request(
+                &*store,
+                requester,
+                &start_scope(
+                    &format!("requester-{index}"),
+                    "requester-session",
+                    WorkRole::Lead,
+                    None,
+                    &[&format!("src/area{index}/**")],
+                ),
+                now + 1 + index as i64,
+            )
+            .unwrap()
         })
         .collect();
     let list = |at: i64| {
@@ -1803,15 +1779,13 @@ fn join_reply_outside_the_holders_scope_is_refused(db: &Db) {
             now,
         )
         .unwrap();
-    let request = store
-        .work_start(
-            &requester,
-            &start("requester", "requester-session"),
-            now + 1,
-        )
-        .unwrap()
-        .coordination_request
-        .unwrap();
+    let request = store::seed_start_coordination_request(
+        &*store,
+        &requester,
+        &start("requester", "requester-session"),
+        now + 1,
+    )
+    .unwrap();
     let reply = |kind, operation_id: &str| CoordinationReply {
         release_paths: Vec::new(),
         request_id: request.id.clone(),
@@ -2051,24 +2025,20 @@ fn responded_request_does_not_block_checkpoint_once_unheld(db: &Db) {
         .unwrap()
         .item;
     let desired = ["docs/own.md", "src/a.rs"];
-    let request = match store
-        .work_checkpoint(
-            &a,
-            &checkpoint(
-                &own.id,
-                "propose",
-                "a-session",
-                own.updated_seq,
-                CheckpointKind::Progress,
-                Some(&desired),
-            ),
-            now + 1,
-        )
-        .unwrap_err()
-    {
-        HubError::WorkCoordinationRequired { request, .. } => *request,
-        e => panic!("{e:?}"),
-    };
+    let request = store::seed_checkpoint_coordination_request(
+        &*store,
+        &a,
+        &checkpoint(
+            &own.id,
+            "propose",
+            "a-session",
+            own.updated_seq,
+            CheckpointKind::Progress,
+            Some(&desired),
+        ),
+        now + 1,
+    )
+    .unwrap();
     let responded = store
         .coordination_reply(
             &b,
@@ -2433,15 +2403,13 @@ fn requester_sees_reply_and_release(db: &Db) {
         .work_start(&holder, &start("holder", "holder-session"), now)
         .unwrap()
         .item;
-    let request = store
-        .work_start(
-            &requester,
-            &start("requester", "requester-session"),
-            now + 1,
-        )
-        .unwrap()
-        .coordination_request
-        .unwrap();
+    let request = store::seed_start_coordination_request(
+        &*store,
+        &requester,
+        &start("requester", "requester-session"),
+        now + 1,
+    )
+    .unwrap();
     let inbox = |at: i64| {
         let page = store
             .coordination_inbox(
@@ -2562,15 +2530,13 @@ fn requester_reads_overlap_consents_through_a_session_alias(db: &Db) {
         )
         .unwrap()
         .item;
-    let request = store
-        .work_start(
-            &requester,
-            &start_scope("requester", "default", WorkRole::Lead, None, &["src/a.rs"]),
-            now + 1,
-        )
-        .unwrap()
-        .coordination_request
-        .unwrap();
+    let request = store::seed_start_coordination_request(
+        &*store,
+        &requester,
+        &start_scope("requester", "default", WorkRole::Lead, None, &["src/a.rs"]),
+        now + 1,
+    )
+    .unwrap();
     store
         .work_start(
             &requester,
@@ -2639,11 +2605,13 @@ fn requester_acts_through_a_session_alias(db: &Db) {
     store
         .work_start(&incumbent, &start("incumbent", "lead"), now)
         .unwrap();
-    let request = store
-        .work_start(&requester, &start("requester", "default"), now + 1)
-        .unwrap()
-        .coordination_request
-        .unwrap();
+    let request = store::seed_start_coordination_request(
+        &*store,
+        &requester,
+        &start("requester", "default"),
+        now + 1,
+    )
+    .unwrap();
     store
         .work_start(
             &requester,
@@ -2735,15 +2703,13 @@ fn requester_keeps_its_request_after_a_lead_credential_carries(db: &Db) {
     store
         .work_start(&incumbent, &start("incumbent", "lead"), now)
         .unwrap();
-    let request = store
-        .work_start(
-            &requester,
-            &start("requester", "requester-session"),
-            now + 1,
-        )
-        .unwrap()
-        .coordination_request
-        .unwrap();
+    let request = store::seed_start_coordination_request(
+        &*store,
+        &requester,
+        &start("requester", "requester-session"),
+        now + 1,
+    )
+    .unwrap();
     let started = store
         .work_start(
             &requester,
@@ -2855,11 +2821,8 @@ fn named_overlap_consent_is_fenced_and_not_an_admission(db: &Db) {
         .unwrap()
         .item;
     let proposal = start("requester", "requester");
-    let request = store
-        .work_start(&requester, &proposal, now + 1)
-        .unwrap()
-        .coordination_request
-        .unwrap();
+    let request =
+        store::seed_start_coordination_request(&*store, &requester, &proposal, now + 1).unwrap();
     let consent = WorkOverlapConsentRequest {
         request_id: request.id.clone(),
         target_work_id: target.id.clone(),
@@ -2944,13 +2907,11 @@ fn named_overlap_consent_is_fenced_and_not_an_admission(db: &Db) {
         ),
         "a non-party gets a typed refusal"
     );
-    // Target consent by itself still grants no admission or reservation.
-    assert!(
-        !store
-            .work_start(&requester, &proposal, now + 5)
-            .unwrap()
-            .created
-    );
+    // Target consent by itself remains awaiting_requester and does not yet mark paths agreed.
+    let preflight = store
+        .work_preflight(&requester, &proposal, now + 5)
+        .unwrap();
+    assert!(preflight.scope_overlaps[0].agreed_paths.is_empty());
     let progress = store
         .work_checkpoint(
             &incumbent,
@@ -3020,11 +2981,13 @@ fn named_overlap_consent_lapses_and_decline_revokes(db: &Db) {
         .work_start(&incumbent, &start("target", "lead"), now)
         .unwrap()
         .item;
-    let request = store
-        .work_start(&requester, &start("requester", "requester"), now + 1)
-        .unwrap()
-        .coordination_request
-        .unwrap();
+    let request = store::seed_start_coordination_request(
+        &*store,
+        &requester,
+        &start("requester", "requester"),
+        now + 1,
+    )
+    .unwrap();
     let consent = WorkOverlapConsentRequest {
         request_id: request.id.clone(),
         target_work_id: target.id.clone(),
@@ -3064,11 +3027,13 @@ fn named_overlap_consent_lapses_and_decline_revokes(db: &Db) {
             .state,
         WorkOverlapConsentState::Invalidated
     );
-    let request2 = store
-        .work_start(&requester, &start("requester2", "requester2"), now + 5)
-        .unwrap()
-        .coordination_request
-        .unwrap();
+    let request2 = store::seed_start_coordination_request(
+        &*store,
+        &requester,
+        &start("requester2", "requester2"),
+        now + 5,
+    )
+    .unwrap();
     let grant2 = WorkOverlapConsentRequest {
         request_id: request2.id.clone(),
         operation_id: "grant2".into(),
@@ -3132,11 +3097,13 @@ fn named_overlap_concurrent_retries_keep_one_consent(db: &Db) {
         .unwrap();
     assert!(joined.joined);
     let target = joined.item;
-    let request = store
-        .work_start(&requester, &start("requester", "requester"), now + 2)
-        .unwrap()
-        .coordination_request
-        .unwrap();
+    let request = store::seed_start_coordination_request(
+        &*store,
+        &requester,
+        &start("requester", "requester"),
+        now + 2,
+    )
+    .unwrap();
     let consent = WorkOverlapConsentRequest {
         request_id: request.id.clone(),
         target_work_id: target.id.clone(),
@@ -3234,11 +3201,7 @@ fn agreed_overlap_admits_and_checks_only_named_files(db: &Db) {
     );
     let target = store.work_start(&a, &first, now).unwrap().item;
     let second = start_scope("second", "second", WorkRole::Lead, None, &["src/a.rs"]);
-    let request = store
-        .work_start(&b, &second, now + 1)
-        .unwrap()
-        .coordination_request
-        .unwrap();
+    let request = store::seed_start_coordination_request(&*store, &b, &second, now + 1).unwrap();
     let grant = store
         .work_overlap_consent(
             &a,
@@ -3279,16 +3242,6 @@ fn agreed_overlap_admits_and_checks_only_named_files(db: &Db) {
     assert!(!replay.created);
     let ordinary = store.work_preflight(&b, &second, now + 5).unwrap();
     assert_eq!(ordinary.scope_overlaps[0].agreed_paths, ["src/a.rs"]);
-    assert!(
-        !store
-            .work_start(
-                &third,
-                &start_scope("third", "third", WorkRole::Lead, None, &["src/a.rs"]),
-                now + 5
-            )
-            .unwrap()
-            .created
-    );
     let touch = |token: &str, session: &str, paths: &[&str], deny: bool, at| {
         store.touch_session(
             token,
@@ -3313,6 +3266,15 @@ fn agreed_overlap_admits_and_checks_only_named_files(db: &Db) {
     assert!(agreed.live_holds.is_empty());
     assert_eq!(agreed.overlaps[0].agreed_paths, ["src/a.rs"]);
     // Consent does not cover another file or a third lead's intent on the agreed file.
+    let third_started = store
+        .work_start(
+            &third,
+            &start_scope("third", "third", WorkRole::Lead, None, &["src/a.rs"]),
+            now + 7,
+        )
+        .unwrap();
+    assert!(third_started.created);
+    assert!(!third_started.overlaps.is_empty());
     let unrelated = touch(&third, "third", &["src/a.rs"], true, now + 8);
     assert_eq!(unrelated.unwrap().live_holds[0].your_paths, ["src/a.rs"]);
     let other = touch(&b, "second", &["src/b.rs"], true, now + 9);
@@ -3389,11 +3351,7 @@ fn consent_cannot_resolve_inconsistent_checked_scope(db: &Db) {
         .unwrap()
         .item;
     let proposed = start_scope("second", "second", WorkRole::Lead, None, &["src/a.rs"]);
-    let request = store
-        .work_start(&b, &proposed, now + 1)
-        .unwrap()
-        .coordination_request
-        .unwrap();
+    let request = store::seed_start_coordination_request(&*store, &b, &proposed, now + 1).unwrap();
     let grant = store
         .work_overlap_consent(
             &a,
@@ -3486,10 +3444,8 @@ fn agreed_overlap_scope_expansion_and_partial_consent(db: &Db) {
         CheckpointKind::Progress,
         Some(&["docs/a.md", "src/a.rs", "src/b.rs"]),
     );
-    let request = match store.work_checkpoint(&b, &change, now + 1).unwrap_err() {
-        HubError::WorkCoordinationRequired { request, .. } => *request,
-        error => panic!("{error:?}"),
-    };
+    let request =
+        store::seed_checkpoint_coordination_request(&*store, &b, &change, now + 1).unwrap();
     let mut consent = WorkOverlapConsentRequest {
         request_id: request.id.clone(),
         target_work_id: target.id.clone(),
@@ -3547,11 +3503,7 @@ fn agreed_overlap_concurrent_admission_and_takeover_fences(db: &Db) {
     let first = start_scope("first", "first", WorkRole::Lead, None, &["src/a.rs"]);
     let target = store.work_start(&a, &first, now).unwrap().item;
     let second = start_scope("second", "second", WorkRole::Lead, None, &["src/a.rs"]);
-    let request = store
-        .work_start(&b, &second, now + 1)
-        .unwrap()
-        .coordination_request
-        .unwrap();
+    let request = store::seed_start_coordination_request(&*store, &b, &second, now + 1).unwrap();
     let grant = store
         .work_overlap_consent(
             &a,
@@ -3614,12 +3566,14 @@ fn agreed_overlap_concurrent_admission_and_takeover_fences(db: &Db) {
     takeover.request_key = None;
     takeover.session = "new-lead".into();
     takeover.takeover_generation = Some(1);
-    let refused = store.work_start(&a, &takeover, now + 6).unwrap();
-    assert!(!refused.took_over);
-    assert!(refused.conflict.is_some());
+    // Under advisory-first #782, takeover is admitted and reports the overlapping Work.
+    let taken_over = store.work_start(&a, &takeover, now + 6).unwrap();
+    assert!(taken_over.took_over);
+    assert!(taken_over.conflict.is_none());
+    assert!(!taken_over.overlaps.is_empty());
     assert!(
-        store.work_overlap_start(&b, &acceptance, now + 7).is_ok(),
-        "a refused takeover changes neither lead nor existing agreement"
+        store.work_overlap_start(&b, &acceptance, now + 7).is_err(),
+        "advancing target generation invalidates the prior generation's overlap consent"
     );
 }
 parity_case!(
@@ -3639,11 +3593,7 @@ fn agreed_overlap_retention_keeps_live_agreement_and_reclaims_invalidated(db: &D
     let first = start_scope("first", "first", WorkRole::Lead, None, &["src/a.rs"]);
     let target = store.work_start(&a, &first, old).unwrap().item;
     let second = start_scope("second", "second", WorkRole::Lead, None, &["src/a.rs"]);
-    let request = store
-        .work_start(&b, &second, old + 1)
-        .unwrap()
-        .coordination_request
-        .unwrap();
+    let request = store::seed_start_coordination_request(&*store, &b, &second, old + 1).unwrap();
     let grant = store
         .work_overlap_consent(
             &a,
@@ -3799,10 +3749,8 @@ fn pending_requester_lifecycle_requires_fresh_consent(db: &Db) {
             CheckpointKind::Progress,
             Some(&desired),
         );
-        let request = match store.work_checkpoint(&b, &proposed, now + 1).unwrap_err() {
-            HubError::WorkCoordinationRequired { request, .. } => *request,
-            e => panic!("{e:?}"),
-        };
+        let request =
+            store::seed_checkpoint_coordination_request(&*store, &b, &proposed, now + 1).unwrap();
         let input = WorkOverlapConsentRequest {
             request_id: request.id.clone(),
             target_work_id: target.id.clone(),
@@ -4008,15 +3956,13 @@ fn holder_and_request(
         )
         .unwrap()
         .item;
-    let request = store
-        .work_start(
-            &requester,
-            &start_scope("asked", "asker", WorkRole::Lead, None, requested),
-            now + 1,
-        )
-        .unwrap()
-        .coordination_request
-        .unwrap();
+    let request = store::seed_start_coordination_request(
+        store,
+        &requester,
+        &start_scope("asked", "asker", WorkRole::Lead, None, requested),
+        now + 1,
+    )
+    .unwrap();
     (holder, requester, work.id, request, now)
 }
 
@@ -4072,7 +4018,7 @@ fn grants_a_subset(db: &Db, kind: CoordinationResponseKind) {
         "{}",
         transitions[0].data
     );
-    // The released file is free to the requester; the other requested file stays held.
+    // The released file is free to the requester; the other requested file still overlaps the holder.
     let taken = store
         .work_start(
             &requester,
@@ -4080,7 +4026,7 @@ fn grants_a_subset(db: &Db, kind: CoordinationResponseKind) {
             now + 5,
         )
         .unwrap();
-    assert!(taken.conflict.is_none() && taken.created);
+    assert!(taken.conflict.is_none() && taken.created && taken.overlaps.is_empty());
     let still_held = store
         .work_start(
             &requester,
@@ -4088,7 +4034,8 @@ fn grants_a_subset(db: &Db, kind: CoordinationResponseKind) {
             now + 6,
         )
         .unwrap();
-    assert!(still_held.conflict.is_some());
+    assert!(still_held.created && still_held.conflict.is_none());
+    assert!(still_held.overlaps.iter().any(|o| o.item.id == work_id));
     // The holder keeps two files, its generation and its lease.
     let held = db.rows(&format!(
         "SELECT scope, generation, state FROM hub_work_items WHERE id = '{work_id}'"
@@ -4406,15 +4353,13 @@ fn a_handover_naming_another_holders_path_is_refused(db: &Db) {
             now,
         )
         .unwrap();
-    let request = store
-        .work_start(
-            &requester,
-            &start_scope("both", "asker", WorkRole::Lead, None, &FILES[..2]),
-            now + 1,
-        )
-        .unwrap()
-        .coordination_request
-        .unwrap();
+    let request = store::seed_start_coordination_request(
+        &*store,
+        &requester,
+        &start_scope("both", "asker", WorkRole::Lead, None, &FILES[..2]),
+        now + 1,
+    )
+    .unwrap();
     let mut reply = release_reply(&request, CoordinationResponseKind::Handover, &FILES[..2]);
     reply.target_work_id = held_a.id.clone();
     let error = store
@@ -4561,15 +4506,13 @@ fn reply_release_through_a_session_alias_acts_as_the_lead(db: &Db) {
             now + 1,
         )
         .unwrap();
-    let request = store
-        .work_start(
-            &requester,
-            &start_scope("asked", "asker", WorkRole::Lead, None, &FILES[..2]),
-            now + 2,
-        )
-        .unwrap()
-        .coordination_request
-        .unwrap();
+    let request = store::seed_start_coordination_request(
+        &*store,
+        &requester,
+        &start_scope("asked", "asker", WorkRole::Lead, None, &FILES[..2]),
+        now + 2,
+    )
+    .unwrap();
     let mut reply = release_reply(&request, CoordinationResponseKind::Decline, &["src/a.rs"]);
     reply.session = "default".into();
     let answered = store.coordination_reply(&holder, &reply, now + 3).unwrap();
@@ -4917,14 +4860,13 @@ fn reply_branch_updates_target_work_before_release(db: &Db) {
         .unwrap()
         .item;
     assert_eq!(held.branch, None);
-    let conflict = store
-        .work_start(
-            &waiter,
-            &start_scope("want", "s-b", WorkRole::Lead, None, &["src/a.rs"]),
-            now + 1,
-        )
-        .unwrap();
-    let request = conflict.coordination_request.unwrap();
+    let request = store::seed_start_coordination_request(
+        &*store,
+        &waiter,
+        &start_scope("want", "s-b", WorkRole::Lead, None, &["src/a.rs"]),
+        now + 1,
+    )
+    .unwrap();
     let reply = CoordinationReply {
         request_id: request.id.clone(),
         operation_id: "handover-with-branch".into(),

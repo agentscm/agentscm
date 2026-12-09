@@ -11,6 +11,46 @@ fn start_in(
     start_overlap_in(tx, who, start, named, &[], now)
 }
 
+fn session_via(tx: &Transaction<'_>, token: &str, session: &str) -> Result<Vec<String>> {
+    let raw: Option<String> = tx
+        .query_row(
+            "SELECT via FROM hub_sessions WHERE token = ?1 AND session = ?2",
+            params![token, session],
+            |row| row.get(0),
+        )
+        .optional()?;
+    Ok(raw
+        .as_deref()
+        .and_then(|json| serde_json::from_str::<Vec<String>>(json).ok())
+        .unwrap_or_default())
+}
+
+fn emit_overlap_notices(
+    tx: &Transaction<'_>,
+    who: &WorkWho,
+    item: &WorkItem,
+    session: &str,
+    previous_scope: &[String],
+    overlaps: &[WorkScopeOverlap],
+    now: i64,
+) -> Result<()> {
+    if overlaps.is_empty() {
+        return Ok(());
+    }
+    let via = session_via(tx, &who.token, session)?;
+    for event in crate::hub::intent::work_overlap_notice_events(
+        who,
+        item,
+        (session, &via),
+        previous_scope,
+        overlaps,
+        now,
+    )? {
+        append(tx, &event)?;
+    }
+    Ok(())
+}
+
 pub(super) fn start_overlap_in(
     tx: &Transaction<'_>,
     who: &WorkWho,
@@ -66,6 +106,7 @@ pub(super) fn start_overlap_in(
                     return Ok(WorkStartResult {
                         holder_intents: None,
                         reclaimed: Vec::new(),
+                        overlaps: Vec::new(),
                         item,
                         created: false,
                         joined: false,
@@ -147,6 +188,7 @@ pub(super) fn start_overlap_in(
             return Ok(WorkStartResult {
                 holder_intents: None,
                 reclaimed: Vec::new(),
+                overlaps: Vec::new(),
                 item,
                 created: false,
                 joined: true,
@@ -188,6 +230,7 @@ pub(super) fn start_overlap_in(
                 return Ok(WorkStartResult {
                     holder_intents: None,
                     reclaimed: Vec::new(),
+                    overlaps: Vec::new(),
                     conflict: Some(WorkStartConflict {
                         kind: WorkConflictKind::MetadataChanged,
                         current_generation: item.generation,
@@ -218,9 +261,7 @@ pub(super) fn start_overlap_in(
             // The lead asking again for its own lapsed Work is a fresh admission. A call that named
             // no session is not the lead's own, so it cannot hold the scope again.
             let mut reclaimed = Vec::new();
-            if overlaps.is_empty()
-                && let Some((renewed, expired)) = lapsed_at(tx, &item.id, now)?
-            {
+            if let Some((renewed, expired)) = lapsed_at(tx, &item.id, now)? {
                 if !named {
                     return Err(HubError::lease_lapsed(lapsed_unheld_text(
                         &item.id,
@@ -240,35 +281,19 @@ pub(super) fn start_overlap_in(
                 )?;
                 set_work_reservation(tx, &item.id, None, Some("admitted"), now)?;
                 reclaimed = lapse_reservations(tx, who, &lapsed, &item.id, now)?;
+                emit_overlap_notices(tx, who, &item, &start.session, &[], &overlaps, now)?;
             }
-            let coordination_request = if overlaps.is_empty() {
-                None
-            } else {
-                Some(create_coordination_request(
-                    tx,
-                    who,
-                    &start.session,
-                    CoordinationProposal {
-                        work_id: Some(item.id.clone()),
-                        source: None,
-                        request_key: None,
-                        title: item.title.clone(),
-                        scope: item.scope.clone(),
-                    },
-                    &overlaps,
-                    now,
-                )?)
-            };
             return Ok(WorkStartResult {
                 holder_intents: None,
                 reclaimed,
+                overlaps,
                 item,
                 created: false,
                 joined: false,
                 took_over: false,
                 conflict: None,
                 context: None,
-                coordination_request,
+                coordination_request: None,
                 preflight: None,
             });
         }
@@ -302,6 +327,7 @@ pub(super) fn start_overlap_in(
             return Ok(WorkStartResult {
                 holder_intents: None,
                 reclaimed: Vec::new(),
+                overlaps: Vec::new(),
                 conflict: Some(WorkStartConflict {
                     kind,
                     current_generation: item.generation,
@@ -328,6 +354,7 @@ pub(super) fn start_overlap_in(
             return Ok(WorkStartResult {
                 holder_intents: None,
                 reclaimed: Vec::new(),
+                overlaps: Vec::new(),
                 conflict: Some(WorkStartConflict {
                     kind: WorkConflictKind::ClaimHeld,
                     current_generation: item.generation,
@@ -358,13 +385,14 @@ pub(super) fn start_overlap_in(
         }
         let checkout = start.checkout_id.as_deref().or(item.checkout_id.as_deref());
         let mut lapsed = Vec::new();
+        let mut overlaps = Vec::new();
         if !held
             || own_lapse.is_some()
             || start.takeover_generation.is_some()
             || checkout != item.checkout_id.as_deref()
         {
             lapsed = lapsed_overlapping(tx, who, &item.scope, Some(&item.id), checkout, now)?;
-            let mut overlaps = work_scope_overlaps(tx, who, &item.scope, Some(&item.id), now)?;
+            overlaps = work_scope_overlaps(tx, who, &item.scope, Some(&item.id), now)?;
             crate::hub::work_overlap::annotate(&mut overlaps, consents);
             if start.takeover_generation.is_some() {
                 for overlap in &mut overlaps {
@@ -372,25 +400,6 @@ pub(super) fn start_overlap_in(
                 }
             }
             overlaps.retain(WorkScopeOverlap::unresolved);
-            if let Some(first) = overlaps.first() {
-                return Ok(WorkStartResult {
-                    holder_intents: None,
-                    reclaimed: Vec::new(),
-                    conflict: Some(WorkStartConflict {
-                        kind: WorkConflictKind::ScopeOverlap,
-                        current_generation: first.item.generation,
-                        overlaps,
-                        operational: Vec::new(),
-                    }),
-                    item,
-                    created: false,
-                    joined: false,
-                    took_over: false,
-                    context: None,
-                    coordination_request: None,
-                    preflight: None,
-                });
-            }
         }
         // A session leads one active or blocked goal, so it pauses or ends that one first.
         if let Some(current) = unfinished_for_session(tx, who, &start.session, now)?
@@ -399,6 +408,7 @@ pub(super) fn start_overlap_in(
             return Ok(WorkStartResult {
                 holder_intents: None,
                 reclaimed: Vec::new(),
+                overlaps: Vec::new(),
                 conflict: Some(WorkStartConflict {
                     kind: WorkConflictKind::SessionGoalChanged,
                     current_generation: current.generation,
@@ -514,9 +524,11 @@ pub(super) fn start_overlap_in(
             .ok_or_else(|| HubError::Invalid("work payload size is too large".into()))?;
         adjust_work_payload_capacity(tx, who, delta, now)?;
         work_dependencies::changed(tx, who, &item, now)?;
+        emit_overlap_notices(tx, who, &item, &start.session, &[], &overlaps, now)?;
         return Ok(WorkStartResult {
             holder_intents: None,
             reclaimed,
+            overlaps,
             item,
             created: false,
             joined: false,
@@ -534,6 +546,7 @@ pub(super) fn start_overlap_in(
         return Ok(WorkStartResult {
             holder_intents: None,
             reclaimed: Vec::new(),
+            overlaps: Vec::new(),
             conflict: Some(WorkStartConflict {
                 kind: WorkConflictKind::SessionGoalChanged,
                 current_generation: item.generation,
@@ -558,39 +571,6 @@ pub(super) fn start_overlap_in(
         }
     }
     overlaps.retain(WorkScopeOverlap::unresolved);
-    if let Some(first) = overlaps.first() {
-        let coordination_request = create_coordination_request(
-            tx,
-            who,
-            &start.session,
-            CoordinationProposal {
-                work_id: None,
-                source: start.source.clone(),
-                request_key: start.request_key.clone(),
-                title: start.title.clone(),
-                scope: scope.clone(),
-            },
-            &overlaps,
-            now,
-        )?;
-        return Ok(WorkStartResult {
-            holder_intents: None,
-            reclaimed: Vec::new(),
-            item: first.item.clone(),
-            created: false,
-            joined: false,
-            took_over: false,
-            conflict: Some(WorkStartConflict {
-                kind: WorkConflictKind::ScopeOverlap,
-                current_generation: first.item.generation,
-                overlaps,
-                operational: Vec::new(),
-            }),
-            context: None,
-            coordination_request: Some(coordination_request),
-            preflight: None,
-        });
-    }
     relation_targets(tx, who, &start.depends_on)?;
     relation_targets(tx, who, &start.related_work)?;
     let id = new_id("wrk")?;
@@ -739,9 +719,11 @@ pub(super) fn start_overlap_in(
     work_dependencies::changed(tx, who, &item, now)?;
     let reclaimed = lapse_reservations(tx, who, &lapsed, &id, now)?;
     bind_coordination_request(tx, who, &start.session, &item, now)?;
+    emit_overlap_notices(tx, who, &item, &start.session, &[], &overlaps, now)?;
     Ok(WorkStartResult {
         holder_intents: None,
         reclaimed,
+        overlaps,
         item,
         created: true,
         joined: false,
@@ -834,6 +816,7 @@ pub(super) fn work_transition_in(
         relation_targets(tx, &who, std::slice::from_ref(by))?;
     }
     let mut lapsed = Vec::new();
+    let mut overlaps = Vec::new();
     if request.transition == work_transition::WorkTransitionKind::Reopen {
         // Reopening is a fresh admission whatever the client checked beforehand.
         lapsed = lapsed_overlapping(
@@ -844,22 +827,7 @@ pub(super) fn work_transition_in(
             item.checkout_id.as_deref(),
             now,
         )?;
-        let overlaps = work_scope_overlaps(tx, &who, &item.scope, Some(&item.id), now)?;
-        if let Some(first) = overlaps.first() {
-            let conflict = WorkStartConflict {
-                kind: WorkConflictKind::ScopeOverlap,
-                current_generation: first.item.generation,
-                overlaps,
-                operational: Vec::new(),
-            };
-            return Ok(WorkTransitionResult {
-                holder_intents: None,
-                reclaimed: Vec::new(),
-                item,
-                receipt: None,
-                conflict: Some(conflict),
-            });
-        }
+        overlaps = work_scope_overlaps(tx, &who, &item.scope, Some(&item.id), now)?;
     }
     let previous_item_bytes = stored_work_item_bytes(tx, &item.id)?;
     let columns = work_transition::apply(&mut item, request, &acting, &prior, now)?;
@@ -962,9 +930,13 @@ pub(super) fn work_transition_in(
         adjust_work_payload_capacity(tx, &who, delta, now)?;
     }
     work_dependencies::changed(tx, &who, &item, now)?;
+    if request.transition == work_transition::WorkTransitionKind::Reopen {
+        emit_overlap_notices(tx, &who, &item, &item.lead_session, &[], &overlaps, now)?;
+    }
     Ok(WorkTransitionResult {
         holder_intents: None,
         reclaimed,
+        overlaps,
         receipt: Some(CheckpointReceipt {
             work_id: item.id.clone(),
             operation_id: request.operation_id.clone(),
@@ -1189,6 +1161,8 @@ pub(super) fn checkpoint_overlap_in(
         normalized_scope.as_ref().unwrap_or(&item.scope),
     )?;
     let mut lapsed = Vec::new();
+    let mut overlaps = Vec::new();
+    let previous_scope = item.scope.clone();
     if let Some(scope) = normalized_scope.clone() {
         if held && !scope.is_empty() {
             if item.checkout_id.is_some()
@@ -1201,7 +1175,7 @@ pub(super) fn checkpoint_overlap_in(
             }
         }
         // Work without a reservation claims nothing, so its scope change has nothing to check.
-        let mut overlaps = if held {
+        if held && checkpoint.kind != crate::hub::work::CheckpointKind::Finish {
             lapsed = lapsed_overlapping(
                 tx,
                 &who,
@@ -1210,31 +1184,9 @@ pub(super) fn checkpoint_overlap_in(
                 item.checkout_id.as_deref(),
                 now,
             )?;
-            work_scope_overlaps(tx, &who, &scope, Some(&item.id), now)?
-        } else {
-            Vec::new()
-        };
-        crate::hub::work_overlap::annotate(&mut overlaps, consents);
-        overlaps.retain(WorkScopeOverlap::unresolved);
-        if !overlaps.is_empty() {
-            let request = create_coordination_request(
-                tx,
-                &who,
-                &checkpoint.session,
-                CoordinationProposal {
-                    work_id: Some(item.id.clone()),
-                    source: None,
-                    request_key: None,
-                    title: item.title.clone(),
-                    scope,
-                },
-                &overlaps,
-                now,
-            )?;
-            return Err(HubError::WorkCoordinationRequired {
-                overlaps,
-                request: Box::new(request),
-            });
+            overlaps = work_scope_overlaps(tx, &who, &scope, Some(&item.id), now)?;
+            crate::hub::work_overlap::annotate(&mut overlaps, consents);
+            overlaps.retain(WorkScopeOverlap::unresolved);
         }
     }
     if carry {
@@ -1322,9 +1274,20 @@ pub(super) fn checkpoint_overlap_in(
         let cause = work_transition::ReleaseCause::finish_checkpoint(&who.owner.id);
         let cleanup = release_work_holds(tx, &item, &cause, now)?;
         record_work_payload_delta(tx, &who, cleanup, now)?;
+    } else {
+        emit_overlap_notices(
+            tx,
+            &who,
+            &item,
+            &checkpoint.session,
+            &previous_scope,
+            &overlaps,
+            now,
+        )?;
     }
     Ok(WorkCheckpointResult {
         reclaimed,
+        overlaps,
         item,
         receipt: CheckpointReceipt {
             work_id: checkpoint.work_id.clone(),
@@ -1357,14 +1320,6 @@ impl SqliteStore {
         let preflight = preflight::evaluate(&tx, &who, start, &scope, now)?;
         let seen =
             crate::hub::duplicate_starts::seen(&who, start, preflight.subject_match.as_ref());
-        if crate::hub::work_preflight::coordinates_active_scope_overlap(start, &preflight) {
-            let mut result = start_in(&tx, &who, start, named, now)?;
-            crate::hub::work_preflight::require_overlap_coordination(&result, &preflight)?;
-            pickup_in(&tx, &who, start, &result, now)?;
-            result.preflight = Some(preflight);
-            tx.commit()?;
-            return Ok(result);
-        }
         if let Err(error) = require_clear_preflight(&who, start, &preflight) {
             if let Some(seen) = &seen {
                 let answer = json!("work_preflight_required");
@@ -1453,6 +1408,7 @@ impl SqliteStore {
             let result = WorkStartResult {
                 holder_intents: None,
                 reclaimed: Vec::new(),
+                overlaps: Vec::new(),
                 item,
                 created: false,
                 joined: false,
@@ -1486,18 +1442,9 @@ impl SqliteStore {
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let native_session = session_name(&tx, token, Some(checkpoint.session.as_str()), now)?;
         session_lifecycle::check(&tx, token, &native_session, incarnation, now)?;
-        match work_checkpoint_in(&tx, token, checkpoint, now) {
-            Ok(result) => {
-                tx.commit()?;
-                Ok(result)
-            }
-            // The coordination request the refusal carries is kept.
-            Err(error @ HubError::WorkCoordinationRequired { .. }) => {
-                tx.commit()?;
-                Err(error)
-            }
-            Err(error) => Err(error),
-        }
+        let result = work_checkpoint_in(&tx, token, checkpoint, now)?;
+        tx.commit()?;
+        Ok(result)
     }
 
     pub(super) fn work_transition_with_guard(

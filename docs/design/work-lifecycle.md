@@ -46,8 +46,9 @@ A held reservation covers the current declared `scope`. Every overlap check, in 
 rename-alias scan, overview overlaps and request resolution. Work with no reservation changes its
 own scope without an overlap check. The bound on overlap results (101 rows, `WorkOverlapIncomplete`)
 counts reservations. Takeover or resume of Work with no reservation needs fresh admission: the
-overlap check runs, a conflict is returned with no change on overlap, and otherwise the basis
-becomes `admitted`. With a matching `takeover_generation` any token of the owner may resume such
+overlap check runs, the basis becomes `admitted`, any overlapping live Work is returned in
+`overlaps` (with an advisory note in MCP and `?overlaps=1` over HTTP) and each overlapping peer is
+notified. With a matching `takeover_generation` any token of the owner may resume such
 Work in any state, even when the claim is not stale, so a released `blocked` item can be resumed
 and a rotated token works; other owners keep the ordinary takeover rules. Progress, decision and
 blocker checkpoints on unfinished Work with no reservation are refused with `HubError::Invalid`
@@ -133,8 +134,9 @@ invalidated; this is deliberately conservative. Like `prune_participants` it is 
 operational projection's `remedies`, and its event is not a lifecycle or outcome change.
 
 Reopen requires a session, generation, `expected_updated_seq`, `operation_id` and reason, and always
-runs the overlap check whether or not the client ran preflight. On overlap it returns a conflict and
-changes nothing. On success the state is `active`, the outcome is NULL (the old outcome stays in
+runs the overlap check whether or not the client ran preflight. Scope overlap is advisory: reopen
+succeeds, returns any overlapping live Work in `overlaps` (with an advisory note in MCP and
+`?overlaps=1` over HTTP), and notifies each overlapping peer. On success the state is `active`, the outcome is NULL (the old outcome stays in
 event history), the basis is `admitted`, the generation is +1 and the caller is the lead. The
 previous lead session is fenced and its released intent stays released. A person cannot reopen,
 because a lead needs an agent session.

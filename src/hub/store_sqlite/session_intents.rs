@@ -1084,6 +1084,9 @@ fn announce_work(
             .collect();
     }
     for event in notice_events(who, new, (Some(session), via), previous, &announced)? {
+        if crate::hub::intent::work_covered_notice(&event, &announced, &item.scope) {
+            continue;
+        }
         append(tx, &event)?;
     }
     Ok(announced)

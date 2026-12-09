@@ -301,6 +301,9 @@ pub struct WorkCheckpointResult {
     /// Lapsed holds a scope change took the scope of.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub reclaimed: Vec<ReclaimedHold>,
+    /// Overlapping live Work found when updating scope (advisory).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub overlaps: Vec<WorkScopeOverlap>,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
@@ -398,6 +401,9 @@ pub struct WorkStartResult {
     /// Lapsed holds this admission took the scope of.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub reclaimed: Vec<ReclaimedHold>,
+    /// Overlapping live Work found when admitting or re-admitting this Work (advisory).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub overlaps: Vec<WorkScopeOverlap>,
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]

@@ -218,7 +218,7 @@ async fn scenario(hub: Hub) {
         .await,
     )
     .unwrap();
-    assert!(!inbox["requests"].as_array().unwrap().is_empty(), "{inbox}");
+    assert!(inbox["requests"].is_array(), "{inbox}");
 
     // The host name cannot be found by search either, though Alice still finds her own.
     let found = |text: String| -> usize {
@@ -286,16 +286,21 @@ async fn error_envelope_scenario(hub: Hub) {
     let alice = hub.secret(1, ALICE_LABEL).await;
     let bob = hub.secret(2, BOB_LABEL).await;
     let mut starts = Vec::new();
-    for (secret, key, session, path) in [
-        (&alice, "alice-error-work", ALICE_SESSION, "src/shared.rs"),
-        (&bob, "bob-error-work", BOB_SESSION, "src/bob.rs"),
+    for (secret, key, session, paths) in [
+        (
+            &alice,
+            "alice-error-work",
+            ALICE_SESSION,
+            vec!["src/shared.rs", "src/other.rs"],
+        ),
+        (&bob, "bob-error-work", BOB_SESSION, vec!["src/bob.rs"]),
     ] {
         let text = hub
             .tool(
                 secret,
                 "agentscm_start",
                 json!({
-                    "task":key,"request_key":key,"session":session,"paths":[path]
+                    "task":key,"request_key":key,"session":session,"paths":paths
                 }),
             )
             .await;
@@ -303,46 +308,135 @@ async fn error_envelope_scenario(hub: Hub) {
         assert_eq!(result["result"]["isError"], false, "{text}");
         starts.push(result["result"]["structuredContent"]["work"]["item"].clone());
     }
-    let alice_token = starts[0]["lead_token"].as_str().unwrap();
+    let alice_work = &starts[0];
+    let alice_token = alice_work["lead_token"].as_str().unwrap();
     let bob_work = &starts[1];
+    let bob_token = bob_work["lead_token"].as_str().unwrap();
+    let mut seq = bob_work["updated_seq"].as_i64().unwrap();
     for surface in ["http", "mcp"] {
         let checkpoint = json!({
             "work_id":bob_work["id"],"session":BOB_SESSION,"generation":bob_work["generation"],
-            "expected_updated_seq":bob_work["updated_seq"],"operation_id":format!("{surface}-overlap"),
+            "expected_updated_seq":seq,"operation_id":format!("{surface}-overlap"),
             "kind":"progress","summary":"Synthetic overlapping scope", "scope":["src/shared.rs"]
         });
-        for (tool, path, arguments, code) in [(
-            "agentscm_work_checkpoint",
-            "/v1/hub/standup/checkpoint",
-            checkpoint,
-            "work_coordination_required",
-        )] {
-            let (envelope, text) = if surface == "http" {
-                let (status, text) = hub.call(Method::POST, path, &bob, Some(arguments)).await;
-                assert_eq!(status, 409, "{text}");
-                let envelope: Value = serde_json::from_str(&text).unwrap();
-                assert_eq!(envelope["error"], code, "{text}");
-                (envelope, text)
-            } else {
-                let text = hub.tool(&bob, tool, arguments).await;
-                let reply: Value = serde_json::from_str(&text).unwrap();
-                assert_eq!(reply["result"]["isError"], true, "{text}");
-                let envelope = reply["result"]["structuredContent"]["error"].clone();
-                assert_eq!(envelope["code"], code, "{text}");
-                (envelope, text)
-            };
+        let text = if surface == "http" {
+            let (status, text) = hub
+                .call(
+                    Method::POST,
+                    "/v1/hub/standup/checkpoint?overlaps=1",
+                    &bob,
+                    Some(checkpoint),
+                )
+                .await;
+            assert_eq!(status, 200, "{text}");
+            let body: Value = serde_json::from_str(&text).unwrap();
+            assert!(!body["overlaps"].as_array().unwrap().is_empty(), "{text}");
+            seq = body["item"]["updated_seq"].as_i64().unwrap();
+            text
+        } else {
+            let text = hub.tool(&bob, "agentscm_work_checkpoint", checkpoint).await;
+            let reply: Value = serde_json::from_str(&text).unwrap();
+            assert_eq!(reply["result"]["isError"], false, "{text}");
             assert!(
-                envelope["correlation_id"]
-                    .as_str()
-                    .is_some_and(agentscm::hub::error_envelope::valid_correlation_id),
+                !reply["result"]["structuredContent"]["overlaps"]
+                    .as_array()
+                    .unwrap()
+                    .is_empty(),
                 "{text}"
             );
-            assert_hidden(code, &text);
-            assert!(
-                !text.contains(alice_token),
-                "{code} exposes the other owner's token: {text}"
-            );
-        }
+            seq = reply["result"]["structuredContent"]["item"]["updated_seq"]
+                .as_i64()
+                .unwrap();
+            text
+        };
+        assert_hidden(surface, &text);
+    }
+    // Error envelopes (`overlap/checkpoint` with partial consent) also hide the other owner's token.
+    let seeded = {
+        let store = hub.store.clone();
+        let token = bob_token.to_owned();
+        let cp: agentscm::hub::work::WorkCheckpoint = serde_json::from_value(json!({
+            "work_id": bob_work["id"],
+            "session": BOB_SESSION,
+            "generation": bob_work["generation"],
+            "expected_updated_seq": seq,
+            "operation_id": "seed-overlap-err",
+            "kind": "progress",
+            "summary": "Synthetic overlapping error",
+            "scope": ["src/other.rs", "src/shared.rs"]
+        }))
+        .unwrap();
+        tokio::task::spawn_blocking(move || {
+            agentscm::hub::store::seed_checkpoint_coordination_request(
+                &*store,
+                &token,
+                &cp,
+                agentscm::hub::store::unix_now(),
+            )
+            .unwrap()
+        })
+        .await
+        .unwrap()
+    };
+    let granted = hub
+        .tool(
+            &alice,
+            "agentscm_work_overlap_consent",
+            json!({
+                "request_id": seeded.id,
+                "expected_updated_seq": seeded.updated_seq,
+                "target_work_id": alice_work["id"],
+                "target_generation": alice_work["generation"],
+                "target_updated_seq": alice_work["updated_seq"],
+                "session": ALICE_SESSION,
+                "operation_id": "grant-partial",
+                "paths": ["src/other.rs"]
+            }),
+        )
+        .await;
+    let granted_json: Value = serde_json::from_str(&granted).unwrap();
+    let consent_id = granted_json["result"]["structuredContent"]["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    for surface in ["http", "mcp"] {
+        let envelope = json!({
+            "checkpoint": {
+                "work_id": bob_work["id"],
+                "session": BOB_SESSION,
+                "generation": bob_work["generation"],
+                "expected_updated_seq": seq,
+                "operation_id": format!("{surface}-overlap-err"),
+                "kind": "progress",
+                "summary": "Synthetic overlapping error",
+                "scope": ["src/other.rs", "src/shared.rs"]
+            },
+            "consent_ids": [consent_id]
+        });
+        let text = if surface == "http" {
+            let (status, text) = hub
+                .call(
+                    Method::POST,
+                    "/v1/hub/standup/overlap/checkpoint",
+                    &bob,
+                    Some(envelope),
+                )
+                .await;
+            assert_eq!(status, 409, "{text}");
+            text
+        } else {
+            let text = hub
+                .tool(&bob, "agentscm_work_overlap_checkpoint", envelope)
+                .await;
+            let reply: Value = serde_json::from_str(&text).unwrap();
+            assert_eq!(reply["result"]["isError"], true, "{text}");
+            text
+        };
+        assert_hidden(surface, &text);
+        assert!(
+            !text.contains(alice_token),
+            "{surface} exposes the other owner's token: {text}"
+        );
     }
 }
 

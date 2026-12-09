@@ -368,16 +368,6 @@ fn mark_preflight(
     consents: &[WorkOverlapConsent],
 ) {
     contract::annotate(&mut result.scope_overlaps, consents);
-    if !result
-        .scope_overlaps
-        .iter()
-        .any(WorkScopeOverlap::unresolved)
-    {
-        result
-            .reasons
-            .retain(|r| *r != crate::hub::work_preflight::WorkPreflightReason::ActiveScopeOverlap);
-        result.status = crate::hub::work_preflight::status(&result.reasons);
-    }
 }
 
 impl PgStore {
@@ -524,6 +514,24 @@ impl PgStore {
                 &proposal,
                 now,
             )?;
+            let mut unresolved =
+                work_scope_overlaps(&mut tx, &who, &proposal.scope, Some(&item.id), now)?;
+            contract::annotate(&mut unresolved, &consents);
+            unresolved.retain(WorkScopeOverlap::unresolved);
+            if !unresolved.is_empty() {
+                let request = create_coordination_request(
+                    &mut tx,
+                    &who,
+                    &checkpoint.session,
+                    proposal,
+                    &unresolved,
+                    now,
+                )?;
+                return Err(HubError::WorkCoordinationRequired {
+                    overlaps: unresolved,
+                    request: Box::new(request),
+                });
+            }
             let result = checkpoint_overlap_in(&mut tx, token, checkpoint, &consents, now)?;
             bind(&mut tx, &who, &consents, &result.item, now)?;
             tx.commit()?;

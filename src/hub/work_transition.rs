@@ -159,12 +159,15 @@ pub struct WorkTransitionResult {
     pub holder_intents: Option<super::work_intent::HolderIntents>,
     /// The current authorized projection, which can be newer than a replayed operation.
     pub item: WorkItem,
-    /// Absent when a reopen found a scope overlap and changed nothing.
+    /// Absent when a transition changed nothing.
     pub receipt: Option<CheckpointReceipt>,
     pub conflict: Option<WorkStartConflict>,
     /// Lapsed holds a reopen took the scope of.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub reclaimed: Vec<super::work::ReclaimedHold>,
+    /// Overlapping live Work found when reopening this Work (advisory).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub overlaps: Vec<super::work::WorkScopeOverlap>,
 }
 
 impl WorkTransitionRequest {

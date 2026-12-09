@@ -464,6 +464,103 @@ pub(super) fn notice_events(
         .collect()
 }
 
+/// Whether normalized scope key `key` is already contained in `scope`.
+pub(super) fn key_covered_by_scope(key: &str, scope: &[String]) -> bool {
+    scope
+        .iter()
+        .any(|prev| prev == key || (prev.ends_with('/') && key.starts_with(prev.as_str())))
+}
+
+/// True when `event` is an `intent_notice` for a `wrk_` peer whose overlapped paths in
+/// `announced` are already covered by `scope`, so `work_overlap_notice_events` emitted it.
+pub(super) fn work_covered_notice(event: &Event, announced: &Announced, scope: &[String]) -> bool {
+    event.subject.starts_with("wrk_")
+        && announced
+            .overlaps
+            .iter()
+            .find(|overlap| overlap.intent.id == event.subject)
+            .is_some_and(|overlap| {
+                overlap
+                    .your_paths
+                    .iter()
+                    .all(|spec| key_covered_by_scope(key_of(spec), scope))
+            })
+}
+
+/// Factual `intent_notice` events emitted to overlapping live Work peers when admitting,
+/// reopening, or widening scope. `previous_scope` is `&[]` for start/reopen and the prior
+/// `item.scope` for scope checkpoints so only newly overlapped paths trigger a peer notice.
+pub(super) fn work_overlap_notice_events(
+    who: &super::work::WorkWho,
+    item: &super::work::WorkItem,
+    (session, via): (&str, &[String]),
+    previous_scope: &[String],
+    overlaps: &[super::work::WorkScopeOverlap],
+    now: i64,
+) -> Result<Vec<Event>> {
+    let added_scope: Vec<String> = item
+        .scope
+        .iter()
+        .filter(|key| !key_covered_by_scope(key, previous_scope))
+        .cloned()
+        .collect();
+    if added_scope.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut events = Vec::new();
+    for overlap in overlaps {
+        if overlap.item.id == item.id
+            || (overlap.item.lead_token == who.token && overlap.item.lead_session == session)
+        {
+            continue;
+        }
+        let reasons = super::work::scope_overlap_reasons(&added_scope, &overlap.their_scope);
+        if reasons.is_empty() {
+            continue;
+        }
+        let mut their_paths: Vec<String> = Vec::with_capacity(reasons.len());
+        let mut your_paths: Vec<String> = Vec::with_capacity(reasons.len());
+        for reason in &reasons {
+            their_paths.push(display(&reason.your_path));
+            your_paths.push(display(&reason.their_path));
+        }
+        their_paths.sort();
+        their_paths.dedup();
+        your_paths.sort();
+        your_paths.dedup();
+        let owner = &who.owner;
+        let data = NoticeData {
+            about: &item.id,
+            agent: &who.agent,
+            branch: &item.branch,
+            machine: &None,
+            owner: OwnerData {
+                host: &owner.identity.host,
+                id: &owner.id,
+                login: &owner.login,
+                provider: &owner.identity.provider,
+                user_id: owner.identity.user_id,
+            },
+            repository: &who.repository,
+            session_key: Some(super::store::session_key(&who.token, session)),
+            session_kind: super::advice::session_kind(via),
+            task: &item.title,
+            their_paths: &their_paths,
+            token: &who.token,
+            your_paths: &your_paths,
+        };
+        events.push(Event {
+            id: new_id("evt")?,
+            at: now,
+            kind: "intent_notice",
+            subject: overlap.item.id.clone(),
+            data: serde_json::to_string(&data)
+                .map_err(|error| HubError::Unavailable(error.to_string()))?,
+        });
+    }
+    Ok(events)
+}
+
 /// Rows of `INTENT_SELECT` read by a backend, with the paths and via JSON still to parse.
 pub(super) fn finish(rows: Vec<(Intent, String, Option<String>)>) -> Result<Vec<Intent>> {
     let parse = |json: &str| {

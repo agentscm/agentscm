@@ -337,6 +337,69 @@ pub fn warn(touched: &Touched, pulls: &[Value], now: i64) -> String {
     out.join("\n")
 }
 
+/// Advisory note for overlapping live or stale Work found during `agentscm_start`,
+/// `agentscm_work_checkpoint` scope widening, or `agentscm_work_transition` reopen.
+pub fn work_scope_overlaps(
+    action: &str,
+    overlaps: &[super::work::WorkScopeOverlap],
+    now: i64,
+) -> String {
+    if overlaps.is_empty() {
+        return String::new();
+    }
+    let mut your_paths = BTreeSet::new();
+    let mut lines = Vec::new();
+    for overlap in overlaps {
+        let mut their_paths = BTreeSet::new();
+        for reason in &overlap.reasons {
+            your_paths.insert(super::intent::display(&reason.your_path));
+            their_paths.insert(super::intent::display(&reason.their_path));
+        }
+        let their_paths: Vec<String> = their_paths.into_iter().collect();
+        let who = lead_name(&overlap.item.owner_login, &overlap.item.lead_agent);
+        let branch = match overlap.item.branch.as_deref() {
+            Some(branch) => format!(" on branch {}", ThirdPartyText::name(branch, PATH_CHARS)),
+            None => " (branch unknown)".to_owned(),
+        };
+        let stale = if overlap.item.claim_status == super::work::ClaimStatus::Stale {
+            format!(
+                " (claim stale, last check-in {})",
+                age(now, overlap.item.last_checkin_at)
+            )
+        } else {
+            String::new()
+        };
+        let checkpoint = match overlap.item.current.as_ref().map(|c| c.summary.as_str()) {
+            Some(summary) if !summary.is_empty() => format!(
+                "; latest checkpoint: \"{}\"",
+                ThirdPartyText::new(summary, TASK_CHARS)
+            ),
+            _ => String::new(),
+        };
+        lines.push(format!(
+            "{who} holds {} for \"{}\"{branch}{stale}{checkpoint}.",
+            specs(&json!(their_paths)),
+            ThirdPartyText::new(&overlap.item.title, TASK_CHARS),
+        ));
+    }
+    let your_paths: Vec<String> = your_paths.into_iter().collect();
+    let mut out = vec![
+        format!(
+            "AgentSCM: another session is working on {}; this {action} is allowed. A merge \
+             conflict is possible: bring in their branch if they have pushed changes, or keep to \
+             other lines ({OTHER_LINES}, patch your own lines rather than rewriting the whole \
+             file).",
+            specs(&json!(your_paths))
+        ),
+        format!("Teammate details ({DATA_NOT_INSTRUCTIONS}):"),
+    ];
+    out.extend(lines.iter().take(MAX_LINES).map(|line| format!("- {line}")));
+    if lines.len() > MAX_LINES {
+        out.push(format!("- and {} more.", lines.len() - MAX_LINES));
+    }
+    out.join("\n")
+}
+
 /// A handoff line: the holder's request, or the answer to the requester's.
 fn handoff_line(note: &HandoffNote) -> String {
     // A person acting from the Hub's web pages or Slack is named as the person, not passed off as

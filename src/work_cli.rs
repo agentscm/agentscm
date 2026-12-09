@@ -956,7 +956,7 @@ pub async fn run(command: WorkCommand) -> Result<()> {
             let reply = policy
                 .request(
                     &hub,
-                    "/v1/hub/standup/start?reclaimed=1&dependencies=1&intent=1",
+                    "/v1/hub/standup/start?reclaimed=1&overlaps=1&dependencies=1&intent=1",
                     serde_json::to_value(request)?,
                 )
                 .await?;
@@ -1050,7 +1050,7 @@ pub async fn run(command: WorkCommand) -> Result<()> {
             let reply = hub
                 .call(
                     Method::POST,
-                    "/v1/hub/standup/work-transitions?intent=1",
+                    "/v1/hub/standup/work-transitions?intent=1&overlaps=1",
                     Some(serde_json::to_value(request)?),
                 )
                 .await?;
@@ -1072,7 +1072,7 @@ pub async fn run(command: WorkCommand) -> Result<()> {
                 policy
                     .request(
                         &hub,
-                        "/v1/hub/standup/checkpoint?reclaimed=1&intent=1",
+                        "/v1/hub/standup/checkpoint?reclaimed=1&overlaps=1&intent=1",
                         serde_json::to_value(request)?,
                     )
                     .await?,
@@ -1183,7 +1183,7 @@ async fn repair(hub: &Hub, session: Option<String>, apply: bool) -> Result<Repai
             let sent = hub
                 .call(
                     Method::POST,
-                    "/v1/hub/standup/work-transitions?intent=1",
+                    "/v1/hub/standup/work-transitions?intent=1&overlaps=1",
                     Some(serde_json::to_value(batch)?),
                 )
                 .await

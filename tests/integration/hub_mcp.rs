@@ -116,6 +116,15 @@ impl Hub {
         (token, secret.expose().to_owned())
     }
 
+    fn seed_request(&self, token_id: &str, request: Value) -> Value {
+        let request: agentscm::hub::work::WorkStart = serde_json::from_value(request).unwrap();
+        serde_json::to_value(
+            store::seed_start_coordination_request(&*self.store, token_id, &request, unix_now())
+                .unwrap(),
+        )
+        .unwrap()
+    }
+
     async fn send(
         &self,
         method: reqwest::Method,
@@ -607,20 +616,25 @@ async fn named_overlap_tools_and_dependency_summary_delivery() {
     let first=hub.tool_result(&a,"agentscm_start",json!({"request_key":"first","task":"First behavior","session":"first","paths":["src/shared.rs"]})).await;
     assert_eq!(first["isError"], false, "{first}");
     let target = &first["structuredContent"]["work"]["item"];
-    let second=hub.tool_result(&b,"agentscm_start",json!({"request_key":"second","task":"Second behavior","session":"second","paths":["src/shared.rs"]})).await;
-    let request = &second["structuredContent"]["work"]["coordination_request"];
-    let overlap = second["_meta"]["agentscm"]["coordination_remedies"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .find(|step| step["kind"] == "propose_overlap")
-        .unwrap();
-    let mut grant_args = overlap["target_lead_recipes"][0]["arguments"].clone();
-    grant_args["session"] = json!("first");
-    grant_args["operation_id"] = json!("grant");
-    grant_args["target_updated_seq"] = target["updated_seq"].clone();
+    let request = hub.seed_request(
+        &b_token,
+        json!({"request_key":"second","title":"Second behavior","session":"second","scope":["src/shared.rs"]}),
+    );
     let grant = hub
-        .tool_result(&a, "agentscm_work_overlap_consent", grant_args)
+        .tool_result(
+            &a,
+            "agentscm_work_overlap_consent",
+            json!({
+                "request_id": request["id"],
+                "expected_updated_seq": request["updated_seq"],
+                "target_work_id": target["id"],
+                "target_generation": target["generation"],
+                "target_updated_seq": target["updated_seq"],
+                "session": "first",
+                "operation_id": "grant",
+                "paths": ["src/shared.rs"]
+            }),
+        )
         .await;
     assert_eq!(grant["isError"], false, "{grant}");
     assert_eq!(grant["structuredContent"]["state"], "awaiting_requester");
@@ -2271,7 +2285,7 @@ async fn work_transition_releases_replays_and_fences_the_old_session() {
     let item = started["structuredContent"]["work"]["item"].clone();
     let work_id = item["id"].as_str().unwrap().to_owned();
 
-    // The full overview and a conflicting start carry the operational projection.
+    // The full overview and preflight carry the operational projection.
     let overview = hub
         .tool_result(&alice, "agentscm_work_overview", json!({"detail": "full"}))
         .await;
@@ -2279,16 +2293,6 @@ async fn work_transition_releases_replays_and_fences_the_old_session() {
     assert_eq!(held["schema_version"], 2);
     assert_eq!(held["work"][0]["work_id"], work_id.as_str());
     assert_eq!(held["work"][0]["reservation"]["status"], "held");
-    let rival = hub
-        .tool_result(
-            &bob,
-            "agentscm_start",
-            json!({"task": "rival", "session": "session-b", "paths": ["src/billing.rs"]}),
-        )
-        .await;
-    let marked = &rival["structuredContent"]["work"]["conflict"]["operational"][0];
-    assert_eq!(marked["work_id"], work_id.as_str());
-    assert_eq!(marked["merge"]["hidden_by_merged_pr"], false);
     let preflight = hub
         .tool_result(
             &bob,
@@ -2300,6 +2304,10 @@ async fn work_transition_releases_replays_and_fences_the_old_session() {
     assert_eq!(
         preflight["structuredContent"]["operational"][0]["work_id"],
         work_id.as_str(),
+        "{preflight}"
+    );
+    assert_eq!(
+        preflight["structuredContent"]["operational"][0]["merge"]["hidden_by_merged_pr"], false,
         "{preflight}"
     );
 
@@ -2991,24 +2999,43 @@ async fn durable_work_surfaces_claim_before_paths_and_preserve_retry_identity() 
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_refused_start_says_a_quiet_leading_agent_cannot_answer_only_when_its_session_is_not_live()
- {
+async fn an_overlapping_start_admits_work_and_surfaces_advisory_context_in_structured_content() {
     let hub = Hub::start().await;
     let alice = hub.secret(1, "alice-agent");
     let bob = hub.secret(2, "bob-agent");
     let carol = hub.secret(3, "carol-agent");
-    let refused = |result: &Value| {
-        assert!(
-            result["structuredContent"]["work"]["coordination_request"].is_object(),
+    let admitted = |result: &Value| {
+        assert_eq!(result["isError"], false, "{result}");
+        assert_eq!(
+            result["structuredContent"]["claim_acquired"], true,
             "{result}"
         );
-        result["content"][0]["text"].as_str().unwrap().to_owned()
+        assert!(
+            result["structuredContent"]["work"]["coordination_request"].is_null(),
+            "{result}"
+        );
+        let structured = result["structuredContent"]["coordination"]
+            .as_str()
+            .unwrap_or_else(|| panic!("expected structuredContent.coordination: {result}"))
+            .to_owned();
+        let text = result["content"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|part| part["text"].as_str())
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(
+            text.contains(&structured),
+            "content missing advisory note: {result}"
+        );
+        structured
     };
     let started = hub
         .tool_result(
             &alice,
             "agentscm_start",
-            json!({"task": "rework the catch-up page", "session": "alice",
+            json!({"task": "rework the catch-up page", "session": "alice", "branch": "feat/catchup",
                 "paths": ["ui/src/pages/Catchup.tsx"]}),
         )
         .await;
@@ -3016,7 +3043,6 @@ async fn a_refused_start_says_a_quiet_leading_agent_cannot_answer_only_when_its_
     let item = &started["structuredContent"]["work"]["item"];
     let work_id = item["id"].as_str().unwrap().to_owned();
 
-    // The lead just checked in, so it can answer and nothing says otherwise.
     let overlap = |task: &str, session: &str| json!({"task": task, "session": session, "paths": ["ui/src/pages/Catchup.tsx"]});
     let running = hub
         .tool_result(
@@ -3025,16 +3051,16 @@ async fn a_refused_start_says_a_quiet_leading_agent_cannot_answer_only_when_its_
             overlap("restyle the digest list", "bob"),
         )
         .await;
-    let said = refused(&running);
-    assert!(!said.contains("is not running"), "{said}");
-    assert!(said.contains(INBOX_SENTENCE), "{said}");
-    // It says when the request is raised to that lead's person if it is not acknowledged.
+    let said = admitted(&running);
     assert!(
-        said.contains(&format!(
-            "If the agent leading {work_id} has not acknowledged it within 10 minutes of this request,"
-        )) && said.contains("it is raised to its person, user1, in the AgentSCM Hub's Needs you"),
+        said.contains("user1")
+            && said.contains("rework the catch-up page")
+            && said.contains("feat/catchup")
+            && said.contains("ui/src/pages/Catchup.tsx"),
         "{said}"
     );
+    assert!(!said.contains("stop-once"), "{said}");
+    assert!(!said.contains("agentscm_coordination_inbox"), "{said}");
 
     let paused = hub
         .tool_result(
@@ -3047,8 +3073,7 @@ async fn a_refused_start_says_a_quiet_leading_agent_cannot_answer_only_when_its_
         .await;
     assert_eq!(paused["isError"], false, "{paused}");
 
-    // Paused Work, but its session called a moment ago: it can still reply, and nothing says
-    // it is not running.
+    // Latest checkpoint summary is surfaced to overlapping peers.
     let quiet = hub
         .tool_result(
             &carol,
@@ -3056,41 +3081,29 @@ async fn a_refused_start_says_a_quiet_leading_agent_cannot_answer_only_when_its_
             overlap("add a digest filter", "carol"),
         )
         .await;
-    let said = refused(&quiet);
-    assert!(
-        said.contains("is quiet but its session is live") && !said.contains("is not running"),
-        "{said}"
-    );
-    assert!(!said.contains("lapses by itself"), "{said}");
-    assert!(said.contains(INBOX_SENTENCE), "{said}");
+    let said = admitted(&quiet);
+    assert!(said.contains("stopped for the day"), "{said}");
 
-    // Once its session has not called for longer than a session lives, it cannot answer. The
-    // reply still promises no lapse: a hold can be retained.
+    // When a holder's claim goes stale (last_checkin_at old and session idle), the advisory note
+    // flags the stale age.
     let db = rusqlite::Connection::open(hub._dir.path().join("hub.sqlite")).unwrap();
     db.execute("UPDATE hub_sessions SET updated_at = 0", [])
         .unwrap();
-    let idle = hub
+    db.execute(
+        "UPDATE hub_work_items SET snapshot = json_set(snapshot, '$.last_checkin_at', ?1), updated_at = ?1 WHERE id = ?2",
+        rusqlite::params![unix_now() - 3600, work_id],
+    )
+    .unwrap();
+    let stale_peer = hub
         .tool_result(
-            &carol,
+            &hub.secret(4, "dave-agent"),
             "agentscm_start",
-            overlap("add a digest filter", "carol"),
+            overlap("inspect stale hold", "dave"),
         )
         .await;
-    let said = refused(&idle);
-    assert!(
-        said.contains(&format!("The agent leading {work_id} is not running"))
-            && said.contains("It is not raised in the AgentSCM Hub's Needs you")
-            && !said.contains("raised to its person")
-            && !said.contains("lapses by itself")
-            && !said.contains("is quiet but its session is live"),
-        "{said}"
-    );
-    assert!(said.contains("agentscm_work_status says whether its hold lapses or is retained"));
-    assert!(said.contains(INBOX_SENTENCE), "{said}");
+    let said = admitted(&stale_peer);
+    assert!(said.contains("stale"), "{said}");
 }
-
-const INBOX_SENTENCE: &str =
-    "Read agentscm_coordination_inbox for a reply before planning to wait out a lease.";
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn errors_are_tool_results_with_fixed_text() {
@@ -4118,15 +4131,10 @@ async fn contribution_receipt_links_handoff_source_revision_and_observed_pickup(
         .unwrap()
         .to_owned();
 
-    let blocked = hub
-        .tool_result(
-            &waiter_key,
-            "agentscm_start",
-            json!({"task":"Waiter edit","session":"sess-waiter","paths":["src/cart.rs"]}),
-        )
-        .await;
-    assert_eq!(blocked["isError"], true, "{blocked}");
-    let req = &blocked["structuredContent"]["work"]["coordination_request"];
+    let req = hub.seed_request(
+        &waiter_token_id,
+        json!({"request_key":"waiter-edit","title":"Waiter edit","session":"sess-waiter","scope":["src/cart.rs"]}),
+    );
     let req_id = req["id"].as_str().unwrap().to_owned();
     let req_seq = req["updated_seq"].as_i64().unwrap();
 
@@ -4767,41 +4775,40 @@ async fn recovery_resolves_existing_work_before_a_duplicate_and_matches_http() {
         .unwrap()
         .to_owned();
 
-    // Bob's start is refused by Alice's live hold; the reply names the hold, its exact paths and
+    // Bob inspects recovery for `src/billing.rs`: it names Alice's live hold, its exact paths and
     // what Bob may do, without taking it over.
-    let refused = hub
-        .tool_result(
-            &bob,
-            "agentscm_start",
-            json!({"task": "rival", "session": "session-r", "request_key": "rival",
-                "paths": ["src/billing.rs"]}),
-        )
+    let query = json!({"paths": ["src/billing.rs"], "session": "session-r"});
+    let mcp = hub
+        .tool_result(&bob, "agentscm_work_recovery", query.clone())
         .await;
-    let recovery = &refused["structuredContent"]["recovery"];
+    let recovery = &mcp["structuredContent"];
     assert_eq!(
         recovery["conflicts"][0]["work_id"],
         invoices.as_str(),
-        "{refused}"
+        "{mcp}"
     );
     assert_eq!(recovery["conflicts"][0]["mine"], false);
     assert_eq!(
         recovery["conflicts"][0]["paths"][0]["their_path"],
         "src/billing.rs"
     );
+    let inspect_invoices = hub
+        .tool_result(
+            &bob,
+            "agentscm_work_recovery",
+            json!({"work_id": invoices, "session": "session-r"}),
+        )
+        .await;
     assert!(
-        recovery["work"][0]["remedies"]
+        inspect_invoices["structuredContent"]["work"][0]["remedies"]
             .as_array()
             .unwrap()
             .iter()
             .all(|remedy| remedy["permitted"] == false),
-        "{recovery}"
+        "{inspect_invoices}"
     );
 
     // The HTTP route answers from the same service.
-    let query = json!({"paths": ["src/billing.rs"], "session": "session-r"});
-    let mcp = hub
-        .tool_result(&bob, "agentscm_work_recovery", query.clone())
-        .await;
     let http = hub
         .send(
             reqwest::Method::POST,
@@ -4816,6 +4823,26 @@ async fn recovery_resolves_existing_work_before_a_duplicate_and_matches_http() {
     http["observed_at"] = json!(0);
     mcp["observed_at"] = json!(0);
     assert_eq!(http, mcp);
+
+    // Bob's overlapping start is admitted with advisory overlap naming Alice's live Work.
+    let rival = hub
+        .tool_result(
+            &bob,
+            "agentscm_start",
+            json!({"task": "rival", "session": "session-r", "request_key": "rival",
+                "paths": ["src/billing.rs"], "detail": "full"}),
+        )
+        .await;
+    assert_eq!(rival["isError"], false, "{rival}");
+    assert_eq!(
+        rival["structuredContent"]["claim_acquired"], true,
+        "{rival}"
+    );
+    assert_eq!(
+        rival["structuredContent"]["work"]["overlaps"][0]["item"]["id"],
+        invoices.as_str(),
+        "{rival}"
+    );
 
     // A read-only token sees the recovery tools and can read, never apply.
     let identity = ForgeIdentity {
@@ -4937,7 +4964,7 @@ async fn pr_overlap_skips_the_work_that_opened_the_pull_request() {
 async fn finished_paths_prompt_the_lead_and_the_refused_requester() {
     let hub = Hub::start().await;
     let alice = hub.secret(1, "alice-agent");
-    let bob = hub.secret(2, "bob-agent");
+    let (bob_token, bob) = hub.secret_with_id(2, "bob-agent");
     let texts = |value: &Value| {
         value["content"]
             .as_array()
@@ -4975,55 +5002,10 @@ async fn finished_paths_prompt_the_lead_and_the_refused_requester() {
     );
     assert!(!texts(&quiet).contains("finished file(s)"), "{quiet}");
 
-    let refused = hub
-        .tool_result(
-            &bob,
-            "agentscm_start",
-            json!({"request_key":"second","task":"Second","session":"s-b","paths":["src/a.rs","src/b.rs"]}),
-        )
-        .await;
-    assert_eq!(refused["isError"], true, "{refused}");
-    let text = texts(&refused);
-    assert!(
-        text.contains("reports these requested files as finished"),
-        "{text}"
+    let _request = hub.seed_request(
+        &bob_token,
+        json!({"request_key":"second","title":"Second","session":"s-b","scope":["src/a.rs","src/b.rs"]}),
     );
-    assert!(
-        text.contains("src/a.rs") && text.contains("agentscm_work_overlap_consent"),
-        "{text}"
-    );
-
-    let steps = refused["_meta"]["agentscm"]["coordination_remedies"]
-        .as_array()
-        .unwrap();
-    let subset = steps
-        .iter()
-        .find(|step| step["kind"] == "request_subset")
-        .unwrap();
-    assert_eq!(subset["call"]["arguments"]["paths"], json!(["src/a.rs"]));
-    assert_eq!(subset["call"]["arguments"]["request_key"], "second");
-    let retry = hub
-        .tool_result(&bob, "agentscm_start", subset["call"]["arguments"].clone())
-        .await;
-    assert_eq!(retry["isError"], true, "a subset remains held: {retry}");
-    assert!(retry["structuredContent"]["work"]["coordination_request"].is_object());
-    let overlap = steps
-        .iter()
-        .find(|step| step["kind"] == "propose_overlap")
-        .unwrap();
-    let read = hub
-        .tool_result(
-            &bob,
-            "agentscm_work_overlap_consents",
-            overlap["call"]["arguments"].clone(),
-        )
-        .await;
-    assert_eq!(read["isError"], false, "{read}");
-    assert!(
-        !json!(steps).to_string().contains("s-a"),
-        "another owner's session stays private"
-    );
-
     let seq = quiet["structuredContent"]["item"]["updated_seq"].clone();
     let prompted = hub
         .tool_result(&alice, "agentscm_work_checkpoint", report("two", &seq))
@@ -5034,13 +5016,33 @@ async fn finished_paths_prompt_the_lead_and_the_refused_requester() {
             && text.contains("release_paths"),
         "{text}"
     );
+
+    // Bob's overlapping start is admitted with advisory context rather than refused.
+    let admitted = hub
+        .tool_result(
+            &bob,
+            "agentscm_start",
+            json!({"request_key":"second-work","task":"Second","session":"s-b","paths":["src/a.rs","src/b.rs"]}),
+        )
+        .await;
+    assert_eq!(admitted["isError"], false, "{admitted}");
+    assert_eq!(
+        admitted["structuredContent"]["claim_acquired"], true,
+        "{admitted}"
+    );
+    assert!(
+        admitted["structuredContent"]["coordination"]
+            .as_str()
+            .is_some_and(|text| text.contains("First")),
+        "{admitted}"
+    );
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_requester_notice_shows_bounded_released_paths_and_the_several_files_hint() {
     let hub = Hub::start().await;
     let alice = hub.secret(1, "alice-agent");
-    let bob = hub.secret(2, "bob-agent");
+    let (bob_token, bob) = hub.secret_with_id(2, "bob-agent");
     let files: Vec<String> = (0..8).map(|index| format!("src/f{index}.rs")).collect();
     let started = hub
         .tool_result(
@@ -5050,18 +5052,10 @@ async fn a_requester_notice_shows_bounded_released_paths_and_the_several_files_h
         )
         .await;
     assert_eq!(started["isError"], false, "{started}");
-    let refused = hub
-        .tool_result(
-            &bob,
-            "agentscm_start",
-            json!({"request_key":"asked","task":"Asked","session":"s-b","paths":files}),
-        )
-        .await;
-    assert_eq!(refused["isError"], true, "{refused}");
-    // Nothing is reported finished, so the refusal still hints at asking for a subset.
-    let text = refused["content"].to_string();
-    assert!(text.contains("The refusal covers several files"), "{text}");
-    assert!(!text.contains("reports these requested files"), "{text}");
+    let _seeded = hub.seed_request(
+        &bob_token,
+        json!({"request_key":"asked","title":"Asked","session":"s-b","scope":files}),
+    );
 
     let inbox = hub
         .tool_result(
@@ -5140,8 +5134,8 @@ async fn a_requester_notice_shows_bounded_released_paths_and_the_several_files_h
 async fn refused_starts_give_applicable_exact_coordination_calls() {
     let hub = Hub::start().await;
     let (alice_token, alice) = hub.secret_with_id(1, "alice-agent");
-    let bob = hub.secret(2, "bob-agent");
-    for (index, paths, subset_expected) in [
+    let (bob_token, bob) = hub.secret_with_id(2, "bob-agent");
+    for (index, paths, _subset_expected) in [
         (0, vec!["one/a.rs"], false),
         (1, vec!["two/a.rs", "two/b.rs"], true),
         (2, vec!["directory/**"], false),
@@ -5178,55 +5172,41 @@ async fn refused_starts_give_applicable_exact_coordination_calls() {
         } else {
             paths
         };
-        let refused = hub
+        let _seeded = hub.seed_request(
+            &bob_token,
+            json!({
+                "request_key":format!("requested-{index}"),"title":"Change synthetic files",
+                "session":requester_session,"scope":requested_paths,"branch":"fix/synthetic"
+            }),
+        );
+        let inbox = hub
             .tool_result(
                 &bob,
-                "agentscm_start",
-                json!({
-                    "request_key":format!("requested-{index}"),"task":"Change synthetic files",
-                    "session":requester_session,"paths":requested_paths,"branch":"fix/synthetic"
-                }),
+                "agentscm_coordination_inbox",
+                json!({"session": requester_session}),
             )
             .await;
-        assert_eq!(refused["isError"], true, "{refused}");
-        let steps = refused["_meta"]["agentscm"]["coordination_remedies"]
+        assert_eq!(inbox["isError"], false, "{inbox}");
+        serde_json::from_value::<agentscm::hub::coordination::CoordinationInbox>(
+            inbox["structuredContent"].clone(),
+        )
+        .unwrap();
+        let steps = inbox["_meta"]["agentscm"]["coordination_remedies"]
             .as_array()
             .unwrap();
-        assert_eq!(
-            steps.iter().any(|step| step["kind"] == "request_subset"),
-            subset_expected,
-            "{refused}"
-        );
-        for kind in ["propose_overlap", "wait"] {
-            let step = steps.iter().find(|step| step["kind"] == kind).unwrap();
-            let call = &step["call"];
-            assert_eq!(call["arguments"]["session"], requester_session);
-            let reply = hub
-                .tool_result(
-                    &bob,
-                    call["tool"].as_str().unwrap(),
-                    call["arguments"].clone(),
-                )
-                .await;
-            assert_eq!(reply["isError"], false, "{reply}");
-            if kind == "wait" {
-                serde_json::from_value::<agentscm::hub::coordination::CoordinationInbox>(
-                    reply["structuredContent"].clone(),
-                )
-                .unwrap();
-                assert!(
-                    reply["_meta"]["agentscm"]["coordination_remedies"]
-                        .as_array()
-                        .unwrap()
-                        .iter()
-                        .any(|step| step["kind"] == "propose_overlap")
-                );
-            }
-        }
         let overlap = steps
             .iter()
             .find(|step| step["kind"] == "propose_overlap")
             .unwrap();
+        assert_eq!(overlap["call"]["arguments"]["session"], requester_session);
+        let read = hub
+            .tool_result(
+                &bob,
+                overlap["call"]["tool"].as_str().unwrap(),
+                overlap["call"]["arguments"].clone(),
+            )
+            .await;
+        assert_eq!(read["isError"], false, "{read}");
         assert!(
             overlap["target_lead_recipes"][0]["arguments"]
                 .get("target_updated_seq")
@@ -5244,14 +5224,6 @@ async fn refused_starts_give_applicable_exact_coordination_calls() {
                 .unwrap()
                 .contains("alone gives no edit authority")
         );
-        if subset_expected {
-            let subset = steps
-                .iter()
-                .find(|step| step["kind"] == "request_subset")
-                .unwrap();
-            assert_eq!(subset["call"]["arguments"]["branch"], "fix/synthetic");
-            assert_eq!(subset["call"]["arguments"]["paths"], json!(["two/a.rs"]));
-        }
     }
 }
 
@@ -5269,6 +5241,10 @@ async fn a_start_holds_a_folder_as_dir_glob_and_refuses_other_folder_forms() {
         )
         .await;
     assert_eq!(held["isError"], false, "{held}");
+    let held_id = held["structuredContent"]["work"]["item"]["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
     assert_eq!(
         held["structuredContent"]["work"]["item"]["scope"],
         json!(["app/README.md", "app/src/"])
@@ -5294,17 +5270,27 @@ async fn a_start_holds_a_folder_as_dir_glob_and_refuses_other_folder_forms() {
         )
         .await;
     assert!(!refused, "{text}");
-    // Another Work naming a file inside the folder overlaps it.
+    // Another Work naming a file inside the folder is admitted with an advisory overlap.
     let rival = hub
         .tool_result(
             &bob,
             "agentscm_start",
-            json!({"task": "file work", "session": "bob", "paths": ["app/src/deep/a.rs"]}),
+            json!({"task": "file work", "session": "bob", "paths": ["app/src/deep/a.rs"], "detail": "full"}),
         )
         .await;
-    assert_eq!(rival["isError"], true, "{rival}");
+    assert_eq!(rival["isError"], false, "{rival}");
     assert_eq!(
-        rival["structuredContent"]["work"]["conflict"]["kind"], "scope_overlap",
+        rival["structuredContent"]["claim_acquired"], true,
+        "{rival}"
+    );
+    assert_eq!(
+        rival["structuredContent"]["work"]["overlaps"][0]["item"]["id"], held_id,
+        "{rival}"
+    );
+    assert!(
+        rival["structuredContent"]["coordination"]
+            .as_str()
+            .is_some_and(|text| text.contains("folder work")),
         "{rival}"
     );
     // A folder with a trailing slash, another glob, or a folder given to agentscm_check is
@@ -5343,6 +5329,10 @@ async fn a_start_of_folders_only_claims_both_with_no_session_file() {
         )
         .await;
     assert_eq!(held["isError"], false, "{held}");
+    let held_id = held["structuredContent"]["work"]["item"]["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
     let content = &held["structuredContent"];
     assert_eq!(content["claim_acquired"], true, "{held}");
     // Readiness matches a start that names a file: only the unread source keeps it false here.
@@ -5406,12 +5396,16 @@ async fn a_start_of_folders_only_claims_both_with_no_session_file() {
         .tool_result(
             &bob,
             "agentscm_start",
-            json!({"task": "file work", "session": "bob", "paths": ["app/src/a.rs"]}),
+            json!({"task": "file work", "session": "bob", "paths": ["app/src/a.rs"], "detail": "full"}),
         )
         .await;
-    assert_eq!(rival["isError"], true, "{rival}");
+    assert_eq!(rival["isError"], false, "{rival}");
     assert_eq!(
-        rival["structuredContent"]["work"]["conflict"]["kind"], "scope_overlap",
+        rival["structuredContent"]["claim_acquired"], true,
+        "{rival}"
+    );
+    assert_eq!(
+        rival["structuredContent"]["work"]["overlaps"][0]["item"]["id"], held_id,
         "{rival}"
     );
 }
@@ -5595,10 +5589,10 @@ async fn a_handoff_grant_names_the_branch_the_holder_recorded() {
 async fn released_waiter_start_names_the_source_revision_from_reply_or_done() {
     let hub = Hub::start().await;
     let alice = hub.secret(1, "alice");
-    let bob = hub.secret(2, "bob");
+    let (bob_token, bob) = hub.secret_with_id(2, "bob");
     let first = "a".repeat(40);
     let second = "b".repeat(40);
-    let blocked = |path: &'static str, task: &'static str, session: &'static str| {
+    let start_waiter = |path: &'static str, task: &'static str, session: &'static str| {
         let (hub, bob) = (&hub, &bob);
         async move {
             hub.tool_result(
@@ -5620,8 +5614,10 @@ async fn released_waiter_start_names_the_source_revision_from_reply_or_done() {
         )
         .await;
     assert_eq!(started["isError"], false, "{started}");
-    let waiting = blocked("payroll.py", "append payroll", "b1").await;
-    let req = &waiting["structuredContent"]["work"]["coordination_request"];
+    let req = hub.seed_request(
+        &bob_token,
+        json!({"request_key": "append-payroll", "title": "append payroll", "session": "b1", "scope": ["payroll.py"]}),
+    );
     let reply = |op: &str, seq: &Value, revision: Value| {
         json!({"session": "a1", "request_id": req["id"], "operation_id": op,
                "target_work_id": req["targets"][0]["work_id"], "expected_updated_seq": seq,
@@ -5651,7 +5647,7 @@ async fn released_waiter_start_names_the_source_revision_from_reply_or_done() {
         .tool_result(&alice, "agentscm_coordination_reply", args)
         .await;
     assert_eq!(replay["isError"], false, "{replay}");
-    let retry = blocked("payroll.py", "append payroll", "b1").await;
+    let retry = start_waiter("payroll.py", "append payroll", "b1").await;
     assert_eq!(retry["isError"], false, "{retry}");
     let text = start_text(&retry);
     assert_eq!(
@@ -5687,7 +5683,7 @@ async fn released_waiter_start_names_the_source_revision_from_reply_or_done() {
         })
         .await;
     assert_eq!(again["isError"], false, "{again}");
-    let text = start_text(&blocked("payroll.py", "append payroll", "b1").await);
+    let text = start_text(&start_waiter("payroll.py", "append payroll", "b1").await);
     assert!(
         text.contains(&format!("at commit {second}. AgentSCM")),
         "{text}"
@@ -5704,9 +5700,9 @@ async fn released_waiter_start_names_the_source_revision_from_reply_or_done() {
         json!({"task": "edit fuel", "session": "a2", "paths": ["fuel.py"]}),
     )
     .await;
-    assert_eq!(
-        blocked("fuel.py", "append fuel", "b2").await["isError"],
-        true
+    let _req2 = hub.seed_request(
+        &bob_token,
+        json!({"request_key": "append-fuel", "title": "append fuel", "session": "b2", "scope": ["fuel.py"]}),
     );
     let bad = hub
         .tool_result(
@@ -5724,7 +5720,7 @@ async fn released_waiter_start_names_the_source_revision_from_reply_or_done() {
         )
         .await;
     assert_eq!(done["isError"], false, "{done}");
-    let text = start_text(&blocked("fuel.py", "append fuel", "b2").await);
+    let text = start_text(&start_waiter("fuel.py", "append fuel", "b2").await);
     assert!(
         text.contains(&format!("at commit {first}. AgentSCM")),
         "{text}"
@@ -5737,12 +5733,15 @@ async fn released_waiter_start_names_the_source_revision_from_reply_or_done() {
         json!({"task": "edit tax", "session": "a3", "paths": ["tax.py"]}),
     )
     .await;
-    assert_eq!(blocked("tax.py", "append tax", "b3").await["isError"], true);
+    let _req3 = hub.seed_request(
+        &bob_token,
+        json!({"request_key": "append-tax", "title": "append tax", "session": "b3", "scope": ["tax.py"]}),
+    );
     let done = hub
         .tool_result(&alice, "agentscm_done", json!({"session": "a3", "outcome": "complete", "summary": "done", "branch": "fix/tax-a3"}))
         .await;
     assert_eq!(done["isError"], false, "{done}");
-    let text = start_text(&blocked("tax.py", "append tax", "b3").await);
+    let text = start_text(&start_waiter("tax.py", "append tax", "b3").await);
     assert!(text.contains("on branch \"fix/tax-a3\""), "{text}");
     assert!(!text.contains("at commit"), "{text}");
 }
@@ -5751,7 +5750,7 @@ async fn released_waiter_start_names_the_source_revision_from_reply_or_done() {
 async fn released_waiter_start_names_branch_recorded_by_reply_or_done() {
     let hub = Hub::start().await;
     let alice = hub.secret(1, "alice");
-    let bob = hub.secret(2, "bob");
+    let (bob_token, bob) = hub.secret_with_id(2, "bob");
 
     // 1. Holder records branch in agentscm_coordination_reply (with full-scope release).
     let start_a = hub
@@ -5762,15 +5761,10 @@ async fn released_waiter_start_names_branch_recorded_by_reply_or_done() {
         )
         .await;
     assert_eq!(start_a["isError"], false, "{start_a}");
-    let blocked_b = hub
-        .tool_result(
-            &bob,
-            "agentscm_start",
-            json!({"task": "append payroll", "session": "b1", "paths": ["payroll.py"]}),
-        )
-        .await;
-    assert_eq!(blocked_b["isError"], true, "{blocked_b}");
-    let req = &blocked_b["structuredContent"]["work"]["coordination_request"];
+    let req = hub.seed_request(
+        &bob_token,
+        json!({"request_key": "append-payroll", "title": "append payroll", "session": "b1", "scope": ["payroll.py"]}),
+    );
     let bad_reply = hub
         .tool_result(
             &alice,
@@ -5847,14 +5841,10 @@ async fn released_waiter_start_names_branch_recorded_by_reply_or_done() {
         )
         .await;
     assert_eq!(start_a2["isError"], false, "{start_a2}");
-    let blocked_b2 = hub
-        .tool_result(
-            &bob,
-            "agentscm_start",
-            json!({"task": "append fuel", "session": "b2", "paths": ["fuel.py"]}),
-        )
-        .await;
-    assert_eq!(blocked_b2["isError"], true, "{blocked_b2}");
+    let _req_b2 = hub.seed_request(
+        &bob_token,
+        json!({"request_key": "append-fuel", "title": "append fuel", "session": "b2", "scope": ["fuel.py"]}),
+    );
     let bad_done = hub
         .tool_result(
             &alice,
@@ -6003,11 +5993,11 @@ async fn released_waiter_start_names_branch_recorded_by_reply_or_done() {
 async fn mcp_notices_reach_structured_content_and_mcp_ack_rejects_pickup() {
     let hub = Hub::start().await;
     let alice = hub.secret(1, "alice");
-    let bob = hub.secret(2, "bob");
+    let (bob_token, bob) = hub.secret_with_id(2, "bob");
     let first = "a".repeat(40);
     let second = "b".repeat(40);
 
-    // 1. Holder starts Work on payroll.py; waiter starts and gets blocked.
+    // 1. Holder starts Work on payroll.py; seed a pending coordination request from waiter.
     let started = hub
         .tool_result(
             &alice,
@@ -6016,22 +6006,26 @@ async fn mcp_notices_reach_structured_content_and_mcp_ack_rejects_pickup() {
         )
         .await;
     assert_eq!(started["isError"], false, "{started}");
-    let blocked = hub
+    let req = hub.seed_request(
+        &bob_token,
+        json!({"request_key": "append-payroll", "title": "append payroll", "session": "b1", "scope": ["payroll.py"]}),
+    );
+    // Overlapping start surfaces advisory overlap in structuredContent["coordination"] (hosts that
+    // drop content and _meta still see the overlap advice).
+    let overlapped = hub
         .tool_result(
             &bob,
             "agentscm_start",
-            json!({"task": "append payroll", "session": "b1", "paths": ["payroll.py"]}),
+            json!({"task": "check payroll", "session": "b-overlap", "paths": ["payroll.py"]}),
         )
         .await;
-    assert_eq!(blocked["isError"], true, "{blocked}");
-    // Blocked start mirrors coordination_remedies into structuredContent (hosts that drop
-    // content and _meta still see the remedies).
-    assert_eq!(
-        blocked["structuredContent"]["coordination_remedies"],
-        blocked["_meta"]["agentscm"]["coordination_remedies"],
-        "{blocked}"
+    assert_eq!(overlapped["isError"], false, "{overlapped}");
+    assert!(
+        overlapped["structuredContent"]["coordination"]
+            .as_str()
+            .is_some_and(|text| text.contains("edit payroll")),
+        "{overlapped}"
     );
-    let req = &blocked["structuredContent"]["work"]["coordination_request"];
 
     // 2. Holder's next structured MCP call receives coordination_notifications in structuredContent.
     let overview = hub

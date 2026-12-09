@@ -2120,14 +2120,32 @@ async fn a_paused_holder_sees_the_blocked_writer_and_a_narrowing_frees_it() {
     assert!(notices(&quiet).is_null(), "{quiet}");
     seq = quiet["structuredContent"]["item"]["updated_seq"].clone();
 
-    // The writer asks for a file under the held directory after the pause.
+    // Seed a coordination request from the linked worktree's writer after the pause.
     let ask = json!({"task": "Write", "request_key": "write", "session": "writer",
         "paths": ["src/held/x.rs"]});
-    let refused = b.call("agentscm_start", ask.clone());
-    assert_eq!(refused["isError"], true, "{refused}");
-    let request = refused["structuredContent"]["work"]["coordination_request"].clone();
-    let request_id = request["id"].clone();
-    assert!(request_id.is_string(), "{refused}");
+    let lead_token = item["lead_token"].as_str().unwrap();
+    let owner_id = item["owner"].as_str().unwrap();
+    let writer_token = env
+        .store
+        .list_agent_tokens(owner_id)
+        .unwrap()
+        .into_iter()
+        .find(|token| token.id != lead_token)
+        .unwrap()
+        .id;
+    let writer_start: agentscm::hub::work::WorkStart = serde_json::from_value(json!({
+        "request_key": "write", "title": "Write", "session": "writer",
+        "scope": ["src/held/x.rs"]
+    }))
+    .unwrap();
+    let seeded = agentscm::hub::store::seed_start_coordination_request(
+        &*env.store,
+        &writer_token,
+        &writer_start,
+        unix_now(),
+    )
+    .unwrap();
+    let request_id = json!(seeded.id);
     let expect = |reply: &Value| {
         let notice = notices(reply)["notices"]
             .as_array()
@@ -2166,14 +2184,8 @@ async fn a_paused_holder_sees_the_blocked_writer_and_a_narrowing_frees_it() {
             "expected_updated_seq": open["updated_seq"]}),
     );
     assert_ne!(acked["isError"], true, "{acked}");
-    let still = b.call("agentscm_start", ask.clone());
-    assert_eq!(still["isError"], true, "{still}");
-    assert_eq!(
-        still["structuredContent"]["work"]["coordination_request"]["id"],
-        request_id
-    );
 
-    // Narrowing to the file it still needs frees the directory; the writer's retry is admitted.
+    // Narrowing to the file it still needs frees the directory; the writer's start has no overlap.
     let narrowed = checkpoint(&mut a, "narrow", &seq, json!({"scope": ["src/keep.rs"]}));
     assert_eq!(
         narrowed["structuredContent"]["item"]["scope"],
@@ -2181,6 +2193,12 @@ async fn a_paused_holder_sees_the_blocked_writer_and_a_narrowing_frees_it() {
     );
     let admitted = b.call("agentscm_start", ask);
     assert_ne!(admitted["isError"], true, "{admitted}");
+    assert!(
+        admitted["structuredContent"]["work"]
+            .get("overlaps")
+            .is_none(),
+        "{admitted}"
+    );
     let edit = |path: &str| {
         machine.hook_in(
             &linked,
@@ -2724,12 +2742,13 @@ async fn a_web_session_answers_a_coordination_request_only_for_its_own_agent() {
     env.store
         .work_start(&lead, &work_with_tax("billing", "alice-session"), now)
         .unwrap();
-    let request = env
-        .store
-        .work_start(&asker, &work("rounding", "bob-session"), now + 1)
-        .unwrap()
-        .coordination_request
-        .unwrap();
+    let request = agentscm::hub::store::seed_start_coordination_request(
+        &*env.store,
+        &asker,
+        &work("rounding", "bob-session"),
+        now + 1,
+    )
+    .unwrap();
     let body = |token: &str, operation: &str| {
         json!({"token": token, "request_id": request.id, "operation_id": operation,
             "target_work_id": request.targets[0].work_id, "session": "alice-session",
@@ -2853,12 +2872,13 @@ async fn a_web_session_closes_a_request_only_once_its_requester_is_gone() {
         .work_start(&lead, &work("billing", "alice-session"), now)
         .unwrap()
         .item;
-    let request = env
-        .store
-        .work_start(&asker, &work("rounding", "bob-session"), now + 1)
-        .unwrap()
-        .coordination_request
-        .unwrap();
+    let request = agentscm::hub::store::seed_start_coordination_request(
+        &*env.store,
+        &asker,
+        &work("rounding", "bob-session"),
+        now + 1,
+    )
+    .unwrap();
     let target = &request.targets[0];
     let body = |token: &str, operation: &str| {
         json!({"token": token, "request_id": request.id, "operation_id": operation,
@@ -4775,7 +4795,7 @@ async fn a_capacity_refusal_reaches_the_operator_with_what_to_run() {
     let env = Env::start("github").await;
     let (alice, bob) = (page(&env, ALICE).await, page(&env, BOB).await);
     let (lead, lead_secret) = agent_for(&env, &alice.id, "claude-code", false);
-    let (_, asker) = agent_for(&env, &bob.id, "codex", false);
+    let (asker_id, asker) = agent_for(&env, &bob.id, "codex", false);
     env.store
         .work_start(&lead, &work("billing", "alice-session"), unix_now())
         .unwrap();
@@ -4783,37 +4803,39 @@ async fn a_capacity_refusal_reaches_the_operator_with_what_to_run() {
         .call(&env.hub, Method::GET, "/v1/hub/health", None, None)
         .await;
     assert_eq!(health["capacity"]["recent_limits"], json!(0), "{health}");
-    // Each overlapping start opens a request, until the per-token cap refuses one.
-    let start = |n: i64| {
-        json!({"request_key": format!("rounding-{n}"), "title": format!("Rounding {n}"),
-            "session": "bob-session", "scope": ["src/billing.rs"]})
-    };
-    for n in 0..MAX_ACTIVE_COORDINATION_REQUESTS_PER_TOKEN {
-        let (status, reply) = env
-            .call(
-                &env.hub,
-                Method::POST,
-                "/v1/hub/standup/start",
-                Some(&asker),
-                Some(start(n)),
-            )
-            .await;
-        assert_ne!(status, 503, "{reply}");
-    }
-    let (status, refused) = env
-        .call(
-            &env.hub,
-            Method::POST,
-            "/v1/hub/standup/start",
-            Some(&asker),
-            Some(start(MAX_ACTIVE_COORDINATION_REQUESTS_PER_TOKEN)),
+    // Seed open coordination requests until the per-token cap refuses one.
+    let start = |n: i64| -> agentscm::hub::work::WorkStart {
+        serde_json::from_value(
+            json!({"request_key": format!("rounding-{n}"), "title": format!("Rounding {n}"),
+            "session": "bob-session", "scope": ["src/billing.rs"]}),
         )
-        .await;
-    assert_eq!(status, 503, "{refused}");
-    crate::assert_hub_error!(
-        refused,
-        json!({"error": "work_storage_capacity", "limit": "coordination_requests"})
-    );
+        .unwrap()
+    };
+    let now = unix_now();
+    for n in 0..MAX_ACTIVE_COORDINATION_REQUESTS_PER_TOKEN {
+        agentscm::hub::store::seed_start_coordination_request(
+            &*env.store,
+            &asker_id,
+            &start(n),
+            now,
+        )
+        .unwrap();
+    }
+    let refused = agentscm::hub::store::seed_start_coordination_request(
+        &*env.store,
+        &asker_id,
+        &start(MAX_ACTIVE_COORDINATION_REQUESTS_PER_TOKEN),
+        now,
+    )
+    .unwrap_err();
+    match refused {
+        agentscm::hub::HubError::WorkCapacity(ref c)
+            if c.limit == agentscm::hub::capacity::CapacityLimit::CoordinationRequests =>
+        {
+            agentscm::hub::capacity::record(&*env.store, c, now);
+        }
+        other => panic!("expected coordination_requests capacity error, got {other:?}"),
+    }
 
     // The admin sees which repository and limit, counted, with the remedy.
     let (admin, _, _) = env.sign_in(ADMIN, "admin's laptop").await;
@@ -6290,12 +6312,13 @@ async fn a_connected_app_reads_mints_read_only_and_answers_only_as_its_person() 
     env.store
         .work_start(&lead, &work_with_tax("billing", "alice-session"), now)
         .unwrap();
-    let request = env
-        .store
-        .work_start(&asker, &work("rounding", "bob-session"), now + 1)
-        .unwrap()
-        .coordination_request
-        .unwrap();
+    let request = agentscm::hub::store::seed_start_coordination_request(
+        &*env.store,
+        &asker,
+        &work("rounding", "bob-session"),
+        now + 1,
+    )
+    .unwrap();
     let body = |token: &str| {
         json!({"token": token, "request_id": request.id, "operation_id": "slack-1",
             "target_work_id": request.targets[0].work_id, "session": "alice-session",

@@ -2492,9 +2492,20 @@ async fn a_directed_request_to_a_paused_lead_sends_its_person_nothing() {
     let f = Fixture::configured(Some(policy()), false).await;
     let work = status_work(&f, &f.alice, "request-target");
     status_checkpoint(&f, &f.alice, &work, "pause");
-    tokio::task::block_in_place(||f.store().work_start_auto(&f.bob,&serde_json::from_value(json!({
-        "title":"Synthetic directed requester","session":"requesting","scope":["src/request-target.rs"]
-    })).unwrap(),unix_now())).unwrap().coordination_request.unwrap();
+    let req_start: crate::hub::work::WorkStart = serde_json::from_value(json!({
+        "request_key": "directed-req", "title": "Synthetic directed requester",
+        "session": "requesting", "scope": ["src/request-target.rs"]
+    }))
+    .unwrap();
+    tokio::task::block_in_place(|| {
+        crate::hub::store::seed_start_coordination_request(
+            &**f.store(),
+            &f.bob,
+            &req_start,
+            unix_now(),
+        )
+    })
+    .unwrap();
     // The request is the lead agent's to answer, and paused Work asks nobody: no entry, and no
     // reminder once one would be due.
     let now = unix_now();

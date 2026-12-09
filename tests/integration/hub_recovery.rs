@@ -854,15 +854,22 @@ fn a_scoped_handover_frees_only_what_it_drops(db: &Db) {
             now + 2,
         )
         .unwrap();
-    // Bob's new Work over the freed paths is admitted; over the kept paths it overlaps.
+    // Bob's new Work over the freed paths has no overlap; over the kept paths it is admitted
+    // with an advisory overlap against Alice's retained scope.
     let freed = store
         .work_start(&bob.token, &start("freed", "s-bob", "src/b/**"), now + 3)
         .unwrap();
-    assert!(freed.created && freed.conflict.is_none(), "{freed:?}");
+    assert!(
+        freed.created && freed.conflict.is_none() && freed.overlaps.is_empty(),
+        "{freed:?}"
+    );
     let kept = store
         .work_start(&bob.token, &start("kept", "s-bob2", "src/a/**"), now + 3)
         .unwrap();
-    assert!(!kept.created);
+    assert!(
+        kept.created && kept.conflict.is_none() && !kept.overlaps.is_empty(),
+        "{kept:?}"
+    );
     // A helper session cannot hand it over.
     let helper = preview(
         &*store,
@@ -896,11 +903,15 @@ fn ending_work_names_the_requests_and_dependents_it_reaches(db: &Db) {
         .work_start(&alice.token, &dependent, now)
         .unwrap()
         .item;
-    // Bob's overlapping start queues a coordination request that targets the base Work.
-    let overlap = store
-        .work_start(&bob.token, &start("bob", "s-b", "src/lib.rs"), now + 1)
-        .unwrap();
-    let request = overlap.coordination_request.expect("a queued request").id;
+    // Seed a coordination request targeting the base Work.
+    let request = agentscm::hub::store::seed_start_coordination_request(
+        &*store,
+        &bob.token,
+        &start("bob", "s-b", "src/lib.rs"),
+        now + 1,
+    )
+    .expect("a queued request")
+    .id;
     let complete = preview(
         &*store,
         &caller(&alice, "s-a"),

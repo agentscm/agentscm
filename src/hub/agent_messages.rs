@@ -3101,7 +3101,18 @@ mod tests {
             token(603, "helper"),
         );
         let release = start(&lead, "release").item;
-        let request = start(&asker, "fix").coordination_request.unwrap();
+        let fix_start: WorkStart = serde_json::from_value(serde_json::json!({
+            "request_key": "fix", "title": "fix", "session": "fix-session",
+            "scope": ["src/client_plugin.rs"]
+        }))
+        .unwrap();
+        let request = crate::hub::store::seed_start_coordination_request(
+            &*store,
+            &asker.token_id,
+            &fix_start,
+            now,
+        )
+        .unwrap();
         let session = release.lead_session.clone();
         let text = request_wake(&*store, &lead, &session, false, now)
             .unwrap()
@@ -3128,7 +3139,18 @@ mod tests {
             None
         );
         // A second request, acknowledged before any wait, never wakes the lead.
-        let second = start(&other, "help").coordination_request.unwrap();
+        let help_start: WorkStart = serde_json::from_value(serde_json::json!({
+            "request_key": "help", "title": "help", "session": "help-session",
+            "scope": ["src/client_plugin.rs"]
+        }))
+        .unwrap();
+        let second = crate::hub::store::seed_start_coordination_request(
+            &*store,
+            &other.token_id,
+            &help_start,
+            now,
+        )
+        .unwrap();
         store
             .coordination_ack(
                 &lead.token_id,
@@ -3227,10 +3249,19 @@ mod tests {
         /// Another person's agent asks for the file the lead's Work holds; the request's id.
         fn asked(&self, user_id: i64, login: &str) -> String {
             let asker = minted(&*self.store, self.now, user_id, login, "acme/gadgets");
-            started(&*self.store, self.now, &asker, login)
-                .coordination_request
-                .unwrap()
-                .id
+            let request: crate::hub::work::WorkStart = serde_json::from_value(serde_json::json!({
+                "request_key": login, "title": login, "session": format!("{login}-session"),
+                "scope": ["src/client_plugin.rs"]
+            }))
+            .unwrap();
+            crate::hub::store::seed_start_coordination_request(
+                &*self.store,
+                &asker.token_id,
+                &request,
+                self.now,
+            )
+            .unwrap()
+            .id
         }
     }
 
@@ -3287,10 +3318,19 @@ mod tests {
         // A request from another agent of the lead's own person is never raised to that
         // person, so its notice does not say it will be.
         let mine = minted(store, now, 701, "releaser2", "acme/gadgets");
-        let third = started(store, now, &mine, "own")
-            .coordination_request
-            .unwrap()
-            .id;
+        let own_start: crate::hub::work::WorkStart = serde_json::from_value(serde_json::json!({
+            "request_key": "own", "title": "own", "session": "own-session",
+            "scope": ["src/client_plugin.rs"]
+        }))
+        .unwrap();
+        let third = crate::hub::store::seed_start_coordination_request(
+            store,
+            &mine.token_id,
+            &own_start,
+            now,
+        )
+        .unwrap()
+        .id;
         let quiet = request_wake(store, &at.there, LEAD_SESSION, false, now)
             .unwrap()
             .unwrap();

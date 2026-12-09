@@ -69,6 +69,7 @@ pub(super) fn replay_checkpoint(
     }
     Ok(WorkCheckpointResult {
         reclaimed: Vec::new(),
+        overlaps: Vec::new(),
         item,
         receipt: CheckpointReceipt {
             work_id: checkpoint.work_id.clone(),
@@ -312,6 +313,7 @@ pub(super) fn replay_transition(
     Ok(WorkTransitionResult {
         holder_intents: None,
         reclaimed: Vec::new(),
+        overlaps: Vec::new(),
         item,
         receipt: Some(CheckpointReceipt {
             work_id: request.work_id.clone(),

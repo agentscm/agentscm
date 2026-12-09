@@ -1089,10 +1089,11 @@ fn announce_work(
             .cloned()
             .collect();
     }
-    append_all(
-        tx,
-        &notice_events(who, new, (Some(session), via), previous, &announced)?,
-    )?;
+    let events: Vec<_> = notice_events(who, new, (Some(session), via), previous, &announced)?
+        .into_iter()
+        .filter(|event| !crate::hub::intent::work_covered_notice(event, &announced, &item.scope))
+        .collect();
+    append_all(tx, &events)?;
     Ok(announced)
 }
 
