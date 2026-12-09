@@ -36,7 +36,7 @@ SHA-256 hashes for every file; license text and attribution are preserved.
 | serde | 1.0.228 | MIT OR Apache-2.0 | `licenses/serde-1.0.228/` |
 | serde_core | 1.0.228 | MIT OR Apache-2.0 | `licenses/serde_core-1.0.228/` |
 | serde_derive | 1.0.228 | MIT OR Apache-2.0 | `licenses/serde_derive-1.0.228/` |
-| serde_json | 1.0.151 | MIT OR Apache-2.0 | `licenses/serde_json-1.0.151/` |
+| serde_json | 1.0.157 | MIT OR Apache-2.0 | `licenses/serde_json-1.0.157/` |
 | sha2 | 0.10.9 | MIT OR Apache-2.0 | `licenses/sha2-0.10.9/` |
 | signature | 2.2.0 | Apache-2.0 OR MIT | `licenses/signature-2.2.0/` |
 | spki | 0.7.3 | Apache-2.0 OR MIT | `licenses/spki-0.7.3/` |

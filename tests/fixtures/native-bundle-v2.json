@@ -406,13 +406,13 @@
       "executable": false
     },
     {
-      "path": "verifier/licenses/serde_json-1.0.151/LICENSE-APACHE",
+      "path": "verifier/licenses/serde_json-1.0.157/LICENSE-APACHE",
       "bytes": 1,
       "sha256": "0000000000000000000000000000000000000000000000000000000000000000",
       "executable": false
     },
     {
-      "path": "verifier/licenses/serde_json-1.0.151/LICENSE-MIT",
+      "path": "verifier/licenses/serde_json-1.0.157/LICENSE-MIT",
       "bytes": 1,
       "sha256": "0000000000000000000000000000000000000000000000000000000000000000",
       "executable": false

@@ -194,7 +194,7 @@ included below.
 | phf_shared | 0.13.1 | MIT | notice-0ab4d106b6faac07 |
 | pin-project | 1.1.13 | Apache-2.0 OR MIT | notice-0d542e0c8804e39a, notice-23f18e03dc49df91 |
 | pin-project-internal | 1.1.13 | Apache-2.0 OR MIT | notice-0d542e0c8804e39a, notice-23f18e03dc49df91 |
-| pin-project-lite | 0.2.17 | Apache-2.0 OR MIT | notice-0d542e0c8804e39a, notice-23f18e03dc49df91 |
+| pin-project-lite | 0.2.19 | Apache-2.0 OR MIT | notice-0d542e0c8804e39a, notice-23f18e03dc49df91 |
 | pkcs8 | 0.10.2 | Apache-2.0 OR MIT | notice-a9040321c3712d8f, notice-ad64fcb9589f1627 |
 | pkg-config | 0.3.32 | MIT OR Apache-2.0 | notice-a60eea8175145316, notice-378f5840b258e277 |
 | plain | 0.2.3 | MIT/Apache-2.0 | notice-3708458dee7f359a, notice-077bcad73a0b0d3f |
@@ -236,7 +236,7 @@ included below.
 | serde | 1.0.228 | MIT OR Apache-2.0 | notice-62c7a1e35f564068, notice-23f18e03dc49df91 |
 | serde_core | 1.0.228 | MIT OR Apache-2.0 | notice-62c7a1e35f564068, notice-23f18e03dc49df91 |
 | serde_derive | 1.0.228 | MIT OR Apache-2.0 | notice-62c7a1e35f564068, notice-23f18e03dc49df91 |
-| serde_json | 1.0.151 | MIT OR Apache-2.0 | notice-62c7a1e35f564068, notice-23f18e03dc49df91 |
+| serde_json | 1.0.157 | MIT OR Apache-2.0 | notice-62c7a1e35f564068, notice-23f18e03dc49df91 |
 | serde_path_to_error | 0.1.20 | MIT OR Apache-2.0 | notice-62c7a1e35f564068, notice-23f18e03dc49df91 |
 | serde_urlencoded | 0.7.1 | MIT/Apache-2.0 | notice-62c7a1e35f564068, notice-b9eb266294324f67 |
 | sha2 | 0.10.9 | MIT OR Apache-2.0 | notice-a9040321c3712d8f, notice-b4eb00df6e2a4d22 |
@@ -788,7 +788,7 @@ limitations under the License.
 
 ## notice-23f18e03dc49df91
 
-Applies to: adler2 2.0.1 / LICENSE-MIT; atomic-waker 1.1.2 / LICENSE-MIT; concurrent-queue 2.5.0 / LICENSE-MIT; curve25519-dalek-derive 0.1.1 / LICENSE-MIT; diffy 0.5.2 / LICENSE-MIT; displaydoc 0.2.7 / LICENSE-MIT; fastrand 2.4.1 / LICENSE-MIT; hermit-abi 0.5.3 / LICENSE-MIT; itoa 1.0.18 / LICENSE-MIT; linux-raw-sys 0.12.1 / LICENSE-MIT; linux-raw-sys 0.4.15 / LICENSE-MIT; num_enum 0.7.6 / LICENSE-MIT; num_enum_derive 0.7.6 / LICENSE-MIT; once_cell 1.21.4 / LICENSE-MIT; pin-project 1.1.13 / LICENSE-MIT; pin-project-internal 1.1.13 / LICENSE-MIT; pin-project-lite 0.2.17 / LICENSE-MIT; polling 3.11.0 / LICENSE-MIT; proc-macro-crate 3.5.0 / LICENSE-MIT; proc-macro2 1.0.107 / LICENSE-MIT; quote 1.0.47 / LICENSE-MIT; rustc-hash 2.1.3 / LICENSE-MIT; rustix 0.38.44 / LICENSE-MIT; rustix 1.1.5 / LICENSE-MIT; semver 1.0.28 / LICENSE-MIT; serde 1.0.228 / LICENSE-MIT; serde_core 1.0.228 / LICENSE-MIT; serde_derive 1.0.228 / LICENSE-MIT; serde_json 1.0.151 / LICENSE-MIT; serde_path_to_error 0.1.20 / LICENSE-MIT; simd_cesu8 1.2.0 / LICENSE-MIT; smol_str 0.2.2 / LICENSE-MIT; syn 2.0.119 / LICENSE-MIT; thiserror 1.0.69 / LICENSE-MIT; thiserror 2.0.21 / LICENSE-MIT; thiserror-impl 1.0.69 / LICENSE-MIT; thiserror-impl 2.0.21 / LICENSE-MIT; unicode-ident 1.0.26 / LICENSE-MIT; wasi 0.11.1+wasi-snapshot-preview1 / LICENSE-MIT; zmij 1.0.23 / LICENSE-MIT
+Applies to: adler2 2.0.1 / LICENSE-MIT; atomic-waker 1.1.2 / LICENSE-MIT; concurrent-queue 2.5.0 / LICENSE-MIT; curve25519-dalek-derive 0.1.1 / LICENSE-MIT; diffy 0.5.2 / LICENSE-MIT; displaydoc 0.2.7 / LICENSE-MIT; fastrand 2.4.1 / LICENSE-MIT; hermit-abi 0.5.3 / LICENSE-MIT; itoa 1.0.18 / LICENSE-MIT; linux-raw-sys 0.12.1 / LICENSE-MIT; linux-raw-sys 0.4.15 / LICENSE-MIT; num_enum 0.7.6 / LICENSE-MIT; num_enum_derive 0.7.6 / LICENSE-MIT; once_cell 1.21.4 / LICENSE-MIT; pin-project 1.1.13 / LICENSE-MIT; pin-project-internal 1.1.13 / LICENSE-MIT; pin-project-lite 0.2.19 / LICENSE-MIT; polling 3.11.0 / LICENSE-MIT; proc-macro-crate 3.5.0 / LICENSE-MIT; proc-macro2 1.0.107 / LICENSE-MIT; quote 1.0.47 / LICENSE-MIT; rustc-hash 2.1.3 / LICENSE-MIT; rustix 0.38.44 / LICENSE-MIT; rustix 1.1.5 / LICENSE-MIT; semver 1.0.28 / LICENSE-MIT; serde 1.0.228 / LICENSE-MIT; serde_core 1.0.228 / LICENSE-MIT; serde_derive 1.0.228 / LICENSE-MIT; serde_json 1.0.157 / LICENSE-MIT; serde_path_to_error 0.1.20 / LICENSE-MIT; simd_cesu8 1.2.0 / LICENSE-MIT; smol_str 0.2.2 / LICENSE-MIT; syn 2.0.119 / LICENSE-MIT; thiserror 1.0.69 / LICENSE-MIT; thiserror 2.0.21 / LICENSE-MIT; thiserror-impl 1.0.69 / LICENSE-MIT; thiserror-impl 2.0.21 / LICENSE-MIT; unicode-ident 1.0.26 / LICENSE-MIT; wasi 0.11.1+wasi-snapshot-preview1 / LICENSE-MIT; zmij 1.0.23 / LICENSE-MIT
 
 ```text
 Permission is hereby granted, free of charge, to any
@@ -2910,7 +2910,7 @@ THE SOFTWARE.
 
 ## notice-62c7a1e35f564068
 
-Applies to: itoa 1.0.18 / LICENSE-APACHE; libc 0.2.189 / LICENSE-APACHE; num_enum 0.7.6 / LICENSE-APACHE; num_enum_derive 0.7.6 / LICENSE-APACHE; proc-macro2 1.0.107 / LICENSE-APACHE; quote 1.0.47 / LICENSE-APACHE; rustc-hash 2.1.3 / LICENSE-APACHE; ryu 1.0.23 / LICENSE-APACHE; semver 1.0.28 / LICENSE-APACHE; serde 1.0.228 / LICENSE-APACHE; serde_core 1.0.228 / LICENSE-APACHE; serde_derive 1.0.228 / LICENSE-APACHE; serde_json 1.0.151 / LICENSE-APACHE; serde_path_to_error 0.1.20 / LICENSE-APACHE; serde_urlencoded 0.7.1 / LICENSE-APACHE; syn 2.0.119 / LICENSE-APACHE; thiserror 1.0.69 / LICENSE-APACHE; thiserror 2.0.21 / LICENSE-APACHE; thiserror-impl 1.0.69 / LICENSE-APACHE; thiserror-impl 2.0.21 / LICENSE-APACHE; unicode-ident 1.0.26 / LICENSE-APACHE; utf8parse 0.2.2 / LICENSE-APACHE
+Applies to: itoa 1.0.18 / LICENSE-APACHE; libc 0.2.189 / LICENSE-APACHE; num_enum 0.7.6 / LICENSE-APACHE; num_enum_derive 0.7.6 / LICENSE-APACHE; proc-macro2 1.0.107 / LICENSE-APACHE; quote 1.0.47 / LICENSE-APACHE; rustc-hash 2.1.3 / LICENSE-APACHE; ryu 1.0.23 / LICENSE-APACHE; semver 1.0.28 / LICENSE-APACHE; serde 1.0.228 / LICENSE-APACHE; serde_core 1.0.228 / LICENSE-APACHE; serde_derive 1.0.228 / LICENSE-APACHE; serde_json 1.0.157 / LICENSE-APACHE; serde_path_to_error 0.1.20 / LICENSE-APACHE; serde_urlencoded 0.7.1 / LICENSE-APACHE; syn 2.0.119 / LICENSE-APACHE; thiserror 1.0.69 / LICENSE-APACHE; thiserror 2.0.21 / LICENSE-APACHE; thiserror-impl 1.0.69 / LICENSE-APACHE; thiserror-impl 2.0.21 / LICENSE-APACHE; unicode-ident 1.0.26 / LICENSE-APACHE; utf8parse 0.2.2 / LICENSE-APACHE
 
 ```text
                               Apache License
@@ -3594,7 +3594,7 @@ DEALINGS IN THE SOFTWARE.
 
 ## notice-0d542e0c8804e39a
 
-Applies to: android-activity 0.6.1 / LICENSE-APACHE; fdeflate 0.3.7 / LICENSE-APACHE; miniz_oxide 0.8.9 / LICENSE-APACHE.md; miniz_oxide 0.9.1 / LICENSE-APACHE.md; pin-project 1.1.13 / LICENSE-APACHE; pin-project-internal 1.1.13 / LICENSE-APACHE; pin-project-lite 0.2.17 / LICENSE-APACHE; simdutf8 0.1.5 / LICENSE-Apache; sync_wrapper 1.0.2 / LICENSE
+Applies to: android-activity 0.6.1 / LICENSE-APACHE; fdeflate 0.3.7 / LICENSE-APACHE; miniz_oxide 0.8.9 / LICENSE-APACHE.md; miniz_oxide 0.9.1 / LICENSE-APACHE.md; pin-project 1.1.13 / LICENSE-APACHE; pin-project-internal 1.1.13 / LICENSE-APACHE; pin-project-lite 0.2.19 / LICENSE-APACHE; simdutf8 0.1.5 / LICENSE-Apache; sync_wrapper 1.0.2 / LICENSE
 
 ```text
 

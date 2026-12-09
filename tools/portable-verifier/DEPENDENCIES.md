@@ -1,7 +1,7 @@
 # Dependency inventory
 
 `Cargo.lock` is the authoritative exact-version graph. The direct dependencies
-are pinned to `ed25519-dalek 2.2.0`, `serde 1.0.228`, `serde_json 1.0.151`, and
+are pinned to `ed25519-dalek 2.2.0`, `serde 1.0.228`, `serde_json 1.0.157`, and
 `sha2 0.10.9`.
 
 `ed25519-dalek` disables default features and enables only `std` and `zeroize`.

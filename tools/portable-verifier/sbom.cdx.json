@@ -45,7 +45,7 @@
     {"type":"library","bom-ref":"pkg:cargo/serde@1.0.228","name":"serde","version":"1.0.228","licenses":[{"expression":"MIT OR Apache-2.0"}],"purl":"pkg:cargo/serde@1.0.228"},
     {"type":"library","bom-ref":"pkg:cargo/serde_core@1.0.228","name":"serde_core","version":"1.0.228","licenses":[{"expression":"MIT OR Apache-2.0"}],"purl":"pkg:cargo/serde_core@1.0.228"},
     {"type":"library","bom-ref":"pkg:cargo/serde_derive@1.0.228","name":"serde_derive","version":"1.0.228","licenses":[{"expression":"MIT OR Apache-2.0"}],"purl":"pkg:cargo/serde_derive@1.0.228"},
-    {"type":"library","bom-ref":"pkg:cargo/serde_json@1.0.151","name":"serde_json","version":"1.0.151","licenses":[{"expression":"MIT OR Apache-2.0"}],"purl":"pkg:cargo/serde_json@1.0.151"},
+    {"type":"library","bom-ref":"pkg:cargo/serde_json@1.0.157","name":"serde_json","version":"1.0.157","licenses":[{"expression":"MIT OR Apache-2.0"}],"purl":"pkg:cargo/serde_json@1.0.157"},
     {"type":"library","bom-ref":"pkg:cargo/sha2@0.10.9","name":"sha2","version":"0.10.9","licenses":[{"expression":"MIT OR Apache-2.0"}],"purl":"pkg:cargo/sha2@0.10.9"},
     {"type":"library","bom-ref":"pkg:cargo/signature@2.2.0","name":"signature","version":"2.2.0","licenses":[{"expression":"Apache-2.0 OR MIT"}],"purl":"pkg:cargo/signature@2.2.0"},
     {"type":"library","bom-ref":"pkg:cargo/spki@0.7.3","name":"spki","version":"0.7.3","licenses":[{"expression":"Apache-2.0 OR MIT"}],"purl":"pkg:cargo/spki@0.7.3"},
