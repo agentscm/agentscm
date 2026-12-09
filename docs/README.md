@@ -37,7 +37,7 @@ attention next, alongside your existing Git repositories and GitHub or GitLab.
 - [Join an existing Hub](team-member-onboarding.md) or read the [Hub operator guide](hub.md).
 - [Two-container Hub walkthrough](two-agent-demo.md): Docker, GitHub App and a repository you can connect are required.
 - [Record a deployment from a script](record-deployments.md): one line in a deploy script so the Hub sees the merge go live.
-- [Deployment](deployment.md): local and single-server operating choices. [Hosted setup](hosted.md) covers self-hosted server setup (agent-guided).
+- [Deployment](deployment.md): local and single-server operating choices. [Self-hosted team Hub setup](hosted.md) covers running a Hub on your own server (agent-guided). [AgentSCM Hosted and the Community Edition](hosted-vs-community.md) compares running your own Hub with the managed service.
 
 ## Catch up and inspect changes
 

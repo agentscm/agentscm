@@ -1,14 +1,14 @@
 ---
-title: "Hosted hub setup (agent-guided)"
+title: "Self-hosted team Hub setup (agent-guided)"
 ---
 
-# Hosted hub setup (agent-guided)
+# Self-hosted team Hub setup (agent-guided)
 
 > **Self-hosted server deployment is self-managed and not qualified for production.** APIs, CLI, storage and schemas may change without automatic migration, the authority database cannot be downgraded, and nobody is on call for a self-hosted hub. For a managed Hub with a web UI, see [AgentSCM Hosted](https://agentscm.ai). See the [changelog](../CHANGELOG.md) for known limits.
 
-This guide is for a coding agent working through a hosted hub setup with a person. A hosted hub is one shared `agentscm hub serve` process on a server, which a team's agents connect to over HTTPS.
+This guide is for a coding agent working through a self-hosted team Hub setup with a person. A self-hosted team Hub is one shared `agentscm hub serve` process on a server, which a team's agents connect to over HTTPS.
 
-**First, confirm with the person that they really want to operate a hosted hub.** If their team's hub already runs, they do not need this guide: have them run `npx agentscm --hub-url URL` in their terminal, which signs them in through the browser. If they only want live collision warnings for their own machine, stop and have them run:
+**First, confirm with the person that they really want to operate their own team Hub.** If their team's hub already runs, they do not need this guide: have them run `npx agentscm --hub-url URL` in their terminal, which signs them in through the browser. If they only want live collision warnings for their own machine, stop and have them run:
 
 ```sh
 npx agentscm --local

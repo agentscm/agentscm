@@ -123,7 +123,7 @@ tailscale serve --bg --https=443 http://127.0.0.1:7332
 ```
 
 The Hub must be started with that address as its public URL (`https://<machine>.<tailnet>.ts.net`;
-`agentscm hub serve --public-url`, see [hosted setup](hosted.md)), because sign-in and the GitHub
+`agentscm hub serve --public-url`, see [self-hosted team Hub setup](hosted.md)), because sign-in and the GitHub
 App use it. Teammates on the tailnet then run:
 
 ```sh
@@ -135,7 +135,7 @@ The Hub is only as available as your computer.
 ### Deploy a Hub for a team
 
 Deploying a Hub on a server is self-managed. Ask your coding
-agent to follow [hosted setup](hosted.md) with you, or use [AgentSCM Hosted](https://agentscm.ai) for a managed Hub with a web UI. Then everyone joins with `--hub-url`.
+agent to follow [self-hosted team Hub setup](hosted.md) with you, or use [AgentSCM Hosted](https://agentscm.ai) for a managed Hub with a web UI. Then everyone joins with `--hub-url`.
 
 Flags shown by `npx agentscm quickstart --help` (`npx agentscm --help` prints the program's own
 command list instead; `install.sh --help` shows these flags):

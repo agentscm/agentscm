@@ -1,0 +1,36 @@
+---
+// Starlight's page footer, followed by a site-wide row of links that sits under every page.
+import Default from '@astrojs/starlight/components/Footer.astro';
+---
+
+<Default />
+
+<nav class="site-links" aria-label="About AgentSCM">
+	<a href="/hosted-vs-community/">Hosted and Community Edition</a>
+</nav>
+
+<style>
+	@layer starlight.components {
+		.site-links {
+			display: flex;
+			flex-wrap: wrap;
+			justify-content: center;
+			gap: 0.5rem 1.5rem;
+			margin-top: 2rem;
+			padding-top: 1.5rem;
+			border-top: 1px solid var(--sl-color-hairline);
+			font-size: var(--sl-text-sm);
+		}
+		.site-links a {
+			color: var(--sl-color-gray-3);
+			text-decoration: none;
+		}
+		.site-links a:hover {
+			color: var(--sl-color-white);
+		}
+		.site-links a:focus-visible {
+			outline: 2px solid var(--sl-color-text-accent);
+			outline-offset: 2px;
+		}
+	}
+</style>

@@ -1,0 +1,101 @@
+/* Twilight for the docs: Starlight's colors re-pointed at the Hub web UI's Twilight tokens. That UI now ships
+   with AgentSCM Hosted, so these values are copied here and this file is their source in this repository.
+   As in the Hub, a deep-violet frame (header and sidebar) holds a quiet reading sheet, and the frame keeps
+   its dark ink in both themes. Violet marks links, the current page and focus; coral stays unused here
+   because in the Hub it means "a person should look here". */
+
+/* Dark theme: the default, and the frame's ink in both themes. */
+:root,
+:root[data-theme='light'] .header,
+:root[data-theme='light'] .sidebar-pane {
+	--sl-color-white: #ffffff;
+	--sl-color-gray-1: #ededf4;
+	--sl-color-gray-2: #babacb;
+	--sl-color-gray-3: #9090a6;
+	--sl-color-gray-4: #5f5e78;
+	--sl-color-gray-5: #2b2a3e;
+	--sl-color-gray-6: #17171f;
+	--sl-color-black: #111119;
+
+	--sl-color-accent-low: #2a2550;
+	--sl-color-accent: #a796ff;
+	--sl-color-accent-high: #c6bbff;
+
+	/* Starlight's derived colors resolve where they are declared, so the frame redeclares them too. */
+	--sl-color-text: var(--sl-color-gray-2);
+	--sl-color-text-accent: var(--sl-color-accent-high);
+	--sl-color-text-invert: var(--sl-color-accent-low);
+	--sl-color-bg: var(--sl-color-black);
+	--sl-color-bg-inline-code: var(--sl-color-gray-5);
+	--sl-color-bg-accent: var(--sl-color-accent-high);
+	--sl-color-hairline-light: var(--sl-color-gray-5);
+	--sl-color-hairline: var(--sl-color-gray-6);
+	--sl-color-bg-nav: #0b0a17;
+	--sl-color-bg-sidebar: #0b0a17;
+	--sl-color-hairline-shade: rgba(255, 255, 255, 0.06);
+}
+
+/* In light mode the frame stays the Hub's lighter violet, a step up from the dark theme's night. */
+:root[data-theme='light'] .header,
+:root[data-theme='light'] .sidebar-pane {
+	--sl-color-bg-nav: #17142e;
+	--sl-color-bg-sidebar: #17142e;
+	--sl-color-hairline-shade: rgba(255, 255, 255, 0.06);
+	color-scheme: dark;
+}
+
+/* Light theme: the white sheet. The search dialog opens from the header but sits on the sheet, so it
+   takes the sheet's colors back. */
+:root[data-theme='light'],
+:root[data-theme='light'] .header dialog {
+	--sl-color-white: #1d1c28;
+	--sl-color-gray-1: #2e2d3d;
+	--sl-color-gray-2: #4f4e63;
+	--sl-color-gray-3: #6c6b80;
+	--sl-color-gray-4: #9a99ad;
+	--sl-color-gray-5: #dddce6;
+	--sl-color-gray-6: #efeef4;
+	--sl-color-gray-7: #f4f3f9;
+	--sl-color-black: #ffffff;
+
+	--sl-color-accent-low: #f1eefd;
+	--sl-color-accent: #6d5ce0;
+	--sl-color-accent-high: #5947cc;
+
+	--sl-color-text: var(--sl-color-gray-2);
+	--sl-color-text-accent: var(--sl-color-accent-high);
+	--sl-color-text-invert: var(--sl-color-black);
+	--sl-color-bg: var(--sl-color-black);
+	--sl-color-bg-inline-code: var(--sl-color-gray-6);
+	--sl-color-bg-accent: var(--sl-color-accent);
+	--sl-color-hairline-light: var(--sl-color-gray-6);
+	--sl-color-hairline: var(--sl-color-gray-6);
+	/* Outside the header, the nav color only paints the mobile "On this page" bar, which sits on the sheet. */
+	--sl-color-bg-nav: var(--sl-color-gray-7);
+	--sl-color-bg-sidebar: var(--sl-color-black);
+	--sl-color-hairline-shade: var(--sl-color-gray-6);
+	color-scheme: light;
+}
+
+/* The current page in the sidebar is the Hub rail's active row: a 13% white wash, a faint inner ring and
+   a white 600 label, instead of Starlight's filled accent bar. */
+.sidebar-content a[aria-current='page'],
+.sidebar-content a[aria-current='page']:hover,
+.sidebar-content a[aria-current='page']:focus {
+	background-color: rgba(255, 255, 255, 0.13);
+	box-shadow: inset 0 0 0 1px rgba(255, 255, 255, 0.08);
+	color: #ffffff;
+	font-weight: 600;
+	border-radius: 0.5rem;
+}
+
+/* The header's bottom rule is the Hub's faint 6% white line, not Starlight's grey hairline. */
+.header {
+	border-bottom-color: rgba(255, 255, 255, 0.06);
+}
+
+/* The logo replaces the title text; size it like the Hub's top bar. */
+.site-title img {
+	height: 1.75rem;
+	width: auto;
+}
