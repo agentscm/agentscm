@@ -107,7 +107,10 @@ pub fn compile(data_dir: &Path, definition: &WorkflowDefinition) -> Result<Compi
             let bytes = bundle
                 .resource(relative)
                 .ok_or_else(|| Error::Invalid("compiled skill resource missing".into()))?;
-            Ok((path.clone(), format!("{:x}", Sha256::digest(bytes))))
+            Ok((
+                path.clone(),
+                crate::store::hex_encode(&Sha256::digest(bytes)),
+            ))
         })
         .collect::<Result<BTreeMap<_, _>>>()?;
     Ok(CompiledPlan {
@@ -648,7 +651,10 @@ fn plan_digest(definition: &WorkflowDefinition, skill_digest: &str) -> Result<St
     hasher.update(PLAN_DIGEST_DOMAIN);
     hasher.update((canonical.len() as u64).to_be_bytes());
     hasher.update(canonical);
-    Ok(format!("sha256:{:x}", hasher.finalize()))
+    Ok(format!(
+        "sha256:{}",
+        crate::store::hex_encode(&hasher.finalize())
+    ))
 }
 
 pub(super) fn validate_identifier(kind: &str, value: &str) -> Result<()> {

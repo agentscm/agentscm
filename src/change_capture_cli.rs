@@ -72,7 +72,7 @@ fn delivery_worker_paths(root: &Path) -> Result<(PathBuf, PathBuf)> {
             "capture delivery directory is not private".into(),
         ));
     }
-    let key = format!("{:x}", Sha256::digest(root.as_os_str().as_encoded_bytes()));
+    let key = agentscm::store::hex_encode(&Sha256::digest(root.as_os_str().as_encoded_bytes()));
     Ok((
         directory.join(format!("{key}.lock")),
         directory.join(format!("{key}.requested")),
@@ -395,7 +395,9 @@ async fn native_start_proven(
     {
         return false;
     }
-    let directory = proofs.join(format!("{:x}", Sha256::digest(scope.as_bytes())));
+    let directory = proofs.join(agentscm::store::hex_encode(&Sha256::digest(
+        scope.as_bytes(),
+    )));
     let Ok(spool) = LocalSpool::open(directory) else {
         return false;
     };

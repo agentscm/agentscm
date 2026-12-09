@@ -916,7 +916,7 @@ fn projection_fingerprint(projection: &ReadOnlySpoolProjection) -> Result<String
         digest.update(serde_json::to_vec(&retained.envelope)?);
         digest.update([0]);
     }
-    Ok(format!("{:x}", digest.finalize()))
+    Ok(crate::store::hex_encode(&digest.finalize()))
 }
 
 fn query_digest(parts: &[&str]) -> String {

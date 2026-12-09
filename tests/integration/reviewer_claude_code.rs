@@ -237,7 +237,7 @@ fn request(transport: &ClaudeCodeTransport, timeout_ms: u32) -> (ReviewRequest, 
 }
 
 fn digest(bytes: &[u8]) -> String {
-    format!("{:x}", Sha256::digest(bytes))
+    agentscm::store::hex_encode(&Sha256::digest(bytes))
 }
 
 #[tokio::test]

@@ -84,7 +84,7 @@ impl Native {
                 action: StepAction::SourcePaths {
                     expectations: vec![SourcePathExpectation {
                         path: SOURCE_PATH.into(),
-                        sha256: format!("{:x}", Sha256::digest(SOURCE_BYTES)),
+                        sha256: agentscm::store::hex_encode(&Sha256::digest(SOURCE_BYTES)),
                     }],
                 },
             }],

@@ -111,7 +111,7 @@ fn capture_inner(
     let identity = facts(
         canonical.clone(),
         &metadata,
-        format!("{:x}", hash.finalize()),
+        crate::store::hex_encode(&hash.finalize()),
     );
     if facts(canonical.clone(), &file.metadata()?, String::new())
         != facts(canonical.clone(), &metadata, String::new())

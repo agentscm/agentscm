@@ -19,7 +19,7 @@ const TOOLCHAIN: &str = "ccccccccccccccccccccccccccccccccccccccccccccccccccccccc
 const ENVIRONMENT: &str = "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd";
 
 fn sha256(bytes: &[u8]) -> String {
-    format!("{:x}", Sha256::digest(bytes))
+    agentscm::store::hex_encode(&Sha256::digest(bytes))
 }
 
 fn recipe(path: &str, bytes: &[u8]) -> SourcePathsRecipe {

@@ -200,7 +200,10 @@ fn digest(resources: &BTreeMap<String, Vec<u8>>) -> SkillBundleIdentity {
         add_length(&mut hasher, bytes.len());
         hasher.update(bytes);
     }
-    SkillBundleIdentity(format!("sha256:{:x}", hasher.finalize()))
+    SkillBundleIdentity(format!(
+        "sha256:{}",
+        crate::store::hex_encode(&hasher.finalize())
+    ))
 }
 
 fn add_length(hasher: &mut Sha256, length: usize) {

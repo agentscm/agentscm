@@ -806,7 +806,7 @@ fn key_value(key: &SigningKey) -> Result<Value> {
         "ok":true,
         "public_key_hex":public_key_hex,
         "verification_key_id":agentscm::policy::issuer_key_id(&public_key_hex)?,
-        "verification_key_sha256":format!("{:x}",Sha256::digest(key.verifying_key().to_bytes()))
+        "verification_key_sha256":agentscm::store::hex_encode(&Sha256::digest(key.verifying_key().to_bytes()))
     }))
 }
 

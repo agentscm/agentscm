@@ -529,7 +529,9 @@ impl ValidationRecipe {
     /// SHA-256 of the recipe's canonical (struct-ordered JSON) bytes.
     pub fn sha256(&self) -> Result<String> {
         self.validate()?;
-        Ok(format!("{:x}", Sha256::digest(serde_json::to_vec(self)?)))
+        Ok(crate::store::hex_encode(&Sha256::digest(
+            serde_json::to_vec(self)?,
+        )))
     }
 }
 
@@ -717,7 +719,9 @@ impl ValidationPolicy {
 
     pub fn digest(&self) -> Result<String> {
         self.validate()?;
-        Ok(format!("{:x}", Sha256::digest(serde_json::to_vec(self)?)))
+        Ok(crate::store::hex_encode(&Sha256::digest(
+            serde_json::to_vec(self)?,
+        )))
     }
 }
 
@@ -729,7 +733,7 @@ fn domain_digest(domain: &str, fields: &[&str]) -> String {
         hasher.update((field.len() as u64).to_be_bytes());
         hasher.update(field.as_bytes());
     }
-    format!("{:x}", hasher.finalize())
+    crate::store::hex_encode(&hasher.finalize())
 }
 
 pub fn subject_digest(subject: &GitValidationSubject) -> String {
@@ -788,7 +792,7 @@ pub fn evidence_payload(
     issuance: &Issuance<'_>,
 ) -> Result<(EvidencePayload, Vec<u8>)> {
     let record_bytes = record.to_bytes()?;
-    let record_sha256 = format!("{:x}", Sha256::digest(&record_bytes));
+    let record_sha256 = crate::store::hex_encode(&Sha256::digest(&record_bytes));
     let required: Vec<String> = recipe
         .commands
         .iter()
@@ -831,7 +835,7 @@ pub fn evidence_payload(
             revision: revision.into(),
         },
     };
-    let empty = format!("{:x}", Sha256::digest(b""));
+    let empty = crate::store::hex_encode(&Sha256::digest(b""));
     let payload = EvidencePayload {
         version: 1,
         requirement_id: policy.requirement_id(),

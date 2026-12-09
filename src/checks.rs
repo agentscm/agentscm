@@ -1165,7 +1165,7 @@ fn request_digest(
     let mut hasher = Sha256::new();
     hasher.update(b"agentscm.check-request.v1\0");
     hasher.update(bytes);
-    Ok(format!("{:x}", hasher.finalize()))
+    Ok(crate::store::hex_encode(&hasher.finalize()))
 }
 
 fn request_digest_for_attempt(
@@ -1283,7 +1283,7 @@ pub(crate) fn sql_u64(kind: &str, value: i64) -> Result<u64> {
 }
 
 pub fn sha256(bytes: &[u8]) -> String {
-    format!("{:x}", Sha256::digest(bytes))
+    crate::store::hex_encode(&Sha256::digest(bytes))
 }
 
 pub(crate) fn truncate_utf8(mut value: String, limit: usize) -> String {

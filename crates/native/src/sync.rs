@@ -1385,7 +1385,7 @@ fn verify_file(path: &Path, id: &str, expected: &[u8]) -> Result<()> {
         hasher.update(&buffer[..read]);
         offset += read;
     }
-    if offset != expected.len() || format!("{:x}", hasher.finalize()) != id {
+    if offset != expected.len() || crate::store::hex_encode(&hasher.finalize()) != id {
         return Err(Error::Conflict(format!(
             "staged object differs at digest path: {id}"
         )));

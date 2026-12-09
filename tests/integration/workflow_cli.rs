@@ -189,7 +189,7 @@ fn controller_check_cli_blocks_approval_until_current_success() {
     let temp = TempDir::new().unwrap();
     let data = temp.path().join("repo");
     let (repository, revision) = initialize(&data);
-    let recipe = json!({"version":1,"expectations":[{"path":"a.txt","sha256":format!("{:x}", Sha256::digest(b"a"))}],
+    let recipe = json!({"version":1,"expectations":[{"path":"a.txt","sha256":agentscm::store::hex_encode(&Sha256::digest(b"a"))}],
         "limits":{"max_paths":1,"max_total_bytes":1024,"max_output_bytes":4096,"timeout_ms":1000}});
     let recipe_path = temp.path().join("recipe.json");
     input(&recipe_path, &recipe);

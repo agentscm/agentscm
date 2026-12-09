@@ -801,7 +801,7 @@ fn imported_run_id(plan: &CompiledPlan, dependencies: &[ImportedStepDependency])
     hasher.update(b"agentscm.imported-workflow-run.v1\0");
     hasher.update((bytes.len() as u64).to_be_bytes());
     hasher.update(bytes);
-    Ok(format!("{:x}", hasher.finalize()))
+    Ok(crate::store::hex_encode(&hasher.finalize()))
 }
 
 fn validate_imported_graph(
@@ -1094,7 +1094,7 @@ fn domain_digest(domain: &[u8], canonical: &[u8]) -> String {
     hasher.update(domain);
     hasher.update((canonical.len() as u64).to_be_bytes());
     hasher.update(canonical);
-    format!("{:x}", hasher.finalize())
+    crate::store::hex_encode(&hasher.finalize())
 }
 
 #[cfg(test)]

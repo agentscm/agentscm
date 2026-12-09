@@ -37,7 +37,7 @@ fn identity(parts: &[&str]) -> String {
         hash.update((part.len() as u64).to_be_bytes());
         hash.update(part.as_bytes());
     }
-    format!("{:x}", hash.finalize())
+    crate::store::hex_encode(&hash.finalize())
 }
 
 fn mode(store: &dyn Store, token: &str, session: &str) -> Result<Mode> {

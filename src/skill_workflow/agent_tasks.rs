@@ -2437,7 +2437,7 @@ fn derive_tasks(
             hasher.update(id_bytes);
             let task = WorkflowTask {
                 version: AGENT_TASK_CONTRACT_VERSION,
-                task_id: format!("task-{:x}", hasher.finalize()),
+                task_id: format!("task-{}", crate::store::hex_encode(&hasher.finalize())),
                 subject,
                 required: step.required,
                 entrypoint,
@@ -2513,7 +2513,7 @@ fn policy_digest(context: &ReviewContext, requirement_digest: &str) -> Result<St
     hasher.update(POLICY_DIGEST_DOMAIN);
     hasher.update((bytes.len() as u64).to_be_bytes());
     hasher.update(bytes);
-    Ok(format!("{:x}", hasher.finalize()))
+    Ok(crate::store::hex_encode(&hasher.finalize()))
 }
 
 fn validate_target(target: Option<TargetState>, context: &ReviewContext) -> Result<()> {

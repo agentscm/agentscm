@@ -93,7 +93,7 @@ fn executable_digest(path: &Path) -> String {
         assert!(consumed <= 128 * 1024 * 1024);
         hash.update(&buffer[..count]);
     }
-    format!("{:x}", hash.finalize())
+    agentscm::store::hex_encode(&hash.finalize())
 }
 
 #[test]

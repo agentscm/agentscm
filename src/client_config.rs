@@ -27,7 +27,7 @@ pub(crate) fn onboarding_client(root: &Path, token: &str) -> String {
     digest.update((token.len() as u64).to_be_bytes());
     digest.update(token.as_bytes());
     digest.update(root.as_os_str().as_encoded_bytes());
-    format!("{:x}", digest.finalize())
+    agentscm::store::hex_encode(&digest.finalize())
 }
 
 pub(crate) fn with_completion_reporting(
@@ -775,7 +775,10 @@ pub(crate) fn checkout_id(path: &Path) -> Result<Option<String>> {
     digest.update(b"agentscm-physical-checkout-v1\0");
     digest.update(nonce);
     digest.update(own.as_os_str().as_encoded_bytes());
-    Ok(Some(format!("checkout_{:x}", digest.finalize())))
+    Ok(Some(format!(
+        "checkout_{}",
+        agentscm::store::hex_encode(&digest.finalize())
+    )))
 }
 
 /// A safe repo-relative path under `root`, resolving symlinked existing prefixes.

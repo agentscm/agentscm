@@ -85,7 +85,7 @@ impl Address {
         }
         Ok(Self {
             hub,
-            key: format!("{:x}", digest.finalize()),
+            key: crate::store::hex_encode(&digest.finalize()),
             #[cfg(unix)]
             directory: transport::directory(),
         })

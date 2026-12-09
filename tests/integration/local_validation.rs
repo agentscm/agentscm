@@ -1790,7 +1790,7 @@ fn policy_and_recipe_without_new_fields_keep_canonical_bytes_and_digests() {
     );
     assert_eq!(
         policy().digest().unwrap(),
-        format!("{:x}", sha2::Sha256::digest(legacy_policy.as_bytes()))
+        agentscm::store::hex_encode(&sha2::Sha256::digest(legacy_policy.as_bytes()))
     );
     assert_eq!(policy().requirement_id(), REQUIREMENT_ID);
     assert_eq!(policy().status_context(), "agentscm/local-validation");

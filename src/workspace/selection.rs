@@ -237,7 +237,7 @@ impl<'a> Selector<'a> {
     }
 
     pub fn input_digest(&self) -> String {
-        format!("{:x}", self.inputs.clone().finalize())
+        crate::store::hex_encode(&self.inputs.clone().finalize())
     }
 
     fn layer(

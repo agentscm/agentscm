@@ -1358,7 +1358,7 @@ fn request_digest<T: serde::Serialize>(
         &mut output,
         &("agentscm-merge-request-v1", repository, kind, request),
     )?;
-    Ok(format!("{:x}", output.0.finalize()))
+    Ok(crate::store::hex_encode(&output.0.finalize()))
 }
 struct DigestWriter(Sha256);
 impl io::Write for DigestWriter {

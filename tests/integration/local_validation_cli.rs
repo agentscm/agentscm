@@ -492,7 +492,7 @@ fn command_output_is_retained_privately_and_matches_the_record_digests() {
         );
         assert_eq!(
             record["results"][0][key].as_str().unwrap(),
-            format!("{:x}", Sha256::digest(&bytes))
+            agentscm::store::hex_encode(&Sha256::digest(&bytes))
         );
         assert_eq!(
             fs::metadata(&path).unwrap().permissions().mode() & 0o777,

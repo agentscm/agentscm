@@ -430,7 +430,7 @@ impl ExecutionService {
         if body.len() > MAX_SOURCE_BUNDLE_BYTES {
             return Err(HubError::Invalid("source bundle exceeds 64 MiB".into()));
         }
-        let body_digest = format!("{:x}", Sha256::digest(body));
+        let body_digest = crate::store::hex_encode(&Sha256::digest(body));
         let _body = self.source_worker.try_lock().map_err(|_| HubError::Busy)?;
         let (stored, mut transfer, saved_digest) = {
             let queue = self.lock()?;
@@ -623,7 +623,7 @@ fn compact_request(request: &[u8]) -> Vec<u8> {
     hash.update(request);
     let mut compact = Vec::with_capacity(COMPACT_REQUEST_PREFIX.len() + 64);
     compact.extend_from_slice(COMPACT_REQUEST_PREFIX);
-    compact.extend_from_slice(format!("{:x}", hash.finalize()).as_bytes());
+    compact.extend_from_slice(crate::store::hex_encode(&hash.finalize()).as_bytes());
     compact
 }
 
@@ -927,7 +927,7 @@ fn source_change_id(
     }
     ChangeId {
         repository: native_repository.to_owned(),
-        id: format!("ws-{:x}", hash.finalize()),
+        id: format!("ws-{}", crate::store::hex_encode(&hash.finalize())),
     }
 }
 
@@ -947,10 +947,9 @@ fn validate_source_request(request: &SourceRequest, offer: &SourceOffer) -> Resu
     if request.version != 1
         || request.missing.len() > offer.objects.len()
         || request.offer_sha256
-            != format!(
-                "{:x}",
-                Sha256::digest(serde_json::to_vec(offer).map_err(native_json)?)
-            )
+            != crate::store::hex_encode(&Sha256::digest(
+                serde_json::to_vec(offer).map_err(native_json)?,
+            ))
     {
         return Err(HubError::Invalid("invalid source request".into()));
     }

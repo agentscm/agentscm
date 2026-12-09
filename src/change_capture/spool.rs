@@ -5225,7 +5225,7 @@ pub fn export_spool_archive(
             }
             output.sync_all()?;
             output_parent.sync_all()?;
-            let copied_digest = format!("{:x}", hasher.finalize());
+            let copied_digest = crate::store::hex_encode(&hasher.finalize());
             if matches!(
                 &file.digest,
                 SpoolDigestV1::Available(expected) if expected != &copied_digest

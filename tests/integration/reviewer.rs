@@ -417,7 +417,7 @@ fn cited_finding(row_id: &str, selector: &ReviewSourceSelector) -> FindingClaim 
 }
 
 fn digest(bytes: &[u8]) -> String {
-    format!("{:x}", Sha256::digest(bytes))
+    agentscm::store::hex_encode(&Sha256::digest(bytes))
 }
 
 fn source_observation(

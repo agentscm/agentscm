@@ -249,7 +249,7 @@ pub fn binding_digest(
     ] {
         field(&mut hasher, value.as_bytes());
     }
-    format!("{:x}", hasher.finalize())
+    crate::store::hex_encode(&hasher.finalize())
 }
 
 // The context spelling lives in `github`, which also builds on Windows, where the actionable

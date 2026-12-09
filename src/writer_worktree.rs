@@ -245,7 +245,7 @@ fn prepare(
     hash.update(main.as_os_str().as_encoded_bytes());
     hash.update([0]);
     hash.update(assignment.as_bytes());
-    let digest = format!("{:x}", hash.finalize());
+    let digest = agentscm::store::hex_encode(&hash.finalize());
     let key = &digest[..32];
     let generated = format!("agentscm/work-{key}");
     let requested = branch;

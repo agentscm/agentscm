@@ -1605,11 +1605,13 @@ fn stable_digest(domain: &[u8], prefix: Option<&[u8]>, fields: &[&[u8]]) -> Stri
         hasher.update((field.len() as u64).to_be_bytes());
         hasher.update(field);
     }
-    format!("{:x}", hasher.finalize())
+    agentscm::store::hex_encode(&hasher.finalize())
 }
 
 fn canonical_digest<T: Serialize>(value: &T) -> Result<String> {
-    Ok(format!("{:x}", Sha256::digest(serde_json::to_vec(value)?)))
+    Ok(agentscm::store::hex_encode(&Sha256::digest(
+        serde_json::to_vec(value)?,
+    )))
 }
 
 fn require_separate_workspace(data_dir: &Path, workspace: &Path) -> Result<()> {

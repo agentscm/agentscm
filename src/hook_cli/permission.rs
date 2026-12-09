@@ -677,7 +677,7 @@ fn input_hash(
         hasher.update(part.as_bytes());
     }
     hasher.update(serde_json::to_vec(input).unwrap_or_default());
-    format!("{:x}", hasher.finalize())
+    agentscm::store::hex_encode(&hasher.finalize())
 }
 
 /// What the person decided, as the Hub reports it. A choice and an option are positions in this

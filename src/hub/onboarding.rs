@@ -246,18 +246,15 @@ impl Row {
             .unwrap_or(self.updated)
             + TTL;
         Status {
-            key: format!(
-                "{:x}",
-                Sha256::digest(
-                    serde_json::to_vec(&(
-                        &self.principal.token_id,
-                        &self.client,
-                        self.call.agent,
-                        &self.call.session
-                    ))
-                    .unwrap_or_default()
-                )
-            ),
+            key: crate::store::hex_encode(&Sha256::digest(
+                serde_json::to_vec(&(
+                    &self.principal.token_id,
+                    &self.client,
+                    self.call.agent,
+                    &self.call.session,
+                ))
+                .unwrap_or_default(),
+            )),
             agent: self.call.agent,
             session: Some(self.call.session.clone()),
             token: Some(self.principal.token_id.clone()),

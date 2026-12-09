@@ -427,7 +427,7 @@ fn expansion_witness(
     root.join(METADATA_DIRECTORY)
         .join("expansion-witnesses")
         .join(digest(operation.as_bytes()))
-        .join(format!("{:x}", identity.finalize()))
+        .join(agentscm::store::hex_encode(&identity.finalize()))
 }
 
 #[test]

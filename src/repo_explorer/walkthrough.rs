@@ -179,7 +179,7 @@ impl Store {
         hasher.update(git.root().as_os_str().as_encoded_bytes());
         hasher.update([0]);
         hasher.update(git.repository_id());
-        let key = format!("{:x}", hasher.finalize());
+        let key = crate::store::hex_encode(&hasher.finalize());
         let directory = data_home.join("agentscm-walkthroughs").join(&key);
         if directory.starts_with(git.root()) {
             return Err(Error::Invalid(
@@ -808,7 +808,7 @@ fn digest_id(value: &str) -> Result<()> {
 }
 
 fn digest(bytes: &[u8]) -> String {
-    format!("{:x}", Sha256::digest(bytes))
+    crate::store::hex_encode(&Sha256::digest(bytes))
 }
 
 fn validate_ancestors(path: &Path) -> Result<()> {

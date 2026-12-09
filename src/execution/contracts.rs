@@ -231,7 +231,7 @@ impl ExecutionRequest {
         let mut hasher = Sha256::new();
         hasher.update(REQUEST_DOMAIN);
         hasher.update(canonical);
-        Ok(format!("{:x}", hasher.finalize()))
+        Ok(crate::store::hex_encode(&hasher.finalize()))
     }
 }
 
@@ -245,7 +245,7 @@ impl ExecutionRecord {
         let mut hasher = Sha256::new();
         hasher.update(b"agentscm.execution-record.v1\0");
         hasher.update(self.canonical_bytes()?);
-        Ok(format!("{:x}", hasher.finalize()))
+        Ok(crate::store::hex_encode(&hasher.finalize()))
     }
 
     pub fn validate(&self) -> Result<()> {

@@ -646,7 +646,7 @@ async fn hook(
                                     request.id,
                                     request.released_paths.join("\0")
                                 );
-                                let key = format!("{:x}", Sha256::digest(key));
+                                let key = crate::store::hex_encode(&Sha256::digest(key));
                                 let new = !PARTIAL_SHOWN
                                     .lock()
                                     .unwrap_or_else(PoisonError::into_inner)
@@ -681,7 +681,7 @@ async fn hook(
                                 "check-req\0{}\0{session}\0{}\0{}",
                                 principal.token_id, request.id, request.updated_seq
                             );
-                            let key = format!("{:x}", Sha256::digest(key));
+                            let key = crate::store::hex_encode(&Sha256::digest(key));
                             if PARTIAL_SHOWN
                                 .lock()
                                 .unwrap_or_else(PoisonError::into_inner)

@@ -72,7 +72,9 @@ impl Pending {
     pub fn load(config: Option<&Path>, agent: &str, session: Option<&str>) -> Self {
         let dir = config.zip(session).map(|(config, session)| {
             let key = Sha256::digest(format!("{agent}\0{session}"));
-            config.join("hook-report").join(format!("{key:x}"))
+            config
+                .join("hook-report")
+                .join(agentscm::store::hex_encode(&key))
         });
         let mut waiting: Vec<PathBuf> = dir
             .as_deref()

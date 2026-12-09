@@ -358,7 +358,7 @@ fn trusted_fixture(mut requirements: Requirements) -> (TrustedRequirements, Memo
     let binding = ConfigBinding {
         source: source('d'),
         path: "ci/requirements.json".into(),
-        sha256: format!("{:x}", Sha256::digest(&bytes)),
+        sha256: agentscm::store::hex_encode(&Sha256::digest(&bytes)),
     };
     let reader = MemoryReader {
         files: BTreeMap::from([
@@ -485,7 +485,7 @@ fn adapter_descriptors_preserve_the_entire_resolved_inventory() {
     let bytes = req.canonical_bytes().unwrap();
     use sha2::{Digest, Sha256};
     let mut binding = trusted.binding().clone();
-    binding.sha256 = format!("{:x}", Sha256::digest(&bytes));
+    binding.sha256 = agentscm::store::hex_encode(&Sha256::digest(&bytes));
     reader.files.insert(binding.path.clone(), bytes);
     reader.files.insert(
         "ci/actions.yml".into(),
@@ -569,7 +569,7 @@ fn git_loader_uses_trusted_configuration_and_exact_workflow_bytes() {
     let binding = ConfigBinding {
         source: base.clone(),
         path: "ci/requirements.json".into(),
-        sha256: format!("{:x}", Sha256::digest(&bytes)),
+        sha256: agentscm::store::hex_encode(&Sha256::digest(&bytes)),
     };
     let reader = GitSourceReader::new(root, "example/project".into()).unwrap();
     let trusted = TrustedRequirements::load(binding.clone(), &reader).unwrap();
@@ -660,7 +660,7 @@ fn git_loader_uses_trusted_configuration_and_exact_workflow_bytes() {
         ConfigBinding {
             source: reviewed.clone(),
             path: "ci/requirements.json".into(),
-            sha256: format!("{:x}", Sha256::digest(&reviewed_bytes)),
+            sha256: agentscm::store::hex_encode(&Sha256::digest(&reviewed_bytes)),
         },
         &reader,
     )
@@ -976,7 +976,7 @@ fn portable_evidence_mapping_commits_plan_without_promoting_legacy_assurance() {
     let artifact = original.evidence_artifact().unwrap();
     assert_eq!(
         artifact.record.sha256,
-        format!("{:x}", Sha256::digest(&artifact.bytes))
+        agentscm::store::hex_encode(&Sha256::digest(&artifact.bytes))
     );
     assert_ne!(artifact.record.sha256, original.digest().unwrap());
     assert_eq!(artifact.bytes, original.canonical_bytes().unwrap());
@@ -986,8 +986,8 @@ fn portable_evidence_mapping_commits_plan_without_promoting_legacy_assurance() {
         ArtifactAvailability, ArtifactRecord, CoverageClaim, EvidenceOutcome, EvidencePayload,
         ExecutionBasis, OutputCommitment, RecoveryState, TerminalState,
     };
-    let record_sha256 = format!("{:x}", Sha256::digest(b"synthetic record"));
-    let empty = format!("{:x}", Sha256::digest(b""));
+    let record_sha256 = agentscm::store::hex_encode(&Sha256::digest(b"synthetic record"));
+    let empty = agentscm::store::hex_encode(&Sha256::digest(b""));
     EvidencePayload {
         version: 1,
         requirement_id: LOCAL_CI_REQUIREMENT_ID.into(),
@@ -1114,7 +1114,7 @@ fn frozen_adoption_shapes_resolve_and_require_the_complete_inventory() {
         let binding = ConfigBinding {
             source: source('d'),
             path: "ci/requirements.json".into(),
-            sha256: format!("{:x}", Sha256::digest(bytes)),
+            sha256: agentscm::store::hex_encode(&Sha256::digest(bytes)),
         };
         let trusted = TrustedRequirements::load(binding.clone(), &reader).unwrap();
         let mut input = inputs();

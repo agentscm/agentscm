@@ -594,10 +594,9 @@ fn request_id(holder: &str, native: &str, since: i64, input_hash: &str, offer: &
     let parts = (
         DOMAIN, holder, native, since, input_hash, reason, choices, questions,
     );
-    format!(
-        "{:x}",
-        Sha256::digest(serde_json::to_vec(&parts).unwrap_or_default())
-    )
+    crate::store::hex_encode(&Sha256::digest(
+        serde_json::to_vec(&parts).unwrap_or_default(),
+    ))
 }
 
 /// What a hook registers: the facts of one prompt, all made on the machine.

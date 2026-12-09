@@ -130,7 +130,7 @@ fn add_inventory(root: &Path, manifest: &mut RecoveryManifest, paths: &[String])
             sha256: if directory {
                 String::new()
             } else {
-                format!("{:x}", Sha256::digest(&bytes))
+                agentscm::store::hex_encode(&Sha256::digest(&bytes))
             },
             mode: mode(&metadata),
         });

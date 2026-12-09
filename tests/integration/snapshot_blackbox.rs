@@ -187,7 +187,7 @@ fn request(root: &Path, name: &str, value: &Value) -> PathBuf {
     p
 }
 fn sha(bytes: &[u8]) -> String {
-    format!("{:x}", Sha256::digest(bytes))
+    agentscm::store::hex_encode(&Sha256::digest(bytes))
 }
 fn native_blob_id(bytes: &[u8]) -> String {
     // Pinned experimental native blob profile; this is not raw-file SHA-256.

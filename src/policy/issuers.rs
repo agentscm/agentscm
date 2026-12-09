@@ -171,7 +171,9 @@ impl IssuerRegistrySnapshot {
     }
 
     pub fn digest(&self) -> Result<String> {
-        Ok(format!("{:x}", Sha256::digest(self.canonical_bytes()?)))
+        Ok(crate::store::hex_encode(&Sha256::digest(
+            self.canonical_bytes()?,
+        )))
     }
 
     /// Looks up current administrative key trust and returns verifier input.
@@ -428,7 +430,7 @@ pub fn issuer_key_id(public_key_hex: &str) -> Result<String> {
     let mut hasher = Sha256::new();
     hasher.update(KEY_ID_DOMAIN);
     hasher.update(key_bytes);
-    Ok(format!("{:x}", hasher.finalize()))
+    Ok(crate::store::hex_encode(&hasher.finalize()))
 }
 
 fn decode_public_key_hex(public_key_hex: &str) -> Result<[u8; 32]> {

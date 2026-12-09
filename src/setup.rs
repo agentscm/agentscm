@@ -566,7 +566,7 @@ fn validate_bundle(root: &Path, expected: &str, executable_sha256: &str) -> Resu
         return Err(SetupError::ForeignInstallation);
     }
     let bytes = read_small(&root.join("bundle/manifest.json"), MAX_MANIFEST)?;
-    if format!("{:x}", Sha256::digest(&bytes)) != expected {
+    if agentscm::store::hex_encode(&Sha256::digest(&bytes)) != expected {
         return Err(SetupError::ForeignInstallation);
     }
     let value: serde_json::Value = serde_json::from_slice(&bytes)?;
@@ -870,7 +870,7 @@ fn digest_file(mut file: File, maximum: u64) -> Result<String> {
         }
         hash.update(&buffer[..count]);
     }
-    Ok(format!("{:x}", hash.finalize()))
+    Ok(agentscm::store::hex_encode(&hash.finalize()))
 }
 
 fn executable_identity() -> Result<String> {

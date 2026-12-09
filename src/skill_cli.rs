@@ -961,7 +961,7 @@ fn reviewer_marker(root: &Path, branch: &str, session: &str) -> Option<PathBuf> 
         crate::client_config::skill_stop_dir()
             .ok()?
             .join("skill-reviewer")
-            .join(format!("{:x}", h.finalize())),
+            .join(agentscm::store::hex_encode(&h.finalize())),
     )
 }
 

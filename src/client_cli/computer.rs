@@ -304,11 +304,11 @@ fn attention_path(root: &Path) -> Result<std::path::PathBuf> {
 
 fn maintenance_path(subject: &[u8], extension: &str) -> Result<PathBuf> {
     use sha2::{Digest, Sha256};
-    let digest = Sha256::digest(subject);
+    let digest = agentscm::store::hex_encode(&Sha256::digest(subject));
     Ok(hub_cli::config_dir()?
         .join("agentscm")
         .join("attention")
-        .join(format!("{digest:x}.{extension}")))
+        .join(format!("{digest}.{extension}")))
 }
 
 fn record_attention(root: &Path, message: Option<&str>) {

@@ -1491,7 +1491,10 @@ fn legacy_deferred_record_remains_unassociated_with_unknown_sequence() {
     let root = temp.path().join("spool");
     let spool = LocalSpool::open(&root).unwrap();
     let occurrence_id = "evt:legacy-deferred";
-    let name = format!("{:x}.json", Sha256::digest(occurrence_id.as_bytes()));
+    let name = format!(
+        "{}.json",
+        agentscm::store::hex_encode(&Sha256::digest(occurrence_id.as_bytes()))
+    );
     let legacy = serde_json::json!({
         "receipt_order": 1,
         "hook": {
@@ -4202,19 +4205,16 @@ fn managed_occurrence_ambiguity_fails_before_target_or_event_mutation() {
         .unwrap()
         .remove("post_fingerprint");
     duplicate.as_object_mut().unwrap().remove("route");
-    let duplicate_id = format!(
-        "{:x}",
-        Sha256::digest(
-            format!(
-                "{}\0{}\0{}\0{}",
-                duplicate["observed_session_id"].as_str().unwrap(),
-                duplicate["canonical_session_id"].as_str().unwrap(),
-                duplicate["tool_use_id"].as_str().unwrap(),
-                duplicate["command_digest"].as_str().unwrap(),
-            )
-            .as_bytes()
+    let duplicate_id = agentscm::store::hex_encode(&Sha256::digest(
+        format!(
+            "{}\0{}\0{}\0{}",
+            duplicate["observed_session_id"].as_str().unwrap(),
+            duplicate["canonical_session_id"].as_str().unwrap(),
+            duplicate["tool_use_id"].as_str().unwrap(),
+            duplicate["command_digest"].as_str().unwrap(),
         )
-    );
+        .as_bytes(),
+    ));
     duplicate["marker_id"] = duplicate_id.clone().into();
     write_private_file(
         &spool
@@ -4253,17 +4253,14 @@ fn legacy_managed_marker_without_capture_binding_stays_unassociated() {
     let spool_dir = TempDir::new().unwrap();
     let spool = LocalSpool::open(spool_dir.path().join("spool")).unwrap();
     let managed = "/synthetic/agentscm change-capture run-recipe --id legacy";
-    let command_digest = format!("{:x}", Sha256::digest(managed.as_bytes()));
-    let marker_id = format!(
-        "{:x}",
-        Sha256::digest(
-            format!(
-                "{}\0{}\0{}\0{}",
-                "legacy_observed", "legacy_canonical", "legacy_tool", command_digest
-            )
-            .as_bytes(),
+    let command_digest = agentscm::store::hex_encode(&Sha256::digest(managed.as_bytes()));
+    let marker_id = agentscm::store::hex_encode(&Sha256::digest(
+        format!(
+            "{}\0{}\0{}\0{}",
+            "legacy_observed", "legacy_canonical", "legacy_tool", command_digest
         )
-    );
+        .as_bytes(),
+    ));
     let legacy = serde_json::json!({
         "version": 1,
         "marker_id": marker_id,
@@ -4511,12 +4508,9 @@ fn ordinary_native_action_records_setup_drift_and_replays_original_finish() {
             .action,
         NativeActionOutcome::Started(AppendOutcome::Stored)
     );
-    let marker_id = format!(
-        "{:x}",
-        Sha256::digest(
-            format!("{}\0{}", original.observed_session_id, "setup_drift_action").as_bytes()
-        )
-    );
+    let marker_id = agentscm::store::hex_encode(&Sha256::digest(
+        format!("{}\0{}", original.observed_session_id, "setup_drift_action").as_bytes(),
+    ));
     let marker_path = spool
         .root()
         .join("managed-invocations")
@@ -4799,7 +4793,7 @@ fn native_recipe_digest_fixture(tool: &str, input: &serde_json::Value) -> String
         tool_input: input,
     })
     .unwrap();
-    format!("{:x}", Sha256::digest(bytes))
+    agentscm::store::hex_encode(&Sha256::digest(bytes))
 }
 
 #[test]
@@ -4890,10 +4884,9 @@ fn a_shell_call_another_hook_rewrote_or_over_the_snapshot_bound_still_starts_and
         assert_eq!(finished.event, HookCaptureOutcome::Stored);
         assert_eq!(tool_events(CapturedEventKindV1::ToolStarted), count + 1);
         assert_eq!(tool_events(CapturedEventKindV1::ToolFinished), count + 1);
-        let marker_id = format!(
-            "{:x}",
-            Sha256::digest(format!("session_fixture\0{tool_use_id}").as_bytes())
-        );
+        let marker_id = agentscm::store::hex_encode(&Sha256::digest(
+            format!("session_fixture\0{tool_use_id}").as_bytes(),
+        ));
         let start = spool
             .action_start(&format!("native:start:{marker_id}"))
             .unwrap()
@@ -5411,7 +5404,10 @@ fn shared_conversation_redacts_before_retention_and_marks_bodies_shared_approved
         assert_eq!(artifact.media, ArtifactMediaV1::Json);
         assert_eq!(artifact.availability, ContentAvailabilityV1::Local);
         let bytes = spool.read_artifact(artifact).unwrap();
-        assert_eq!(format!("{:x}", Sha256::digest(&bytes)), artifact.digest);
+        assert_eq!(
+            agentscm::store::hex_encode(&Sha256::digest(&bytes)),
+            artifact.digest
+        );
         let body: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
         assert!(body["redactions"].as_u64().unwrap() >= 1);
     }
@@ -6346,10 +6342,10 @@ fn claude_history_replay_after_cursor_loss_keeps_one_occurrence() {
     )
     .unwrap();
     claude_code::capture_transcript(&path, &request, &spool).unwrap();
-    let state_path = spool
-        .root()
-        .join("sessions")
-        .join(format!("{:x}.json", Sha256::digest(b"session_fixture")));
+    let state_path = spool.root().join("sessions").join(format!(
+        "{}.json",
+        agentscm::store::hex_encode(&Sha256::digest(b"session_fixture"))
+    ));
     let mut state: serde_json::Value =
         serde_json::from_slice(&fs::read(&state_path).unwrap()).unwrap();
     state["visible_history"] = serde_json::json!({});
@@ -6957,8 +6953,8 @@ fn codex_rollout_replays_after_queue_before_cursor_crash_and_concurrent_scans() 
     codex::capture_rollout(&path, &request, &spool).unwrap();
     // Model a crash after the immutable batches were queued, before the cursor was replaced.
     let state_path = spool.root().join("sessions").join(format!(
-        "{:x}.json",
-        Sha256::digest(CODEX_SESSION.as_bytes())
+        "{}.json",
+        agentscm::store::hex_encode(&Sha256::digest(CODEX_SESSION.as_bytes()))
     ));
     let mut state: serde_json::Value =
         serde_json::from_slice(&fs::read(&state_path).unwrap()).unwrap();
@@ -7094,8 +7090,8 @@ fn codex_first_page_failure_keeps_gap_and_enables_trusted_hooks() {
     }))).unwrap();
     assert!(codex::capture_rollout(&path, &request, &spool).is_err());
     let state_path = spool.root().join("sessions").join(format!(
-        "{:x}.json",
-        Sha256::digest(CODEX_SESSION.as_bytes())
+        "{}.json",
+        agentscm::store::hex_encode(&Sha256::digest(CODEX_SESSION.as_bytes()))
     ));
     let state: serde_json::Value = serde_json::from_slice(&fs::read(state_path).unwrap()).unwrap();
     let cursor = state["visible_history"]
@@ -7943,10 +7939,10 @@ fn associated_fallback_context_reaches_two_works_without_moving_actions_or_curre
     };
     let prompt = br#"{"hook_event_name":"UserPromptSubmit","session_id":"session_fixture","prompt":"same available prompt"}"#;
     capture_native_hook(prompt, &request, &actions, &spool).unwrap();
-    let association_path = spool
-        .root()
-        .join("associations")
-        .join(format!("{:x}.json", Sha256::digest(b"session_fixture")));
+    let association_path = spool.root().join("associations").join(format!(
+        "{}.json",
+        agentscm::store::hex_encode(&Sha256::digest(b"session_fixture"))
+    ));
     let current = fs::read(&association_path).unwrap();
     assert_eq!(
         claude_code::capture_associated_hook(prompt, &other, &spool).unwrap(),
@@ -8091,9 +8087,10 @@ fn associated_identity_pins_preserve_default_route_deferred_attribution_and_loca
             CaptureModeV1::LocalConversation
         )
     );
-    let current_path = root
-        .join("associations")
-        .join(format!("{:x}.json", Sha256::digest(b"session_fixture")));
+    let current_path = root.join("associations").join(format!(
+        "{}.json",
+        agentscm::store::hex_encode(&Sha256::digest(b"session_fixture"))
+    ));
     let current = fs::read(&current_path).unwrap();
     assert_eq!(
         spool

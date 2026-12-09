@@ -275,7 +275,9 @@ impl ReviewContext {
     }
 
     pub fn digest(&self) -> Result<String> {
-        Ok(format!("{:x}", Sha256::digest(self.canonical_bytes()?)))
+        Ok(crate::store::hex_encode(&Sha256::digest(
+            self.canonical_bytes()?,
+        )))
     }
 
     pub fn readiness(&self, supported_capabilities: &[&str]) -> ContextReadiness {

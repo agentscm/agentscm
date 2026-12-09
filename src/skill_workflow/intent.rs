@@ -1624,7 +1624,7 @@ fn identity<T: Serialize>(kind: &str, value: &T) -> Result<String> {
     hash.update([0]);
     hash.update((bytes.len() as u64).to_be_bytes());
     hash.update(bytes);
-    Ok(format!("{:x}", hash.finalize()))
+    Ok(crate::store::hex_encode(&hash.finalize()))
 }
 
 fn encode<T: Serialize>(value: &T) -> Result<Vec<u8>> {

@@ -439,7 +439,7 @@ fn legacy_digest(request: &IntegrateRequest) -> String {
     hash_field(&mut hasher, request.context_digest.as_bytes());
     hash_field(&mut hasher, request.approval_id.as_bytes());
     hasher.update(request.policy_epoch.to_be_bytes());
-    format!("{:x}", hasher.finalize())
+    agentscm::store::hex_encode(&hasher.finalize())
 }
 
 fn hash_field(hasher: &mut Sha256, value: &[u8]) {

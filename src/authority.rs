@@ -1626,7 +1626,7 @@ fn integration_request_digest(request: &IntegrateRequest) -> String {
     hash_field(&mut hasher, change.id.as_bytes());
     hasher.update(request.change_version.unwrap_or(0).to_be_bytes());
     hasher.update(request.policy_epoch.to_be_bytes());
-    format!("{:x}", hasher.finalize())
+    crate::store::hex_encode(&hasher.finalize())
 }
 
 fn initialization_request_digest(
@@ -1641,7 +1641,7 @@ fn initialization_request_digest(
     hash_field(&mut hasher, change.id.as_bytes());
     hasher.update(change_version.to_be_bytes());
     hasher.update(request.policy_epoch.to_be_bytes());
-    format!("{:x}", hasher.finalize())
+    crate::store::hex_encode(&hasher.finalize())
 }
 
 fn initialization_retry(
@@ -1679,7 +1679,7 @@ fn preparation_request_digest(request: &PrepareLandingRequest, context_digest: &
     hash_field(&mut hasher, request.source_tip.as_bytes());
     hasher.update(request.change_version.to_be_bytes());
     hash_field(&mut hasher, context_digest.as_bytes());
-    format!("{:x}", hasher.finalize())
+    crate::store::hex_encode(&hasher.finalize())
 }
 
 /// Returns the stored outcome for an identical retry; any other use of the operation ID conflicts.
@@ -1724,7 +1724,7 @@ fn legacy_integration_request_digest(request: &IntegrateRequest) -> String {
     hasher.update(b"agentscm.integration-request.v1\0");
     hash_request_prefix(&mut hasher, request);
     hasher.update(request.policy_epoch.to_be_bytes());
-    format!("{:x}", hasher.finalize())
+    crate::store::hex_encode(&hasher.finalize())
 }
 
 fn hash_request_prefix(hasher: &mut Sha256, request: &IntegrateRequest) {

@@ -51,7 +51,7 @@ impl HookFailure {
 
     fn with_token(mut self, token: &str) -> Self {
         use sha2::{Digest, Sha256};
-        self.token_marker = Some(format!("{:x}", Sha256::digest(token)));
+        self.token_marker = Some(agentscm::store::hex_encode(&Sha256::digest(token)));
         self
     }
 
@@ -1594,7 +1594,7 @@ fn branch_cache_path(config: &Path, key: &str) -> PathBuf {
     config
         .join("agentscm")
         .join("branch-observations")
-        .join(format!("{:x}", Sha256::digest(key)))
+        .join(agentscm::store::hex_encode(&Sha256::digest(key)))
         .join("cache.json")
 }
 
@@ -1769,7 +1769,10 @@ fn branch_marker(config: &Path, key: &str, marker: &str, deadline: Instant) -> b
     let Some(_lock) = branch_lock(&parent.join(".lock"), deadline) else {
         return false;
     };
-    let path = parent.join(format!("{:x}.seen", Sha256::digest(marker)));
+    let path = parent.join(format!(
+        "{}.seen",
+        agentscm::store::hex_encode(&Sha256::digest(marker))
+    ));
     if std::fs::symlink_metadata(&path).is_ok() {
         return false;
     }
@@ -3604,7 +3607,7 @@ fn first_marker(config: &Path, key: &str) -> bool {
     let marker = std::fs::OpenOptions::new()
         .write(true)
         .create_new(true)
-        .open(dir.join(format!("{hash:x}")));
+        .open(dir.join(agentscm::store::hex_encode(&hash)));
     if let Err(e) = &marker {
         return e.kind() != std::io::ErrorKind::AlreadyExists;
     }
@@ -3622,7 +3625,8 @@ fn first_marker(config: &Path, key: &str) -> bool {
 
 fn marker_path(config: &Path, key: &str) -> PathBuf {
     use sha2::{Digest, Sha256};
-    (config.join("agentscm").join("hook-notes")).join(format!("{:x}", Sha256::digest(key)))
+    (config.join("agentscm").join("hook-notes"))
+        .join(agentscm::store::hex_encode(&Sha256::digest(key)))
 }
 
 /// Whether `key` was marked less than `every` ago.

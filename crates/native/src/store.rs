@@ -1019,7 +1019,7 @@ impl Engine {
         let mut hash = Sha256::new();
         hash.update(header);
         hash.update(&payload);
-        if format!("{:x}", hash.finalize()) != id {
+        if crate::store::hex_encode(&hash.finalize()) != id {
             return Err(Error::Invalid(format!("object digest mismatch: {id}")));
         }
         Ok(Some(payload))
@@ -1595,7 +1595,7 @@ impl Engine {
             hasher.update(&buffer[..read]);
             offset += read;
         }
-        if offset != expected.len() || format!("{:x}", hasher.finalize()) != id {
+        if offset != expected.len() || crate::store::hex_encode(&hasher.finalize()) != id {
             return Err(Error::Conflict(format!(
                 "immutable object differs at digest path: {id}"
             )));
@@ -2557,7 +2557,7 @@ fn diff_kind(kind: EntryKind) -> Option<EntryKind> {
 }
 
 pub fn digest(bytes: &[u8]) -> String {
-    format!("{:x}", Sha256::digest(bytes))
+    crate::store::hex_encode(&Sha256::digest(bytes))
 }
 
 pub fn validate_id(id: &str) -> Result<()> {
@@ -3285,7 +3285,7 @@ fn decode_diff_cursor(
     Ok(DiffCursor { phase, frames })
 }
 
-fn hex_encode(bytes: &[u8]) -> String {
+pub fn hex_encode(bytes: &[u8]) -> String {
     const HEX: &[u8; 16] = b"0123456789abcdef";
     let mut output = String::with_capacity(bytes.len() * 2);
     for byte in bytes {

@@ -199,7 +199,7 @@ pub fn assign_new_finding(
     family.update(run_generation.to_be_bytes());
     family.update(call_index.to_be_bytes());
     family.update(ordinal.to_be_bytes());
-    let family_id = format!("{:x}", family.finalize());
+    let family_id = crate::store::hex_encode(&family.finalize());
     let occurrence_id = occurrence_digest(&family_id, &subject_sha256, &claim_sha256);
 
     Ok(FindingIdentity {
@@ -250,14 +250,14 @@ fn occurrence_digest(family_id: &str, subject_sha256: &str, claim_sha256: &str) 
     hash_field(&mut hasher, family_id.as_bytes());
     hash_field(&mut hasher, subject_sha256.as_bytes());
     hash_field(&mut hasher, claim_sha256.as_bytes());
-    format!("{:x}", hasher.finalize())
+    crate::store::hex_encode(&hasher.finalize())
 }
 
 fn domain_digest(domain: &[u8], bytes: &[u8]) -> String {
     let mut hasher = Sha256::new();
     hasher.update(domain);
     hash_field(&mut hasher, bytes);
-    format!("{:x}", hasher.finalize())
+    crate::store::hex_encode(&hasher.finalize())
 }
 
 fn hash_field(hasher: &mut Sha256, field: &[u8]) {

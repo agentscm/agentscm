@@ -1598,7 +1598,7 @@ fn observe(r: &AttachRequest) -> Result<Observation> {
         remote_url,
         target,
         index_len: bytes.len() as u64,
-        index_sha256: format!("{:x}", Sha256::digest(bytes)),
+        index_sha256: crate::store::hex_encode(&Sha256::digest(bytes)),
     })
 }
 fn ensure_unchanged(r: &AttachRequest, before: &Observation) -> Result<()> {

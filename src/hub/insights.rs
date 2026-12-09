@@ -47,7 +47,7 @@ pub(crate) fn record_completion(
         hash.update(value.as_bytes());
     }
     hash.update(item.generation.to_be_bytes());
-    let observation_id = format!("completion-{:x}", hash.finalize());
+    let observation_id = format!("completion-{}", crate::store::hex_encode(&hash.finalize()));
     store.work_usage(
         token,
         &UsageRecord {

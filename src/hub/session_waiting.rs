@@ -403,25 +403,21 @@ pub(super) fn holder<'a>(principal: &'a Principal, native: &str) -> &'a str {
 /// The item key of a wait: stable per [`holder`] and native session, and neither a secret nor
 /// the session ID itself.
 pub(super) fn wait_key(holder: &str, native: &str) -> String {
-    format!(
-        "{:x}",
-        Sha256::digest(serde_json::to_vec(&(holder, native)).unwrap_or_default())
-    )
+    crate::store::hex_encode(&Sha256::digest(
+        serde_json::to_vec(&(holder, native)).unwrap_or_default(),
+    ))
 }
 
 fn question_scope(principal: &Principal) -> String {
-    format!(
-        "{:x}",
-        Sha256::digest(
-            serde_json::to_vec(&(
-                &principal.owner.identity.provider,
-                &principal.owner.identity.host,
-                &principal.repository,
-                principal.repository_id,
-            ))
-            .unwrap_or_default()
-        )
-    )
+    crate::store::hex_encode(&Sha256::digest(
+        serde_json::to_vec(&(
+            &principal.owner.identity.provider,
+            &principal.owner.identity.host,
+            &principal.repository,
+            principal.repository_id,
+        ))
+        .unwrap_or_default(),
+    ))
 }
 
 /// The waits of a Hub that stopped, as [`Waiting::save`] leaves them.
@@ -497,8 +493,10 @@ type RowKey = (String, String, Option<String>);
 /// store retains only an opaque digest; historical clears never consume active wait capacity.
 fn clear_key(holder: &str, native: &str) -> String {
     format!(
-        "hub.session_waiting.cleared.v1.{:x}",
-        Sha256::digest(serde_json::to_vec(&(holder, native)).unwrap())
+        "hub.session_waiting.cleared.v1.{}",
+        crate::store::hex_encode(&Sha256::digest(
+            serde_json::to_vec(&(holder, native)).unwrap()
+        ))
     )
 }
 
@@ -536,7 +534,7 @@ mod coverage_sources {
 }
 
 fn coverage_owner(owner: &str) -> String {
-    format!("{:x}", Sha256::digest(owner.as_bytes()))
+    crate::store::hex_encode(&Sha256::digest(owner.as_bytes()))
 }
 
 fn coverage_key(principal: &Principal, native: &str) -> CoverageKey {
@@ -1457,12 +1455,9 @@ impl Waiting {
             .map(|((holder, native, question), row)| WaitingSession {
                 key: match question {
                     None => wait_key(holder, native),
-                    Some(id) => format!(
-                        "{:x}",
-                        Sha256::digest(
-                            serde_json::to_vec(&(holder, native, id)).unwrap_or_default()
-                        )
-                    ),
+                    Some(id) => crate::store::hex_encode(&Sha256::digest(
+                        serde_json::to_vec(&(holder, native, id)).unwrap_or_default(),
+                    )),
                 },
                 reason: row.reason,
                 since: row.since,

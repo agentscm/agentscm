@@ -330,7 +330,7 @@ pub fn identity(parts: &[&str]) -> String {
         hash.update((part.len() as u64).to_be_bytes());
         hash.update(part.as_bytes());
     }
-    format!("{:x}", hash.finalize())
+    crate::store::hex_encode(&hash.finalize())
 }
 
 /// One provider request can receive complementary reports. Unknown components are enriched;

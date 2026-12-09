@@ -176,7 +176,7 @@ pub enum CollectorIdentity {
 }
 
 pub fn runtime_scope_digest(identity: &str) -> String {
-    format!("{:x}", Sha256::digest(identity.as_bytes()))
+    crate::store::hex_encode(&Sha256::digest(identity.as_bytes()))
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
@@ -801,7 +801,7 @@ pub fn expected_review_descriptor(
         ))?;
         let binding = ReviewSourceBinding {
             profile: "enrolled-collector/v1".into(),
-            permit_sha256: format!("{:x}", Sha256::digest(permit_bytes)),
+            permit_sha256: crate::store::hex_encode(&Sha256::digest(permit_bytes)),
         };
         let mut rows = BTreeMap::new();
         let mut selectors = Vec::new();
@@ -824,7 +824,7 @@ pub fn expected_review_descriptor(
                     "collector review source has unsupported line count".into(),
                 ));
             }
-            let raw_sha256 = format!("{:x}", Sha256::digest(&bytes));
+            let raw_sha256 = crate::store::hex_encode(&Sha256::digest(&bytes));
             selectors.push(ReviewSourceSelector {
                 source: binding.clone(),
                 path: path.clone(),
@@ -870,10 +870,9 @@ pub fn expected_review_descriptor(
             context_digest: context_digest.clone(),
             revision: task.subject.revision.clone(),
             recipe_sha256: recipe.digest()?,
-            toolchain_sha256: format!(
-                "{:x}",
-                Sha256::digest(b"agentscm.claude-code.tools-disabled/v1")
-            ),
+            toolchain_sha256: crate::store::hex_encode(&Sha256::digest(
+                b"agentscm.claude-code.tools-disabled/v1",
+            )),
             environment_sha256: provider_scope_sha256.clone(),
         },
         recipe,
@@ -933,7 +932,7 @@ fn payload_commitments(payload: &CollectorPayload) -> Result<Vec<CollectorRecord
             Ok(CollectorRecordCommitment {
                 kind,
                 length: bytes.len() as u64,
-                sha256: format!("{:x}", Sha256::digest(bytes)),
+                sha256: crate::store::hex_encode(&Sha256::digest(bytes)),
             })
         })
         .collect()
@@ -946,7 +945,7 @@ fn domain_digest(domain: &[u8], bytes: &[u8]) -> Result<String> {
     hash.update(domain);
     hash.update(length.to_be_bytes());
     hash.update(bytes);
-    Ok(format!("{:x}", hash.finalize()))
+    Ok(crate::store::hex_encode(&hash.finalize()))
 }
 
 fn identifier(value: &str) -> Result<()> {
@@ -1978,10 +1977,9 @@ mod tests {
                         }),
                         completion_details: None,
                     },
-                    content_sha256: format!(
-                        "{:x}",
-                        Sha256::digest(serde_json::to_vec(&decision).unwrap())
-                    ),
+                    content_sha256: crate::store::hex_encode(&Sha256::digest(
+                        serde_json::to_vec(&decision).unwrap(),
+                    )),
                     decision,
                     system_fingerprint: None,
                     service_tier: None,
@@ -2000,7 +1998,9 @@ mod tests {
                     failure: None,
                     http_status: None,
                     captured_response_bytes: captured_response.len() as u64,
-                    captured_response_sha256: format!("{:x}", Sha256::digest(&captured_response)),
+                    captured_response_sha256: crate::store::hex_encode(&Sha256::digest(
+                        &captured_response,
+                    )),
                     captured_response,
                     response_capture_complete: true,
                 }
@@ -2204,10 +2204,9 @@ mod tests {
             step_ids: vec!["review".into(), "tests".into()],
             registration_epoch: 1,
             verification_key_id: crate::policy::issuer_key_id(&public_hex).unwrap(),
-            verification_key_sha256: format!(
-                "{:x}",
-                Sha256::digest(signing.verifying_key().to_bytes())
-            ),
+            verification_key_sha256: crate::store::hex_encode(&Sha256::digest(
+                signing.verifying_key().to_bytes(),
+            )),
             signature_algorithm: crate::skill_workflow::ObservationSignatureAlgorithm::Ed25519,
             issued_at_ms: 1,
         };

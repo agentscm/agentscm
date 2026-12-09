@@ -197,7 +197,10 @@ fn path(config: &Path, id: &str) -> io::Result<PathBuf> {
     if id.is_empty() || id.len() > 256 || id.chars().any(char::is_control) {
         return Err(invalid());
     }
-    Ok(directory(config).join(format!("{:x}.json", Sha256::digest(id))))
+    Ok(directory(config).join(format!(
+        "{}.json",
+        agentscm::store::hex_encode(&Sha256::digest(id))
+    )))
 }
 
 fn read(path: &Path) -> io::Result<Record> {

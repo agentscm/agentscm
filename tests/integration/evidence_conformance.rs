@@ -118,7 +118,7 @@ fn hex_nibble(byte: u8) -> u8 {
 }
 
 fn sha256_hex(bytes: &[u8]) -> String {
-    format!("{:x}", Sha256::digest(bytes))
+    agentscm::store::hex_encode(&Sha256::digest(bytes))
 }
 
 fn integrity(value: IntegrityStatus) -> &'static str {

@@ -35,6 +35,22 @@
       "normalization": "none"
     },
     {
+      "path": "licenses/block-buffer-0.12.2/LICENSE-APACHE",
+      "upstream_sha256": "a9040321c3712d8fd0b09cf52b17445de04a23a10165049ae187cd39e5c86be5",
+      "shipped_sha256": "a9040321c3712d8fd0b09cf52b17445de04a23a10165049ae187cd39e5c86be5",
+      "upstream_bytes": 10849,
+      "shipped_bytes": 10849,
+      "normalization": "none"
+    },
+    {
+      "path": "licenses/block-buffer-0.12.2/LICENSE-MIT",
+      "upstream_sha256": "98181e7249d0c01737645ec982499ce99a0f07eb8f7d625b8840d799d10dbc01",
+      "shipped_sha256": "98181e7249d0c01737645ec982499ce99a0f07eb8f7d625b8840d799d10dbc01",
+      "upstream_bytes": 1082,
+      "shipped_bytes": 1082,
+      "normalization": "none"
+    },
+    {
       "path": "licenses/cfg-if-1.0.5/LICENSE-APACHE",
       "upstream_sha256": "a60eea817514531668d7e00765731449fe14d059d3249e0bc93b36de45f759f2",
       "shipped_sha256": "a60eea817514531668d7e00765731449fe14d059d3249e0bc93b36de45f759f2",
@@ -48,6 +64,22 @@
       "shipped_sha256": "378f5840b258e2779c39418f3f2d7b2ba96f1c7917dd6be0713f88305dbda397",
       "upstream_bytes": 1057,
       "shipped_bytes": 1057,
+      "normalization": "none"
+    },
+    {
+      "path": "licenses/const-oid-0.10.3/LICENSE-APACHE",
+      "upstream_sha256": "a9040321c3712d8fd0b09cf52b17445de04a23a10165049ae187cd39e5c86be5",
+      "shipped_sha256": "a9040321c3712d8fd0b09cf52b17445de04a23a10165049ae187cd39e5c86be5",
+      "upstream_bytes": 10849,
+      "shipped_bytes": 10849,
+      "normalization": "none"
+    },
+    {
+      "path": "licenses/const-oid-0.10.3/LICENSE-MIT",
+      "upstream_sha256": "73b9dc2e79c7308998dd30296e073aefaefb944a68fb89aa412c23c0edcabcaa",
+      "shipped_sha256": "73b9dc2e79c7308998dd30296e073aefaefb944a68fb89aa412c23c0edcabcaa",
+      "upstream_bytes": 1082,
+      "shipped_bytes": 1082,
       "normalization": "none"
     },
     {
@@ -83,6 +115,22 @@
       "normalization": "none"
     },
     {
+      "path": "licenses/cpufeatures-0.3.2/LICENSE-APACHE",
+      "upstream_sha256": "a9040321c3712d8fd0b09cf52b17445de04a23a10165049ae187cd39e5c86be5",
+      "shipped_sha256": "a9040321c3712d8fd0b09cf52b17445de04a23a10165049ae187cd39e5c86be5",
+      "upstream_bytes": 10849,
+      "shipped_bytes": 10849,
+      "normalization": "none"
+    },
+    {
+      "path": "licenses/cpufeatures-0.3.2/LICENSE-MIT",
+      "upstream_sha256": "73b9dc2e79c7308998dd30296e073aefaefb944a68fb89aa412c23c0edcabcaa",
+      "shipped_sha256": "73b9dc2e79c7308998dd30296e073aefaefb944a68fb89aa412c23c0edcabcaa",
+      "upstream_bytes": 1082,
+      "shipped_bytes": 1082,
+      "normalization": "none"
+    },
+    {
       "path": "licenses/crypto-common-0.1.7/LICENSE-APACHE",
       "upstream_sha256": "a9040321c3712d8fd0b09cf52b17445de04a23a10165049ae187cd39e5c86be5",
       "shipped_sha256": "a9040321c3712d8fd0b09cf52b17445de04a23a10165049ae187cd39e5c86be5",
@@ -96,6 +144,22 @@
       "shipped_sha256": "3521672491a3479422d5fe1aca6645dd2984090f85da6e5205abfb18fb7a6897",
       "upstream_bytes": 1065,
       "shipped_bytes": 1065,
+      "normalization": "none"
+    },
+    {
+      "path": "licenses/crypto-common-0.2.2/LICENSE-APACHE",
+      "upstream_sha256": "a9040321c3712d8fd0b09cf52b17445de04a23a10165049ae187cd39e5c86be5",
+      "shipped_sha256": "a9040321c3712d8fd0b09cf52b17445de04a23a10165049ae187cd39e5c86be5",
+      "upstream_bytes": 10849,
+      "shipped_bytes": 10849,
+      "normalization": "none"
+    },
+    {
+      "path": "licenses/crypto-common-0.2.2/LICENSE-MIT",
+      "upstream_sha256": "d2e7ec5355c96eeade56b09187ceb48a6a30299da3ce7531a66d3d11405ab963",
+      "shipped_sha256": "d2e7ec5355c96eeade56b09187ceb48a6a30299da3ce7531a66d3d11405ab963",
+      "upstream_bytes": 1070,
+      "shipped_bytes": 1070,
       "normalization": "none"
     },
     {
@@ -152,6 +216,22 @@
       "shipped_sha256": "9e0dfd2dd4173a530e238cb6adb37aa78c34c6bc7444e0e10c1ab5d8881f63ba",
       "upstream_bytes": 1057,
       "shipped_bytes": 1057,
+      "normalization": "none"
+    },
+    {
+      "path": "licenses/digest-0.11.3/LICENSE-APACHE",
+      "upstream_sha256": "a9040321c3712d8fd0b09cf52b17445de04a23a10165049ae187cd39e5c86be5",
+      "shipped_sha256": "a9040321c3712d8fd0b09cf52b17445de04a23a10165049ae187cd39e5c86be5",
+      "upstream_bytes": 10849,
+      "shipped_bytes": 10849,
+      "normalization": "none"
+    },
+    {
+      "path": "licenses/digest-0.11.3/LICENSE-MIT",
+      "upstream_sha256": "af59cea35d7f5e2777a713b8d155d65efa2c339eb43f3c14e868c6ac8506edad",
+      "shipped_sha256": "af59cea35d7f5e2777a713b8d155d65efa2c339eb43f3c14e868c6ac8506edad",
+      "upstream_bytes": 1103,
+      "shipped_bytes": 1103,
       "normalization": "none"
     },
     {
@@ -224,6 +304,22 @@
       "shipped_sha256": "42fa16951ce7f24b5a467a40e5b449a1d41e662f97ca779864f053f39e097737",
       "upstream_bytes": 1130,
       "shipped_bytes": 1130,
+      "normalization": "none"
+    },
+    {
+      "path": "licenses/hybrid-array-0.4.16/LICENSE-APACHE",
+      "upstream_sha256": "a9040321c3712d8fd0b09cf52b17445de04a23a10165049ae187cd39e5c86be5",
+      "shipped_sha256": "a9040321c3712d8fd0b09cf52b17445de04a23a10165049ae187cd39e5c86be5",
+      "upstream_bytes": 10849,
+      "shipped_bytes": 10849,
+      "normalization": "none"
+    },
+    {
+      "path": "licenses/hybrid-array-0.4.16/LICENSE-MIT",
+      "upstream_sha256": "70c9d40f1f9545c3f133b8a67206e89da850f6468eed072281bb3701514114a9",
+      "shipped_sha256": "70c9d40f1f9545c3f133b8a67206e89da850f6468eed072281bb3701514114a9",
+      "upstream_bytes": 1082,
+      "shipped_bytes": 1082,
       "normalization": "none"
     },
     {
@@ -448,6 +544,22 @@
       "shipped_sha256": "b4eb00df6e2a4d22518fcaa6a2b4646f249b3a3c9814509b22bd2091f1392ff1",
       "upstream_bytes": 1138,
       "shipped_bytes": 1138,
+      "normalization": "none"
+    },
+    {
+      "path": "licenses/sha2-0.11.3/LICENSE-APACHE",
+      "upstream_sha256": "a9040321c3712d8fd0b09cf52b17445de04a23a10165049ae187cd39e5c86be5",
+      "shipped_sha256": "a9040321c3712d8fd0b09cf52b17445de04a23a10165049ae187cd39e5c86be5",
+      "upstream_bytes": 10849,
+      "shipped_bytes": 10849,
+      "normalization": "none"
+    },
+    {
+      "path": "licenses/sha2-0.11.3/LICENSE-MIT",
+      "upstream_sha256": "831e0f43ad0bf014c1c4fec5767aae470434c1d66d6e671be2d823e729063e25",
+      "shipped_sha256": "831e0f43ad0bf014c1c4fec5767aae470434c1d66d6e671be2d823e729063e25",
+      "upstream_bytes": 1196,
+      "shipped_bytes": 1196,
       "normalization": "none"
     },
     {

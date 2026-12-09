@@ -347,7 +347,7 @@ pub(crate) fn domain_hash(domain: &[u8], bytes: &[u8]) -> Result<String> {
     let mut hasher = Sha256::new();
     hasher.update(domain);
     hasher.update(bytes);
-    Ok(format!("{:x}", hasher.finalize()))
+    Ok(crate::store::hex_encode(&hasher.finalize()))
 }
 
 pub(crate) fn known_identity(input: &InputIdentity) -> Option<&str> {

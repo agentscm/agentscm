@@ -2040,7 +2040,7 @@ fn digest(domain: &[u8], value: &str) -> String {
     h.update(domain);
     h.update([0]);
     h.update(value);
-    format!("{:x}", h.finalize())
+    crate::store::hex_encode(&h.finalize())
 }
 fn is_oid(value: &str) -> bool {
     matches!(value.len(), 40 | 64)

@@ -334,7 +334,7 @@ impl S3Backend {
                 );
             }
         }
-        if format!("{:x}", hasher.finalize()) != id {
+        if crate::store::hex_encode(&hasher.finalize()) != id {
             return Err(Error::Invalid(format!("object digest mismatch: {id}")));
         }
         Ok(Some((size, kept)))

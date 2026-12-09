@@ -112,6 +112,18 @@
       "executable": false
     },
     {
+      "path": "verifier/licenses/block-buffer-0.12.2/LICENSE-APACHE",
+      "bytes": 1,
+      "sha256": "0000000000000000000000000000000000000000000000000000000000000000",
+      "executable": false
+    },
+    {
+      "path": "verifier/licenses/block-buffer-0.12.2/LICENSE-MIT",
+      "bytes": 1,
+      "sha256": "0000000000000000000000000000000000000000000000000000000000000000",
+      "executable": false
+    },
+    {
       "path": "verifier/licenses/cfg-if-1.0.5/LICENSE-APACHE",
       "bytes": 1,
       "sha256": "0000000000000000000000000000000000000000000000000000000000000000",
@@ -119,6 +131,18 @@
     },
     {
       "path": "verifier/licenses/cfg-if-1.0.5/LICENSE-MIT",
+      "bytes": 1,
+      "sha256": "0000000000000000000000000000000000000000000000000000000000000000",
+      "executable": false
+    },
+    {
+      "path": "verifier/licenses/const-oid-0.10.3/LICENSE-APACHE",
+      "bytes": 1,
+      "sha256": "0000000000000000000000000000000000000000000000000000000000000000",
+      "executable": false
+    },
+    {
+      "path": "verifier/licenses/const-oid-0.10.3/LICENSE-MIT",
       "bytes": 1,
       "sha256": "0000000000000000000000000000000000000000000000000000000000000000",
       "executable": false
@@ -148,6 +172,18 @@
       "executable": false
     },
     {
+      "path": "verifier/licenses/cpufeatures-0.3.2/LICENSE-APACHE",
+      "bytes": 1,
+      "sha256": "0000000000000000000000000000000000000000000000000000000000000000",
+      "executable": false
+    },
+    {
+      "path": "verifier/licenses/cpufeatures-0.3.2/LICENSE-MIT",
+      "bytes": 1,
+      "sha256": "0000000000000000000000000000000000000000000000000000000000000000",
+      "executable": false
+    },
+    {
       "path": "verifier/licenses/crypto-common-0.1.7/LICENSE-APACHE",
       "bytes": 1,
       "sha256": "0000000000000000000000000000000000000000000000000000000000000000",
@@ -155,6 +191,18 @@
     },
     {
       "path": "verifier/licenses/crypto-common-0.1.7/LICENSE-MIT",
+      "bytes": 1,
+      "sha256": "0000000000000000000000000000000000000000000000000000000000000000",
+      "executable": false
+    },
+    {
+      "path": "verifier/licenses/crypto-common-0.2.2/LICENSE-APACHE",
+      "bytes": 1,
+      "sha256": "0000000000000000000000000000000000000000000000000000000000000000",
+      "executable": false
+    },
+    {
+      "path": "verifier/licenses/crypto-common-0.2.2/LICENSE-MIT",
       "bytes": 1,
       "sha256": "0000000000000000000000000000000000000000000000000000000000000000",
       "executable": false
@@ -197,6 +245,18 @@
     },
     {
       "path": "verifier/licenses/digest-0.10.7/LICENSE-MIT",
+      "bytes": 1,
+      "sha256": "0000000000000000000000000000000000000000000000000000000000000000",
+      "executable": false
+    },
+    {
+      "path": "verifier/licenses/digest-0.11.3/LICENSE-APACHE",
+      "bytes": 1,
+      "sha256": "0000000000000000000000000000000000000000000000000000000000000000",
+      "executable": false
+    },
+    {
+      "path": "verifier/licenses/digest-0.11.3/LICENSE-MIT",
       "bytes": 1,
       "sha256": "0000000000000000000000000000000000000000000000000000000000000000",
       "executable": false
@@ -251,6 +311,18 @@
     },
     {
       "path": "verifier/licenses/getrandom-0.2.17/LICENSE-MIT",
+      "bytes": 1,
+      "sha256": "0000000000000000000000000000000000000000000000000000000000000000",
+      "executable": false
+    },
+    {
+      "path": "verifier/licenses/hybrid-array-0.4.16/LICENSE-APACHE",
+      "bytes": 1,
+      "sha256": "0000000000000000000000000000000000000000000000000000000000000000",
+      "executable": false
+    },
+    {
+      "path": "verifier/licenses/hybrid-array-0.4.16/LICENSE-MIT",
       "bytes": 1,
       "sha256": "0000000000000000000000000000000000000000000000000000000000000000",
       "executable": false
@@ -425,6 +497,18 @@
     },
     {
       "path": "verifier/licenses/sha2-0.10.9/LICENSE-MIT",
+      "bytes": 1,
+      "sha256": "0000000000000000000000000000000000000000000000000000000000000000",
+      "executable": false
+    },
+    {
+      "path": "verifier/licenses/sha2-0.11.3/LICENSE-APACHE",
+      "bytes": 1,
+      "sha256": "0000000000000000000000000000000000000000000000000000000000000000",
+      "executable": false
+    },
+    {
+      "path": "verifier/licenses/sha2-0.11.3/LICENSE-MIT",
       "bytes": 1,
       "sha256": "0000000000000000000000000000000000000000000000000000000000000000",
       "executable": false

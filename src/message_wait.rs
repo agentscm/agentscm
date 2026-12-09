@@ -414,7 +414,7 @@ fn wait_dir() -> Option<PathBuf> {
 
 /// This session's file name in the wait directory; the session id itself is not a safe name.
 fn file_name(session: &str) -> String {
-    let name = format!("{:x}", Sha256::digest(session.as_bytes()));
+    let name = agentscm::store::hex_encode(&Sha256::digest(session.as_bytes()));
     name[..32].to_owned()
 }
 

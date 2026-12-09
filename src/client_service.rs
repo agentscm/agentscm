@@ -320,7 +320,7 @@ fn executable_hash(path: &Path) -> Result<String> {
         }
         hash.update(&buffer[..read]);
     }
-    Ok(format!("{:x}", hash.finalize()))
+    Ok(agentscm::store::hex_encode(&hash.finalize()))
 }
 
 fn check_files(paths: &Paths, saved: &Receipt) -> Result<()> {

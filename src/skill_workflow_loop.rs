@@ -574,7 +574,7 @@ fn stable_hash(fields: &[&[u8]]) -> String {
         hasher.update((field.len() as u64).to_be_bytes());
         hasher.update(field);
     }
-    format!("{:x}", hasher.finalize())
+    agentscm::store::hex_encode(&hasher.finalize())
 }
 
 #[cfg(test)]

@@ -237,7 +237,7 @@ pub fn group_binding_digest(
     ] {
         field(&mut hasher, value.as_bytes());
     }
-    format!("{:x}", hasher.finalize())
+    crate::store::hex_encode(&hasher.finalize())
 }
 
 /// Whether the target's rulesets require the context, and from which source. Read-only; the Hub

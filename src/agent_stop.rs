@@ -241,7 +241,7 @@ fn state_key(agent: StopAgent, session_id: &str, workspace: Option<&Path>, chang
         hasher.update((field.len() as u64).to_be_bytes());
         hasher.update(field);
     }
-    format!("{:x}", hasher.finalize())
+    agentscm::store::hex_encode(&hasher.finalize())
 }
 
 fn load(path: &Path) -> Stored {

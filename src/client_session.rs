@@ -272,7 +272,7 @@ fn records_locked<T>(
 /// The file-name part for `session`: a hash, so any session text makes a safe name.
 fn tag(session: &str) -> String {
     use sha2::{Digest, Sha256};
-    format!("{:x}", Sha256::digest(session))[..16].to_owned()
+    agentscm::store::hex_encode(&Sha256::digest(session))[..16].to_owned()
 }
 
 struct Record {

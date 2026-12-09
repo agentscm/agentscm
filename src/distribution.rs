@@ -301,7 +301,7 @@ fn copy_limited(
         sha256.update(&buffer[..count]);
         bytes += count as u64;
     }
-    Ok((bytes, format!("{:x}", sha256.finalize())))
+    Ok((bytes, agentscm::store::hex_encode(&sha256.finalize())))
 }
 
 fn write_member(path: &Path, bytes: &[u8], executable: bool) -> Result<()> {
@@ -871,7 +871,7 @@ mod tests {
             ));
         }
         assert!(!child_failure.join("manifest.json").exists());
-        assert_eq!(regular_file_count(&child_failure), 94);
+        assert_eq!(regular_file_count(&child_failure), 108);
 
         let parent_failure = directory.path().join("parent-sync-failure");
         {
@@ -888,8 +888,8 @@ mod tests {
         let manifest = fs::read(parent_failure.join("manifest.json")).unwrap();
         let manifest: serde_json::Value = serde_json::from_slice(&manifest).unwrap();
         assert_eq!(manifest["format"], "agentscm.native-bundle/v2");
-        assert_eq!(manifest["files"].as_array().unwrap().len(), 94);
-        assert_eq!(regular_file_count(&parent_failure), 95);
+        assert_eq!(manifest["files"].as_array().unwrap().len(), 108);
+        assert_eq!(regular_file_count(&parent_failure), 109);
         assert!(matches!(
             package_native_with_open_verifier(
                 &parent_failure,
@@ -908,7 +908,7 @@ mod tests {
             )
             .is_ok()
         );
-        assert_eq!(regular_file_count(&fresh_output), 95);
+        assert_eq!(regular_file_count(&fresh_output), 109);
     }
 
     #[cfg(any(target_os = "macos", target_os = "linux"))]
@@ -979,8 +979,8 @@ mod tests {
                     let manifest = fs::read(output.join("manifest.json")).unwrap();
                     let manifest: serde_json::Value = serde_json::from_slice(&manifest).unwrap();
                     assert_eq!(manifest["format"], "agentscm.native-bundle/v2");
-                    assert_eq!(manifest["files"].as_array().unwrap().len(), 94);
-                    assert_eq!(regular_file_count(&output), 95);
+                    assert_eq!(manifest["files"].as_array().unwrap().len(), 108);
+                    assert_eq!(regular_file_count(&output), 109);
                 }
             }
 
@@ -1001,7 +1001,7 @@ mod tests {
                 )
                 .is_ok()
             );
-            assert_eq!(regular_file_count(&fresh_output), 95);
+            assert_eq!(regular_file_count(&fresh_output), 109);
         }
     }
 }

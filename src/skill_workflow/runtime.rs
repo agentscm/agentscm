@@ -271,7 +271,7 @@ pub fn command_attempt_id(run_id: &str, plan_digest: &str, step_id: &str) -> Str
     for field in [run_id, plan_digest, step_id] {
         hash_field(&mut hasher, field.as_bytes());
     }
-    format!("workflow-{:x}", hasher.finalize())
+    format!("workflow-{}", crate::store::hex_encode(&hasher.finalize()))
 }
 
 #[cfg(unix)]
@@ -1799,7 +1799,7 @@ fn execute_step(engine: &Engine, source: &WorkflowSource, step: &StepDefinition)
                         };
                     }
                 };
-                let digest = format!("{:x}", Sha256::digest(&bytes));
+                let digest = crate::store::hex_encode(&Sha256::digest(&bytes));
                 observations.push(PathObservation {
                     path: expectation.path.clone(),
                     sha256: digest.clone(),
@@ -1880,7 +1880,7 @@ fn operation_id(run_id: &str, step_id: &str) -> String {
     hasher.update(OPERATION_DOMAIN);
     hash_field(&mut hasher, run_id.as_bytes());
     hash_field(&mut hasher, step_id.as_bytes());
-    format!("{:x}", hasher.finalize())
+    crate::store::hex_encode(&hasher.finalize())
 }
 
 fn hash_field(hasher: &mut Sha256, value: &[u8]) {

@@ -508,14 +508,14 @@ fn canonical_inventory(
 }
 
 pub(crate) fn raw_sha256(bytes: &[u8]) -> String {
-    format!("{:x}", Sha256::digest(bytes))
+    crate::store::hex_encode(&Sha256::digest(bytes))
 }
 
 fn domain_digest(domain: &[u8], bytes: &[u8]) -> Result<String> {
     let mut hash = Sha256::new();
     hash.update(domain);
     hash.update(bytes);
-    Ok(format!("{:x}", hash.finalize()))
+    Ok(crate::store::hex_encode(&hash.finalize()))
 }
 
 fn bounded_bytes(value: &impl Serialize) -> Result<Vec<u8>> {

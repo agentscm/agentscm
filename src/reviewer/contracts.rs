@@ -727,7 +727,7 @@ pub(crate) fn domain_digest<T: Serialize>(domain: &str, value: &T) -> Result<Str
     digest.update(domain.as_bytes());
     digest.update([0]);
     digest.update(serde_json::to_vec(value)?);
-    Ok(format!("{:x}", digest.finalize()))
+    Ok(crate::store::hex_encode(&digest.finalize()))
 }
 
 pub(crate) fn validate_digest(value: &str) -> Result<()> {

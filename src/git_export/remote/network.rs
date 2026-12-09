@@ -287,7 +287,7 @@ impl Endpoint {
 }
 
 pub fn trust_digest(path: &Path) -> Result<String> {
-    Ok(format!("{:x}", Sha256::digest(read_trust(path)?)))
+    Ok(crate::store::hex_encode(&Sha256::digest(read_trust(path)?)))
 }
 
 fn read_trust(path: &Path) -> Result<Vec<u8>> {
@@ -308,7 +308,7 @@ struct TrustSnapshot {
 impl TrustSnapshot {
     fn new(source: &Path, expected: &str) -> Result<Self> {
         let bytes = read_trust(source)?;
-        if format!("{:x}", Sha256::digest(&bytes)) != expected {
+        if crate::store::hex_encode(&Sha256::digest(&bytes)) != expected {
             return Err(invalid("host trust changed before transport"));
         }
         let parent = std::env::temp_dir().canonicalize()?;

@@ -838,7 +838,7 @@ fn request_digest(
         subject,
         recipe,
     })?);
-    Ok(format!("{:x}", hasher.finalize()))
+    Ok(crate::store::hex_encode(&hasher.finalize()))
 }
 
 fn request_digest_for(attempt: &CommandAttempt, recipe: &CommandRecipe) -> Result<String> {

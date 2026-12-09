@@ -107,7 +107,7 @@ fn key(agent: &str, session: &str, tool_use_id: &str, root: &Path) -> String {
         "shell-observation\0{agent}\0{session}\0{tool_use_id}\0{}",
         root.display()
     );
-    format!("{:x}", Sha256::digest(text))
+    agentscm::store::hex_encode(&Sha256::digest(text))
 }
 
 fn is_key(name: &str) -> bool {

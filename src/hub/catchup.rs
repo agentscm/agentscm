@@ -609,7 +609,10 @@ pub(super) fn agent_subscriber(session: &str) -> Result<String> {
     if direct.len() <= 200 {
         return Ok(direct);
     }
-    Ok(format!("agent:{:x}", Sha256::digest(session.as_bytes())))
+    Ok(format!(
+        "agent:{}",
+        crate::store::hex_encode(&Sha256::digest(session.as_bytes()))
+    ))
 }
 
 pub(super) fn parse_source(value: &str) -> Result<CatchupMergeSource> {

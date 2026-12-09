@@ -531,7 +531,7 @@ fn validate_public_key(
 ) -> Result<VerifyingKey> {
     let bytes = decode_hex_32(public_key_hex)?;
     if issuer_key_id(public_key_hex)? != enrollment.verification_key_id
-        || format!("{:x}", Sha256::digest(bytes)) != enrollment.verification_key_sha256
+        || crate::store::hex_encode(&Sha256::digest(bytes)) != enrollment.verification_key_sha256
     {
         return Err(Error::Invalid(
             "executor verification key does not match its enrollment identifiers".into(),
@@ -591,7 +591,7 @@ mod tests {
             .map(|byte| format!("{byte:02x}"))
             .collect::<String>();
         let key_id = issuer_key_id(&public_hex).unwrap();
-        let key_sha256 = format!("{:x}", Sha256::digest(public));
+        let key_sha256 = crate::store::hex_encode(&Sha256::digest(public));
         (public_hex, key_id, key_sha256)
     }
 

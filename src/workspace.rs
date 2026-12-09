@@ -201,7 +201,7 @@ pub(crate) fn capture_selected_worktree(
         revision,
         changed_paths,
         excluded_total: report.excluded_total,
-        fingerprint: format!("{:x}", fingerprint.finalize()),
+        fingerprint: crate::store::hex_encode(&fingerprint.finalize()),
     })
 }
 
@@ -3216,7 +3216,7 @@ impl Scan<'_> {
                 if !self.retain_content {
                     let mut hasher = blob_id_hasher(item.content.len() as u64);
                     hasher.update(&item.content);
-                    item.content = format!("{:x}", hasher.finalize()).into_bytes();
+                    item.content = crate::store::hex_encode(&hasher.finalize()).into_bytes();
                 }
                 self.snapshot.files.insert(relative, item);
                 continue;
@@ -3257,13 +3257,14 @@ impl Scan<'_> {
                 // digest is the blob id, so the base side need not read its blob.
                 let before = fs::symlink_metadata(&path)?;
                 let mut hasher = blob_id_hasher(before.len());
-                let (kind, length) = read_regular_into(&path, &relative, &before, &mut hasher)?;
+                let (kind, length) =
+                    read_regular_into(&path, &relative, &before, &mut HashSink(&mut hasher))?;
                 if length as u64 != before.len() {
                     return Err(Error::Conflict(format!(
                         "workspace file changed while it was read: {relative}"
                     )));
                 }
-                let content = format!("{:x}", hasher.finalize()).into_bytes();
+                let content = crate::store::hex_encode(&hasher.finalize()).into_bytes();
                 (Item { kind, content }, length)
             };
             self.total_bytes = self
@@ -3312,6 +3313,20 @@ fn read_regular_file(path: &Path, relative: &str) -> Result<Item> {
     let mut content = Vec::with_capacity(size as usize);
     let (kind, _) = read_regular_into(path, relative, &before, &mut content)?;
     Ok(Item { kind, content })
+}
+
+// sha2 0.11 no longer implements io::Write, so stream file bytes into the hasher here.
+struct HashSink<'a>(&'a mut Sha256);
+
+impl Write for HashSink<'_> {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        self.0.update(bytes);
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
 }
 
 /// Copy a regular file into `sink` under the size bound, refusing a file that changes while it
@@ -3647,7 +3662,7 @@ fn expansion_witness_path(root: &Path, operation_id: &str, path: &str, item: &It
     root.join(METADATA_DIRECTORY)
         .join(EXPANSION_WITNESSES_DIRECTORY)
         .join(operation)
-        .join(format!("{:x}", identity.finalize()))
+        .join(crate::store::hex_encode(&identity.finalize()))
 }
 
 fn read_expansion_item(path: &Path, relative: &str) -> Result<Item> {
@@ -4388,7 +4403,7 @@ fn temp_path(root: &Path, operation_id: &str, path: &str, item: &Item) -> PathBu
     }
     hasher.update((item.content.len() as u64).to_be_bytes());
     hasher.update(&item.content);
-    let identity = format!("{:x}", hasher.finalize());
+    let identity = crate::store::hex_encode(&hasher.finalize());
     root.join(METADATA_DIRECTORY)
         .join("temps")
         .join(&operation[..16])

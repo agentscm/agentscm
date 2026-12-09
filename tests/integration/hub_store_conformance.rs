@@ -5403,8 +5403,9 @@ fn provider_context_events_are_digest_summaries_of_retained_bytes(db: &Db) {
         .unwrap()
         .unwrap();
     assert_eq!(retained.data, data);
-    let expected_digest = format!("{:x}", Sha256::digest(data.as_bytes()));
-    let canonical_digest = format!("{:x}", Sha256::digest(snapshot.to_string().as_bytes()));
+    let expected_digest = agentscm::store::hex_encode(&Sha256::digest(data.as_bytes()));
+    let canonical_digest =
+        agentscm::store::hex_encode(&Sha256::digest(snapshot.to_string().as_bytes()));
     assert_ne!(expected_digest, canonical_digest);
     let event = store
         .events_after(0, 100)

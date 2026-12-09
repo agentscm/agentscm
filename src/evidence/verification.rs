@@ -38,7 +38,7 @@ pub fn verify_evidence(
         ));
     }
     let envelope = EvidenceEnvelope::from_slice(envelope_bytes)?;
-    let envelope_sha256 = format!("{:x}", Sha256::digest(envelope.canonical_bytes()?));
+    let envelope_sha256 = crate::store::hex_encode(&Sha256::digest(envelope.canonical_bytes()?));
     registry.validate()?;
     if envelope.payload.subject.repository != registry.repository {
         return Err(Error::Invalid(
@@ -265,7 +265,7 @@ fn constrain_availability(
 
 fn bytes_match(record: &ArtifactRecord, bytes: &[u8]) -> bool {
     u64::try_from(bytes.len()).ok() == Some(record.bytes)
-        && format!("{:x}", Sha256::digest(bytes)) == record.sha256
+        && crate::store::hex_encode(&Sha256::digest(bytes)) == record.sha256
 }
 
 fn validate_artifact_inputs(payload: &EvidencePayload, inputs: &[ArtifactInput<'_>]) -> Result<()> {

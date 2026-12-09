@@ -2699,7 +2699,7 @@ fn native_fixture(machine: &Machine, hub: &Hub) -> (PathBuf, PathBuf) {
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
 fn native_fixture_with_prefix(machine: &Machine, hub: &Hub, prefix: &str) -> (PathBuf, PathBuf) {
     use sha2::{Digest, Sha256};
-    let digest = |bytes: &[u8]| format!("{:x}", Sha256::digest(bytes));
+    let digest = |bytes: &[u8]| agentscm::store::hex_encode(&Sha256::digest(bytes));
     let home = machine.home.path();
     let project = "fixture-native";
     let config = home.join(".agentscm/hub-native").join(project);
@@ -3457,10 +3457,9 @@ fn forged_native_dot_projects_cannot_delete_the_native_root_or_parent() {
             let r = &mut forged["native_hub"];
             r["project"] = json!(project);
             use sha2::{Digest, Sha256};
-            let home_hash = format!(
-                "{:x}",
-                Sha256::digest(machine.home.path().as_os_str().as_encoded_bytes())
-            );
+            let home_hash = agentscm::store::hex_encode(&Sha256::digest(
+                machine.home.path().as_os_str().as_encoded_bytes(),
+            ));
             r["label"] = json!(format!("{prefix}.{project}.{}", &home_hash[..10]));
             r["config_dir"] = json!(
                 machine
@@ -5883,7 +5882,7 @@ fn client_service_legacy_fixture(
     write_receipt: bool,
 ) -> ClientServiceFixture {
     use sha2::{Digest, Sha256};
-    let digest = |bytes: &[u8]| format!("{:x}", Sha256::digest(bytes));
+    let digest = |bytes: &[u8]| agentscm::store::hex_encode(&Sha256::digest(bytes));
     let machine = Machine::new();
     let home = machine.home.path();
     let xdg_config = home.join(".config");

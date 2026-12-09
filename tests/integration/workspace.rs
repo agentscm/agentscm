@@ -120,7 +120,7 @@ fn recovery_temp_of_kind(
     }
     hasher.update((content.len() as u64).to_be_bytes());
     hasher.update(content);
-    let identity = format!("{:x}", hasher.finalize());
+    let identity = agentscm::store::hex_encode(&hasher.finalize());
     root.join(METADATA_DIRECTORY)
         .join("temps")
         .join(&operation[..16])

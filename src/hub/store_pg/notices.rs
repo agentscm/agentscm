@@ -7,16 +7,13 @@ use crate::hub::work_dependencies::DependencyNoticeRecord;
 use sha2::{Digest, Sha256};
 
 fn owner_notice_digest(notice: &NewOwnerNotice) -> Result<String> {
-    Ok(format!(
-        "{:x}",
-        Sha256::digest(json_string(&(
-            notice.source_kind,
-            &notice.source_id,
-            &notice.recipient,
-            notice.route,
-            &notice.body,
-        ))?)
-    ))
+    Ok(crate::store::hex_encode(&Sha256::digest(json_string(&(
+        notice.source_kind,
+        &notice.source_id,
+        &notice.recipient,
+        notice.route,
+        &notice.body,
+    ))?)))
 }
 
 fn owner_notice_row(value: String) -> Result<OwnerNotice> {

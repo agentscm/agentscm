@@ -1834,7 +1834,7 @@ pub(super) fn coordination_source(
     Ok(NoticeSource {
         kind: SourceKind::Coordination,
         id: request.id.clone(),
-        version: format!("{:x}", Sha256::digest(meaning)),
+        version: crate::store::hex_encode(&Sha256::digest(meaning)),
     })
 }
 
@@ -1847,7 +1847,10 @@ pub(super) fn coordination_reply_source(
     Ok(NoticeSource {
         kind: SourceKind::Coordination,
         id: request.id.clone(),
-        version: format!("reply:{:x}", Sha256::digest(meaning)),
+        version: format!(
+            "reply:{}",
+            crate::store::hex_encode(&Sha256::digest(meaning))
+        ),
     })
 }
 

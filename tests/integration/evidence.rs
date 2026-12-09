@@ -12,7 +12,7 @@ use sha2::{Digest, Sha256};
 const NOW: u64 = 2_000;
 
 fn digest(bytes: &[u8]) -> String {
-    format!("{:x}", Sha256::digest(bytes))
+    agentscm::store::hex_encode(&Sha256::digest(bytes))
 }
 
 fn key_hex(key: &SigningKey) -> String {

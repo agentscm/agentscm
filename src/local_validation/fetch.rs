@@ -618,7 +618,7 @@ fn record_command(kind: &str, command: &Command, authenticated: bool) {
             .iter()
             .find(|(key, _)| key == "GIT_CONFIG_VALUE_0")
             .and_then(|(_, value)| value.as_ref())
-            .map(|value| format!("{:x}", sha2::Sha256::digest(value.as_bytes())));
+            .map(|value| crate::store::hex_encode(&sha2::Sha256::digest(value.as_bytes())));
         state.commands.push(RecordedCommand {
             kind: kind.to_owned(),
             argv: command
@@ -859,7 +859,8 @@ mod tests {
         assert_eq!(fetches.len(), 3);
         assert!(fetches.iter().all(|command| command.authenticated));
         let expected_header = format!("Authorization: Basic {encoded}");
-        let expected_digest = format!("{:x}", sha2::Sha256::digest(expected_header.as_bytes()));
+        let expected_digest =
+            crate::store::hex_encode(&sha2::Sha256::digest(expected_header.as_bytes()));
         assert!(fetches.iter().all(|command| {
             command.authentication_key.as_deref()
                 == Some("http.https://github.com/o/r.git.extraHeader")

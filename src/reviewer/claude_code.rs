@@ -741,7 +741,7 @@ fn executable_digest(path: &Path) -> Result<String> {
         }
         hash.update(&buffer[..n]);
     }
-    Ok(format!("{:x}", hash.finalize()))
+    Ok(crate::store::hex_encode(&hash.finalize()))
 }
 
 #[cfg(test)]

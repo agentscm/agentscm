@@ -1428,7 +1428,7 @@ fn domain_digest(domain: &[u8], bytes: &[u8]) -> Result<String> {
     hasher.update(domain);
     hasher.update((bytes.len() as u64).to_be_bytes());
     hasher.update(bytes);
-    Ok(format!("{:x}", hasher.finalize()))
+    Ok(crate::store::hex_encode(&hasher.finalize()))
 }
 
 fn invalid<T>(message: &str) -> Result<T> {

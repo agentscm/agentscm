@@ -45,7 +45,7 @@ fn inventory(path: &Path) -> (u64, String) {
         bytes += count as u64;
         sha256.update(&buffer[..count]);
     }
-    (bytes, format!("{:x}", sha256.finalize()))
+    (bytes, agentscm::store::hex_encode(&sha256.finalize()))
 }
 
 #[test]
@@ -246,7 +246,7 @@ fn bundle_paths(root: &Path) -> (BTreeSet<String>, BTreeSet<String>) {
                         .unwrap()
                         .to_owned(),
                 );
-                assert!(files.len() <= 95);
+                assert!(files.len() <= 109);
             }
         }
     }
@@ -324,7 +324,7 @@ fn native_v2_copies_exact_fixed_materials_and_never_executes_the_verifier() {
         .map(|entry| entry["path"].as_str().unwrap().to_owned())
         .chain(["manifest.json".to_owned()])
         .collect();
-    assert_eq!(expected_paths.len(), 95);
+    assert_eq!(expected_paths.len(), 109);
     let expected_directories: BTreeSet<String> = expected_paths
         .iter()
         .flat_map(|path| {
@@ -335,13 +335,13 @@ fn native_v2_copies_exact_fixed_materials_and_never_executes_the_verifier() {
                 .map(|parent| parent.to_str().unwrap().to_owned())
         })
         .collect();
-    assert_eq!(expected_directories.len(), 43);
+    assert_eq!(expected_directories.len(), 50);
     let (actual_files, actual_directories) = bundle_paths(&bundle);
     assert_eq!(actual_files, expected_paths);
     assert_eq!(actual_directories, expected_directories);
 
     let entries = manifest["files"].as_array().unwrap();
-    assert_eq!(entries.len(), 94);
+    assert_eq!(entries.len(), 108);
     let actual_paths: Vec<_> = entries
         .iter()
         .map(|entry| entry["path"].as_str().unwrap())
@@ -524,11 +524,11 @@ fn native_v2_stdout_failure_keeps_the_existing_destination_unreusable() {
     let manifest: Value =
         serde_json::from_slice(&fs::read(output.join("manifest.json")).unwrap()).unwrap();
     assert_eq!(manifest["format"], "agentscm.native-bundle/v2");
-    assert_eq!(manifest["files"].as_array().unwrap().len(), 94);
+    assert_eq!(manifest["files"].as_array().unwrap().len(), 108);
     // Readable content is not a durability receipt or permission to reuse it.
     let (files, directories) = bundle_paths(&output);
-    assert_eq!(files.len(), 95);
-    assert_eq!(directories.len(), 43);
+    assert_eq!(files.len(), 109);
+    assert_eq!(directories.len(), 50);
     assert!(
         !run_with_verifier(&directory, &output, &verifier)
             .status

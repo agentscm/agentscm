@@ -21,7 +21,7 @@ const RECORD: &[u8] = b"synthetic terminal record";
 const DEPENDENCY_PROOF: &[u8] = b"synthetic dependency observation";
 
 fn hash(bytes: &[u8]) -> String {
-    format!("{:x}", Sha256::digest(bytes))
+    agentscm::store::hex_encode(&Sha256::digest(bytes))
 }
 
 fn fixed(byte: u8) -> String {

@@ -1185,7 +1185,7 @@ fn hash_file(path: &Path, limit: u64) -> Result<String> {
         }
         h.update(&b[..n]);
     }
-    Ok(format!("{:x}", h.finalize()))
+    Ok(crate::store::hex_encode(&h.finalize()))
 }
 fn copy_new(from: &Path, to: &Path, entry: &InventoryEntry) -> Result<()> {
     require_regular(from)?;

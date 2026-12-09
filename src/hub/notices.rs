@@ -528,10 +528,9 @@ pub fn dependency_fingerprint(
 }
 
 fn digest(value: &impl Serialize) -> String {
-    format!(
-        "{:x}",
-        Sha256::digest(serde_json::to_vec(value).expect("typed notice serializes"))
-    )
+    crate::store::hex_encode(&Sha256::digest(
+        serde_json::to_vec(value).expect("typed notice serializes"),
+    ))
 }
 
 #[cfg(test)]

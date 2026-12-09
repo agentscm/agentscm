@@ -880,7 +880,7 @@ fn copied_backup_revalidates_pipeline_payload_after_matching_file_hashes() {
             .unwrap()
             .ends_with("pipeline-rules/state.sqlite")
         {
-            entry["sha256"] = json!(format!("{:x}", Sha256::digest(&bytes)));
+            entry["sha256"] = json!(agentscm::store::hex_encode(&Sha256::digest(&bytes)));
             entry["bytes"] = json!(bytes.len());
         }
     }

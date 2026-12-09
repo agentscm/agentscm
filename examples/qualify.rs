@@ -53,7 +53,7 @@ fn executable_digest(path: &Path) -> Result<String> {
         }
         hash.update(&buffer[..count]);
     }
-    Ok(format!("{:x}", hash.finalize()))
+    Ok(agentscm::store::hex_encode(&hash.finalize()))
 }
 
 fn verify_observed_identity(report: &Report, executable: &Path) -> Result<()> {
