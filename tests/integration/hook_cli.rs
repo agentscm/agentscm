@@ -19,6 +19,7 @@ struct Seen {
     authorization: String,
     content_type: String,
     root: String,
+    #[cfg_attr(not(unix), allow(dead_code))] // only unix-only tests read it
     pickup: String,
     body: Vec<u8>,
 }
