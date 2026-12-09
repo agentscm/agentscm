@@ -1076,8 +1076,6 @@ fn tool_list(read_only: bool, all: bool, skills: bool) -> Value {
             status,
             recovery,
             recovery_preview,
-            owner_notice_list,
-            owner_notice_status,
             overview,
             briefing,
             catchup,
@@ -5644,6 +5642,24 @@ async fn check(
 #[cfg(test)]
 mod tests {
     use super::{safe_detail, work_reconciliation_summary};
+
+    #[test]
+    fn read_only_tool_list_names_only_callable_tools() {
+        for all in [false, true] {
+            for skills in [false, true] {
+                for tool in super::tool_list(true, all, skills).as_array().unwrap() {
+                    let name = &tool["name"];
+                    assert!(
+                        super::read_only_call(
+                            "tools/call",
+                            Some(&serde_json::json!({ "name": name }))
+                        ),
+                        "read-only list shows {name}, which read_only_call refuses"
+                    );
+                }
+            }
+        }
+    }
 
     #[test]
     fn initialize_instructions_fit_every_supported_host_budget() {
