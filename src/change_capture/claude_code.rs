@@ -285,7 +285,6 @@ pub(super) fn verify_start_page(
     let same = previous.as_ref().is_some_and(|cursor| {
         cursor.harness == request.harness
             && cursor.file.path_digest == path_digest
-            && cursor.file.file_device == opened.metadata.dev()
             && cursor.file.file_inode == opened.metadata.ino()
             && cursor.header_digest == opened.header_digest
             && cursor.file.offset <= opened.metadata.len()
@@ -551,7 +550,6 @@ fn capture_transcript_page(
     if let Some(cursor) = &previous
         && (cursor.harness != request.harness
             || cursor.file.path_digest != path_digest
-            || cursor.file.file_device != opened.metadata.dev()
             || cursor.file.file_inode != opened.metadata.ino()
             || cursor.header_digest != opened.header_digest
             || cursor.file.offset > opened.metadata.len())

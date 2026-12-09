@@ -216,7 +216,6 @@ fn capture_rollout_page(
     if let Some(cursor) = &previous
         && (cursor.file.path_digest != path_digest
             || cursor.harness != request.harness
-            || cursor.file.file_device != opened.metadata.dev()
             || cursor.file.file_inode != opened.metadata.ino()
             || cursor.header_digest != opened.header_digest
             || cursor.file.offset > opened.metadata.len())

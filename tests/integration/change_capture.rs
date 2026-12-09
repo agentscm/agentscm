@@ -8249,3 +8249,300 @@ fn associated_identity_pins_adopt_legacy_identity_and_bound_new_associations() {
         (Some("legacy_parent".into()), CaptureModeV1::MetadataOnly)
     );
 }
+
+#[test]
+fn visible_history_and_associated_observations_compact_and_stay_under_cap_across_sessions() {
+    use agentscm::change_capture::claude_code::CaptureRequest;
+
+    let temp = TempDir::new().unwrap();
+    let limits = SpoolLimits {
+        max_records: 200,
+        max_total_bytes: 16 * 1024 * 1024,
+        max_artifact_bytes: 1024 * 1024,
+    };
+    let spool = LocalSpool::open_with_limits(temp.path().join("spool"), limits).unwrap();
+    let now = 1_800_000_000_i64;
+
+    // 20 sessions * 13 observations each = 260 observations > max_records (200).
+    // Without observation compaction, the spool overflows well before session 20.
+    let mut total_delivered = 0usize;
+    for session_index in 0..20 {
+        let session_id = format!("session_steady_{session_index}");
+        let path = temp.path().join(format!("{session_id}.jsonl"));
+        let mut history = claude_history_header().replace("session_fixture", &session_id);
+        for turn in 0..3 {
+            history.push_str(
+                &claude_history_line(
+                    "user",
+                    &format!("u-{session_index}-{turn}"),
+                    serde_json::json!(format!("prompt {session_index}:{turn}")),
+                )
+                .replace("session_fixture", &session_id),
+            );
+            history.push_str(
+                &claude_history_line(
+                    "assistant",
+                    &format!("a-{session_index}-{turn}"),
+                    serde_json::json!([
+                        {"type": "text", "text": format!("reply {session_index}:{turn}")},
+                        {
+                            "type": "tool_use",
+                            "id": format!("toolu_{session_index}_{turn}"),
+                            "name": "Read",
+                            "input": {"file_path": "README.md"}
+                        }
+                    ]),
+                )
+                .replace("session_fixture", &session_id),
+            );
+            history.push_str(
+                &claude_history_line(
+                    "user",
+                    &format!("r-{session_index}-{turn}"),
+                    serde_json::json!([{
+                        "type": "tool_result",
+                        "tool_use_id": format!("toolu_{session_index}_{turn}"),
+                        "content": "ok"
+                    }]),
+                )
+                .replace("session_fixture", &session_id),
+            );
+        }
+        fs::write(&path, history).unwrap();
+        let request = CaptureRequest {
+            operation_prefix: format!("capture:steady:{session_index}"),
+            harness: AgentHarnessV1::ClaudeCode,
+            work_id: format!("wrk_steady_{session_index}"),
+            generation: 1,
+            canonical_session_id: session_id.clone(),
+            observed_session_id: session_id.clone(),
+            parent_session_id: None,
+            capture_mode: CaptureModeV1::MetadataOnly,
+            live_capture_mode: CaptureModeV1::MetadataOnly,
+        };
+        let captured = claude_code::capture_transcript(&path, &request, &spool).unwrap();
+        assert!(captured.complete);
+        assert!(captured.report.events > 0);
+        assert_eq!(captured.report.gaps, 0);
+
+        let assoc_hook = serde_json::json!({
+            "hook_event_name": "SessionStart",
+            "session_id": session_id,
+        });
+        let assoc_bytes = serde_json::to_vec(&assoc_hook).unwrap();
+        let assoc = claude_code::capture_associated_hook(&assoc_bytes, &request, &spool).unwrap();
+        assert_eq!(assoc, HookCaptureOutcome::Stored);
+
+        loop {
+            let pending = spool.pending(50).unwrap();
+            if pending.is_empty() {
+                break;
+            }
+            for envelope in &pending {
+                spool.acknowledge(envelope).unwrap();
+                total_delivered += 1;
+            }
+            // Rely strictly on production upkeep(now) — no manual compact_acknowledged().
+            let still_full = spool.upkeep(now).unwrap();
+            assert!(!still_full, "spool became full at session {session_index}");
+        }
+        assert!(
+            spool.usage().unwrap().records < limits.max_records,
+            "spool exceeded cap at session {session_index}"
+        );
+    }
+    let obs_count = fs::read_dir(spool.root().join("observations"))
+        .unwrap()
+        .count();
+    assert!(
+        obs_count < limits.max_records / 2,
+        "observations should stay bounded via upkeep (found {obs_count})"
+    );
+    assert!(total_delivered > limits.max_records);
+}
+
+#[test]
+fn orphan_observations_not_needed_by_pending_envelopes_are_pruned_while_needed_ones_stay() {
+    use agentscm::change_capture::OBSERVATION_GRACE_SECONDS;
+    use agentscm::checks::sha256;
+
+    let temp = TempDir::new().unwrap();
+    let limits = SpoolLimits {
+        max_records: 80,
+        max_total_bytes: 16 * 1024 * 1024,
+        max_artifact_bytes: 1024 * 1024,
+    };
+    let spool = LocalSpool::open_with_limits(temp.path().join("spool"), limits).unwrap();
+    let fingerprint = sha256(b"observed-bytes");
+
+    // (a) Observation needed by a pending visible:history envelope (prefix without :0).
+    let pending_prefix = format!("visible:history:{}:record", sha256(b"pending-record"));
+    spool
+        .bind_observation(&pending_prefix, &fingerprint)
+        .unwrap();
+    let pending_batch = sample_batch(&format!("{pending_prefix}:0"), "evt:pending-record");
+    spool.append(&pending_batch).unwrap();
+
+    // (b) Observation needed by a live managed-invocations claim (no post envelope yet).
+    let repo = git_fixture();
+    let canonical = repo.path().canonicalize().unwrap();
+    let managed = "/synthetic/agentscm change-capture run-recipe --id live-claim";
+    let request = capture_request(CaptureModeV1::MetadataOnly);
+    let actions = ActionCaptureConfig {
+        source: git_request(&canonical),
+        setup_digest: "1".repeat(64),
+        rules: Vec::new(),
+        managed_invocations: vec![managed.into()],
+    };
+    let pre = serde_json::to_vec(&serde_json::json!({
+        "hook_event_name": "PreToolUse",
+        "session_id": request.observed_session_id,
+        "timestamp": "2026-10-24T01:00:00Z",
+        "tool_name": "Bash",
+        "tool_use_id": "toolu_live",
+        "tool_input": {"command": managed},
+    }))
+    .unwrap();
+    capture_native_hook(&pre, &request, &actions, &spool).unwrap();
+    let claim_marker = sha256(format!("{}\0toolu_live", request.observed_session_id).as_bytes());
+    let claim_op = format!("managed:event:{claim_marker}:post");
+    spool.bind_observation(&claim_op, &fingerprint).unwrap();
+
+    // (c) Orphan observations with no envelope, claim, or recipe attempt — enough to push
+    // usage past 80% of max_records with acknowledged/ empty.
+    let mut orphan_keys = Vec::new();
+    for i in 0..55 {
+        let orphan_op = format!(
+            "visible:history:{}:record",
+            sha256(format!("orphan-{i}").as_bytes())
+        );
+        spool.bind_observation(&orphan_op, &fingerprint).unwrap();
+        orphan_keys.push(sha256(orphan_op.as_bytes()));
+    }
+    assert!(spool.usage().unwrap().needs_upkeep());
+
+    let now_epoch = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs() as i64;
+    // Before grace: nothing pruned so in-flight bind_observation -> append is never raced.
+    let before_count = fs::read_dir(spool.root().join("observations"))
+        .unwrap()
+        .count();
+    assert_eq!(spool.prune_observations(now_epoch).unwrap(), 0);
+    assert_eq!(
+        fs::read_dir(spool.root().join("observations"))
+            .unwrap()
+            .count(),
+        before_count
+    );
+
+    // After grace: upkeep runs prune_observations even when acknowledged/ is empty.
+    // Note: keep claim fresh by passing a time past OBSERVATION_GRACE_SECONDS (1h) but below
+    // CLAIM_KEEP_SECONDS (24h), or by calling prune_observations directly.
+    let after_grace = now_epoch + OBSERVATION_GRACE_SECONDS + 1;
+    let still_full = spool.upkeep(after_grace).unwrap();
+    assert!(!still_full);
+    assert!(
+        spool
+            .root()
+            .join("observations")
+            .join(sha256(pending_prefix.as_bytes()))
+            .exists(),
+        "pending envelope observation must stay"
+    );
+    assert!(
+        spool
+            .root()
+            .join("observations")
+            .join(sha256(claim_op.as_bytes()))
+            .exists(),
+        "live managed claim observation must stay"
+    );
+    for key in orphan_keys {
+        assert!(
+            !spool.root().join("observations").join(&key).exists(),
+            "orphan observation {key} should have been pruned"
+        );
+    }
+}
+
+#[test]
+fn full_spool_can_still_acknowledge_and_compact_to_recover_capacity() {
+    let temp = TempDir::new().unwrap();
+    let limits = SpoolLimits {
+        max_records: 64,
+        max_total_bytes: 16 * 1024 * 1024,
+        max_artifact_bytes: 1024 * 1024,
+    };
+    let spool = LocalSpool::open_with_limits(temp.path().join("spool"), limits).unwrap();
+    let mut appended = Vec::new();
+    for index in 0..100 {
+        let envelope = sample_batch(&format!("op:full:{index}"), &format!("evt:full:{index}"));
+        if spool.append(&envelope).is_err() {
+            break;
+        }
+        appended.push(envelope);
+    }
+    assert!(!appended.is_empty());
+
+    // Push physical records strictly over max_records (simulating quarantine/cursor overflow).
+    let quarantine = spool.root().join("quarantine");
+    let mut q = 0usize;
+    while spool.usage().unwrap().records <= limits.max_records + 3 {
+        fs::write(quarantine.join(format!("debris-{q}.tmp")), b"debris").unwrap();
+        q += 1;
+    }
+    assert!(spool.usage().unwrap().records > limits.max_records);
+
+    // Acknowledge and compact one envelope at a time: must succeed even while post_records
+    // is still > max_records on the first step, and eventually bring the spool below cap.
+    for envelope in &appended {
+        spool.acknowledge(envelope).unwrap();
+        let report = spool.compact_acknowledged(1).unwrap();
+        assert_eq!(report.envelopes, 1);
+    }
+    assert!(spool.usage().unwrap().records < limits.max_records);
+    assert!(!spool.usage().unwrap().is_full());
+}
+
+#[test]
+fn visible_history_cursor_survives_volume_device_renumber() {
+    let temp = TempDir::new().unwrap();
+    let spool = LocalSpool::open(temp.path().join("spool")).unwrap();
+    let path = temp.path().join("session_fixture.jsonl");
+    let request = capture_request(CaptureModeV1::MetadataOnly);
+    let initial = claude_history_header()
+        + &claude_history_line("user", "prompt-1", serde_json::json!("before reboot"));
+    fs::write(&path, initial).unwrap();
+    let first = claude_code::capture_transcript(&path, &request, &spool).unwrap();
+    assert_eq!(first.report.events, 1);
+    assert_eq!(first.report.gaps, 0);
+
+    // Simulate macOS renumbering the volume device ID while preserving the file inode.
+    let sessions_dir = spool.root().join("sessions");
+    let session_file = fs::read_dir(&sessions_dir)
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .next()
+        .unwrap();
+    let mut state: serde_json::Value =
+        serde_json::from_slice(&fs::read(&session_file).unwrap()).unwrap();
+    let cursors = state["visible_history"].as_object_mut().unwrap();
+    assert!(!cursors.is_empty());
+    for cursor in cursors.values_mut() {
+        let old_dev = cursor["file"]["file_device"].as_u64().unwrap();
+        cursor["file"]["file_device"] = serde_json::json!(old_dev.wrapping_add(1));
+    }
+    fs::write(&session_file, serde_json::to_vec(&state).unwrap()).unwrap();
+
+    // Append another line and re-capture: must continue without a replaced-or-truncated gap.
+    let mut file = OpenOptions::new().append(true).open(&path).unwrap();
+    file.write_all(
+        claude_history_line("assistant", "reply-1", serde_json::json!("after reboot")).as_bytes(),
+    )
+    .unwrap();
+    let second = claude_code::capture_transcript(&path, &request, &spool).unwrap();
+    assert_eq!(second.report.events, 1);
+    assert_eq!(second.report.gaps, 0);
+}

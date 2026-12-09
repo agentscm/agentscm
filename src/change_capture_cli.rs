@@ -205,7 +205,13 @@ async fn drain_delivery(
     loop {
         // Re-read the binding, origin and token before every pass; hooks grant no upload authority.
         let Some((binding, spool, connection)) =
-            change_capture_client::binding_for_payload(&json!({"cwd": root}))?
+            (match change_capture_client::binding_for_payload(&json!({"cwd": root})) {
+                Ok(bound) => bound,
+                Err(error) => {
+                    change_capture_client::record_worker_delivery_error(root, &error.to_string());
+                    return Err(error);
+                }
+            })
         else {
             return Ok(None);
         };
@@ -236,11 +242,23 @@ async fn drain_delivery(
         if tokio::time::Instant::now() >= deadline {
             return Ok(advanced.then_some(*remaining));
         }
-        let hub = change_capture_client::CaptureHub::new(connection)?;
+        let hub = match change_capture_client::CaptureHub::new(connection) {
+            Ok(hub) => hub,
+            Err(error) => {
+                let _ = spool.record_delivery_error(
+                    &error.to_string(),
+                    change_capture_client::delivery_now_seconds(),
+                );
+                return Err(error);
+            }
+        };
         // Delivery already bounds a pass to five seconds. Stop between passes so its terminal
         // attempt count is known; the separate watchdog still bounds a stuck process.
         let report =
             change_capture_client::deliver_pending_with(&binding.root, &spool, &hub).await?;
+        if report.delivered > 0 && spool.usage().is_ok_and(|usage| usage.needs_upkeep()) {
+            let _ = spool.upkeep(change_capture_client::delivery_now_seconds());
+        }
         let completed = report.delivered + report.blocked;
         if completed == 0 {
             return Ok(None);
@@ -2828,3 +2846,7 @@ mod tests {
         });
     }
 }
+
+#[cfg(test)]
+#[path = "change_capture_cli_test.rs"]
+mod delivery_upkeep_tests;

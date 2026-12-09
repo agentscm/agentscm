@@ -1219,6 +1219,62 @@ fn connection_for(root: &Path) -> Result<client_config::Connection> {
     Ok(connection)
 }
 
+fn connection_for_binding(binding: &CaptureBinding) -> Result<client_config::Connection> {
+    if !binding.follows_hub {
+        return connection_for(&binding.root);
+    }
+    let connections = client_config::load()?;
+    let (connection, _) = client_config::connection_for_checkout(&connections, &binding.root)
+        .ok_or_else(|| invalid("no client connection for this checkout"))?;
+    if !client_config::is_current_in(connection, &binding.root) {
+        return Err(invalid("client connection no longer matches this checkout"));
+    }
+    Ok(connection.clone())
+}
+
+/// Best-effort diagnostic write when a background delivery worker fails before `deliver()` runs.
+pub(crate) fn record_worker_delivery_error(root: &Path, reason: &str) {
+    let Ok(root) = client_config::canonical_root(root) else {
+        return;
+    };
+    let Ok(bindings) = load() else {
+        return;
+    };
+    let Some(binding) = bindings.into_iter().find(|binding| binding.root == root) else {
+        return;
+    };
+    let Ok(spool) = open_bound_spool(&binding) else {
+        return;
+    };
+    let _ = spool.record_delivery_error(reason, delivery_now_seconds());
+}
+
+pub(crate) fn delivery_now_seconds() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |age| i64::try_from(age.as_secs()).unwrap_or(i64::MAX))
+}
+
+fn extract_hub_error_reason(status: u16, value: &Value) -> String {
+    let code = value
+        .get("error")
+        .and_then(|err| err.get("code"))
+        .and_then(Value::as_str)
+        .or_else(|| value.get("code").and_then(Value::as_str));
+    let message = value
+        .get("error")
+        .and_then(|err| err.get("message"))
+        .and_then(Value::as_str)
+        .or_else(|| value.get("message").and_then(Value::as_str))
+        .or_else(|| value.get("error").and_then(Value::as_str));
+    match (code, message) {
+        (Some(code), Some(message)) => format!("HTTP {status} ({code}): {message}"),
+        (Some(code), None) => format!("HTTP {status} ({code})"),
+        (None, Some(message)) => format!("HTTP {status}: {message}"),
+        (None, None) => format!("HTTP {status}"),
+    }
+}
+
 /// The enabled binding for a native hook payload, with its namespace-checked spool and current
 /// client connection, so one hook process opens the spool and resolves the connection once.
 pub(crate) fn binding_for_payload(
@@ -1237,7 +1293,7 @@ pub(crate) fn binding_for_payload(
     if !binding.enabled {
         return Ok(None);
     }
-    let connection = connection_for(&root)?;
+    let connection = connection_for_binding(&binding)?;
     if connection.repo != binding.repository || connection.hub != binding.hub {
         return Err(invalid(
             "capture binding namespace differs from client connection",
@@ -1255,7 +1311,7 @@ pub async fn capture_status(root: &Path) -> Result<Value> {
         .into_iter()
         .find(|binding| binding.root == root)
         .ok_or_else(|| invalid("configured checkout binding is unavailable"))?;
-    let current_connection = connection_for(&root).is_ok();
+    let current_connection = connection_for_binding(&binding).is_ok();
     let inspection = inspect_spool(&binding.spool);
     let identity_matches = inspection.as_ref().is_ok_and(|inspection| {
         inspection.classification == SpoolClassificationV1::V4IdentityMatch
@@ -1280,6 +1336,28 @@ pub async fn capture_status(root: &Path) -> Result<Value> {
             limits: binding.spool_limits,
         }
         .is_full()
+    });
+    let pending_present = inspection
+        .as_ref()
+        .map_or(0, |inspection| inspection.pending_count.present);
+    let delivery_record = inspection
+        .as_ref()
+        .and_then(|inspection| inspection.delivery.as_ref());
+    let delivery_status =
+        agentscm::change_capture::SpoolDeliveryStatusV1::classify(delivery_record, pending_present);
+    let healthy = state == "active"
+        && !full
+        && inspection_error.is_none()
+        && matches!(delivery_status, "idle" | "healthy" | "pending");
+    let delivery = json!({
+        "status": delivery_status,
+        "pending": pending_present,
+        "last_attempt_at": delivery_record.and_then(|record| record.last_attempt_at),
+        "last_success_at": delivery_record.and_then(|record| record.last_success_at),
+        "last_error": delivery_record.and_then(|record| record.last_error.as_deref()),
+        "last_error_at": delivery_record.and_then(|record| record.last_error_at),
+        "failed_records": delivery_record.map(|record| record.failed_records.as_slice()).unwrap_or(&[]),
+        "failed_records_omitted": delivery_record.map_or(0, |record| record.failed_records_omitted),
     });
     let hub = checkout_hub(&root).ok();
     let answer = match &hub {
@@ -1311,6 +1389,8 @@ pub async fn capture_status(root: &Path) -> Result<Value> {
     Ok(json!({
         "version": 1,
         "state": state,
+        "healthy": healthy,
+        "delivery": delivery,
         "enabled": binding.enabled,
         "capture_mode": binding.capture_mode,
         "repository_shares": answer.sharing().map(|answer| answer.enabled),
@@ -1992,7 +2072,18 @@ pub async fn delete_conversation_body(root: &Path, work_id: &str, digest: &str) 
 }
 
 pub async fn deliver_pending(root: &Path, spool: &LocalSpool) -> Result<DeliveryReport> {
-    deliver(root, spool, &connection_for(root)?, None).await
+    let binding = load()?
+        .into_iter()
+        .find(|binding| binding.root == root)
+        .ok_or_else(|| invalid("capture binding is unavailable"))?;
+    let connection = match connection_for_binding(&binding) {
+        Ok(connection) => connection,
+        Err(error) => {
+            let _ = spool.record_delivery_error(&error.to_string(), delivery_now_seconds());
+            return Err(error);
+        }
+    };
+    deliver(root, spool, &connection, None).await
 }
 
 /// Delivers with the connection, token and client this process already resolved.
@@ -2089,9 +2180,17 @@ async fn deliver(
             .bearer_auth(token)
             .timeout(remaining.min(Duration::from_secs(1)))
             .body(body);
-        let (status, _) = match send(request, REPLY_BYTES).await {
+        let (status, reply_body) = match send(request, REPLY_BYTES).await {
             Ok(response) => response,
             Err(_) => {
+                let now = delivery_now_seconds();
+                let _ = spool.record_delivery_failure(
+                    envelope,
+                    None,
+                    "capture Hub delivery unavailable",
+                    now,
+                );
+                let _ = spool.record_delivery_error("capture Hub delivery unavailable", now);
                 spool
                     .advance_delivery_cursor(envelope)
                     .map_err(|error| invalid(format!("local capture: {error}")))?;
@@ -2108,6 +2207,10 @@ async fn deliver(
             {
                 Ok(uploaded) => uploaded,
                 Err(error) => {
+                    let now = delivery_now_seconds();
+                    let reason = error.to_string();
+                    let _ = spool.record_delivery_failure(envelope, None, &reason, now);
+                    let _ = spool.record_delivery_error(&reason, now);
                     spool
                         .advance_delivery_cursor(envelope)
                         .map_err(|error| invalid(format!("local capture: {error}")))?;
@@ -2115,19 +2218,32 @@ async fn deliver(
                 }
             };
         }
-        if status == 200 && uploaded == BodyUpload::OutOfTime {
+        let now = delivery_now_seconds();
+        if status == 200 && matches!(uploaded, BodyUpload::OutOfTime) {
             // Neither acknowledged nor skipped: the next pass starts at this envelope again.
             break;
-        } else if status == 200 && uploaded == BodyUpload::Blocked {
+        } else if status == 200
+            && let BodyUpload::Blocked(body_status, body_reason) = uploaded
+        {
             // Bodies stay local and the envelope stays pending; replaying events is idempotent.
+            let _ = spool.record_delivery_failure(
+                envelope,
+                Some(body_status),
+                &format!("body upload blocked ({body_reason})"),
+                now,
+            );
             spool
                 .advance_delivery_cursor(envelope)
                 .map_err(|error| invalid(format!("local capture: {error}")))?;
             blocked += 1;
         } else if status == 200 {
-            spool
-                .acknowledge(envelope)
-                .map_err(|error| invalid(format!("local capture: {error}")))?;
+            if let Err(error) = spool.acknowledge(envelope) {
+                let reason = format!("local capture acknowledge failed: {error}");
+                let _ = spool.record_delivery_failure(envelope, Some(200), &reason, now);
+                let _ = spool.record_delivery_error(&reason, now);
+                return Err(invalid(format!("local capture: {error}")));
+            }
+            let _ = spool.record_delivery_success(envelope, now);
             spool
                 .advance_delivery_cursor(envelope)
                 .map_err(|error| invalid(format!("local capture: {error}")))?;
@@ -2135,11 +2251,16 @@ async fn deliver(
         } else if matches!(status, 400 | 401 | 403 | 404 | 409) {
             // A stale generation, revoked author or conflicting operation remains pending.
             // Continue so an old record cannot prevent unrelated current-work receipts.
+            let reason = extract_hub_error_reason(status, &reply_body);
+            let _ = spool.record_delivery_failure(envelope, Some(status), &reason, now);
             spool
                 .advance_delivery_cursor(envelope)
                 .map_err(|error| invalid(format!("local capture: {error}")))?;
             blocked += 1;
         } else {
+            let reason = extract_hub_error_reason(status, &reply_body);
+            let _ = spool.record_delivery_failure(envelope, Some(status), &reason, now);
+            let _ = spool.record_delivery_error(&reason, now);
             spool
                 .advance_delivery_cursor(envelope)
                 .map_err(|error| invalid(format!("local capture: {error}")))?;
@@ -2151,12 +2272,12 @@ async fn deliver(
     Ok(DeliveryReport { delivered, blocked })
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 enum BodyUpload {
     /// Every body is on the Hub, gone from it for good, or unavailable locally.
     Done,
     /// The Hub refused a body for authorization or state reasons.
-    Blocked,
+    Blocked(u16, String),
     /// The pass deadline arrived first.
     OutOfTime,
 }
@@ -2272,7 +2393,7 @@ async fn upload_shared_bodies(
             .bearer_auth(token)
             .timeout(remaining)
             .body(bytes);
-        let (status, _) = send(request, REPLY_BYTES)
+        let (status, reply_body) = send(request, REPLY_BYTES)
             .await
             .map_err(|_| invalid("capture Hub body upload unavailable"))?;
         match status {
@@ -2283,7 +2404,12 @@ async fn upload_shared_bodies(
             }
             // Gone: its author deleted the body or it expired, so there is nothing to retry.
             410 => {}
-            400 | 401 | 403 | 404 | 409 => return Ok(BodyUpload::Blocked),
+            400 | 401 | 403 | 404 | 409 => {
+                return Ok(BodyUpload::Blocked(
+                    status,
+                    extract_hub_error_reason(status, &reply_body),
+                ));
+            }
             _ => {
                 return Err(invalid(format!(
                     "capture Hub body upload returned status {status}"
@@ -3407,3 +3533,7 @@ mod tests {
         });
     }
 }
+
+#[cfg(test)]
+#[path = "change_capture_client_test.rs"]
+mod delivery_diagnostics_tests;

@@ -42,6 +42,10 @@ const MAX_COMPACTION_PAGE: usize = 500;
 /// Root ledger of shared conversation bodies; see `LocalSpool::free_uploaded_bodies`.
 const BODY_LEDGER: &str = "bodies-v1.log";
 const MAX_BODY_REMOVALS: usize = 500;
+const MAX_OBSERVATION_REMOVALS: usize = 500;
+const DELIVERY_STATUS_FILE: &str = "delivery-status-v1.json";
+const MAX_DELIVERY_FAILURE_ENTRIES: usize = 64;
+const MAX_DELIVERY_REASON_BYTES: usize = 256;
 /// The refusals of a spool with no room left, as opposed to any other bound.
 const STORE_RECORDS_FULL: &str =
     "local capture spool record limit reached; acknowledge/export or increase the explicit limit";
@@ -136,10 +140,18 @@ pub struct SpoolUsage {
 }
 
 impl SpoolUsage {
-    /// Past 80% of the record or the byte limit, or full (small limits reach full first).
+    /// Past 80% of usable record or byte capacity (before the metadata headroom), or full.
     pub fn needs_upkeep(&self) -> bool {
-        self.records as u64 * 5 >= self.limits.max_records as u64 * 4
-            || self.bytes.saturating_mul(5) >= self.limits.max_total_bytes.saturating_mul(4)
+        let usable_records = self
+            .limits
+            .max_records
+            .saturating_sub(BASE_METADATA_RESERVE_RECORDS.min(self.limits.max_records / 4));
+        let usable_bytes = self
+            .limits
+            .max_total_bytes
+            .saturating_sub(BASE_METADATA_RESERVE_BYTES.min(self.limits.max_total_bytes / 4));
+        self.records as u64 * 5 >= usable_records as u64 * 4
+            || self.bytes.saturating_mul(5) >= usable_bytes.saturating_mul(4)
             || self.is_full()
     }
 
@@ -175,6 +187,9 @@ pub const CLAIM_KEEP_SECONDS: i64 = 24 * 60 * 60;
 /// How long a shared body nothing retained again stays before upkeep may free it; a capture
 /// retains a body and appends the envelope naming it within seconds.
 pub const BODY_GRACE_SECONDS: i64 = 60 * 60;
+/// How long an unreferenced observation file stays before upkeep may prune it; a capture binds an
+/// observation and appends the envelope naming it within seconds.
+pub const OBSERVATION_GRACE_SECONDS: i64 = 60 * 60;
 
 #[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
@@ -336,6 +351,52 @@ pub struct BoundedCountV1 {
     pub truncated: bool,
 }
 
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct DeliveryFailureV1 {
+    pub envelope_key: String,
+    pub status: Option<u16>,
+    pub reason: String,
+    pub attempts: u32,
+    pub last_attempted_at: i64,
+}
+
+#[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct SpoolDeliveryStatusV1 {
+    pub version: u8,
+    pub last_attempt_at: Option<i64>,
+    pub last_success_at: Option<i64>,
+    pub last_error: Option<String>,
+    pub last_error_at: Option<i64>,
+    pub failed_records: Vec<DeliveryFailureV1>,
+    pub failed_records_omitted: usize,
+}
+
+impl SpoolDeliveryStatusV1 {
+    /// Classifies delivery health from persisted delivery status and the pending outbox count:
+    /// `"idle"`, `"healthy"`, `"pending"`, `"never_attempted"`, `"failing"`, or `"blocked"`.
+    pub fn classify(delivery: Option<&Self>, pending_present: usize) -> &'static str {
+        if pending_present == 0 {
+            if delivery.is_some_and(|record| record.last_attempt_at.is_some()) {
+                "healthy"
+            } else {
+                "idle"
+            }
+        } else if delivery.is_none_or(|record| record.last_attempt_at.is_none()) {
+            "never_attempted"
+        } else if delivery.is_some_and(|record| record.last_error.is_some()) {
+            "failing"
+        } else if delivery.is_some_and(|record| {
+            !record.failed_records.is_empty() || record.failed_records_omitted > 0
+        }) {
+            "blocked"
+        } else {
+            "pending"
+        }
+    }
+}
+
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
 #[serde(deny_unknown_fields)]
 pub struct SpoolInspectionV1 {
@@ -368,6 +429,8 @@ pub struct SpoolInspectionV1 {
     pub issues: Vec<String>,
     pub issues_omitted: usize,
     pub recovery: Vec<String>,
+    #[serde(default)]
+    pub delivery: Option<SpoolDeliveryStatusV1>,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
@@ -2643,10 +2706,10 @@ impl LocalSpool {
     /// Run by the capture hook before it writes an event: past 80% of a limit, deletes deferred
     /// hooks nothing will read (`prune_deferred`) and claims that lost their other phase
     /// (`expire_claims`), compacts one page of envelopes the Hub has accepted
-    /// (`compact_acknowledged`, which never touches anything unaccepted), and frees one page of
-    /// shared bodies the Hub holds (`free_uploaded_bodies`). Answers whether the spool is still
-    /// full afterwards. A failed step does not stop the later ones; the first error is returned
-    /// after every step has run.
+    /// (`compact_acknowledged`, which never touches anything unaccepted), prunes unreferenced
+    /// observation files (`prune_observations`), and frees one page of shared bodies the Hub holds
+    /// (`free_uploaded_bodies`). Answers whether the spool is still full afterwards. A failed step
+    /// does not stop the later ones; the first error is returned after every step has run.
     pub fn upkeep(&self, now: i64) -> Result<bool> {
         if !self.usage()?.needs_upkeep() {
             return Ok(false);
@@ -2663,14 +2726,106 @@ impl LocalSpool {
         } else {
             Ok(())
         };
+        // Runs even when acknowledged/ is empty or compaction fails, so orphaned or previously
+        // compacted observation files cannot keep a spool full.
+        let pruned_observations = self.prune_observations(now);
         // Runs even when compaction fails: a compaction index at its bound must not keep the
         // bodies the Hub holds from being freed.
         let freed = self.free_uploaded_bodies(now);
         pruned?;
         expired?;
         compacted?;
+        pruned_observations?;
         freed?;
         Ok(self.usage()?.is_full())
+    }
+
+    /// Deletes observation files no pending outbox envelope, live managed-invocation claim, or
+    /// retained recipe attempt needs, at most `MAX_OBSERVATION_REMOVALS` a pass. Files younger
+    /// than `OBSERVATION_GRACE_SECONDS` stay so an in-flight capture between `bind_observation`
+    /// and `append` is never raced. Returns how many files were deleted.
+    pub fn prune_observations(&self, now: i64) -> Result<usize> {
+        let observations_dir = self.root.join("observations");
+        let past_grace = |path: &Path| -> Result<bool> {
+            let modified = match fs::symlink_metadata(path) {
+                Ok(metadata)
+                    if metadata.file_type().is_file() && !metadata.file_type().is_symlink() =>
+                {
+                    metadata.modified()?
+                }
+                Ok(_) => return Ok(false),
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+                Err(error) => return Err(error.into()),
+            };
+            let modified = modified
+                .duration_since(UNIX_EPOCH)
+                .map_or(0, |age| i64::try_from(age.as_secs()).unwrap_or(i64::MAX));
+            Ok(now.saturating_sub(modified) >= OBSERVATION_GRACE_SECONDS)
+        };
+        // Fast path: skip the spool lock and full outbox/marker scan when no observation file is
+        // old enough to prune.
+        let has_aged_candidate = match fs::read_dir(&observations_dir) {
+            Ok(entries) => {
+                let mut found = false;
+                for entry in entries {
+                    let Ok(entry) = entry else {
+                        continue;
+                    };
+                    if entry.file_name().to_str().is_some_and(valid_digest)
+                        && past_grace(&entry.path()).unwrap_or(false)
+                    {
+                        found = true;
+                        break;
+                    }
+                }
+                found
+            }
+            Err(_) => false,
+        };
+        if !has_aged_candidate {
+            return Ok(0);
+        }
+        let _lock = self.lock()?;
+        let scan_limit = self.limits.max_records.max(65_536);
+        let mut candidates = Vec::new();
+        for name in regular_file_names(&observations_dir, scan_limit)? {
+            if valid_digest(&name) && past_grace(&observations_dir.join(&name))? {
+                candidates.push(name);
+            }
+        }
+        if candidates.is_empty() {
+            return Ok(0);
+        }
+        let mut protected = BTreeSet::new();
+        for (_, envelope) in retained_envelopes(&self.root, self.limits)? {
+            protected.extend(envelope_observation_keys(&envelope));
+        }
+        for name in regular_file_names(&self.root.join("managed-invocations"), scan_limit)? {
+            let path = self.root.join("managed-invocations").join(&name);
+            let marker: ManagedInvocationV1 =
+                serde_json::from_slice(&read_bounded(&path, MAX_DEFERRED_BYTES)?)?;
+            validate_managed_invocation(&marker)?;
+            insert_marker_observation_keys(&mut protected, &marker.marker_id);
+        }
+        for marker_id in recipe_attempt_markers(&self.root, scan_limit)? {
+            insert_marker_observation_keys(&mut protected, &marker_id);
+        }
+        let mut removed = 0usize;
+        for name in candidates {
+            if removed >= MAX_OBSERVATION_REMOVALS || protected.contains(&name) {
+                continue;
+            }
+            let path = observations_dir.join(&name);
+            match fs::remove_file(&path) {
+                Ok(()) => removed += 1,
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                Err(error) => return Err(error.into()),
+            }
+        }
+        if removed > 0 {
+            File::open(&observations_dir)?.sync_all()?;
+        }
+        Ok(removed)
     }
 
     /// Lists bounded private crash debris for inspection. Entries remain retained until an
@@ -2967,7 +3122,8 @@ impl LocalSpool {
             return Ok(());
         }
         let record = format!("r {digest} {work}\n");
-        self.reserve(record.len() as u64, 0)?;
+        // Recording a Hub 204 adds zero records and enables `free_uploaded_bodies` to delete a
+        // much larger artifact; never block it behind record headroom on an already-full spool.
         append_body_records(&self.root, &ledger_path, &ledger_bytes, &record)
     }
 
@@ -3561,6 +3717,85 @@ impl LocalSpool {
         atomic_replace(&self.root.join("delivery-cursor-v1.json"), &cursor)
     }
 
+    /// Durably records a successful delivery attempt for `envelope`, clearing any prior failure
+    /// recorded for it and any pass-level error. Does not reserve record headroom so a full spool
+    /// can still record delivery progress.
+    pub fn record_delivery_success(&self, envelope: &CaptureEnvelopeV1, now: i64) -> Result<()> {
+        envelope
+            .validate()
+            .map_err(|error| CaptureError::Invalid(error.to_string()))?;
+        let key = envelope_key(envelope);
+        let _lock = self.lock()?;
+        let mut status = load_delivery_status_for_write(&self.root);
+        prune_missing_delivery_failures(&self.root, &mut status);
+        status.last_attempt_at = Some(now);
+        status.last_success_at = Some(now);
+        status.last_error = None;
+        status.last_error_at = None;
+        status
+            .failed_records
+            .retain(|entry| entry.envelope_key != key);
+        if status.failed_records.is_empty() {
+            status.failed_records_omitted = 0;
+        }
+        persist_delivery_status(&self.root, &status)
+    }
+
+    /// Durably records why `envelope` could not be delivered (e.g. a 4xx rejection, blocked body
+    /// upload, or local acknowledgement error). Does not reserve record headroom so a full spool
+    /// can still surface why delivery failed.
+    pub fn record_delivery_failure(
+        &self,
+        envelope: &CaptureEnvelopeV1,
+        http_status: Option<u16>,
+        reason: &str,
+        now: i64,
+    ) -> Result<()> {
+        envelope
+            .validate()
+            .map_err(|error| CaptureError::Invalid(error.to_string()))?;
+        let key = envelope_key(envelope);
+        let reason = sanitize_delivery_reason(reason);
+        let _lock = self.lock()?;
+        let mut status = load_delivery_status_for_write(&self.root);
+        prune_missing_delivery_failures(&self.root, &mut status);
+        status.last_attempt_at = Some(now);
+        if let Some(existing) = status
+            .failed_records
+            .iter_mut()
+            .find(|entry| entry.envelope_key == key)
+        {
+            existing.status = http_status;
+            existing.reason = reason;
+            existing.attempts = existing.attempts.saturating_add(1);
+            existing.last_attempted_at = now;
+        } else if status.failed_records.len() < MAX_DELIVERY_FAILURE_ENTRIES {
+            status.failed_records.push(DeliveryFailureV1 {
+                envelope_key: key,
+                status: http_status,
+                reason,
+                attempts: 1,
+                last_attempted_at: now,
+            });
+        } else {
+            status.failed_records_omitted = status.failed_records_omitted.saturating_add(1);
+        }
+        persist_delivery_status(&self.root, &status)
+    }
+
+    /// Durably records a pass- or worker-level delivery error (e.g. unreachable Hub, 5xx, auth or
+    /// connection error). Does not reserve record headroom so a full spool can still surface it.
+    pub fn record_delivery_error(&self, reason: &str, now: i64) -> Result<()> {
+        let reason = sanitize_delivery_reason(reason);
+        let _lock = self.lock()?;
+        let mut status = load_delivery_status_for_write(&self.root);
+        prune_missing_delivery_failures(&self.root, &mut status);
+        status.last_attempt_at = Some(now);
+        status.last_error = Some(reason);
+        status.last_error_at = Some(now);
+        persist_delivery_status(&self.root, &status)
+    }
+
     pub fn action_start(&self, operation_id: &str) -> Result<Option<ActionStartV1>> {
         match self.envelope("start", operation_id)? {
             Some(CaptureEnvelopeV1::ActionStart(start)) => Ok(Some(start)),
@@ -3616,7 +3851,9 @@ impl LocalSpool {
         if exact_acknowledgement(&self.root, &key, &bytes)? {
             return Ok(AppendOutcome::Duplicate);
         }
-        self.reserve(64, 1)?;
+        // Acknowledgement markers are bounded by `outbox/` and enable `compact_acknowledged` to
+        // reclaim both the outbox envelope and this marker. Allowing them at or above the record
+        // cap prevents a full spool from deadlocking delivery.
         let marker = self.root.join("acknowledged").join(key);
         atomic_write(&marker, sha256(&bytes).as_bytes())?;
         Ok(AppendOutcome::Stored)
@@ -3641,15 +3878,18 @@ impl LocalSpool {
                 .into_iter()
                 .collect();
         let retained = retained_envelopes(&self.root, self.limits)?;
+        let mut all_retained = Vec::with_capacity(retained.len());
         let mut by_key = BTreeMap::new();
         let mut starts = BTreeMap::new();
         let mut finishes = BTreeMap::new();
         for (key, envelope) in retained {
             if !acknowledged.contains(&key) {
+                all_retained.push((key, envelope));
                 continue;
             }
             let bytes = serde_json::to_vec(&envelope)?;
             if !exact_acknowledgement(&self.root, &key, &bytes)? {
+                all_retained.push((key, envelope));
                 continue;
             }
             match &envelope {
@@ -3718,8 +3958,18 @@ impl LocalSpool {
                     .into(),
             ));
         }
+        let mut unselected_observation_keys = BTreeSet::new();
+        for (_, envelope) in &all_retained {
+            unselected_observation_keys.extend(envelope_observation_keys(envelope));
+        }
+        for (key, envelope) in &by_key {
+            if !selected.contains(key) {
+                unselected_observation_keys.extend(envelope_observation_keys(envelope));
+            }
+        }
         let mut removed_bytes = 0_u64;
         let mut removed_observations = BTreeSet::new();
+        let mut removed_ephemeral_observations = BTreeSet::new();
         for key in &selected {
             let envelope = by_key.get(key).ok_or_else(|| {
                 CaptureError::Conflict("acknowledged envelope disappeared during compaction".into())
@@ -3774,12 +4024,36 @@ impl LocalSpool {
                                     .into(),
                             ));
                         }
-                        removed_observations.insert(observation_path);
-                        removed_bytes = removed_bytes.saturating_add(64);
+                        if removed_observations.insert(observation_path) {
+                            removed_bytes = removed_bytes.saturating_add(64);
+                        }
                     }
                     Err(CaptureError::Io(error))
                         if error.kind() == std::io::ErrorKind::NotFound => {}
                     Err(error) => return Err(error),
+                }
+            } else if let CaptureEnvelopeV1::EventBatch(batch) = envelope
+                && (visible_history_operation_prefix(&batch.operation_id).is_some()
+                    || associated_hook_operation(&batch.operation_id))
+            {
+                for obs_key in envelope_observation_keys(envelope) {
+                    if unselected_observation_keys.contains(&obs_key) {
+                        continue;
+                    }
+                    let observation_path = self.root.join("observations").join(&obs_key);
+                    match fs::symlink_metadata(&observation_path) {
+                        Ok(metadata)
+                            if metadata.file_type().is_file()
+                                && !metadata.file_type().is_symlink() =>
+                        {
+                            if removed_ephemeral_observations.insert(observation_path) {
+                                removed_bytes = removed_bytes.saturating_add(metadata.len());
+                            }
+                        }
+                        Ok(_) => {}
+                        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                        Err(error) => return Err(error.into()),
+                    }
                 }
             }
         }
@@ -3809,6 +4083,7 @@ impl LocalSpool {
             .len()
             .saturating_mul(2)
             .saturating_add(removed_observations.len())
+            .saturating_add(removed_ephemeral_observations.len())
             .saturating_add(usize::from(cursor_compacted));
         let post_records = current_records.saturating_sub(removed_records);
         let post_bytes = current_bytes
@@ -3816,13 +4091,26 @@ impl LocalSpool {
             .saturating_sub(removed_bytes)
             .saturating_sub(cursor_bytes)
             .saturating_add(state_bytes.len() as u64);
-        if post_records > self.limits.max_records || post_bytes > self.limits.max_total_bytes {
+        let records_exceed =
+            post_records > self.limits.max_records && post_records >= current_records;
+        let bytes_exceed = post_bytes > self.limits.max_total_bytes && post_bytes >= current_bytes;
+        if records_exceed || bytes_exceed {
             return Err(CaptureError::Limit(
                 "compaction selection would still exceed the configured spool limit".into(),
             ));
         }
         atomic_replace(&state_path, &state_bytes)?;
         recover_compacted_remainders(self)?;
+        if !removed_ephemeral_observations.is_empty() {
+            for path in &removed_ephemeral_observations {
+                match fs::remove_file(path) {
+                    Ok(()) => {}
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                    Err(error) => return Err(error.into()),
+                }
+            }
+            File::open(self.root.join("observations"))?.sync_all()?;
+        }
         Ok(CompactionReport {
             envelopes: selected.len(),
             bytes_reclaimed: removed_bytes
@@ -4099,7 +4387,6 @@ impl LocalSpool {
         let same_file = |previous: &VisibleHistoryCursorV1| {
             previous.harness == next.harness
                 && previous.file.path_digest == next.file.path_digest
-                && previous.file.file_device == next.file.file_device
                 && previous.file.file_inode == next.file.file_inode
                 && previous.file.canonical_session_id == next.file.canonical_session_id
                 && previous.file.work_id == next.file.work_id
@@ -4574,6 +4861,17 @@ pub fn inspect_spool(root: impl AsRef<Path>) -> Result<SpoolInspectionV1> {
 
     let namespace =
         read_snapshot_json::<SpoolNamespaceV1>(&snapshot, Path::new("namespace-v1.json")).ok();
+    let mut delivery = None;
+    let mut delivery_unreadable = false;
+    if by_name.contains_key(DELIVERY_STATUS_FILE.as_bytes()) {
+        match read_snapshot_json::<SpoolDeliveryStatusV1>(
+            &snapshot,
+            Path::new(DELIVERY_STATUS_FILE),
+        ) {
+            Ok(status) if valid_delivery_status(&status) => delivery = Some(status),
+            _ => delivery_unreadable = true,
+        }
+    }
     let mut pending = Vec::new();
     let mut deferred = Vec::new();
     let mut quarantine = Vec::new();
@@ -4710,6 +5008,39 @@ pub fn inspect_spool(root: impl AsRef<Path>) -> Result<SpoolInspectionV1> {
             _ => {}
         }
     }
+    if delivery_unreadable {
+        push_issue(
+            &mut issues,
+            &mut issues_omitted,
+            "unreadable delivery status",
+        );
+    }
+    match SpoolDeliveryStatusV1::classify(delivery.as_ref(), pending_present) {
+        "never_attempted" => push_issue(
+            &mut issues,
+            &mut issues_omitted,
+            "pending outbox records have no recorded delivery attempt",
+        ),
+        "failing" | "blocked" => {
+            if let Some(status) = &delivery {
+                if !status.failed_records.is_empty() || status.failed_records_omitted > 0 {
+                    push_issue(
+                        &mut issues,
+                        &mut issues_omitted,
+                        "pending outbox contains records rejected or blocked during delivery",
+                    );
+                }
+                if let Some(error) = &status.last_error {
+                    push_issue(
+                        &mut issues,
+                        &mut issues_omitted,
+                        &format!("last delivery attempt failed: {error}"),
+                    );
+                }
+            }
+        }
+        _ => {}
+    }
     let probe = probe_snapshot(&snapshot, committed_identity.as_ref());
     let identity_matches = classification == SpoolClassificationV1::V4IdentityMatch;
     Ok(SpoolInspectionV1 {
@@ -4746,6 +5077,7 @@ pub fn inspect_spool(root: impl AsRef<Path>) -> Result<SpoolInspectionV1> {
             "M1 does not support switching an existing checkout binding to a different spool identity"
                 .into(),
         ],
+        delivery,
     })
 }
 
@@ -5334,19 +5666,59 @@ fn provider_history_gap_operation(operation_id: &str) -> bool {
         && parts.next().is_none()
 }
 
-fn replayable_event_operation(operation_id: &str) -> bool {
-    let mut parts = operation_id.split(':');
-    let visible_history = parts.next() == Some("visible")
+fn visible_history_operation_prefix(operation_id: &str) -> Option<&str> {
+    let (prefix, index) = operation_id.rsplit_once(':')?;
+    if index.parse::<usize>().is_err() {
+        return None;
+    }
+    let mut parts = prefix.split(':');
+    let ok = parts.next() == Some("visible")
         && parts.next() == Some("history")
         && parts.next().is_some_and(valid_digest)
         && matches!(parts.next(), Some("pre" | "post" | "record"))
-        && parts
-            .next()
-            .is_some_and(|index| index.parse::<usize>().is_ok())
         && parts.next().is_none();
+    ok.then_some(prefix)
+}
+
+fn associated_hook_operation(operation_id: &str) -> bool {
+    let mut parts = operation_id.split(':');
+    parts.next() == Some("associated")
+        && parts.next() == Some("hook")
+        && parts.next().is_some_and(valid_digest)
+        && parts.next().is_none()
+}
+
+fn envelope_observation_keys(envelope: &CaptureEnvelopeV1) -> Vec<String> {
+    match envelope {
+        CaptureEnvelopeV1::ActionFinish(finish) => vec![sha256(finish.operation_id.as_bytes())],
+        CaptureEnvelopeV1::EventBatch(batch) => {
+            let mut keys = vec![sha256(batch.operation_id.as_bytes())];
+            if let Some(prefix) = visible_history_operation_prefix(&batch.operation_id) {
+                keys.push(sha256(prefix.as_bytes()));
+            }
+            keys
+        }
+        CaptureEnvelopeV1::ActionStart(_) | CaptureEnvelopeV1::Usage(_) => Vec::new(),
+    }
+}
+
+fn insert_marker_observation_keys(keys: &mut BTreeSet<String>, marker_id: &str) {
+    for operation in [
+        format!("managed:event:{marker_id}:pre"),
+        format!("managed:event:{marker_id}:post"),
+        format!("native:event:{marker_id}:pre"),
+        format!("native:event:{marker_id}:post"),
+        format!("native:finish:{marker_id}"),
+        format!("recipe:finish:{marker_id}"),
+    ] {
+        keys.insert(sha256(operation.as_bytes()));
+    }
+}
+
+fn replayable_event_operation(operation_id: &str) -> bool {
     claimed_event_operation(operation_id)
         || provider_history_gap_operation(operation_id)
-        || visible_history
+        || visible_history_operation_prefix(operation_id).is_some()
 }
 
 /// The claim ids that retained recipe attempts name. The caller holds the spool lock.
@@ -6224,6 +6596,65 @@ fn load_delivery_cursor(root: &Path) -> Result<Option<String>> {
         return Err(CaptureError::Invalid("delivery cursor is invalid".into()));
     }
     Ok(Some(cursor.envelope_key))
+}
+
+fn sanitize_delivery_reason(reason: &str) -> String {
+    let cleaned: String = reason
+        .chars()
+        .map(|ch| if ch.is_control() { ' ' } else { ch })
+        .collect();
+    let trimmed = cleaned.trim();
+    if trimmed.is_empty() {
+        return "delivery failed".into();
+    }
+    let mut end = trimmed.len().min(MAX_DELIVERY_REASON_BYTES);
+    while end > 0 && !trimmed.is_char_boundary(end) {
+        end -= 1;
+    }
+    trimmed[..end].to_owned()
+}
+
+fn valid_delivery_status(status: &SpoolDeliveryStatusV1) -> bool {
+    status.version == 1
+        && status.failed_records.len() <= MAX_DELIVERY_FAILURE_ENTRIES
+        && status
+            .last_error
+            .as_ref()
+            .is_none_or(|reason| !reason.is_empty() && reason.len() <= MAX_DELIVERY_REASON_BYTES)
+        && status.failed_records.iter().all(|entry| {
+            valid_digest(&entry.envelope_key)
+                && !entry.reason.is_empty()
+                && entry.reason.len() <= MAX_DELIVERY_REASON_BYTES
+        })
+}
+
+fn load_delivery_status_for_write(root: &Path) -> SpoolDeliveryStatusV1 {
+    let path = root.join(DELIVERY_STATUS_FILE);
+    read_bounded(&path, MAX_DEFERRED_BYTES)
+        .ok()
+        .and_then(|bytes| serde_json::from_slice::<SpoolDeliveryStatusV1>(&bytes).ok())
+        .filter(valid_delivery_status)
+        .unwrap_or(SpoolDeliveryStatusV1 {
+            version: 1,
+            ..SpoolDeliveryStatusV1::default()
+        })
+}
+
+fn prune_missing_delivery_failures(root: &Path, status: &mut SpoolDeliveryStatusV1) {
+    let outbox = root.join("outbox");
+    let acknowledged = root.join("acknowledged");
+    status.failed_records.retain(|entry| {
+        outbox.join(format!("{}.json", entry.envelope_key)).exists()
+            && !acknowledged.join(&entry.envelope_key).exists()
+    });
+    if status.failed_records.is_empty() {
+        status.failed_records_omitted = 0;
+    }
+}
+
+fn persist_delivery_status(root: &Path, status: &SpoolDeliveryStatusV1) -> Result<()> {
+    let bytes = serde_json::to_vec(status)?;
+    atomic_replace(&root.join(DELIVERY_STATUS_FILE), &bytes)
 }
 
 fn load_observation_scope(root: &Path) -> Result<ObservationScopeV1> {
@@ -7895,6 +8326,11 @@ fn valid_recovered_temp(
                 .ok()
                 .is_some_and(|cursor| cursor.version == 1 && valid_digest(&cursor.envelope_key))
         }
+        None if target == DELIVERY_STATUS_FILE => {
+            serde_json::from_slice::<SpoolDeliveryStatusV1>(bytes)
+                .ok()
+                .is_some_and(|status| valid_delivery_status(&status))
+        }
         None if target == "compaction-v1.json" => {
             serde_json::from_slice::<CompactionStateV1>(bytes)
                 .ok()
@@ -8141,6 +8577,23 @@ fn recover_compacted_remainders(spool: &LocalSpool) -> Result<()> {
         }
         _ => false,
     };
+    let status_path = root.join(DELIVERY_STATUS_FILE);
+    if status_path.exists()
+        && let Ok(bytes) = read_bounded(&status_path, MAX_DEFERRED_BYTES)
+        && let Ok(mut delivery_status) = serde_json::from_slice::<SpoolDeliveryStatusV1>(&bytes)
+        && valid_delivery_status(&delivery_status)
+    {
+        let before = delivery_status.failed_records.len();
+        delivery_status
+            .failed_records
+            .retain(|entry| !state.entries.contains_key(&entry.envelope_key));
+        if delivery_status.failed_records.len() != before {
+            if delivery_status.failed_records.is_empty() {
+                delivery_status.failed_records_omitted = 0;
+            }
+            let _ = persist_delivery_status(root, &delivery_status);
+        }
+    }
     let order_path = root.join("order-v1.json");
     let mut order_state = load_observed_order_state(&order_path, limits.max_total_bytes)?;
     let mut reclaimed_orders = Vec::new();
@@ -8262,6 +8715,17 @@ fn usage_with_outbox(root: &Path) -> Result<(usize, u64, usize)> {
         if !metadata.file_type().is_file() || metadata.file_type().is_symlink() {
             return Err(CaptureError::Invalid(
                 "capture spool delivery cursor is not a regular file".into(),
+            ));
+        }
+        records = records.saturating_add(1);
+        bytes = bytes.saturating_add(metadata.len());
+    }
+    let delivery_status = root.join(DELIVERY_STATUS_FILE);
+    if delivery_status.exists() {
+        let metadata = fs::symlink_metadata(delivery_status)?;
+        if !metadata.file_type().is_file() || metadata.file_type().is_symlink() {
+            return Err(CaptureError::Invalid(
+                "capture spool delivery status is not a regular file".into(),
             ));
         }
         records = records.saturating_add(1);

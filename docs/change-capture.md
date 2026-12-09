@@ -132,8 +132,14 @@ headroom kept for gaps, where new facts are refused), the session-start context 
 saying that sharing is on, because capture then records only gaps, and names the commands that help:
 `change-capture inspect --spool <spool>` to see what it holds, and `unconfigure` then `forget` to
 start a new store. The old store stays on disk, but records still waiting in it are no longer
-delivered. `change-capture status` reports the same: its `session_start` is that sentence, and
-`store_full` and `store_full_fix` say it as fields. Each session's own sequence and association
+delivered. `change-capture status` reports the same: its `session_start` is that sentence,
+`store_full` and `store_full_fix` say it as fields, and `healthy` is `false`. During compaction,
+visible-history and associated-hook `observations/` files whose envelopes have been accepted and
+compacted are deleted; during upkeep (including when `acknowledged/` is empty), unreferenced
+observation files older than `OBSERVATION_GRACE_SECONDS` (one hour) are pruned while observations
+needed by pending outbox envelopes, live claims, or recipe attempts stay. Acknowledgements,
+body-upload receipts, and shrinking compaction passes still proceed on a full spool so accepted
+records can recover capacity. Each session's own sequence and association
 records are not expired yet, local conversation bodies, shared bodies the Hub never answered for
 and bodies kept before the ledger stay until the store is exported or replaced, and the compaction
 index keeps a receipt of every compacted envelope until its bound, so a checkout that runs many
@@ -237,8 +243,15 @@ wake requests. It rechecks the saved connection, binding and sharing authorizati
 Completed attempts can schedule another bounded pass, with a finite allowance carried across
 workers. Refused records stay pending while the worker advances to later records; it stops when
 the cursor wraps, the allowance is spent, on error or without completed attempts, leaving
-unacknowledged records for a later hook. Hooks do not wait for
-backlog uploads, and a worker does not make an unavailable Hub block an edit.
+unacknowledged records for a later hook. After acknowledging records on a spool past 80% of its
+limit, the worker runs upkeep immediately. Delivery attempts, pass-level errors, and bounded
+per-envelope rejection reasons are persisted in `delivery-status-v1.json` at the spool root so
+`change-capture inspect` and `change-capture status` (`healthy` and `delivery.status`:
+`idle`, `healthy`, `pending`, `never_attempted`, `failing`, `blocked`) surface unattempted,
+blocked, or failing outbox records. `healthy` is `true` only when `state` is `active`, the spool
+is not full, inspection succeeded, and `delivery.status` is `idle`, `healthy`, or `pending`
+(fresh records queued after a prior attempt with no error). Hooks do not wait for backlog uploads,
+and a worker does not make an unavailable Hub block an edit.
 
 ### Per-checkout configuration
 
