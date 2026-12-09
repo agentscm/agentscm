@@ -247,6 +247,12 @@ const REGISTER: &[Gate] = &[
     },
     Gate {
         file: "src/hook_cli.rs",
+        item: "address_route",
+        agents: "codex",
+        reason: "host limit: each host's hook payload format (Codex payloads are sanitized)",
+    },
+    Gate {
+        file: "src/hook_cli.rs",
         item: "call_hub",
         agents: "codex gemini",
         reason: "host limit: each host's hook payload and reply format (Codex payloads are \

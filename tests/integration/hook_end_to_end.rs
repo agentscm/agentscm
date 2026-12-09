@@ -36,10 +36,10 @@ fn fixture(name: &str) -> String {
     std::fs::read_to_string(Path::new(FIXTURES).join(format!("{name}.json"))).unwrap()
 }
 
-/// Runs `agentscm hook cursor` for `secret` against `hub`, with a clean environment.
-fn cursor_hook(hub: &str, repo: &str, secret: &str, payload: &str) -> Value {
+/// Runs `agentscm hook <agent>` for `secret` against `hub`, with a clean environment.
+fn agent_hook(agent: &str, hub: &str, repo: &str, secret: &str, payload: &str) -> Value {
     let mut child = Command::new(env!("CARGO_BIN_EXE_agentscm"))
-        .args(["hook", "cursor", "--hub-url", hub, "--repo", repo])
+        .args(["hook", agent, "--hub-url", hub, "--repo", repo])
         .env_clear()
         .envs(std::env::var_os("SystemRoot").map(|v| ("SystemRoot", v)))
         .env("AGENTSCM_HUB_TOKEN", secret)
@@ -130,10 +130,11 @@ async fn a_claude_http_hook_then_a_cursor_hook_on_the_same_file_gets_a_stop() {
     assert!(reply.get("hookSpecificOutput").is_none(), "{reply}");
 
     let (hub_url, secret, payload) = (hub.clone(), cursor.clone(), fixture("cursor-postToolUse"));
-    let warned =
-        tokio::task::spawn_blocking(move || cursor_hook(&hub_url, REPO, &secret, &payload))
-            .await
-            .unwrap();
+    let warned = tokio::task::spawn_blocking(move || {
+        agent_hook("cursor", &hub_url, REPO, &secret, &payload)
+    })
+    .await
+    .unwrap();
     let text = warned["additional_context"].as_str().unwrap();
     assert!(
         text.contains("another session is working on src/widget.rs; this edit is allowed"),
@@ -141,12 +142,27 @@ async fn a_claude_http_hook_then_a_cursor_hook_on_the_same_file_gets_a_stop() {
     );
     assert!(warned.get("permission").is_none(), "{warned}");
 
-    // A token for another repository than the guard names records nothing.
-    let (hub_url, payload) = (hub.clone(), fixture("cursor-postToolUse"));
-    let guarded =
-        tokio::task::spawn_blocking(move || cursor_hook(&hub_url, "other/repo", &cursor, &payload))
+    // A generic client reaches the Hub's generic route by address too, and gets its own reply.
+    let (hub_url, secret) = (hub.clone(), token(&*store, 4));
+    let payload = r#"{"hook_event_name":"BeforeTool","session_id":"g","cwd":"/work/acme-widgets",
+        "tool_name":"write_file","tool_input":{"file_path":"src/widget.rs","content":"x"}}"#;
+    let gemini =
+        tokio::task::spawn_blocking(move || agent_hook("gemini", &hub_url, REPO, &secret, payload))
             .await
             .unwrap();
+    let text = gemini["systemMessage"].as_str().unwrap_or_default();
+    assert!(
+        text.contains("another session is working on src/widget.rs"),
+        "{gemini}"
+    );
+
+    // A token for another repository than the guard names records nothing.
+    let (hub_url, payload) = (hub.clone(), fixture("cursor-postToolUse"));
+    let guarded = tokio::task::spawn_blocking(move || {
+        agent_hook("cursor", &hub_url, "other/repo", &cursor, &payload)
+    })
+    .await
+    .unwrap();
     let text = guarded["additional_context"].as_str().unwrap();
     assert!(
         text.contains("coordination unknown") && !text.contains("already working"),

@@ -1127,12 +1127,17 @@ async fn call_hub(
             if let Some(root) = &root {
                 checkout_id = hook_checkout_id(root);
             }
-            let outbound = if agent == "codex" {
-                std::borrow::Cow::Owned(sanitized_codex(&payload, None)?)
-            } else {
-                std::borrow::Cow::Borrowed(&*payload)
-            };
-            (url, token, repo, root, agent.clone(), outbound, None, false)
+            let (endpoint_agent, outbound) = address_route(&agent, &payload)?;
+            (
+                url,
+                token,
+                repo,
+                root,
+                endpoint_agent,
+                outbound,
+                None,
+                false,
+            )
         };
     let token = match token {
         Token::Value(token) => token,
@@ -1154,7 +1159,7 @@ async fn call_hub(
     if token.is_empty() {
         return Err("no token".into());
     }
-    let outbound_body = if plugin_route || agent == "codex" {
+    let outbound_body = if plugin_route || agent == "codex" || generic_route(&agent) {
         serde_json::to_vec(&outbound).map_err(|_| "payload unreadable")?
     } else {
         // Preserve the legacy transport contract, including original JSON bytes.
@@ -1250,8 +1255,9 @@ async fn call_hub(
                 });
             }
             let reply = match table(&agent) {
-                _ if agent == "gemini" && plugin_route => gemini_reply(reply, &payload),
-                Some(table) if plugin_route => table_reply(table, reply, &payload),
+                // Generic clients reach the generic endpoint on either route.
+                _ if agent == "gemini" => gemini_reply(reply, &payload),
+                Some(table) => table_reply(table, reply, &payload),
                 _ => defanged(reply, &payload),
             };
             Ok(match note {
@@ -2132,6 +2138,29 @@ fn route_client(agent: &str, payload: &Value) -> Result<RoutedClient, String> {
         return Err("client connection no longer matches this checkout".into());
     }
     Ok(routed)
+}
+
+/// The endpoint and body for a hook sent to a Hub address (`--hub-url`): a generic client takes
+/// the Hub's generic route and shape, as on a client connection. Its paths stay as the client
+/// named them, with `cwd`, for the Hub to place under `root`.
+fn address_route<'a>(
+    agent: &str,
+    payload: &'a Value,
+) -> Result<(String, std::borrow::Cow<'a, Value>), String> {
+    if generic_route(agent) {
+        let mut out = sanitized_client(agent, payload, &edit_paths(agent, payload)?)?;
+        // The working directory `flag_root` checked, so relative paths land where it looked.
+        if let Some(cwd) = cwd_of(payload).to_str() {
+            out["cwd"] = json!(cwd);
+        }
+        return Ok(("generic".into(), std::borrow::Cow::Owned(out)));
+    }
+    let outbound = if agent == "codex" {
+        std::borrow::Cow::Owned(sanitized_codex(payload, None)?)
+    } else {
+        std::borrow::Cow::Borrowed(payload)
+    };
+    Ok((agent.to_owned(), outbound))
 }
 
 fn route_client_with(
@@ -6760,6 +6789,26 @@ mod tests {
             );
         }
         assert!(generic_route("gemini") && !generic_route("claude") && !generic_route("other"));
+    }
+
+    #[test]
+    fn hub_address_sends_generic_clients_to_the_generic_endpoint() {
+        let payload = json!({"hook_event_name": "BeforeTool", "session_id": "s", "cwd": "/w",
+            "tool_name": "write_file", "tool_input": {"file_path": "/w/src/a.rs", "content": "x"}});
+        let (endpoint, body) = address_route("gemini", &payload).unwrap();
+        assert_eq!(endpoint, "generic");
+        assert_eq!(
+            *body,
+            json!({"agent": "gemini", "event": "check", "session": "s",
+                "paths": ["/w/src/a.rs"], "cwd": "/w"})
+        );
+        // Without `cwd`, the body names the directory `flag_root` looked in.
+        let mut bare = payload.clone();
+        bare.as_object_mut().unwrap().remove("cwd");
+        let (_, body) = address_route("gemini", &bare).unwrap();
+        assert_eq!(body["cwd"], json!(cwd_of(&bare).to_str().unwrap()));
+        let (endpoint, body) = address_route("claude", &payload).unwrap();
+        assert_eq!((endpoint.as_str(), &*body), ("claude", &payload));
     }
 
     #[test]
