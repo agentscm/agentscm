@@ -266,10 +266,7 @@ impl Hub {
         let route = path.split('?').next().unwrap_or(path);
         if matches!(
             route,
-            "/v1/hub/standup/start"
-                | "/v1/hub/standup/checkpoint"
-                | "/v1/hub/standup/overlap/start"
-                | "/v1/hub/standup/overlap/checkpoint"
+            "/v1/hub/standup/start" | "/v1/hub/standup/checkpoint"
         ) && let Some(id) = crate::client_config::checkout_id(&self.cwd)?
         {
             request = request.header(agentscm::hub::work::CHECKOUT_HEADER, id);

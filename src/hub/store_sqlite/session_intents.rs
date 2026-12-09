@@ -114,20 +114,7 @@ fn announce_in(
         now,
     )?;
     found.extend(load_intents(tx, std::slice::from_ref(&intent.id))?);
-    let mut announced = announced(&intent.id, keys, found)?;
-    if let Some(session) = session {
-        let work = work_who(tx, &who.token, now)?;
-        for overlap in &mut announced.overlaps {
-            let agreed =
-                work_overlap::agreed_intent_paths(tx, &work, session, &overlap.intent, now)?;
-            overlap.agreed_paths = overlap
-                .your_paths
-                .iter()
-                .filter(|path| agreed.contains(path))
-                .cloned()
-                .collect();
-        }
-    }
+    let announced = announced(&intent.id, keys, found)?;
     if let Plan::Write { previous, .. } = &plan {
         for event in notice_events(who, intent, (session, via), previous, &announced)? {
             append(tx, &event)?;
@@ -536,13 +523,7 @@ fn touch_in(
     let step = plan_touch(row.as_ref(), current.as_ref(), call, now)?;
     let own = current.as_ref().map_or("", |held| held.id.as_str());
     let guarded = guard(token, row.as_ref(), step, call, |keys| {
-        let mut intents = holders(tx, who, &name, own, keys, waiting, now)?;
-        let work = work_who(tx, token, now)?;
-        for intent in &mut intents {
-            let agreed = work_overlap::agreed_intent_paths(tx, &work, &name, intent, now)?;
-            intent.paths.retain(|path| !agreed.contains(path));
-        }
-        Ok(intents)
+        holders(tx, who, &name, own, keys, waiting, now)
     })?;
     let step = &guarded.step;
     let cursor = row.as_ref().map_or(0, |row| row.cursor);
@@ -1072,17 +1053,7 @@ fn announce_work(
 ) -> Result<Announced> {
     let mut found = holders(tx, who, session, &item.id, keys, waiting, now)?;
     found.push(work_hold(tx, item, &item.scope, now, waiting)?);
-    let mut announced = announced(&item.id, keys, found)?;
-    let work = work_who(tx, &who.token, now)?;
-    for overlap in &mut announced.overlaps {
-        let agreed = work_overlap::agreed_intent_paths(tx, &work, session, &overlap.intent, now)?;
-        overlap.agreed_paths = overlap
-            .your_paths
-            .iter()
-            .filter(|path| agreed.contains(path))
-            .cloned()
-            .collect();
-    }
+    let announced = announced(&item.id, keys, found)?;
     for event in notice_events(who, new, (Some(session), via), previous, &announced)? {
         if crate::hub::intent::work_covered_notice(&event, &announced, &item.scope) {
             continue;

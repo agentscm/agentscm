@@ -560,9 +560,6 @@ pub enum BatchOutcome {
     Applied,
     /// The same operation was applied before; its receipt is returned and nothing changed now.
     Replayed,
-    /// Legacy wire-compatibility outcome (reopen is advisory on scope overlap after #782;
-    /// scheduled for cleanup in #783).
-    Conflict,
     Refused,
     /// The Hub could not finish this item; whether it applied is unknown until a retry.
     Unavailable,
@@ -1727,17 +1724,15 @@ pub fn apply_batch_with_transport(
         };
         let item = match store.work_transition_with_transport(actor, &request, incarnation, now) {
             Ok(result) => {
-                let (outcome, retry) = match (&result.receipt, &result.conflict) {
-                    (Some(receipt), _) if receipt.replayed => (
+                let (outcome, retry) = match &result.receipt {
+                    Some(receipt) if receipt.replayed => (
                         BatchOutcome::Replayed,
                         "Nothing to retry: this operation was already applied.",
                     ),
-                    (Some(_), _) => (BatchOutcome::Applied, "Nothing to retry."),
-                    // ponytail: legacy wire-compatibility arm; reopen is advisory after `#782`
-                    // and `work_transition` always returns a receipt on `Ok` (cleanup in `#783`).
-                    (None, _) => (
-                        BatchOutcome::Conflict,
-                        "Nothing changed. Inspect result.conflict, then retry with a new operation_id.",
+                    Some(_) => (BatchOutcome::Applied, "Nothing to retry."),
+                    None => (
+                        BatchOutcome::Refused,
+                        "Nothing changed. Inspect the Work and retry with a new operation_id.",
                     ),
                 };
                 BatchItemV1 {

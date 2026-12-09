@@ -785,7 +785,7 @@ pub(super) fn join_uncovered(
         String::new()
     };
     Err(HubError::invalid_or_changed(format!(
-        "The requested paths {shown}{more} are wider than your Work's declared scope, so a join would let the requester edit only the files your Work declares. To agree to more, checkpoint your scope to include them and reply join, or grant agentscm_work_overlap_consent for exact named files."
+        "The requested paths {shown}{more} are wider than your Work's declared scope, so a join would let the requester edit only the files your Work declares. To agree to more, checkpoint your scope to include them and reply join."
     )))
 }
 
@@ -818,7 +818,7 @@ pub(super) fn helper_join_editable(
             String::new()
         };
         return Err(HubError::Invalid(format!(
-            "Nothing was joined: {shown}{more} lie outside Work {}'s declared scope, so edits to them would be refused. Ask the lead to checkpoint its scope to include them, use agentscm_work_overlap_consent for exact named files, or start your own Work over them.",
+            "Nothing was joined: {shown}{more} lie outside Work {}'s declared scope, so edits to them would be refused. Ask the lead to checkpoint its scope to include them, or start your own Work over them.",
             item.id
         )));
     }
@@ -853,7 +853,7 @@ mod join_uncovered_tests {
             .to_string();
         assert!(error.contains("src/**"), "{error}");
         assert!(!error.contains("docs/x.md"), "{error}");
-        assert!(error.contains("agentscm_work_overlap_consent"), "{error}");
+        assert!(!error.contains("agentscm_work_overlap_consent"), "{error}");
         let target = s(&["a/x", "b/x", "c/x", "d/x", "e/x"]);
         let error = join_uncovered(kind, &target, &s(&["a/", "b/", "c/", "d/", "e/"]))
             .unwrap_err()

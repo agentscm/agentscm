@@ -49,36 +49,6 @@ pub enum WorkCommand {
         #[arg(long, default_value = "-")]
         request: PathBuf,
     },
-    /// Grant named-file overlap consent as the current target lead.
-    OverlapConsent {
-        #[arg(long, default_value = "-")]
-        request: PathBuf,
-    },
-    /// Read current consent state for one coordination request.
-    OverlapConsents {
-        request_id: String,
-        #[arg(long)]
-        session: String,
-    },
-    /// Inspect explicit requester acceptance without claiming Work.
-    OverlapPreflight {
-        #[arg(long, default_value = "-")]
-        request: PathBuf,
-    },
-    /// Accept consent IDs and atomically admit the requesting Work.
-    OverlapStart {
-        #[command(flatten)]
-        policy: crate::checkout_policy::CheckoutPolicy,
-        #[arg(long, default_value = "-")]
-        request: PathBuf,
-    },
-    /// Accept consent IDs and atomically update the requesting Work scope.
-    OverlapCheckpoint {
-        #[command(flatten)]
-        policy: crate::checkout_policy::CheckoutPolicy,
-        #[arg(long, default_value = "-")]
-        request: PathBuf,
-    },
     /// Read the latest dependency notice versions addressed to the current lead.
     DependencyNotices {
         #[arg(long)]
@@ -407,8 +377,6 @@ pub(crate) fn telemetry_action(command: &WorkCommand) -> bool {
         | WorkCommand::Overview { .. }
         | WorkCommand::Briefing { .. }
         | WorkCommand::Catchup { .. }
-        | WorkCommand::OverlapPreflight { .. }
-        | WorkCommand::OverlapConsents { .. }
         | WorkCommand::DependencyNotices { .. }
         | WorkCommand::Preflight { .. }
         | WorkCommand::PrLink { .. }
@@ -428,9 +396,6 @@ pub(crate) fn telemetry_action(command: &WorkCommand) -> bool {
         | WorkCommand::CoordinationReply { .. }
         | WorkCommand::CoordinationResolve { .. }
         | WorkCommand::CoordinationWithdraw { .. }
-        | WorkCommand::OverlapConsent { .. }
-        | WorkCommand::OverlapStart { .. }
-        | WorkCommand::OverlapCheckpoint { .. }
         | WorkCommand::Start { .. }
         | WorkCommand::Usage { .. }
         | WorkCommand::PrLinkSet { .. }
@@ -550,67 +515,6 @@ pub async fn run(command: WorkCommand) -> Result<()> {
                 agentscm::hub::work_http::actionable_status::render_text,
             )?;
             return Ok(());
-        }
-        WorkCommand::OverlapConsent { request } => {
-            let request: agentscm::hub::work_overlap::WorkOverlapConsentRequest =
-                read_request(&request)?;
-            (
-                hub.call(
-                    Method::POST,
-                    "/v1/hub/standup/overlap/consent",
-                    Some(json!(request)),
-                )
-                .await?,
-                false,
-            )
-        }
-        WorkCommand::OverlapConsents {
-            request_id,
-            session,
-        } => {
-            let path = query_path(
-                "/v1/hub/standup/overlap/consents",
-                json!({"request_id":request_id,"session":session}),
-            )?;
-            (hub.call(Method::GET, &path, None).await?, false)
-        }
-        WorkCommand::OverlapPreflight { request } => {
-            let request: agentscm::hub::work_overlap::WorkOverlapStart = read_request(&request)?;
-            (
-                hub.call(
-                    Method::POST,
-                    "/v1/hub/standup/overlap/preflight?intent=1",
-                    Some(json!(request)),
-                )
-                .await?,
-                false,
-            )
-        }
-        WorkCommand::OverlapStart { request, policy } => {
-            let request: agentscm::hub::work_overlap::WorkOverlapStart = read_request(&request)?;
-            let reply = policy
-                .request(
-                    &hub,
-                    "/v1/hub/standup/overlap/start?intent=1",
-                    json!(request),
-                )
-                .await?;
-            let conflict = reply.get("conflict").is_some_and(|v| !v.is_null());
-            (reply, conflict)
-        }
-        WorkCommand::OverlapCheckpoint { request, policy } => {
-            let request: agentscm::hub::work_overlap::WorkOverlapCheckpoint =
-                read_request(&request)?;
-            (
-                policy
-                    .request(
-                        &hub,
-                        "/v1/hub/standup/overlap/checkpoint?intent=1",
-                        json!(request),
-                    )
-                    .await?,
-                false,
-            )
         }
         WorkCommand::DependencyNotices {
             session,

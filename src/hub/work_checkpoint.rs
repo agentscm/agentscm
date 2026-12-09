@@ -2,8 +2,6 @@
 //!
 //! This module contains no SQLite or PostgreSQL imports; stores supply fetched rows and apply the
 //! returned mutations inside their own transactions.
-use serde_json::json;
-
 use super::error_envelope::{FieldProblem, InputProblem};
 use super::lead_credential::{LeadAccess, lead_access};
 use super::store::Event;
@@ -12,7 +10,6 @@ use super::work::{
     StoredWorkOp, WorkCheckpoint, WorkCheckpointResult, WorkItem, WorkState, WorkWho, decode_json,
     encode_json, work_event,
 };
-use super::work_overlap::WorkOverlapConsent;
 use super::work_transition::{
     self, ActorVia, Prior, WorkLifecycleReader, WorkTransitionActor, WorkTransitionRequest,
     WorkTransitionResult,
@@ -21,18 +18,9 @@ use super::{HubError, Result};
 
 /// Validates `checkpoint` and produces the canonical idempotency payload stored in
 /// `hub_work_checkpoint_ops.request`.
-pub(super) fn prepare_request(
-    checkpoint: &WorkCheckpoint,
-    consents: &[WorkOverlapConsent],
-) -> Result<String> {
+pub(super) fn prepare_request(checkpoint: &WorkCheckpoint) -> Result<String> {
     checkpoint.validate()?;
-    if consents.is_empty() {
-        encode_json(checkpoint)
-    } else {
-        let mut ids: Vec<_> = consents.iter().map(|c| c.id.as_str()).collect();
-        ids.sort();
-        encode_json(&json!({"checkpoint": checkpoint, "consent_ids": ids}))
-    }
+    encode_json(checkpoint)
 }
 
 /// Checks a stored `hub_work_checkpoint_ops` row for an exact retry of `checkpoint`.

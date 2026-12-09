@@ -113,110 +113,45 @@ fn start(key: &str) -> Value {
         "next_action": "Add boundary tests"})
 }
 
-async fn named_overlap_and_dependencies(hub: Hub) {
+async fn retired_overlap_routes_and_dependencies(hub: Hub) {
     let (_, a) = hub.token(701, "acme/widgets", false).await;
-    let (b_id, b) = hub.token(702, "acme/widgets", false).await;
-    let (_, reader) = hub.token(703, "acme/widgets", true).await;
+    let (_, b) = hub.token(702, "acme/widgets", false).await;
     let first = json!({"request_key":"first","title":"First behavior","session":"first","scope":["src/shared.rs"]});
     let (_, target) = hub
         .call(Method::POST, "/v1/hub/standup/start", &a, Some(first))
         .await;
     assert_eq!(target["created"], true, "{target}");
-    let second = json!({"request_key":"second","title":"Second behavior","session":"second","scope":["src/shared.rs"]});
-    let second_start: agentscm::hub::work::WorkStart =
-        serde_json::from_value(second.clone()).unwrap();
-    let seeded = {
-        let store = hub.store.clone();
-        let token = b_id.clone();
-        tokio::task::spawn_blocking(move || {
-            agentscm::hub::store::seed_start_coordination_request(
-                &*store,
-                &token,
-                &second_start,
-                unix_now(),
-            )
-            .unwrap()
-        })
-        .await
-        .unwrap()
-    };
-    let consent = json!({"request_id":seeded.id,"target_work_id":target["item"]["id"],"operation_id":"grant","session":"first","expected_updated_seq":seeded.updated_seq,"target_generation":target["item"]["generation"],"target_updated_seq":target["item"]["updated_seq"],"paths":["src/shared.rs"]});
-    let (status, _) = hub
-        .call(
+    // All 5 retired overlap-consent HTTP routes return 404.
+    for (method, path, body) in [
+        (
             Method::POST,
             "/v1/hub/standup/overlap/consent",
-            &reader,
-            Some(consent.clone()),
-        )
-        .await;
-    assert_eq!(status, 403);
-    let (status, _) = hub
-        .call(
-            Method::POST,
-            "/v1/hub/standup/overlap/consent",
-            &b,
-            Some(consent.clone()),
-        )
-        .await;
-    assert_ne!(status, 200);
-    let (status, granted) = hub
-        .call(
-            Method::POST,
-            "/v1/hub/standup/overlap/consent",
-            &a,
-            Some(consent),
-        )
-        .await;
-    assert_eq!(status, 200, "{granted}");
-    assert_eq!(granted["state"], "awaiting_requester");
-    let path = format!(
-        "/v1/hub/standup/overlap/consents?request_id={}&session=second",
-        seeded.id
-    );
-    let (status, consents) = hub.call(Method::GET, &path, &b, None).await;
-    assert_eq!(status, 200, "{consents}");
-    assert_ne!(consents[0]["consent"]["target"]["lead"]["session"], "first");
-    assert_eq!(consents[0]["consent"]["requester"]["session"], "second");
-    let acceptance = json!({"start":second,"consent_ids":[granted["consent"]["id"]]});
-    let (status, inspected) = hub
-        .call(
+            Some(json!({})),
+        ),
+        (
+            Method::GET,
+            "/v1/hub/standup/overlap/consents?request_id=crq_00000000000000000000000000000001&session=first",
+            None,
+        ),
+        (
             Method::POST,
             "/v1/hub/standup/overlap/preflight",
-            &b,
-            Some(acceptance.clone()),
-        )
-        .await;
-    assert_eq!(status, 200, "{inspected}");
-    assert_eq!(
-        inspected["scope_overlaps"][0]["agreed_paths"],
-        json!(["src/shared.rs"])
-    );
-    let (status, admitted) = hub
-        .call(
+            Some(json!({})),
+        ),
+        (
             Method::POST,
             "/v1/hub/standup/overlap/start",
-            &b,
-            Some(acceptance.clone()),
-        )
-        .await;
-    assert_eq!(status, 200, "{admitted}");
-    assert_eq!(admitted["created"], true);
-    let (_, retry) = hub
-        .call(
+            Some(json!({})),
+        ),
+        (
             Method::POST,
-            "/v1/hub/standup/overlap/start",
-            &b,
-            Some(acceptance),
-        )
-        .await;
-    assert_eq!(retry["item"]["id"], admitted["item"]["id"]);
-    let (_, overview) = hub
-        .call(Method::GET, "/v1/hub/standup/overview", &a, None)
-        .await;
-    assert_eq!(
-        overview["overlaps"][0]["agreed_paths"],
-        json!(["src/shared.rs"])
-    );
+            "/v1/hub/standup/overlap/checkpoint",
+            Some(json!({})),
+        ),
+    ] {
+        let (status, _) = hub.call(method, path, &a, body).await;
+        assert_eq!(status, 404, "{path} should be 404 after #783");
+    }
     // No shared file is required to declare and inspect a behavior prerequisite.
     let dependent = json!({"request_key":"dependent","title":"Use first behavior","session":"dependent","scope":["docs/dependent.md"],"depends_on":[target["item"]["id"]]});
     let (_, created) = hub
@@ -275,17 +210,17 @@ async fn named_overlap_and_dependencies(hub: Hub) {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn named_overlap_http_and_dependency_contract() {
-    named_overlap_and_dependencies(Hub::start(None).await).await;
+async fn retired_overlap_http_and_dependency_contract() {
+    retired_overlap_routes_and_dependencies(Hub::start(None).await).await;
 }
 
 #[test]
-fn postgres_named_overlap_http_and_dependency_contract() {
+fn postgres_retired_overlap_http_and_dependency_contract() {
     let Some(pg) = hub_pg::PgSchema::create() else {
         return;
     };
     tokio::runtime::Runtime::new().unwrap().block_on(async {
-        named_overlap_and_dependencies(Hub::start(Some(pg.url.clone())).await).await;
+        retired_overlap_routes_and_dependencies(Hub::start(Some(pg.url.clone())).await).await;
     });
 }
 

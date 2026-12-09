@@ -313,33 +313,13 @@ fn conflict_result(output: &Output, expected: WorkConflictKind) -> WorkStartResu
 }
 
 #[test]
-fn named_overlap_cli_roundtrip_and_dependency_projection() {
+fn dependency_projection_and_notices_cli_roundtrip() {
     let hub = Hub::start();
     let a = hub.bound_client(901, "first", 101);
     let b = hub.bound_client(902, "second", 101);
     let first=a.start(r#"{"request_key":"first","title":"First behavior","session":"first","scope":["src/shared.rs"]}"#);
     assert!(first.status.success(), "{first:?}");
     let target: serde_json::Value = serde_json::from_slice(&first.stdout).unwrap();
-    let second = serde_json::json!({"request_key":"second","title":"Second behavior","session":"second","scope":["src/shared.rs"]});
-    let second_start: agentscm::hub::work::WorkStart =
-        serde_json::from_value(second.clone()).unwrap();
-    let request = agentscm::hub::store::seed_start_coordination_request(
-        &*hub.store,
-        &b.token_id,
-        &second_start,
-        agentscm::hub::store::unix_now(),
-    )
-    .unwrap();
-    let grant=a.request("overlap-consent",&serde_json::json!({"request_id":request.id,"target_work_id":target["item"]["id"],"operation_id":"grant","session":"first","expected_updated_seq":request.updated_seq,"target_generation":target["item"]["generation"],"target_updated_seq":target["item"]["updated_seq"],"paths":["src/shared.rs"]}).to_string());
-    assert!(grant.status.success(), "{grant:?}");
-    let grant: serde_json::Value = serde_json::from_slice(&grant.stdout).unwrap();
-    let envelope = serde_json::json!({"start":second,"consent_ids":[grant["consent"]["id"]]});
-    let inspected = b.request("overlap-preflight", &envelope.to_string());
-    assert!(inspected.status.success(), "{inspected:?}");
-    let accepted = b.request("overlap-start", &envelope.to_string());
-    assert!(accepted.status.success(), "{accepted:?}");
-    let accepted: serde_json::Value = serde_json::from_slice(&accepted.stdout).unwrap();
-    assert_eq!(accepted["created"], true);
     let dependent=b.start(&serde_json::json!({"request_key":"dependent","title":"Use first behavior","session":"dependent","scope":["docs/dependent.md"],"depends_on":[target["item"]["id"]]}).to_string());
     assert!(dependent.status.success(), "{dependent:?}");
     let dependent: serde_json::Value = serde_json::from_slice(&dependent.stdout).unwrap();

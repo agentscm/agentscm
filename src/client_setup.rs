@@ -69,14 +69,17 @@ static PREVIOUS_OVERLAP_SKILL: std::sync::LazyLock<String> = std::sync::LazyLock
     )
 });
 
+/// The retired overlap-consent guidance paragraph, retained so setup upgrades older installed skills.
+const PREVIOUS_OVERLAP_GUIDANCE: &str = "Declare every file you intend to change. Do not omit shared store files to avoid overlap. For compatible work on the same named files, keep both reservations: obtain the coordination request from the refused start or scope checkpoint, ask its target lead to call agentscm_work_overlap_consent with exact paths and current fences, then read agentscm_work_overlap_consents and explicitly accept the consent IDs with agentscm_work_overlap_start or agentscm_work_overlap_checkpoint. agentscm_work_overlap_preflight checks acceptance without claiming. One lead's grant, acknowledgement or prose reply grants no edit authority. Agreed paths are reported explicitly; other intersections remain contested. Scope change, release, expiry or a new lead ends consent, so obtain fresh consent rather than retrying an old receipt. Declare behavior dependencies with depends_on even without shared files; use existing structured prerequisite declarations for an exact PR/head condition. Read agentscm_work_dependency_notices at startup and when its next-call summary reports changes; page it with the returned cursors. Recorded and current states differ, unbound legacy dependencies remain unknown, and notices are not proof of completion. Splitting scope, joining and handover remain alternatives when sharing is unsuitable.";
+
+/// Current advisory-first overlap and behavior-dependency guidance.
+const ADVISORY_DEPENDENCY_GUIDANCE: &str = "Declare every file you intend to change; do not omit shared files to avoid overlap. agentscm_start and agentscm_work_checkpoint admit overlapping scope immediately with an advisory note and notify overlapping peers. Declare behavior dependencies with depends_on even without shared files; use existing structured prerequisite declarations for an exact PR/head condition. Read agentscm_work_dependency_notices at startup and when its next-call summary reports changes; page it with the returned cursors. Recorded and current states differ, unbound legacy dependencies remain unknown, and notices are not proof of completion. Splitting scope, joining and handover remain alternatives when sharing is unsuitable.";
+
 /// The generated skill before hooks observed shell writes, retained so setup can upgrade it.
 static PREVIOUS_SHELL_SKILL: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| {
     PREVIOUS_OVERLAP_SKILL.replacen(
         "## Details\n\n",
-        &format!(
-            "## Details\n\n{}\n\n",
-            agentscm::hub::work_overlap::AGENT_GUIDANCE
-        ),
+        &format!("## Details\n\n{PREVIOUS_OVERLAP_GUIDANCE}\n\n"),
         1,
     )
 });
@@ -84,20 +87,31 @@ static PREVIOUS_SHELL_SKILL: std::sync::LazyLock<String> = std::sync::LazyLock::
 /// The Details sentence on hook coverage before shell-call observation.
 const PREVIOUS_HOOK_DETAIL: &str = "Trusted native hooks check supported edit tools.";
 
-/// Current generated guidance preserves true scope and requires both leads' explicit consent,
-/// and says Claude Code and Codex hooks observe shell-call changes after the call.
+/// The generated skill before overlap-consent retired, retained so setup can upgrade it.
+static PREVIOUS_OVERLAP_CONSENT_SKILL: std::sync::LazyLock<String> = std::sync::LazyLock::new(
+    || {
+        PREVIOUS_SHELL_SKILL
+            .replacen(
+                PREVIOUS_SHELL_RULE,
+                agentscm::hub::agent_rules::REQUIRED_RULES[3],
+                1,
+            )
+            .replacen(
+                PREVIOUS_HOOK_DETAIL,
+                "Trusted native hooks check supported edit tools. For Claude Code and Codex shell tool calls, hooks report the files a call changed after it finishes; that cannot prevent a collision, so check shell writes first.",
+                1,
+            )
+    },
+);
+
+/// Current generated guidance covers advisory-first overlap admission, declared behavior
+/// dependencies, and Claude Code / Codex shell-call observation.
 pub(crate) static SKILL: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| {
-    PREVIOUS_SHELL_SKILL
-        .replacen(
-            PREVIOUS_SHELL_RULE,
-            agentscm::hub::agent_rules::REQUIRED_RULES[3],
-            1,
-        )
-        .replacen(
-            PREVIOUS_HOOK_DETAIL,
-            "Trusted native hooks check supported edit tools. For Claude Code and Codex shell tool calls, hooks report the files a call changed after it finishes; that cannot prevent a collision, so check shell writes first.",
-            1,
-        )
+    PREVIOUS_OVERLAP_CONSENT_SKILL.replacen(
+        PREVIOUS_OVERLAP_GUIDANCE,
+        ADVISORY_DEPENDENCY_GUIDANCE,
+        1,
+    )
 });
 
 /// The second required rule before it said to report what a wait is for.
@@ -164,7 +178,7 @@ const PREVIOUS_STARTED_BY_RULE: &str = "A subagent edits under its parent's sess
 static PREVIOUS_EVERY_AGENT_SKILLS: std::sync::LazyLock<Vec<String>> =
     std::sync::LazyLock::new(|| {
         [
-            &*SKILL,
+            &*PREVIOUS_OVERLAP_CONSENT_SKILL,
             &*PREVIOUS_SHELL_SKILL,
             &*PREVIOUS_OVERLAP_SKILL,
             &*PREVIOUS_OUTCOME_SKILL,
@@ -197,7 +211,7 @@ const PREVIOUS_REFUSED_RULE: &str = "An edit AgentSCM refused was not applied. F
 /// Every skill setup recognised before that rule changed, as it read then.
 static PREVIOUS_SYNC_SKILLS: std::sync::LazyLock<Vec<String>> = std::sync::LazyLock::new(|| {
     [
-        &*SKILL,
+        &*PREVIOUS_OVERLAP_CONSENT_SKILL,
         &*PREVIOUS_SHELL_SKILL,
         &*PREVIOUS_OVERLAP_SKILL,
         &*PREVIOUS_OUTCOME_SKILL,
@@ -912,6 +926,7 @@ fn check_skill(before: Option<&str>) -> Result<()> {
 
 fn generated_skill(text: &str) -> bool {
     text == SKILL.as_str()
+        || text == PREVIOUS_OVERLAP_CONSENT_SKILL.as_str()
         || text == PREVIOUS_SHELL_SKILL.as_str()
         || text == PREVIOUS_OVERLAP_SKILL.as_str()
         || text == PREVIOUS_OUTCOME_SKILL.as_str()
@@ -1917,6 +1932,7 @@ mod tests {
                     PREVIOUS_OUTCOME_SKILL.as_str(),
                     PREVIOUS_OVERLAP_SKILL.as_str(),
                     PREVIOUS_SHELL_SKILL.as_str(),
+                    PREVIOUS_OVERLAP_CONSENT_SKILL.as_str(),
                 ])
                 .chain(PREVIOUS_SIX_RULE_SKILLS.iter().map(String::as_str))
                 .chain(PREVIOUS_SUBAGENT_SKILLS.iter().map(String::as_str))
@@ -1948,8 +1964,10 @@ mod tests {
         assert!(!PREVIOUS_SHELL_SKILL.contains("hooks report the files a call changed"));
         assert!(SKILL.starts_with("---\nname: coordinate-edits\n"));
         assert!(SKILL.contains(PLANNED_ISSUE_GUIDANCE));
-        assert!(SKILL.contains(agentscm::hub::work_overlap::AGENT_GUIDANCE));
-        assert!(!PREVIOUS_OVERLAP_SKILL.contains(agentscm::hub::work_overlap::AGENT_GUIDANCE));
+        assert!(SKILL.contains(ADVISORY_DEPENDENCY_GUIDANCE));
+        assert!(!SKILL.contains("agentscm_work_overlap_"));
+        assert!(PREVIOUS_OVERLAP_CONSENT_SKILL.contains(PREVIOUS_OVERLAP_GUIDANCE));
+        assert!(!PREVIOUS_OVERLAP_SKILL.contains(PREVIOUS_OVERLAP_GUIDANCE));
         assert!(!PREVIOUS_RULED_SKILL.contains(PLANNED_ISSUE_GUIDANCE));
         assert!(SKILL.contains(agentscm::hub::agent_rules::WORK_TEXT));
         assert!(!PREVIOUS_PLANNED_SKILL.contains(agentscm::hub::agent_rules::WORK_TEXT));

@@ -3337,7 +3337,6 @@ mod tests {
     #[test]
     fn startup_recap_lists_only_overlaps_between_live_tasks() {
         let pair = |left: (&str, WorkState), right: (&str, WorkState)| WorkOverlapPair {
-            agreed_paths: Vec::new(),
             left: overlap_side(left.0, left.1, ClaimStatus::Active),
             right: overlap_side(right.0, right.1, ClaimStatus::Active),
             reasons: vec![],
@@ -3922,7 +3921,6 @@ mod tests {
             current: vec![],
             recent: vec![],
             overlaps: vec![WorkOverlapPair {
-                agreed_paths: vec![],
                 left: overlap_side("LiveOne", WorkState::Active, ClaimStatus::Active),
                 right: overlap_side("LiveTwo", WorkState::Blocked, ClaimStatus::Active),
                 reasons: vec![],

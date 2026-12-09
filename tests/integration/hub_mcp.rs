@@ -588,79 +588,72 @@ async fn refused_native_calls_do_not_publish_mcp_reach_or_deliver_messages() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn named_overlap_tools_and_dependency_summary_delivery() {
+async fn retired_overlap_tools_and_dependency_summary_delivery() {
     let hub = Hub::start().await;
-    let (a_token, a) = hub.secret_with_id(801, "first");
+    let (_, a) = hub.secret_with_id(801, "first");
     let (b_token, b) = hub.secret_with_id(802, "second");
     let listed = hub
         .rpc(&a, &json!({"jsonrpc":"2.0","id":1,"method":"tools/list"}))
         .await
         .json();
-    for tool in [
+    let all_listed = hub
+        .rpc_at(
+            "/mcp?tools=all",
+            &a,
+            &json!({"jsonrpc":"2.0","id":1,"method":"tools/list"}),
+        )
+        .await
+        .json();
+    for tools in [
+        listed["result"]["tools"].as_array().unwrap(),
+        all_listed["result"]["tools"].as_array().unwrap(),
+    ] {
+        assert!(
+            tools
+                .iter()
+                .any(|t| t["name"] == "agentscm_work_dependency_notices")
+        );
+        for retired in [
+            "agentscm_work_overlap_consent",
+            "agentscm_work_overlap_consents",
+            "agentscm_work_overlap_start",
+            "agentscm_work_overlap_preflight",
+            "agentscm_work_overlap_checkpoint",
+        ] {
+            assert!(
+                !tools.iter().any(|t| t["name"] == retired),
+                "retired tool {retired} should not be listed"
+            );
+        }
+    }
+    for retired in [
         "agentscm_work_overlap_consent",
         "agentscm_work_overlap_consents",
         "agentscm_work_overlap_start",
         "agentscm_work_overlap_preflight",
         "agentscm_work_overlap_checkpoint",
-        "agentscm_work_dependency_notices",
     ] {
+        let reply = hub
+            .rpc(
+                &a,
+                &json!({"jsonrpc":"2.0","id":9,"method":"tools/call","params":{"name":retired,"arguments":{}}}),
+            )
+            .await
+            .json();
         assert!(
-            listed["result"]["tools"]
-                .as_array()
-                .unwrap()
-                .iter()
-                .any(|t| t["name"] == tool),
-            "{tool}"
+            reply.get("error").is_some(),
+            "retired tool {retired} must be rejected: {reply}"
         );
     }
     let first=hub.tool_result(&a,"agentscm_start",json!({"request_key":"first","task":"First behavior","session":"first","paths":["src/shared.rs"]})).await;
     assert_eq!(first["isError"], false, "{first}");
     let target = &first["structuredContent"]["work"]["item"];
-    let request = hub.seed_request(
-        &b_token,
-        json!({"request_key":"second","title":"Second behavior","session":"second","scope":["src/shared.rs"]}),
-    );
-    let grant = hub
-        .tool_result(
-            &a,
-            "agentscm_work_overlap_consent",
-            json!({
-                "request_id": request["id"],
-                "expected_updated_seq": request["updated_seq"],
-                "target_work_id": target["id"],
-                "target_generation": target["generation"],
-                "target_updated_seq": target["updated_seq"],
-                "session": "first",
-                "operation_id": "grant",
-                "paths": ["src/shared.rs"]
-            }),
-        )
+    let second_args = json!({"request_key":"second","task":"Second behavior","session":"second","paths":["src/shared.rs"]});
+    let second = hub
+        .tool_result(&b, "agentscm_start", second_args.clone())
         .await;
-    assert_eq!(grant["isError"], false, "{grant}");
-    assert_eq!(grant["structuredContent"]["state"], "awaiting_requester");
-    let envelope = json!({"start":{"request_key":"second","title":"Second behavior","session":"second","scope":["src/shared.rs"]},"consent_ids":[grant["structuredContent"]["id"]]});
-    let inspected = hub
-        .tool_result(&b, "agentscm_work_overlap_preflight", envelope.clone())
-        .await;
-    assert_eq!(inspected["isError"], false, "{inspected}");
-    assert_eq!(
-        inspected["structuredContent"]["scope_overlaps"][0]["agreed_paths"],
-        json!(["src/shared.rs"])
-    );
-    let accepted = hub
-        .tool_result(&b, "agentscm_work_overlap_start", envelope.clone())
-        .await;
-    assert_eq!(accepted["isError"], false, "{accepted}");
-    assert_eq!(accepted["structuredContent"]["created"], true);
-    let read = hub
-        .tool_result(
-            &b,
-            "agentscm_work_overlap_consents",
-            json!({"request_id":request["id"],"session":"second"}),
-        )
-        .await;
-    assert_eq!(read["structuredContent"]["consents"][0]["state"], "agreed");
-    assert!(!read["structuredContent"].to_string().contains(&a_token));
+    assert_eq!(second["isError"], false, "{second}");
+    assert_eq!(second["structuredContent"]["work"]["created"], true);
     let dependent=hub.tool_result(&b,"agentscm_start",json!({"request_key":"dependent","task":"Use first behavior","session":"dependent","paths":["docs/dependent.md"],"depends_on":[target["id"]]})).await;
     assert_eq!(dependent["isError"], false, "{dependent}");
     assert_eq!(
@@ -717,7 +710,7 @@ async fn named_overlap_tools_and_dependency_summary_delivery() {
         let client = hub.client.clone();
         let url = format!("{}/mcp", hub.base);
         let token = b.clone();
-        let arguments = envelope.clone();
+        let arguments = second_args.clone();
         async move {
             let reply = client
                 .post(url)
@@ -727,7 +720,7 @@ async fn named_overlap_tools_and_dependency_summary_delivery() {
                 .header("x-agentscm-incarnation", incarnation)
                 .body(
                     json!({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{
-                    "name":"agentscm_work_overlap_start","arguments":arguments}})
+                    "name":"agentscm_start","arguments":arguments}})
                     .to_string(),
                 )
                 .send()
@@ -1365,12 +1358,7 @@ async fn protocol_basics() {
             "agentscm_coordination_reply",
             "agentscm_coordination_resolve",
             "agentscm_coordination_withdraw",
-            "agentscm_work_overlap_consents",
             "agentscm_work_dependency_notices",
-            "agentscm_work_overlap_consent",
-            "agentscm_work_overlap_start",
-            "agentscm_work_overlap_preflight",
-            "agentscm_work_overlap_checkpoint",
         ]
     );
     // Without adopted skills, the default list leaves out the skill tools and the tools nothing
@@ -3560,7 +3548,7 @@ async fn default_tool_list_cost() {
     eprintln!("default tools: {count}, description chars: {chars}, serialized bytes: {bytes}");
     // Before the core profile: 51 tools, 23,319 description characters, 53,455 bytes.
     // A tool joins every session's default list only by being named here.
-    const CORE: [&str; 49] = [
+    const CORE: [&str; 44] = [
         "agentscm_ask",
         "agentscm_briefing_pending",
         "agentscm_briefing_prepare",
@@ -3596,11 +3584,6 @@ async fn default_tool_list_cost() {
         "agentscm_work_insights",
         "agentscm_work_intent",
         "agentscm_work_issue_link_set",
-        "agentscm_work_overlap_checkpoint",
-        "agentscm_work_overlap_consent",
-        "agentscm_work_overlap_consents",
-        "agentscm_work_overlap_preflight",
-        "agentscm_work_overlap_start",
         "agentscm_work_overview",
         "agentscm_work_preflight",
         "agentscm_work_recovery",
@@ -5085,7 +5068,7 @@ async fn a_requester_notice_shows_bounded_released_paths_and_the_several_files_h
     let steps = first["_meta"]["agentscm"]["coordination_remedies"]
         .as_array()
         .unwrap();
-    assert!(steps.iter().any(|step| step["kind"] == "propose_overlap"));
+    assert!(!steps.iter().any(|step| step["kind"] == "propose_overlap"));
     assert!(steps.iter().any(|step| step["kind"] == "wait"));
     assert!(
         !steps.iter().any(|step| step["kind"] == "request_subset"),
@@ -5194,36 +5177,13 @@ async fn refused_starts_give_applicable_exact_coordination_calls() {
         let steps = inbox["_meta"]["agentscm"]["coordination_remedies"]
             .as_array()
             .unwrap();
-        let overlap = steps
-            .iter()
-            .find(|step| step["kind"] == "propose_overlap")
-            .unwrap();
-        assert_eq!(overlap["call"]["arguments"]["session"], requester_session);
-        let read = hub
-            .tool_result(
-                &bob,
-                overlap["call"]["tool"].as_str().unwrap(),
-                overlap["call"]["arguments"].clone(),
-            )
-            .await;
-        assert_eq!(read["isError"], false, "{read}");
         assert!(
-            overlap["target_lead_recipes"][0]["arguments"]
-                .get("target_updated_seq")
-                .is_none()
+            !steps.iter().any(|step| step["kind"] == "propose_overlap"),
+            "retired overlap-consent remedy must not be emitted: {steps:?}"
         );
-        assert!(
-            overlap["target_lead_recipes"][0]["caller_supplies"]
-                .as_array()
-                .unwrap()
-                .contains(&json!("target_updated_seq"))
-        );
-        assert!(
-            overlap["instruction"]
-                .as_str()
-                .unwrap()
-                .contains("alone gives no edit authority")
-        );
+        let wait = steps.iter().find(|step| step["kind"] == "wait").unwrap();
+        assert_eq!(wait["call"]["tool"], "agentscm_coordination_inbox");
+        assert_eq!(wait["call"]["arguments"]["session"], requester_session);
     }
 }
 

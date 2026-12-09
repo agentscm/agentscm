@@ -309,8 +309,8 @@ pub enum PromiseInputScope<'a> {
 
 /// Methods block; async callers use `spawn_blocking`. Every mutation appends
 /// its event in the same transaction as the state change; a no-op appends nothing.
-// ponytail: `std::any::Any` supertrait exists only for the `#782` coordination-request seed
-// helpers below and is removed together with them in `#783`.
+// ponytail: `std::any::Any` supertrait exists only for the coordination-request test seed
+// helpers below until coordination requests are retired under `#694`.
 pub trait Store: Send + Sync + std::any::Any {
     fn backend(&self) -> &'static str;
     fn ping(&self) -> Result<()>;
@@ -1866,43 +1866,6 @@ pub trait Store: Send + Sync + std::any::Any {
         incarnation: Option<&str>,
         now: i64,
     ) -> Result<CoordinationRequest>;
-    fn work_overlap_start(
-        &self,
-        token: &str,
-        request: &super::work_overlap::WorkOverlapStart,
-        now: i64,
-    ) -> Result<WorkStartResult> {
-        self.work_overlap_start_with_transport(token, request, None, now)
-    }
-    fn work_overlap_start_with_transport(
-        &self,
-        token: &str,
-        request: &super::work_overlap::WorkOverlapStart,
-        incarnation: Option<&str>,
-        now: i64,
-    ) -> Result<WorkStartResult>;
-    fn work_overlap_preflight(
-        &self,
-        token: &str,
-        request: &super::work_overlap::WorkOverlapStart,
-        now: i64,
-    ) -> Result<super::work_preflight::WorkPreflightResult>;
-    fn work_overlap_checkpoint(
-        &self,
-        token: &str,
-        request: &super::work_overlap::WorkOverlapCheckpoint,
-        now: i64,
-    ) -> Result<WorkCheckpointResult> {
-        self.work_overlap_checkpoint_with_transport(token, request, None, now)
-    }
-    fn work_overlap_checkpoint_with_transport(
-        &self,
-        token: &str,
-        request: &super::work_overlap::WorkOverlapCheckpoint,
-        incarnation: Option<&str>,
-        now: i64,
-    ) -> Result<WorkCheckpointResult>;
-    /// Target lead consent alone grants no permission; requester acceptance is separately fenced.
     /// Latest durable prerequisite notices for this session's current lead Work items.
     /// Atomically reserves one bounded advisory summary attempt for this existing native session.
     /// Does not acknowledge the retained notices; explicit reads remain independent and pure.
@@ -1925,29 +1888,6 @@ pub trait Store: Send + Sync + std::any::Any {
         reader: &WorkLifecycleReader<'_>,
         now: i64,
     ) -> Result<super::work_dependencies::WorkDependencyNoticePage>;
-    fn work_overlap_consent(
-        &self,
-        token: &str,
-        request: &super::work_overlap::WorkOverlapConsentRequest,
-        now: i64,
-    ) -> Result<super::work_overlap::WorkOverlapConsentView> {
-        self.work_overlap_consent_with_transport(token, request, None, now)
-    }
-    fn work_overlap_consent_with_transport(
-        &self,
-        token: &str,
-        request: &super::work_overlap::WorkOverlapConsentRequest,
-        incarnation: Option<&str>,
-        now: i64,
-    ) -> Result<super::work_overlap::WorkOverlapConsentView>;
-    /// Bounded current consent state, visible to the requester and affected current leads.
-    fn work_overlap_consents(
-        &self,
-        token: &str,
-        request_id: &str,
-        session: &str,
-        now: i64,
-    ) -> Result<Vec<super::work_overlap::WorkOverlapConsentView>>;
     fn coordination_reply(
         &self,
         token: &str,
@@ -2172,9 +2112,9 @@ pub fn open_existing(url: &str) -> Result<Arc<dyn Store>> {
 }
 
 /// Test helper: seeds a durable coordination request for a proposed start against overlapping
-/// live Work so coordination-request and overlap-consent tests remain testable after `work_start`
-/// became advisory (#782). Not part of `pub trait Store`.
-// ponytail: temporary bridge for `#782`; remove together with overlap-consent retirement in `#783`.
+/// live Work so coordination-request tests remain testable after `work_start` became advisory
+/// (#782). Not part of `pub trait Store`.
+// ponytail: temporary test bridge until coordination requests are retired under `#694`.
 #[doc(hidden)]
 pub fn seed_start_coordination_request(
     store: &dyn Store,
@@ -2194,7 +2134,7 @@ pub fn seed_start_coordination_request(
 
 /// Test helper: seeds a durable coordination request for a proposed scope checkpoint against
 /// overlapping live Work (#782). Not part of `pub trait Store`.
-// ponytail: temporary bridge for `#782`; remove together with overlap-consent retirement in `#783`.
+// ponytail: temporary test bridge until coordination requests are retired under `#694`.
 #[doc(hidden)]
 pub fn seed_checkpoint_coordination_request(
     store: &dyn Store,

@@ -131,10 +131,6 @@ pub(super) fn work_payload_bytes(
               WHERE r.provider = ?1 AND r.host = ?2 AND r.repository = ?3
                 AND r.repository_id IS ?4
              UNION ALL
-             SELECT length(CAST(c.payload AS BLOB)) + length(CAST(c.snapshot AS BLOB)) + 512
-               FROM hub_work_overlap_consents c JOIN hub_coordination_requests r ON r.id=c.request
-              WHERE r.provider = ?1 AND r.host = ?2 AND r.repository = ?3 AND r.repository_id IS ?4
-             UNION ALL
              SELECT length(CAST(o.payload AS BLOB)) + 256
                FROM hub_coordination_operations o
                JOIN hub_coordination_requests r ON r.id = o.request
@@ -634,15 +630,6 @@ impl SqliteStore {
                        'coordination_resolved','coordination_withdrawn','coordination_target_released'))
                  FROM hub_coordination_requests r
                  WHERE r.provider=?1 AND r.host=?2 AND r.repository=?3 AND r.repository_id IS ?4
-                   AND NOT EXISTS (SELECT 1 FROM hub_work_overlap_consents c
-                       JOIN hub_work_items t ON t.id=c.target_work
-                       JOIN hub_work_items a ON a.id=c.accepted_work
-                       WHERE c.request=r.id AND r.status='resolved'
-                         AND t.reservation_basis IS NOT NULL AND a.reservation_basis IS NOT NULL
-                         AND t.reservation_expires_at>?6 AND a.reservation_expires_at>?6
-                         AND t.overlap_epoch=json_extract(c.snapshot,'$.target.epoch') AND a.overlap_epoch=json_extract(c.snapshot,'$.accepted.epoch')
-                         AND NOT EXISTS (SELECT 1 FROM hub_coordination_responses q WHERE q.request=r.id
-                             AND q.target_work=c.target_work AND q.kind='decline' AND q.event_seq>json_extract(c.snapshot,'$.event_seq')))
                    AND r.status IN ('resolved','withdrawn') AND r.updated_at < ?5
                    AND EXISTS (SELECT 1 FROM hub_events e WHERE e.subject=r.id AND e.kind IN (
                        'coordination_requested','coordination_bound','coordination_retargeted',
@@ -661,8 +648,7 @@ impl SqliteStore {
                         scope.host,
                         scope.repository,
                         scope.repository_id,
-                        before,
-                        now
+                        before
                     ],
                     |row| Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?)),
                 )?

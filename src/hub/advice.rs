@@ -246,7 +246,6 @@ fn exact_session(session: Option<&str>) -> Option<&str> {
 /// never edit refusals. Empty when nothing overlaps.
 pub fn warn(touched: &Touched, pulls: &[Value], now: i64) -> String {
     let mut fyi = BTreeSet::new();
-    let mut agreed = BTreeSet::new();
     let mut live = BTreeSet::new();
     let mut stale = BTreeSet::new();
     let mut lines = Vec::new();
@@ -254,13 +253,7 @@ pub fn warn(touched: &Touched, pulls: &[Value], now: i64) -> String {
         if overlap.intent.is_stale_work_hold() {
             continue;
         }
-        for path in &overlap.your_paths {
-            if overlap.agreed_paths.contains(path) {
-                agreed.insert(path.clone());
-            } else {
-                fyi.insert(path.clone());
-            }
-        }
+        fyi.extend(overlap.your_paths.iter().cloned());
         lines.push(overlap_line(
             &overlap.intent.to_json(),
             &json!(overlap.their_paths),
@@ -308,15 +301,7 @@ pub fn warn(touched: &Touched, pulls: &[Value], now: i64) -> String {
             specs(&json!(stale))
         ));
     }
-    if !agreed.is_empty() {
-        out.push(format!(
-            "AgentSCM: agreed shared overlap on {}.",
-            specs(&json!(agreed))
-        ));
-    }
-    if !fyi.is_empty()
-        || (!lines.is_empty() && agreed.is_empty() && live.is_empty() && stale.is_empty())
-    {
+    if !fyi.is_empty() || (!lines.is_empty() && live.is_empty() && stale.is_empty()) {
         out.push(format!(
             "AgentSCM: other work overlaps {}.",
             specs(&json!(fyi))
@@ -879,7 +864,6 @@ mod tests {
 
     fn overlap(theirs: &[&str], yours: &[&str]) -> Overlap {
         Overlap {
-            agreed_paths: Vec::new(),
             intent: intent("int_a", "refactor", theirs),
             their_paths: theirs.iter().map(|p| (*p).to_owned()).collect(),
             your_paths: yours.iter().map(|p| (*p).to_owned()).collect(),
@@ -999,7 +983,6 @@ mod tests {
         // Whole reply: one warning line, however hostile the teammate text.
         let theirs = vec![paths[0].clone()];
         let overlap = Overlap {
-            agreed_paths: Vec::new(),
             intent: hostile,
             their_paths: theirs.clone(),
             your_paths: theirs,
@@ -1259,7 +1242,6 @@ mod tests {
     fn overlap_of(intent: Intent, paths: &[&str]) -> Overlap {
         let paths: Vec<String> = paths.iter().map(|p| (*p).to_owned()).collect();
         Overlap {
-            agreed_paths: Vec::new(),
             intent,
             their_paths: paths.clone(),
             your_paths: paths,
@@ -1478,14 +1460,6 @@ mod tests {
             handoff_line(&request)
         );
     }
-    #[test]
-    fn agreed_overlap_is_reported_without_stop_or_an_empty_path_warning() {
-        let mut shared = overlap(&["src/a.rs"], &["src/a.rs"]);
-        shared.agreed_paths = vec!["src/a.rs".into()];
-        let message = warn(&touched(vec![shared], vec![]), &[], 0);
-        assert!(message.contains("agreed shared overlap on src/a.rs"));
-        assert!(!message.contains("overlaps ."));
-    }
 
     #[test]
     fn stale_hold_note_names_holder_task_branch_checkin_and_sync_without_stop() {
@@ -1497,7 +1471,6 @@ mod tests {
         stale.claim_status = Some(ClaimStatus::Stale);
         stale.last_checkin_at = Some(1_000);
         let stale_overlap = Overlap {
-            agreed_paths: Vec::new(),
             intent: stale.clone(),
             their_paths: vec!["src/**".into()],
             your_paths: vec!["src/a.rs".into()],
@@ -1524,7 +1497,6 @@ mod tests {
         no_branch.branch = None;
         let mut t2 = touched(vec![], vec![]);
         t2.stale_holds.push(Overlap {
-            agreed_paths: Vec::new(),
             intent: no_branch,
             their_paths: vec!["src/a.rs".into()],
             your_paths: vec!["src/a.rs".into()],
@@ -1548,7 +1520,6 @@ mod tests {
         live.latest_checkpoint = Some("Implemented invoice totals".into());
         let mut t = touched(vec![], vec![]);
         t.live_holds.push(Overlap {
-            agreed_paths: Vec::new(),
             intent: live.clone(),
             their_paths: vec!["src/billing.rs".into()],
             your_paths: vec!["src/billing.rs".into()],
@@ -1583,7 +1554,6 @@ mod tests {
         minimal.latest_checkpoint = None;
         let mut t2 = touched(vec![], vec![]);
         t2.live_holds.push(Overlap {
-            agreed_paths: Vec::new(),
             intent: minimal,
             their_paths: vec!["src/billing.rs".into()],
             your_paths: vec!["src/billing.rs".into()],

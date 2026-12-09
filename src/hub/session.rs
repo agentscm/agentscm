@@ -66,8 +66,7 @@ pub struct Touched {
     /// Display specs this call added that the session's intent did not already hold (live or expired).
     pub added: Vec<String>,
     /// Overlaps from the announce whose `your_paths` intersect `added`, with `your_paths` cut to `added`
-    /// (REST intents and agreed shared overlaps; live and stale holds are reported in `live_holds`
-    /// and `stale_holds`).
+    /// (REST intents; live and stale holds are reported in `live_holds` and `stale_holds`).
     pub overlaps: Vec<Overlap>,
     /// `intent_notice` / `pr_notice` events addressed to the session's intent after its cursor
     /// (oldest first, at most 100); the cursor moves past them.
@@ -415,7 +414,6 @@ fn matching_overlaps(
                 .cloned()
                 .collect();
             (!your.is_empty()).then(|| Overlap {
-                agreed_paths: Vec::new(),
                 intent: intent.clone(),
                 their_paths: their,
                 your_paths: your,
@@ -533,7 +531,6 @@ pub(super) fn guard(
                         .collect();
                     if !your.is_empty() {
                         out.live_holds.push(Overlap {
-                            agreed_paths: Vec::new(),
                             intent: overlap.intent,
                             their_paths: unseen_their,
                             your_paths: your,
@@ -580,23 +577,10 @@ impl Guarded {
                 intent.via.clone_from(&step.via);
                 let overlaps = only_added(announced.overlaps, &step.added)
                     .into_iter()
-                    .filter_map(|mut overlap| {
-                        if same_agent(token, &step.via, &overlap.intent)
-                            || overlap.intent.is_stale_work_hold()
-                        {
-                            return None;
-                        }
-                        // Non-agreed live holds are surfaced once through `live_holds`; keep only
-                        // agreed shared-overlap paths here so they still render as agreed.
-                        if overlap.intent.is_live_hold() {
-                            overlap
-                                .your_paths
-                                .retain(|path| overlap.agreed_paths.contains(path));
-                            if overlap.your_paths.is_empty() {
-                                return None;
-                            }
-                        }
-                        Some(overlap)
+                    .filter(|overlap| {
+                        !same_agent(token, &step.via, &overlap.intent)
+                            && !overlap.intent.is_stale_work_hold()
+                            && !overlap.intent.is_live_hold()
                     })
                     .collect();
                 (Some(intent), overlaps)

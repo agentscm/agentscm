@@ -352,11 +352,7 @@ fn same_repository(one: &Connection, other: &Connection) -> bool {
 fn checkout_call(tool: &str) -> bool {
     matches!(
         tool,
-        "agentscm_start"
-            | "agentscm_check"
-            | "agentscm_work_checkpoint"
-            | "agentscm_work_overlap_start"
-            | "agentscm_work_overlap_checkpoint"
+        "agentscm_start" | "agentscm_check" | "agentscm_work_checkpoint"
     )
 }
 
@@ -1539,7 +1535,7 @@ mod tests {
             let text = reply["instructions"].as_str().unwrap();
             assert!(text.starts_with(&agent_rules::prose()));
             assert!(agent_rules::carries_all(text));
-            assert!(text.contains("agentscm_work_overlap_consent"));
+            assert!(!text.contains("agentscm_work_overlap_"));
             assert!(text.ends_with(why));
             for (host, budget) in agent_rules::MCP_INSTRUCTION_BUDGETS {
                 let units = text.encode_utf16().count();

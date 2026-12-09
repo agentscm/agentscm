@@ -159,9 +159,8 @@ use self::catchup::{
     pg_try_backfill_catchup_publications,
 };
 use self::coordination_requests::{
-    bind_coordination_request, coordination_event, coordination_is_requester, coordination_lead,
-    coordination_payload_bytes, coordination_request_at, create_coordination_request,
-    retarget_coordination_requests, save_coordination_version,
+    bind_coordination_request, coordination_lead, coordination_payload_bytes,
+    coordination_request_at, retarget_coordination_requests, save_coordination_version,
 };
 use self::events::{append, append_all};
 use self::metrics::{contested_in, contested_settle, duplicate_start_in, settled_work_sql};
@@ -174,10 +173,7 @@ use self::work_leases::{
     set_work_reservation, shorten_leases, work_holds_reservation, work_reservation_basis,
     work_scope_overlaps,
 };
-use self::work_lifecycle::{
-    checkpoint_overlap_in, release_work_holds, start_overlap_in, work_checkpoint_in,
-    work_transition_in,
-};
+use self::work_lifecycle::{release_work_holds, work_checkpoint_in, work_transition_in};
 use self::work_queries::{
     declaration_view, lead_title, paused_for_session, project_claim, project_claims,
     reconciliation_evidence, reconciliation_read, relation_targets, replace_relations,
@@ -217,7 +213,6 @@ mod work_dependencies;
 mod work_intent;
 mod work_leases;
 mod work_lifecycle;
-mod work_overlap;
 mod work_queries;
 mod work_storage;
 
@@ -1089,16 +1084,6 @@ impl PgStore {
                 .cloned()
                 .collect::<Vec<_>>();
             let mut overlaps = work_overlap_pairs(&reserved, query.limit + 1);
-            for pair in &mut overlaps {
-                for consent in work_overlap::agreements(&mut tx, &who, &pair.left.id, now)? {
-                    let other = if consent.target.work_id == pair.left.id {
-                        consent.accepted.as_ref().map(|f| f.work_id.as_str())
-                    } else { Some(consent.target.work_id.as_str()) };
-                    if other == Some(pair.right.id.as_str()) { pair.agreed_paths.extend(consent.paths); }
-                }
-                pair.agreed_paths.sort();
-                pair.agreed_paths.dedup();
-            }
             // A continuation page sees only its own items, so its overlaps are never the whole set.
             let mut overlaps_complete =
                 query.after.is_none() && current_complete && overlaps.len() <= query.limit;

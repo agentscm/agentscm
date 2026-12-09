@@ -1890,50 +1890,6 @@ impl Store for SqliteStore {
     ) -> Result<crate::hub::work_dependencies::WorkDependencyNoticePage> {
         self.dependency_owner_notices(reader, now)
     }
-    fn work_overlap_start_with_transport(
-        &self,
-        token: &str,
-        request: &crate::hub::work_overlap::WorkOverlapStart,
-        incarnation: Option<&str>,
-        now: i64,
-    ) -> Result<WorkStartResult> {
-        self.overlap_start(token, request, false, incarnation, now)
-    }
-    fn work_overlap_preflight(
-        &self,
-        token: &str,
-        request: &crate::hub::work_overlap::WorkOverlapStart,
-        now: i64,
-    ) -> Result<crate::hub::work_preflight::WorkPreflightResult> {
-        SqliteStore::work_overlap_preflight(self, token, request, now)
-    }
-    fn work_overlap_checkpoint_with_transport(
-        &self,
-        token: &str,
-        request: &crate::hub::work_overlap::WorkOverlapCheckpoint,
-        incarnation: Option<&str>,
-        now: i64,
-    ) -> Result<WorkCheckpointResult> {
-        self.overlap_checkpoint(token, request, incarnation, now)
-    }
-    fn work_overlap_consent_with_transport(
-        &self,
-        token: &str,
-        request: &crate::hub::work_overlap::WorkOverlapConsentRequest,
-        incarnation: Option<&str>,
-        now: i64,
-    ) -> Result<crate::hub::work_overlap::WorkOverlapConsentView> {
-        self.overlap_consent(token, request, incarnation, now)
-    }
-    fn work_overlap_consents(
-        &self,
-        token: &str,
-        request_id: &str,
-        session: &str,
-        now: i64,
-    ) -> Result<Vec<crate::hub::work_overlap::WorkOverlapConsentView>> {
-        self.overlap_consents(token, request_id, session, now)
-    }
     fn coordination_reply_with_transport(
         &self,
         token: &str,

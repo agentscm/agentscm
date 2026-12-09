@@ -1517,9 +1517,6 @@ impl SqliteStore {
         )?;
         let mut needs_coordination = Vec::new();
         for overlap in unresolved.drain(..) {
-            if !overlap.unresolved() {
-                continue;
-            }
             let participating = tx.query_row(
                 "SELECT EXISTS(SELECT 1 FROM hub_work_participants
                  WHERE work = ?1 AND token = ?2 AND session = ?3 AND generation = ?4)",

@@ -93,22 +93,13 @@ pub(super) fn evaluate(
         .optional()?
         .unwrap_or((0, 0));
     let subject_match = resolve_work(tx, who, start, now)?;
-    let mut scope_overlaps = work_scope_overlaps(
+    let scope_overlaps = work_scope_overlaps(
         tx,
         who,
         scope,
         subject_match.as_ref().map(|item| item.id.as_str()),
         now,
     )?;
-    if start.takeover_generation.is_some()
-        || subject_match
-            .as_ref()
-            .is_some_and(|item| item.lead_token != who.token || item.lead_session != start.session)
-    {
-        for overlap in &mut scope_overlaps {
-            overlap.agreed_paths.clear();
-        }
-    }
     let Some(request) = &start.preflight else {
         let mut reasons = vec![
             WorkPreflightReason::MissingSource,

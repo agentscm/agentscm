@@ -1476,9 +1476,6 @@ impl PgStore {
             )?;
             let mut needs_coordination = Vec::new();
             for overlap in unresolved.drain(..) {
-                if !overlap.unresolved() {
-                    continue;
-                }
                 let participating = tx
                     .query_opt(
                         "SELECT 1 FROM hub_work_participants

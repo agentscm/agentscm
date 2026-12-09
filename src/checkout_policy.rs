@@ -17,13 +17,7 @@ pub struct CheckoutPolicy {
 
 impl CheckoutPolicy {
     pub(crate) fn supports(tool: &str) -> bool {
-        matches!(
-            tool,
-            "agentscm_start"
-                | "agentscm_work_checkpoint"
-                | "agentscm_work_overlap_start"
-                | "agentscm_work_overlap_checkpoint"
-        )
+        matches!(tool, "agentscm_start" | "agentscm_work_checkpoint")
     }
 
     pub(crate) fn schema(properties: &mut Map<String, Value>) {

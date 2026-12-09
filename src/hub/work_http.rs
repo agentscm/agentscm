@@ -47,14 +47,6 @@ pub fn routes() -> Router<HubState> {
         .route("/v1/hub/standup/overview", get(overview))
         .route("/v1/hub/standup/status", get(actionable_status))
         .route("/v1/hub/standup/preflight", post(preflight))
-        .route("/v1/hub/standup/overlap/consent", post(overlap_consent))
-        .route("/v1/hub/standup/overlap/consents", get(overlap_consents))
-        .route("/v1/hub/standup/overlap/preflight", post(overlap_preflight))
-        .route("/v1/hub/standup/overlap/start", post(overlap_start))
-        .route(
-            "/v1/hub/standup/overlap/checkpoint",
-            post(overlap_checkpoint),
-        )
         .route(
             "/v1/hub/standup/dependency-notices",
             get(dependency_notices),
@@ -266,97 +258,6 @@ impl DependenciesFlag {
     }
 }
 
-#[derive(serde::Deserialize)]
-#[serde(deny_unknown_fields)]
-struct OverlapConsentsQuery {
-    request_id: String,
-    session: String,
-}
-
-async fn overlap_consent(
-    State(state): State<HubState>,
-    Authenticated(principal): Authenticated,
-    JsonBody(request): JsonBody<super::work_overlap::WorkOverlapConsentRequest>,
-) -> Result<Json<super::work_overlap::WorkOverlapConsentView>, Response> {
-    let store = state.store.clone();
-    let viewer = principal.owner.id.clone();
-    let result = blocking(&state, move || {
-        store
-            .work_overlap_consent(&principal.token_id, &request, unix_now())
-            .map(|v| shown(v, &principal.owner.id))
-    })
-    .await
-    .map_err(|mut e| {
-        e.show(Viewer(&viewer));
-        work_error(e)
-    })?;
-    super::coordination_http::CHANGED.notify_waiters();
-    Ok(Json(result))
-}
-
-async fn overlap_consents(
-    State(state): State<HubState>,
-    Reader(principal): Reader,
-    query: std::result::Result<Query<OverlapConsentsQuery>, QueryRejection>,
-) -> Result<Json<Vec<super::work_overlap::WorkOverlapConsentView>>, ApiError> {
-    let query = query.map_err(|_| ApiError::invalid())?.0;
-    let store = state.store.clone();
-    Ok(Json(
-        blocking(&state, move || {
-            store
-                .work_overlap_consents(
-                    &principal.token_id,
-                    &query.request_id,
-                    &query.session,
-                    unix_now(),
-                )
-                .map(|v| shown(v, &principal.owner.id))
-        })
-        .await?,
-    ))
-}
-
-async fn overlap_preflight(
-    State(state): State<HubState>,
-    Reader(principal): Reader,
-    intent: std::result::Result<Query<IntentFlag>, QueryRejection>,
-    JsonBody(request): JsonBody<super::work_overlap::WorkOverlapStart>,
-) -> Result<Json<WorkPreflightResult>, Response> {
-    let intent = intent
-        .map_err(|_| ApiError::invalid())
-        .and_then(|f| f.0.requested())
-        .map_err(IntoResponse::into_response)?;
-    let store = state.store.clone();
-    let viewer = principal.owner.id.clone();
-    let result = blocking(&state, move || {
-        store
-            .work_overlap_preflight(&principal.token_id, &request, unix_now())
-            .map_err(|mut error| {
-                if intent {
-                    work_intent::enrich_error(&*store, &principal.token_id, &mut error, unix_now());
-                }
-                error
-            })
-            .map(|mut v| {
-                if intent {
-                    v.holder_intents = Some(work_intent::for_preflight(
-                        &*store,
-                        &principal.token_id,
-                        &v,
-                        unix_now(),
-                    ));
-                }
-                shown(v, &principal.owner.id)
-            })
-    })
-    .await
-    .map_err(|mut e| {
-        e.show(Viewer(&viewer));
-        work_error(e)
-    })?;
-    Ok(Json(result))
-}
-
 struct WriterCheckout(super::Principal, Option<String>);
 
 impl axum::extract::FromRequestParts<HubState> for WriterCheckout {
@@ -372,86 +273,6 @@ impl axum::extract::FromRequestParts<HubState> for WriterCheckout {
             super::work::checkout_header(&parts.headers)?,
         ))
     }
-}
-
-async fn overlap_start(
-    State(state): State<HubState>,
-    WriterCheckout(principal, checkout_id): WriterCheckout,
-    intent: std::result::Result<Query<IntentFlag>, QueryRejection>,
-    JsonBody(mut request): JsonBody<super::work_overlap::WorkOverlapStart>,
-) -> Result<Json<super::work::WorkStartResult>, Response> {
-    request.start.checkout_id = checkout_id;
-    let intent = intent
-        .map_err(|_| ApiError::invalid())
-        .and_then(|f| f.0.requested())
-        .map_err(IntoResponse::into_response)?;
-    let store = state.store.clone();
-    let viewer = principal.owner.id.clone();
-    let result = blocking(&state, move || {
-        store
-            .work_overlap_start(&principal.token_id, &request, unix_now())
-            .map_err(|mut error| {
-                if intent {
-                    work_intent::enrich_error(&*store, &principal.token_id, &mut error, unix_now());
-                }
-                error
-            })
-            .map(|mut v| {
-                v.overlaps.clear();
-                if intent {
-                    v.holder_intents = Some(work_intent::for_start(
-                        &*store,
-                        &principal.token_id,
-                        &v,
-                        unix_now(),
-                    ));
-                }
-                shown(v, &principal.owner.id)
-            })
-    })
-    .await
-    .map_err(|mut e| {
-        e.show(Viewer(&viewer));
-        work_error(e)
-    })?;
-    super::coordination_http::CHANGED.notify_waiters();
-    Ok(Json(result))
-}
-
-async fn overlap_checkpoint(
-    State(state): State<HubState>,
-    WriterCheckout(principal, checkout_id): WriterCheckout,
-    intent: std::result::Result<Query<IntentFlag>, QueryRejection>,
-    JsonBody(mut request): JsonBody<super::work_overlap::WorkOverlapCheckpoint>,
-) -> Result<Json<WorkCheckpointResult>, Response> {
-    request.checkpoint.checkout_id = checkout_id;
-    let intent = intent
-        .map_err(|_| ApiError::invalid())
-        .and_then(|f| f.0.requested())
-        .map_err(IntoResponse::into_response)?;
-    let store = state.store.clone();
-    let viewer = principal.owner.id.clone();
-    let result = blocking(&state, move || {
-        store
-            .work_overlap_checkpoint(&principal.token_id, &request, unix_now())
-            .map_err(|mut error| {
-                if intent {
-                    work_intent::enrich_error(&*store, &principal.token_id, &mut error, unix_now());
-                }
-                error
-            })
-            .map(|mut v| {
-                v.overlaps.clear();
-                shown(v, &principal.owner.id)
-            })
-    })
-    .await
-    .map_err(|mut e| {
-        e.show(Viewer(&viewer));
-        work_error(e)
-    })?;
-    super::coordination_http::CHANGED.notify_waiters();
-    Ok(Json(result))
 }
 
 async fn dependency_notices(

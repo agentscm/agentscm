@@ -1815,46 +1815,19 @@ async fn native_http_protocol_fences_surviving_transport_and_exposes_work_arrays
     server.abort();
 }
 
-fn batch_and_overlap_consent_keep_the_native_fence(db: &Db) {
-    use agentscm::hub::work_overlap::WorkOverlapConsentRequest;
+fn batch_keeps_the_native_fence(db: &Db) {
     use agentscm::hub::work_recovery::{
         BatchOutcome, BatchTransitionItem, WorkTransitionBatch, apply_batch_with_transport,
     };
     let store = db.open();
     let alice = agent(&*store, 1);
-    let bob = agent(&*store, 2);
     let now = unix_now();
     let item = leading(&*store, &alice, "s-a", "src", now);
-    let proposal = agentscm::hub::store::seed_start_coordination_request(
-        &*store,
-        &bob.token,
-        &start("requester", "s-b", "src/**"),
-        now + 1,
-    )
-    .unwrap();
     let first = store
         .lifecycle_register(
             &alice.token,
             &registration("s-a", "one", None, now + 2),
             now + 2,
-        )
-        .unwrap();
-    let consent = WorkOverlapConsentRequest {
-        request_id: proposal.id,
-        target_work_id: item.id.clone(),
-        operation_id: "native-consent".into(),
-        session: "s-a".into(),
-        expected_updated_seq: proposal.updated_seq,
-        target_generation: item.generation,
-        target_updated_seq: item.updated_seq,
-        paths: vec!["src/lib.rs".into()],
-    };
-    store
-        .work_overlap_consent_with_transport(
-            &alice.token,
-            &consent,
-            Some(&first.incarnation),
-            now + 3,
         )
         .unwrap();
     let batch = WorkTransitionBatch {
@@ -1899,15 +1872,6 @@ fn batch_and_overlap_consent_keep_the_native_fence(db: &Db) {
             .unwrap();
     assert_eq!(result.items[0].outcome, BatchOutcome::Refused);
     assert_eq!(result.items[0].code.as_deref(), Some("refused"));
-    let Err(HubError::Rejected(rejection)) = store.work_overlap_consent_with_transport(
-        &alice.token,
-        &consent,
-        Some(&first.incarnation),
-        now + 6,
-    ) else {
-        panic!("old consent must fail incarnation fence");
-    };
-    assert_eq!(rejection.code(), ErrorCode::InvalidOrChanged);
     assert_eq!(work(&*store, &alice, &item.id, now + 6), before);
     let owner = store.user_by_id(&item.owner).unwrap().unwrap();
     let policy = WorkTransitionActor::Policy {
@@ -2129,7 +2093,7 @@ macro_rules! conformance {
 conformance!(
     legacy_end_sentinel_refuses_a_lifecycle_registered_after_entry,
     native_end_includes_more_than_five_old_paused_work_items,
-    batch_and_overlap_consent_keep_the_native_fence,
+    batch_keeps_the_native_fence,
     ending_pauses_the_work_and_ends_the_session_together,
     a_failed_end_writes_nothing_and_a_retry_completes_it,
     an_end_after_the_old_two_step_crash_finishes_the_pause,

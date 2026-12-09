@@ -975,11 +975,7 @@ fn explicit_preflight_overlap_coordinates_without_claiming(fixture: &StoreFixtur
         preflight.status,
         WorkPreflightStatus::ClearWithinCheckedWindow
     );
-    assert!(
-        !preflight
-            .reasons
-            .contains(&WorkPreflightReason::ActiveScopeOverlap)
-    );
+    assert!(preflight.reasons.is_empty());
     assert_eq!(preflight.scope_overlaps.len(), 1);
     assert_eq!(preflight.scope_overlaps[0].item.id, incumbent_work.id);
 

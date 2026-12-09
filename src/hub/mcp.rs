@@ -615,7 +615,6 @@ fn read_only_call(method: &str, params: Option<&Value>) -> bool {
                 params.and_then(|params| params["name"].as_str()),
                 Some(
                     "agentscm_work_dependency_notices"
-                        | "agentscm_work_overlap_consents"
                         | "agentscm_work_status"
                         | "agentscm_work_recovery"
                         | "agentscm_work_recovery_preview"
@@ -1115,7 +1114,7 @@ fn tool_list(read_only: bool, all: bool, skills: bool) -> Value {
         if all {
             tools.push(memory_list);
         }
-        tools.extend(overlap_tools(true));
+        tools.extend(dependency_tools());
         return listed;
     }
     let usage = json!({"name":"agentscm_work_usage",
@@ -1368,70 +1367,19 @@ fn tool_list(read_only: bool, all: bool, skills: bool) -> Value {
     listed
         .as_array_mut()
         .expect("tool list")
-        .extend(overlap_tools(false));
+        .extend(dependency_tools());
     listed
 }
 
-fn overlap_tools(read_only: bool) -> Vec<Value> {
+fn dependency_tools() -> Vec<Value> {
     let schema = |properties: Value, required: &[&str]| json!({"type":"object","additionalProperties":false,"properties":properties,"required":required});
     let read = |name: &str, description: &str, properties, required: &[&str]| json!({"name":name,"description":description,"annotations":{"readOnlyHint":true},"inputSchema":schema(properties,required)});
-    let mut tools = vec![
-        read(
-            "agentscm_work_overlap_consents",
-            "Read scoped consent state.",
-            json!({"request_id":{"type":"string"},"session":{"type":"string"}}),
-            &["request_id", "session"],
-        ),
-        read(
-            "agentscm_work_dependency_notices",
-            "Read current-lead notices. After reading a delivered notice, acknowledge it with agentscm_work_dependency_ack using its delivery_id and the current generation, declaration_seq and semantic_version.",
-            json!({"session":{"type":"string"},"after":{"type":"integer","minimum":0},"through":{"type":["integer","null"],"minimum":0},"limit":{"type":"integer","minimum":1,"maximum":100}}),
-            &["session", "after", "limit"],
-        ),
-    ];
-    if read_only {
-        return tools;
-    }
-    let start = schema(
-        json!({
-            "work_id":{"type":["string","null"]},"source":{"type":["object","null"],"properties":{"provider":{"type":"string"},"host":{"type":"string"},"repository":{"type":"string"},"issue":{"type":"string"}},"required":["provider","host","repository","issue"],"additionalProperties":false},
-            "request_key":{"type":["string","null"]},"title":{"type":"string"},"description":{"type":["string","null"]},"session":{"type":"string"},"role":{"type":"string","enum":["lead"]},"scope":{"type":"array","items":{"type":"string"}},"branch":{"type":["string","null"]},"worktree":{"type":["string","null"]},"next_action":{"type":["string","null"]},"depends_on":{"type":"array","items":{"type":"string"}},"related_work":{"type":"array","items":{"type":"string"}},"takeover_generation":{"type":"null"},"preflight":{"type":["object","null"]},"issue_choice":{"type":["object","null"]}
-        }),
-        &["title", "session", "scope"],
-    );
-    let checkpoint = schema(
-        json!({"work_id":{"type":"string"},"operation_id":{"type":"string"},"generation":{"type":"integer","minimum":1},"session":{"type":"string"},"expected_updated_seq":{"type":"integer","minimum":1},"kind":{"type":"string","enum":["progress","decision","blocker","pause","finish","handover"]},"summary":{"type":"string"},"next_action":{"type":["string","null"]},"scope":{"type":"array","items":{"type":"string"}},"branch":{"type":["string","null"]},"branches":{"type":"array","items":{"type":"string"},"maxItems":16},"worktree":{"type":["string","null"]},"resolve_blocker":{"type":"boolean"},"source_refs":{"type":"array","items":{"type":"object"}},"depends_on":{"type":"array","items":{"type":"string"}},"related_work":{"type":"array","items":{"type":"string"}}}),
-        &[
-            "work_id",
-            "operation_id",
-            "generation",
-            "session",
-            "expected_updated_seq",
-            "kind",
-            "summary",
-            "scope",
-        ],
-    );
-    let ids = json!({"type":"array","minItems":1,"maxItems":100,"items":{"type":"string"}});
-    tools.push(json!({"name":"agentscm_work_overlap_consent","description":"Grant exact paths as lead.","inputSchema":schema(json!({"request_id":{"type":"string"},"target_work_id":{"type":"string"},"operation_id":{"type":"string"},"session":{"type":"string"},"expected_updated_seq":{"type":"integer","minimum":1},"target_generation":{"type":"integer","minimum":1},"target_updated_seq":{"type":"integer","minimum":1},"paths":{"type":"array","minItems":1,"maxItems":256,"items":{"type":"string"}}}), &["request_id","target_work_id","operation_id","session","expected_updated_seq","target_generation","target_updated_seq","paths"])}));
-    for (name, description) in [
-        ("agentscm_work_overlap_start", "Accept IDs and admit Work."),
-        (
-            "agentscm_work_overlap_preflight",
-            "Inspect acceptance; no writes.",
-        ),
-    ] {
-        tools.push(json!({"name":name,"description":description,"annotations":{"readOnlyHint":name.ends_with("preflight")},"inputSchema":schema(json!({"start":start,"consent_ids":ids}), &["start","consent_ids"])}));
-    }
-    tools.push(json!({"name":"agentscm_work_overlap_checkpoint","description":"Accept IDs and checkpoint scope.","inputSchema":schema(json!({"checkpoint":checkpoint,"consent_ids":ids}), &["checkpoint","consent_ids"])}));
-    tools
-}
-
-fn consent_summary(view: &super::work_overlap::WorkOverlapConsentView) -> Value {
-    let c = &view.consent;
-    json!({"id":c.id,"request_id":c.request_id,"request_version":c.request_version,"event_seq":c.event_seq,"state":view.state,
-        "target_work_id":c.target.work_id,"target_generation":c.target.generation,"accepted_work_id":c.accepted.as_ref().map(|f| &f.work_id),
-        "paths":c.paths.iter().take(5).collect::<Vec<_>>(),"paths_complete":c.paths.len()<=5,"paths_listed":c.paths.len(),"fences_omitted":true,"read":"agentscm work overlap-consents"})
+    vec![read(
+        "agentscm_work_dependency_notices",
+        "Read current-lead notices. After reading a delivered notice, acknowledge it with agentscm_work_dependency_ack using its delivery_id and the current generation, declaration_seq and semantic_version.",
+        json!({"session":{"type":"string"},"after":{"type":"integer","minimum":0},"through":{"type":["integer","null"],"minimum":0},"limit":{"type":"integer","minimum":1,"maximum":100}}),
+        &["session", "after", "limit"],
+    )]
 }
 
 fn dependency_summary(page: &super::work_dependencies::WorkDependencyNoticePage) -> Value {
@@ -1439,192 +1387,44 @@ fn dependency_summary(page: &super::work_dependencies::WorkDependencyNoticePage)
         "notices":page.notices.iter().map(|n| json!({"sequence":n.sequence,"work_id":n.recorded.work_id,"generation":n.recorded.generation,"declaration_seq":n.recorded.declaration_seq,"semantic_version":n.recorded.semantic_version,"recorded_conditions":n.recorded.conditions.iter().take(5).collect::<Vec<_>>(),"recorded_conditions_complete":n.recorded.conditions.len()<=5,"notification_fanout_complete":n.recorded.notification_fanout_complete,"current_conditions":n.current.conditions.iter().take(5).collect::<Vec<_>>(),"current_conditions_complete":n.current.conditions.len()<=5,"current_observed_at":n.current.observed_at,"evidence_digest":n.current.evidence_digest})).collect::<Vec<_>>(),"read":"agentscm_work_dependency_notices"})
 }
 
-async fn overlap_call(
+async fn dependency_call(
     state: &HubState,
     principal: &Principal,
     name: &str,
     arguments: Option<&Value>,
-    incarnation: Option<String>,
-    checkout_id: Option<&str>,
 ) -> Option<Value> {
+    if name != "agentscm_work_dependency_notices" {
+        return None;
+    }
+    let mut request =
+        match try_args::<super::work_dependencies::WorkDependencyNoticeQuery>(arguments) {
+            Ok(v) => v,
+            Err(e) => return Some(invalid_args(name, &e)),
+        };
+    if let Err(error) = request.validate() {
+        return Some(work_failure(&error));
+    }
+    request.limit = request.limit.min(5);
     let store = state.store.clone();
     let token = principal.token_id.clone();
-    let owner = principal.owner.id.clone();
-    macro_rules! parsed {
-        ($ty:ty) => {
-            match try_args::<$ty>(arguments) {
-                Ok(v) => v,
-                Err(e) => return Some(invalid_args(name, &e)),
-            }
-        };
-    }
-    let transport = incarnation.clone();
-    let result = match name {
-        "agentscm_work_overlap_consent" => {
-            let request = parsed!(super::work_overlap::WorkOverlapConsentRequest);
-            blocking(state, move || {
-                store
-                    .work_overlap_consent_with_transport(
-                        &token,
-                        &request,
-                        incarnation.as_deref(),
-                        unix_now(),
-                    )
-                    .map(|v| consent_summary(&shown(v, &owner)))
+    let result = blocking(state, move || {
+        store
+            .work_dependency_notices(&token, &request, unix_now())
+            .map(|v| {
+                let mut summary = dependency_summary(&v);
+                summary["effective_limit"] = json!(request.limit);
+                summary
             })
-            .await
-        }
-        "agentscm_work_overlap_consents" => {
-            #[derive(Deserialize)]
-            #[serde(deny_unknown_fields)]
-            struct Args {
-                request_id: String,
-                session: String,
-            }
-            let request = parsed!(Args);
-            blocking(state, move || store.work_overlap_consents(&token,&request.request_id,&request.session,unix_now()).map(|v| {
-                let listed=v.len();
-                json!({"consents":v.iter().take(5).map(consent_summary).collect::<Vec<_>>(),"complete":listed<=5,"consents_listed":listed,"read":"agentscm work overlap-consents"})
-            })).await
-        }
-        "agentscm_work_overlap_start" | "agentscm_work_overlap_preflight" => {
-            let mut request = parsed!(super::work_overlap::WorkOverlapStart);
-            request.start.checkout_id = checkout_id.map(str::to_owned);
-            let preflight = name.ends_with("preflight");
-            blocking(state, move || {
-                if preflight {
-                    store
-                        .work_overlap_preflight(&token, &request, unix_now())
-                        .map_err(|mut error| {
-                            super::work_intent::enrich_error(
-                                &*store,
-                                &token,
-                                &mut error,
-                                unix_now(),
-                            );
-                            error
-                        })
-                        .map(|mut v| {
-                            v.holder_intents = Some(super::work_intent::for_preflight(
-                                &*store,
-                                &token,
-                                &v,
-                                unix_now(),
-                            ));
-                            json!(shown(v, &owner))
-                        })
-                } else {
-                    store
-                        .work_overlap_start_with_transport(
-                            &token,
-                            &request,
-                            incarnation.as_deref(),
-                            unix_now(),
-                        )
-                        .map_err(|mut error| {
-                            super::work_intent::enrich_error(
-                                &*store,
-                                &token,
-                                &mut error,
-                                unix_now(),
-                            );
-                            error
-                        })
-                        .map(|mut v| {
-                            v.holder_intents = Some(super::work_intent::for_start(
-                                &*store,
-                                &token,
-                                &v,
-                                unix_now(),
-                            ));
-                            compact::start_work(&shown(v, &owner))
-                        })
-                }
-            })
-            .await
-        }
-        "agentscm_work_overlap_checkpoint" => {
-            let mut request = parsed!(super::work_overlap::WorkOverlapCheckpoint);
-            request.checkpoint.checkout_id = checkout_id.map(str::to_owned);
-            blocking(state, move || {
-                store
-                    .work_overlap_checkpoint_with_transport(
-                        &token,
-                        &request,
-                        incarnation.as_deref(),
-                        unix_now(),
-                    )
-                    .map_err(|mut error| {
-                        super::work_intent::enrich_error(&*store, &token, &mut error, unix_now());
-                        error.show(super::viewer::Viewer(&owner));
-                        error
-                    })
-                    .map(|v| json!(shown(v, &owner)))
-            })
-            .await
-        }
-        "agentscm_work_dependency_notices" => {
-            let mut request = parsed!(super::work_dependencies::WorkDependencyNoticeQuery);
-            if let Err(error) = request.validate() {
-                return Some(work_failure(&error));
-            }
-            request.limit = request.limit.min(5);
-            blocking(state, move || {
-                store
-                    .work_dependency_notices(&token, &request, unix_now())
-                    .map(|v| {
-                        let mut summary = dependency_summary(&v);
-                        summary["effective_limit"] = json!(request.limit);
-                        summary
-                    })
-            })
-            .await
-        }
-        _ => return None,
-    };
+    })
+    .await;
     Some(match result {
-        Ok(v) => {
-            let mut reply = structured(&v);
-            if matches!(
-                name,
-                "agentscm_work_overlap_consent"
-                    | "agentscm_work_overlap_start"
-                    | "agentscm_work_overlap_checkpoint"
-            ) {
-                let session = arguments
-                    .and_then(|a| {
-                        a["session"]
-                            .as_str()
-                            .or_else(|| a["start"]["session"].as_str())
-                            .or_else(|| a["checkpoint"]["session"].as_str())
-                    })
-                    .map(str::to_owned);
-                if let Err(error) = announce_native(
-                    state,
-                    principal,
-                    session_call(session, None, Vec::new()),
-                    true,
-                    transport,
-                )
-                .await
-                {
-                    // The durable mutation already committed. A failed activity report cannot undo it.
-                    reply["structuredContent"]["session_activity"] =
-                        json!({"status":"unknown","error":safe_detail(&error.to_string())});
-                }
-            }
-            reply
-        }
+        Ok(v) => structured(&v),
         Err(e) => work_failure(&e),
     })
 }
 
 fn argument_session(arguments: Option<&Value>) -> Option<&str> {
-    let arguments = arguments?;
-    arguments["session"]
-        .as_str()
-        .or_else(|| arguments["start"]["session"].as_str())
-        .or_else(|| arguments["checkpoint"]["session"].as_str())
+    arguments?["session"].as_str()
 }
 
 async fn append_dependency_notices(
@@ -1634,11 +1434,7 @@ async fn append_dependency_notices(
     value: &mut Value,
 ) {
     let name = params.and_then(|p| p["name"].as_str()).unwrap_or_default();
-    if value["isError"] == true
-        || principal.read_only
-        || read_only_call("tools/call", params)
-        || name == "agentscm_work_overlap_preflight"
-    {
+    if value["isError"] == true || principal.read_only || read_only_call("tools/call", params) {
         return;
     }
     let enrich_structured = structured_enrichment(name);
@@ -1700,8 +1496,6 @@ fn structured_enrichment(name: &str) -> bool {
             | "agentscm_work_catchup"
             | "agentscm_work_checkpoint"
             | "agentscm_work_transition"
-            | "agentscm_work_overlap_start"
-            | "agentscm_work_overlap_checkpoint"
             | "agentscm_briefing_read"
     )
 }
@@ -2007,9 +1801,6 @@ async fn call(
     if matches!(
         name,
         "agentscm_start"
-            | "agentscm_work_overlap_consent"
-            | "agentscm_work_overlap_start"
-            | "agentscm_work_overlap_checkpoint"
             | "agentscm_work_checkpoint"
             | "agentscm_work_transition"
             | "agentscm_coordination_ack"
@@ -2722,12 +2513,7 @@ async fn call_inner(
         .ok_or(INVALID_PARAMS)?;
     if !matches!(
         name,
-        "agentscm_work_overlap_consent"
-            | "agentscm_work_overlap_consents"
-            | "agentscm_work_overlap_preflight"
-            | "agentscm_work_overlap_start"
-            | "agentscm_work_overlap_checkpoint"
-            | "agentscm_work_dependency_notices"
+        "agentscm_work_dependency_notices"
             | "agentscm_work_dependency_ack"
             | "agentscm_start"
             | "agentscm_check"
@@ -2830,16 +2616,7 @@ async fn call_inner(
         Ok(id) => id,
         Err(error) => return Ok(work_failure(&error)),
     };
-    if let Some(value) = overlap_call(
-        state,
-        principal,
-        name,
-        arguments,
-        incarnation.clone(),
-        checkout_id.as_deref(),
-    )
-    .await
-    {
+    if let Some(value) = dependency_call(state, principal, name, arguments).await {
         return Ok(value);
     }
     if matches!(
@@ -5580,9 +5357,6 @@ fn start_result(
             "Retry the same start identity with the original metadata.",
             "Record deliberate scope, branch, worktree or next-action changes with agentscm_work_checkpoint.",
         ],
-        // ponytail: `WorkConflictKind::ScopeOverlap` is no longer produced after `#782` and is
-        // retired with the overlap-consent handshake in `#783`.
-        Some(WorkConflictKind::ScopeOverlap) => &[],
         None if work.coordination_request.is_some() => &[
             "Inspect the queued coordination request and await the affected leads' replies.",
             "Make the agreed scope or participation change before continuing.",
@@ -5755,21 +5529,6 @@ fn coordination_steps(
             }
         }
     }
-    let grants: Vec<_> = request.targets.iter().take(3).map(|target| {
-        let mut arguments = json!({"request_id":request.id,"expected_updated_seq":request.updated_seq,
-            "target_work_id":target.work_id,"target_generation":target.generation});
-        let paths: Vec<_> = request.proposal.scope.iter().filter(|path| super::intent::spec_key(path).is_ok_and(|key| !key.ends_with('/')))
-            .filter(|path| target.reasons.iter().any(|reason| &reason.your_path == *path))
-            .take(5).collect();
-        let mut supplies = vec!["target_updated_seq", "session", "operation_id"];
-        if paths.is_empty() { supplies.push("paths"); } else { arguments["paths"] = json!(paths); }
-        json!({"tool":"agentscm_work_overlap_consent", "arguments":arguments,
-            "caller_supplies":supplies,
-            "instruction":"Only the current target lead grants: read its current Work and request fences, use its own session, and choose exact named files (never a directory). Refresh changed fences before applying; unlisted paths remain contested."})
-    }).collect();
-    steps.push(json!({"kind":"propose_overlap", "instruction":"Ask the target lead for a compatible named-file agreement using the grant recipes. Read the consents, then explicitly accept current consent IDs with agentscm_work_overlap_start or agentscm_work_overlap_checkpoint. A grant or prose reply alone gives no edit authority.",
-        "call":{"tool":"agentscm_work_overlap_consents","arguments":{"request_id":request.id,"session":session}}, "target_lead_recipes":grants,
-        "target_lead_recipes_complete":request.targets.len() <= 3}));
     steps.push(json!({"kind":"wait", "instruction":"Read receipts and replies before waiting. Missing replies do not promise lease expiry or permission to edit; page an incomplete inbox with its returned cursors.",
         "call":{"tool":"agentscm_coordination_inbox","arguments":{"session":session,"limit":20,"wait_seconds":0}}}));
     steps
@@ -5914,8 +5673,9 @@ mod tests {
                 } else {
                     assert!(agent_rules::carries_all(text));
                     assert!(text.starts_with(&agent_rules::prose()));
+                    assert!(!text.contains("agentscm_work_overlap_"));
                     assert!(
-                        text.find("A grant or prose reply alone").unwrap()
+                        text.find("admit overlapping scope immediately").unwrap()
                             < text.find("Before planning").unwrap()
                     );
                     assert!(text.contains("never select or acknowledge human"));

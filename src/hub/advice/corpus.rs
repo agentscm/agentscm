@@ -182,13 +182,11 @@ fn renderers() -> Vec<(&'static str, Render)> {
                     stale_work_ids: std::collections::BTreeSet::new(),
                     live_holds: vec![
                         Overlap {
-                            agreed_paths: Vec::new(),
                             intent: with_branch,
                             their_paths: vec![n.to_owned()],
                             your_paths: vec![n.to_owned()],
                         },
                         Overlap {
-                            agreed_paths: Vec::new(),
                             intent: without_branch,
                             their_paths: vec![n.to_owned()],
                             your_paths: vec![n.to_owned()],
@@ -276,13 +274,11 @@ fn renderers() -> Vec<(&'static str, Render)> {
                     lead_notes: Vec::new(),
                     stale_holds: vec![
                         Overlap {
-                            agreed_paths: Vec::new(),
                             intent: with_branch,
                             their_paths: vec![n.to_owned()],
                             your_paths: vec![n.to_owned()],
                         },
                         Overlap {
-                            agreed_paths: Vec::new(),
                             intent: without_branch,
                             their_paths: vec![n.to_owned()],
                             your_paths: vec![n.to_owned()],
@@ -312,7 +308,6 @@ fn renderers() -> Vec<(&'static str, Render)> {
                 stale.last_checkin_at = 0;
                 let overlaps = vec![
                     crate::hub::work::WorkScopeOverlap {
-                        agreed_paths: Vec::new(),
                         item: live,
                         your_scope: vec![n.to_owned()],
                         their_scope: vec![n.to_owned()],
@@ -322,7 +317,6 @@ fn renderers() -> Vec<(&'static str, Render)> {
                         }],
                     },
                     crate::hub::work::WorkScopeOverlap {
-                        agreed_paths: Vec::new(),
                         item: stale,
                         your_scope: vec![n.to_owned()],
                         their_scope: vec![n.to_owned()],

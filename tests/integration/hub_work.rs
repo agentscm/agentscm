@@ -2919,6 +2919,7 @@ conformance!(
     finished_paths_follow_the_scope_and_never_change_admission,
     finished_paths_survive_a_carry_and_a_resume_but_not_another_lead,
     advisory_start_checkpoint_and_reopen_admit_overlap_and_notify_peers,
+    work_overlap_retire_migration_drops_table_trigger_and_column,
     finished_paths_clear_when_another_session_of_the_owner_takes_over,
 );
 
@@ -4060,19 +4061,24 @@ fn assert_live_overlap(
     );
 }
 
-/// Rewind the newer migration that references reservation columns before replaying an older
-/// reservation migration. Reopening the Store recreates its paired current-schema objects.
+/// Rewind the overlap migrations before replaying an older reservation migration. Reopening the
+/// Store replays `work_overlap` and `work_overlap_retire` cleanly.
 fn rewind_overlap_migration(db: &Db) {
     if db._pg.is_some() {
-        db.sql("DROP TRIGGER hub_work_overlap_epoch ON hub_work_items; DROP FUNCTION hub_work_overlap_epoch_update();");
+        db.sql(
+            "DROP TRIGGER IF EXISTS hub_work_overlap_epoch ON hub_work_items;
+            DROP FUNCTION IF EXISTS hub_work_overlap_epoch_update();
+            DROP TABLE IF EXISTS hub_work_overlap_consents;
+            ALTER TABLE hub_work_items DROP COLUMN IF EXISTS overlap_epoch;
+            DELETE FROM hub_named_migrations WHERE name IN ('work_overlap', 'work_overlap_retire');",
+        );
     } else {
-        db.sql("DROP TRIGGER hub_work_overlap_epoch;");
+        db.sql(
+            "DROP TRIGGER IF EXISTS hub_work_overlap_epoch;
+            DROP TABLE IF EXISTS hub_work_overlap_consents;
+            DELETE FROM hub_named_migrations WHERE name IN ('work_overlap', 'work_overlap_retire');",
+        );
     }
-    db.sql(
-        "DROP TABLE hub_work_overlap_consents;
-        ALTER TABLE hub_work_items DROP COLUMN overlap_epoch;
-        DELETE FROM hub_named_migrations WHERE name='work_overlap';",
-    );
 }
 
 fn reservation_migration_backfills_unfinished_work_and_leaves_finished_unstated(db: &Db) {
@@ -7638,7 +7644,7 @@ fn finished_paths_follow_the_scope_and_never_change_admission(db: &Db) {
 }
 
 fn advisory_start_checkpoint_and_reopen_admit_overlap_and_notify_peers(db: &Db) {
-    use agentscm::hub::work_preflight::{WorkPreflightReason, WorkPreflightStatus};
+    use agentscm::hub::work_preflight::WorkPreflightStatus;
     use agentscm::hub::work_transition::WorkTransitionKind::Reopen;
 
     let store = db.open();
@@ -7669,7 +7675,7 @@ fn advisory_start_checkpoint_and_reopen_admit_overlap_and_notify_peers(db: &Db) 
     .item;
     assert!(intent_notices_for(&alice_work.id).is_empty());
 
-    // 1. Preflight reports scope_overlaps without blocking on ActiveScopeOverlap.
+    // 1. Preflight reports scope_overlaps without blocking.
     let mut bob_preflight_req = native_start("bob-overlap", "bob-overlap", "s-bob");
     bob_preflight_req.scope = vec!["src/shared.rs".into(), "src/dir/nested.rs".into()];
     bob_preflight_req.preflight = Some(agentscm::hub::work_preflight::WorkPreflightRequest {
@@ -7685,12 +7691,6 @@ fn advisory_start_checkpoint_and_reopen_admit_overlap_and_notify_peers(db: &Db) 
     assert_ne!(
         preflight.status,
         WorkPreflightStatus::ReviewRequired,
-        "{preflight:?}"
-    );
-    assert!(
-        !preflight
-            .reasons
-            .contains(&WorkPreflightReason::ActiveScopeOverlap),
         "{preflight:?}"
     );
     assert!(
@@ -7932,4 +7932,148 @@ fn advisory_start_checkpoint_and_reopen_admit_overlap_and_notify_peers(db: &Db) 
         "expected notice for newly overlapped m/6.rs: {}",
         many_notices[1].data
     );
+}
+
+fn work_overlap_retire_migration_drops_table_trigger_and_column(db: &Db) {
+    let now = unix_now();
+    let (alice, alice_work_id, alice_seq, request_id) = {
+        let store = db.open();
+        let alice = agent(&*store, 701);
+        let bob = agent(&*store, 702);
+        let alice_work = start_scope(
+            &*store,
+            &alice,
+            "retire-alice",
+            "s-retire-alice",
+            &["src/shared.rs"],
+            now,
+        )
+        .item;
+        let mut bob_start = native_start("retire-bob", "retire-bob", "s-retire-bob");
+        bob_start.scope = vec!["src/shared.rs".into()];
+        let seeded = agentscm::hub::store::seed_start_coordination_request(
+            &*store,
+            &bob.token,
+            &bob_start,
+            now + 1,
+        )
+        .unwrap();
+        (alice, alice_work.id, alice_work.updated_seq, seeded.id)
+    };
+
+    // Simulate an existing pre-#783 database that applied `work_overlap` with a stored consent row.
+    if db._pg.is_some() {
+        db.sql(include_str!(
+            "../../src/hub/migrations/named/work_overlap.pg.sql"
+        ));
+    } else {
+        db.sql(include_str!(
+            "../../src/hub/migrations/named/work_overlap.sqlite.sql"
+        ));
+    }
+    db.sql(&format!(
+        "INSERT INTO hub_work_overlap_consents (id, request, target_work, operation_id, accepted_work, payload, snapshot)
+         VALUES ('ovc_00000000000000000000000000000001', '{request_id}', '{alice_work_id}', 'op-1', NULL, '{{}}', '{{}}');
+         DELETE FROM hub_named_migrations WHERE name = 'work_overlap_retire';"
+    ));
+
+    // Reopening applies `work_overlap_retire` and keeps `work_overlap` recorded.
+    let store = db.open();
+    if db._pg.is_some() {
+        let mut client = postgres::Client::connect(&db.url, NoTls).unwrap();
+        let names: Vec<String> = client
+            .query(
+                "SELECT name FROM hub_named_migrations WHERE name IN ('work_overlap', 'work_overlap_retire') ORDER BY name",
+                &[],
+            )
+            .unwrap()
+            .into_iter()
+            .map(|r| r.get(0))
+            .collect();
+        assert_eq!(names, vec!["work_overlap", "work_overlap_retire"]);
+        assert!(
+            client
+                .query("SELECT 1 FROM hub_work_overlap_consents", &[])
+                .is_err(),
+            "hub_work_overlap_consents must be dropped"
+        );
+        assert!(
+            client
+                .query("SELECT overlap_epoch FROM hub_work_items", &[])
+                .is_err(),
+            "overlap_epoch column must be dropped"
+        );
+        let triggers: i64 = client
+            .query_one(
+                "SELECT COUNT(*) FROM pg_trigger WHERE tgname = 'hub_work_overlap_epoch' AND NOT tgisinternal",
+                &[],
+            )
+            .unwrap()
+            .get(0);
+        assert_eq!(
+            triggers, 0,
+            "hub_work_overlap_epoch trigger must be dropped"
+        );
+        let funcs: i64 = client
+            .query_one(
+                "SELECT COUNT(*) FROM pg_proc WHERE proname = 'hub_work_overlap_epoch_update'
+                 AND pronamespace = current_schema()::regnamespace",
+                &[],
+            )
+            .unwrap()
+            .get(0);
+        assert_eq!(
+            funcs, 0,
+            "hub_work_overlap_epoch_update function must be dropped"
+        );
+    } else {
+        let path = db.url.strip_prefix("sqlite://").unwrap();
+        let conn = rusqlite::Connection::open(path).unwrap();
+        let mut stmt = conn
+            .prepare(
+                "SELECT name FROM hub_named_migrations WHERE name IN ('work_overlap', 'work_overlap_retire') ORDER BY name",
+            )
+            .unwrap();
+        let names: Vec<String> = stmt
+            .query_map([], |r| r.get(0))
+            .unwrap()
+            .collect::<std::result::Result<_, _>>()
+            .unwrap();
+        assert_eq!(names, vec!["work_overlap", "work_overlap_retire"]);
+        assert!(
+            conn.prepare("SELECT 1 FROM hub_work_overlap_consents")
+                .is_err(),
+            "hub_work_overlap_consents must be dropped"
+        );
+        assert!(
+            conn.prepare("SELECT overlap_epoch FROM hub_work_items")
+                .is_err(),
+            "overlap_epoch column must be dropped"
+        );
+        let triggers: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM sqlite_master WHERE type = 'trigger' AND name = 'hub_work_overlap_epoch'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(
+            triggers, 0,
+            "hub_work_overlap_epoch trigger must be dropped"
+        );
+    }
+
+    // Updating hub_work_items (scope checkpoint) still succeeds cleanly after trigger/column drop.
+    let mut cp = checkpoint(
+        &alice_work_id,
+        "after-retire",
+        1,
+        "s-retire-alice",
+        CheckpointKind::Progress,
+        "scope update after work_overlap_retire",
+    );
+    cp.expected_updated_seq = Some(alice_seq);
+    cp.scope = Some(vec!["src/shared.rs".into(), "src/extra.rs".into()]);
+    let updated = store.work_checkpoint(&alice.token, &cp, now + 2).unwrap();
+    assert_eq!(updated.item.scope, vec!["src/extra.rs", "src/shared.rs"]);
 }

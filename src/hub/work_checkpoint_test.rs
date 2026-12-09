@@ -109,7 +109,7 @@ fn sample_checkpoint() -> WorkCheckpoint {
 fn replay_checkpoint_verifies_request_lead_and_checkout_binding() {
     let item = sample_item();
     let checkpoint = sample_checkpoint();
-    let request = prepare_request(&checkpoint, &[]).unwrap();
+    let request = prepare_request(&checkpoint).unwrap();
     let op = StoredWorkOp {
         request: request.clone(),
         committed_snapshot: encode_json(&item).unwrap(),

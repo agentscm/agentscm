@@ -64,8 +64,6 @@ pub enum WorkPreflightReason {
     CheckedMergeUnknown,
     SourceMergeMissing,
     SourceRelationUnknown,
-    // ponytail: no longer produced after `#782`; kept for wire compatibility until `#783`.
-    ActiveScopeOverlap,
     /// The stable repository ID has unfinished or explicitly requested Work under an older name.
     RepositoryIdentityRenamed,
 }

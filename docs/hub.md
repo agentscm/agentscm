@@ -236,8 +236,7 @@ the Hub. The self-hosted Hub serves no bundled web interface of its own; the web
     kinds (`propose_split`, `join`, `handover`, `decline`), 500-byte note, `operation_id`
     replay and `expected_updated_seq` check. A `join` is refused when a requested path that overlaps
     the target Work is wider than that Work's declared scope, because a helper edits only inside
-    it; the refusal names those paths and points to a scope checkpoint or
-    `agentscm_work_overlap_consent`. Reply: the updated request.
+    it; the refusal names those paths and points to a scope checkpoint. Reply: the updated request.
   - `POST /v1/hub/session/coordination/withdraw` (`token`, `request_id`, `operation_id`, `session`,
     `expected_updated_seq`, `target_work_id`, `target_generation`) is
     `POST /v1/hub/standup/coordination/withdraw` for the agent that leads the target Work, once
@@ -669,14 +668,14 @@ on no others:
   stand-up bytes it holds now; see the [API](api.md#hub-retention))
 - `GET /v1/hub/standup/operational`, and for one Work `GET /v1/hub/standup/work/{id}/usage`,
   `/operational`, `/reconciliation` and `/pr-link`
-- `GET /v1/hub/standup/dependency-notices` and `GET /v1/hub/standup/overlap/consents`
+- `GET /v1/hub/standup/dependency-notices`
 - `GET /v1/hub/memory` ([repository memory](memory.md))
 - `GET /v1/hub/repos/{repo}/deploy-workflow`
 - MCP `initialize`, `ping`, `tools/list`, and the tools
   `agentscm_work_status`, `agentscm_work_briefing`, `agentscm_work_overview`,
   `agentscm_work_catchup`, `agentscm_work_catchup_ack`, `agentscm_briefing_read`, `agentscm_briefing_pending`,
   `agentscm_work_preflight`, `agentscm_work_intent`, `agentscm_work_recovery`, `agentscm_work_recovery_preview`,
-  `agentscm_work_dependency_notices`, `agentscm_work_overlap_consents`, `agentscm_work_declarations`,
+  `agentscm_work_dependency_notices`, `agentscm_work_declarations`,
   `agentscm_work_reconciliation`, `agentscm_work_insight`, `agentscm_work_insights`,
   `agentscm_work_usage_reports`, `agentscm_value_metrics`, `agentscm_contribution_receipt`,
   `agentscm_change_record`, `agentscm_pr_context`, `agentscm_work_pr_link`,

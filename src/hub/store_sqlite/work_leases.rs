@@ -99,16 +99,12 @@ pub(super) fn work_scope_overlaps(
             let mut item: WorkItem = json_value(&snapshot)?;
             project_claim(tx, &mut item, now)?;
             found.push(WorkScopeOverlap {
-                agreed_paths: Vec::new(),
                 item,
                 your_scope: scope.to_vec(),
                 their_scope,
                 reasons,
             });
         }
-    }
-    if let Some(id) = exclude {
-        work_overlap::annotate_existing(tx, who, id, scope, &mut found, now)?;
     }
     Ok(found)
 }

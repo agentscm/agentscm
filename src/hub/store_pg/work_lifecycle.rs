@@ -1,16 +1,5 @@
 use super::*;
 
-/// `named` is false when the caller named no session and `start.session` was resolved for it.
-fn start_in(
-    tx: &mut postgres::Transaction<'_>,
-    who: &WorkWho,
-    start: &WorkStart,
-    named: bool,
-    now: i64,
-) -> Result<WorkStartResult> {
-    start_overlap_in(tx, who, start, named, &[], now)
-}
-
 fn session_via(
     tx: &mut postgres::Transaction<'_>,
     token: &str,
@@ -53,12 +42,12 @@ fn emit_overlap_notices(
     Ok(())
 }
 
-pub(super) fn start_overlap_in(
+/// `named` is false when the caller named no session and `start.session` was resolved for it.
+fn start_in(
     tx: &mut postgres::Transaction<'_>,
     who: &WorkWho,
     start: &WorkStart,
     named: bool,
-    consents: &[crate::hub::work_overlap::WorkOverlapConsent],
     now: i64,
 ) -> Result<WorkStartResult> {
     if who.read_only {
@@ -243,18 +232,11 @@ pub(super) fn start_overlap_in(
                     preflight: None,
                 });
             }
-            let mut overlaps = if work_holds_reservation(tx, &item.id)? {
+            let overlaps = if work_holds_reservation(tx, &item.id)? {
                 work_scope_overlaps(tx, who, &item.scope, Some(&item.id), now)?
             } else {
                 Vec::new()
             };
-            crate::hub::work_overlap::annotate(&mut overlaps, consents);
-            if start.takeover_generation.is_some() {
-                for overlap in &mut overlaps {
-                    overlap.agreed_paths.clear();
-                }
-            }
-            overlaps.retain(WorkScopeOverlap::unresolved);
             // The lead asking again for its own lapsed Work is a fresh admission. A call that named
             // no session is not the lead's own, so it cannot hold the scope again.
             let mut reclaimed = Vec::new();
@@ -390,13 +372,6 @@ pub(super) fn start_overlap_in(
         {
             lapsed = lapsed_overlapping(tx, who, &item.scope, Some(&item.id), checkout, now)?;
             overlaps = work_scope_overlaps(tx, who, &item.scope, Some(&item.id), now)?;
-            crate::hub::work_overlap::annotate(&mut overlaps, consents);
-            if start.takeover_generation.is_some() {
-                for overlap in &mut overlaps {
-                    overlap.agreed_paths.clear();
-                }
-            }
-            overlaps.retain(WorkScopeOverlap::unresolved);
         }
         // A session leads one active or blocked goal, so it pauses or ends that one first.
         if let Some(current) = unfinished_for_session(tx, who, &start.session, now)?
@@ -560,14 +535,7 @@ pub(super) fn start_overlap_in(
         });
     }
     let lapsed = lapsed_overlapping(tx, who, &scope, None, start.checkout_id.as_deref(), now)?;
-    let mut overlaps = work_scope_overlaps(tx, who, &scope, None, now)?;
-    crate::hub::work_overlap::annotate(&mut overlaps, consents);
-    if start.takeover_generation.is_some() {
-        for overlap in &mut overlaps {
-            overlap.agreed_paths.clear();
-        }
-    }
-    overlaps.retain(WorkScopeOverlap::unresolved);
+    let overlaps = work_scope_overlaps(tx, who, &scope, None, now)?;
     relation_targets(tx, who, &start.depends_on)?;
     relation_targets(tx, who, &start.related_work)?;
     let id = new_id("wrk")?;
@@ -1069,17 +1037,7 @@ pub(super) fn work_checkpoint_in(
     checkpoint: &WorkCheckpoint,
     now: i64,
 ) -> Result<WorkCheckpointResult> {
-    checkpoint_overlap_in(tx, token, checkpoint, &[], now)
-}
-
-pub(super) fn checkpoint_overlap_in(
-    tx: &mut postgres::Transaction<'_>,
-    token: &str,
-    checkpoint: &WorkCheckpoint,
-    consents: &[crate::hub::work_overlap::WorkOverlapConsent],
-    now: i64,
-) -> Result<WorkCheckpointResult> {
-    let request = crate::hub::work_checkpoint::prepare_request(checkpoint, consents)?;
+    let request = crate::hub::work_checkpoint::prepare_request(checkpoint)?;
     let who = work_who(tx, token, now)?;
     if who.read_only {
         return Err(HubError::Unauthorized);
@@ -1180,8 +1138,6 @@ pub(super) fn checkpoint_overlap_in(
                 now,
             )?;
             overlaps = work_scope_overlaps(tx, &who, &scope, Some(&item.id), now)?;
-            crate::hub::work_overlap::annotate(&mut overlaps, consents);
-            overlaps.retain(WorkScopeOverlap::unresolved);
         }
     }
     if carry {

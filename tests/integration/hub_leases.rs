@@ -1371,8 +1371,6 @@ fn a_takeover_of_a_lapsed_hold_is_fenced_like_a_new_start(db: &Db) {
     let overlap = &admitted_takeover.overlaps[0];
     assert_eq!(overlap.their_scope, ["src/"]);
     assert_eq!(overlap.item.scope, ["lib/"]);
-    assert!(overlap.unresolved());
-    assert!(overlap.agreed_paths.is_empty());
 }
 
 fn two_takeovers_of_one_lapsed_hold_have_one_winner(db: &Db) {

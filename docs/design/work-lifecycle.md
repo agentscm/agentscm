@@ -128,9 +128,7 @@ Work and asks for a released path gets the existing `coordination_target_release
 `paths` field; the status is unchanged. A checkpoint that narrows the scope records the same event with the paths it dropped, so a requester sees them as released too. The `work_transition` event records `released_paths`.
 Admission of a waiting start is unchanged: it reruns `work_scope_overlaps` over live reservations,
 so a released path is free to the next `agentscm_start`, and no queue holds it. A release only
-shrinks the caller's own scope, so it never moves a file another live Work holds. The overlap
-epoch trigger bumps `overlap_epoch` when the scope changes, so overlap consents on this Work are
-invalidated; this is deliberately conservative. Like `prune_participants` it is excluded from the
+shrinks the caller's own scope, so it never moves a file another live Work holds. Like `prune_participants` it is excluded from the
 operational projection's `remedies`, and its event is not a lifecycle or outcome change.
 
 Reopen requires a session, generation, `expected_updated_seq`, `operation_id` and reason, and always
