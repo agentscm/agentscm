@@ -5572,8 +5572,8 @@ mod tests {
         let post = json!({"hook_event_name": "PostToolUse", "session_id": "s"});
         assert_eq!(run(deny("r"), &post), bare);
         // Before a tool, every deny the Hub sends is kept: the Hub alone decides how often a
-        // repeat is refused (once per hold for a contested file, every time for an unlinked edit
-        // or lapsed hold), so a change of holder is refused again.
+        // repeat is refused (once for undeclared work, every time for an unlinked edit or
+        // checkout conflict).
         let first = pre("s", json!({"file_path": "a.rs"}));
         assert_eq!(run(deny("r"), &first), deny("r"));
         assert_eq!(run(deny("r"), &first), deny("r"));

@@ -38,7 +38,7 @@ use super::session::{
 use super::session_waiting::{QuestionSnapshot, WaitReason, Waiting, holder};
 use super::store::{Principal, Store, agent_token_digest, unix_now};
 use super::work::{Briefing, WorkItem, WorkOverview, WorkOverviewQuery, WorkState};
-use super::work_lifecycle::{CallPhase, EDIT_UNLINKED, WORK_UNDECLARED};
+use super::work_lifecycle::{EDIT_UNLINKED, WORK_UNDECLARED};
 use super::{HubError, HubState};
 use crate::third_party::{THIRD_PARTY_REPORT, THIRD_PARTY_TEXT, ThirdPartyText};
 
@@ -131,9 +131,8 @@ enum Kind {
     /// The person typed a prompt in this session: delivers pending requests, writes nothing.
     Prompt,
     Check,
-    /// Any other tool call: renews the lead session's lease, writes nothing else, says nothing.
-    /// A shell call's start and end keep the lease live while it runs.
-    Activity(CallPhase),
+    /// Any other tool call: touches the session so its liveness stays current.
+    Activity,
     /// The session stopped to wait for its person, or on its own background work; its next call
     /// ends the wait. Writes nothing to the store and says nothing.
     Waiting(WaitReason),
@@ -209,8 +208,9 @@ struct Call {
     /// What the hook client observed a shell call do to the working tree, on the call that ends
     /// it. Never more than the client's word: another process may have changed the same files.
     observed: Option<Observed>,
-    /// How an otherwise silent tool call tells a lead its hold lapsed, where the host's event
-    /// takes added context (`PreToolUse` and `PostToolUse` of the hosts that send those names).
+    /// How an otherwise silent tool-activity call carries text (such as shell observation), where
+    /// the host's event takes added context (`PreToolUse` and `PostToolUse` of the hosts that send
+    /// those names).
     notice: Option<Shape>,
 }
 
@@ -935,8 +935,8 @@ async fn hook(
         }
     }
     record_hook_ms(u32::try_from(started.elapsed().as_millis()).unwrap_or(u32::MAX));
-    // A lapse notice is the only text an otherwise silent tool call carries.
-    if matches!(call.kind, Kind::Activity(_))
+    // Shell observation is the only text an otherwise silent tool-activity call carries.
+    if matches!(call.kind, Kind::Activity)
         && outcome.status == "fyi"
         && let Some(shape) = call.notice
     {
@@ -1333,8 +1333,8 @@ impl Call {
         }
     }
 
-    /// These tool events take added context on every host that sends them by these names, so a
-    /// lapse notice can ride on them.
+    /// These tool events take added context on every host that sends them by these names, so an
+    /// observation or activity note can ride on them.
     fn noticed(mut self, event: &str) -> Self {
         let event = match event {
             "PreToolUse" => "PreToolUse",
@@ -1600,7 +1600,7 @@ impl Call {
     fn ends_wait(&self) -> Option<(&str, bool)> {
         let all = match self.kind {
             Kind::Start | Kind::Prompt | Kind::Done => true,
-            Kind::Check | Kind::Activity(_) => false,
+            Kind::Check | Kind::Activity => false,
             Kind::Ignore
             | Kind::Waiting(_)
             | Kind::Questions
@@ -1778,10 +1778,9 @@ impl Call {
                 }
                 Ok(Outcome::clean())
             }
-            Kind::Activity(phase) => {
-                // Best effort and silent: the touch renews the session's own leases, and a
-                // failure must not disturb the agent. An unnamed session renews nothing.
-                let mut lapsed = None;
+            Kind::Activity => {
+                // Best effort and silent: touches the session, and a failure must not disturb
+                // the agent.
                 if self.session.is_some() {
                     let principal = authenticate(state, token, repo).await?;
                     self.note_subagents_guarded(state, &principal, incarnation.as_deref())
@@ -1797,40 +1796,19 @@ impl Call {
                     };
                     let id = principal.token_id.clone();
                     let fence = incarnation.clone();
-                    let found = blocking(state, move || {
+                    blocking(state, move || {
                         store.session_activity_with_transport(
                             &id,
                             &heartbeat,
-                            phase,
                             fence.as_deref(),
                             unix_now(),
                         )
                     })
                     .await
                     .map_err(reason)?;
-                    // Once per lapse, to the lead itself: a subagent's context ends with it.
-                    lapsed = found.filter(|text| {
-                        !self.child
-                            && self.notice.is_some()
-                            && first_note(format!("lapse\0{}\0{text}", principal.token_id))
-                    });
                 }
-                // Only a shell call's end that could not observe its changes, or a lapse the
-                // lead has not been told of, says anything.
-                let mut outcome = Outcome::advice(self.observed_line());
-                if let Some(text) = lapsed {
-                    let text = text.replace("when this was refused", "at this tool call");
-                    outcome.text = format!(
-                        "{}AgentSCM: this session's hold lapsed, so its next edit is refused until it holds the Work again. {text}",
-                        if outcome.text.is_empty() {
-                            String::new()
-                        } else {
-                            format!("{}\n", outcome.text)
-                        }
-                    );
-                    outcome.status = "fyi";
-                }
-                Ok(outcome)
+                // Only a shell call's end that could not observe its changes says anything.
+                Ok(Outcome::advice(self.observed_line()))
             }
             Kind::Questions | Kind::QuestionsUnavailable => {
                 let principal = authenticate(state, token, repo).await?;
@@ -1952,7 +1930,6 @@ impl Call {
                         store.session_activity_with_transport(
                             &id,
                             &ended,
-                            CallPhase::End,
                             fence.as_deref(),
                             unix_now(),
                         )
@@ -2032,42 +2009,8 @@ impl Call {
                         *delivered = Some((principal.clone(), session, page));
                         advice
                     }
-                    Err(error)
-                        if matches!(&error, HubError::Invalid(_))
-                            || matches!(&error, HubError::Rejected(rejection) if rejection.code() == ErrorCode::LeaseLapsed) =>
-                    {
-                        let envelope = reason(error);
-                        let text = if envelope.code == "lease_lapsed" {
-                            let detail = &envelope.message;
-                            let child = if self.child {
-                                " You are a subagent: do not start or take over Work from here; tell your parent, which holds the claim."
-                            } else {
-                                ""
-                            };
-                            if applied {
-                                // The change is made; the advice to hold the scope first is for
-                                // the next one.
-                                let detail = detail
-                                    .replace(
-                                        "Hold it again before editing",
-                                        "Hold it again before the next change",
-                                    )
-                                    .replace(
-                                        "request fresh admission before editing",
-                                        "request fresh admission before the next change",
-                                    )
-                                    .replace("when this was refused", "when this change was made");
-                                format!(
-                                    "{observed}\nAgentSCM: {detail}{child} No new file intent was announced."
-                                )
-                            } else {
-                                format!(
-                                    "AgentSCM: {detail}{child} {NO_BYPASS} No new file intent was announced."
-                                )
-                            }
-                        } else {
-                            self.unlinked_refusal(None)
-                        };
+                    Err(HubError::Invalid(_)) => {
+                        let text = self.unlinked_refusal(None);
                         return Ok(Outcome {
                             deny: self.deny.then(|| text.clone()),
                             owner_notices: Vec::new(),
@@ -2858,15 +2801,6 @@ pub fn is_in_flight_tool(tool: &str) -> bool {
         )
 }
 
-/// The activity phase of a tool event: bounded long calls start before and end after running.
-fn phase(tool: &str, before: bool) -> CallPhase {
-    match (is_in_flight_tool(tool), before) {
-        (false, _) => CallPhase::Tick,
-        (true, true) => CallPhase::Start,
-        (true, false) => CallPhase::End,
-    }
-}
-
 /// The files a tool call edits: patch headers for `apply_patch`, else the first path field.
 fn edit_paths<'a>(tool: &str, input: &'a Value) -> Vec<&'a str> {
     if tool.eq_ignore_ascii_case("apply_patch")
@@ -2975,22 +2909,19 @@ fn pascal(agent: Agent, v: &Value, scope: &Scope) -> Call {
             } else {
                 "PostToolUseFailure"
             };
-            call(Kind::Activity(CallPhase::End), Shape::Silent)
+            call(Kind::Activity, Shape::Silent)
                 .launched(&v["subagent"])
                 .noticed(event)
                 .observed_shell(event, v.get("observed"))
         }
         Some("PostToolUseFailure") if is_in_flight_tool(tool) => {
-            call(Kind::Activity(CallPhase::End), Shape::Silent)
+            call(Kind::Activity, Shape::Silent)
         }
         // The call that started a subagent says which one and what for; nothing else of a tool
         // call's input or result is read.
-        Some(event @ ("PreToolUse" | "PostToolUse")) => call(
-            Kind::Activity(phase(tool, event == "PreToolUse")),
-            Shape::Silent,
-        )
-        .launched(&v["subagent"])
-        .noticed(event),
+        Some(event @ ("PreToolUse" | "PostToolUse")) => call(Kind::Activity, Shape::Silent)
+            .launched(&v["subagent"])
+            .noticed(event),
         Some(event @ ("SubagentStart" | "SubagentStop")) if v.get("agent_id").is_some() => {
             let mut call = call(Kind::Subagent, Shape::Silent);
             call.stopped = event == "SubagentStop";
@@ -3070,10 +3001,7 @@ fn copilot(v: &Value, scope: &Scope) -> Call {
                 .deny()
                 .paths(edit_paths(tool, &args), scope)
         }
-        Some(tool) => call(
-            Kind::Activity(phase(tool, v.get("toolResult").is_none())),
-            Shape::Silent,
-        ),
+        Some(_) => call(Kind::Activity, Shape::Silent),
         None if v.get("reason").is_some() => call(Kind::Done, Shape::Silent),
         None if v.get("source").is_some() || v.get("initialPrompt").is_some() => {
             call(Kind::Start, Shape::Camel)
@@ -3091,14 +3019,12 @@ fn cursor(v: &Value, scope: &Scope) -> Call {
         "sessionStart" => call(Kind::Start, Shape::Snake),
         // No non-blocking context field before a tool runs: the check waits for postToolUse.
         // Cursor reports no tool start, so its calls only renew.
-        _ if CURSOR_PERMISSION_EVENTS.contains(&event) => {
-            call(Kind::Activity(CallPhase::Tick), Shape::Allow)
-        }
+        _ if CURSOR_PERMISSION_EVENTS.contains(&event) => call(Kind::Activity, Shape::Allow),
         "postToolUse" if is_edit(tool) => {
             let input = v.get("tool_input").unwrap_or(&Value::Null);
             call(Kind::Check, Shape::Snake).paths(edit_paths(tool, input), scope)
         }
-        "postToolUse" => call(Kind::Activity(CallPhase::Tick), Shape::Silent),
+        "postToolUse" => call(Kind::Activity, Shape::Silent),
         // Cursor reports no permission prompt or question, only the end of a turn. Its client
         // says how the turn's last reply ended where Cursor named that reply; a turn that asked
         // its person nothing is read, not answered, as in `pascal`.
@@ -3131,11 +3057,7 @@ fn generic(v: &Value, scope: &Scope) -> Call {
     let kind = match str_at(v, "event") {
         Some("start") => Kind::Start,
         Some("check") => Kind::Check,
-        Some("activity") => Kind::Activity(match str_at(v, "phase") {
-            Some("start") => CallPhase::Start,
-            Some("end") => CallPhase::End,
-            _ => CallPhase::Tick,
-        }),
+        Some("activity") => Kind::Activity,
         Some("waiting") => match str_at(v, "reason").and_then(WaitReason::from_code) {
             // Only a client that judged the turn's whole last message says it asked nothing:
             // that turn is read, not answered. A client that says nothing is shown as before.
@@ -3304,11 +3226,7 @@ mod tests {
         ] {
             assert!(is_in_flight_tool(tool));
             assert!(!is_shell_tool(tool));
-            for (event, phase) in [
-                ("PreToolUse", CallPhase::Start),
-                ("PostToolUse", CallPhase::End),
-                ("PostToolUseFailure", CallPhase::End),
-            ] {
+            for event in ["PreToolUse", "PostToolUse", "PostToolUseFailure"] {
                 for agent in [Agent::Claude, Agent::Codex] {
                     let call = parse(
                         agent,
@@ -3317,7 +3235,7 @@ mod tests {
                             "observed":{"outcome":"changed","paths":["a.rs"]}
                         }),
                     );
-                    assert_eq!(call.kind, Kind::Activity(phase), "{tool} {event}");
+                    assert_eq!(call.kind, Kind::Activity, "{tool} {event}");
                     assert!(call.observed.is_none());
                     assert!(call.paths.is_empty());
                 }
@@ -3328,7 +3246,7 @@ mod tests {
                     "hook_event_name":"postToolUse","conversation_id":"s","tool_name":tool
                 }),
             );
-            assert_eq!(cursor.kind, Kind::Activity(CallPhase::Tick));
+            assert_eq!(cursor.kind, Kind::Activity);
         }
         assert!(!is_in_flight_tool("unknown_delegation"));
         assert!(!is_in_flight_tool("collaboration.spawn_agent"));
@@ -3521,7 +3439,7 @@ mod tests {
             json!({}),
             json!({"outcome":"changed","paths":["/x"],"truncated":false}),
         );
-        assert_eq!(call.kind, Kind::Activity(CallPhase::End));
+        assert_eq!(call.kind, Kind::Activity);
         assert!(
             call.observed_line().contains("(invalid)"),
             "{}",
@@ -3856,7 +3774,7 @@ mod tests {
         stale.freshness = ClaimStatus::Stale;
         stale.needs_you = false;
         stale.recipient.kind = RecipientKind::None;
-        stale.operational.reservation.status = ReservationStatus::Lapsed;
+        stale.operational.reservation.status = ReservationStatus::None;
         stale.reconciliation = Some(StatusReconciliation {
             current: false,
             declaration_seq: 1,
@@ -4179,18 +4097,12 @@ mod tests {
             Agent::Claude,
             &json!({"hook_event_name": "PreToolUse", "tool_name": "Bash", "cwd": "/r"}),
         );
-        assert_eq!(
-            (bash.kind, bash.shape),
-            (Kind::Activity(CallPhase::Start), Shape::Silent)
-        );
+        assert_eq!((bash.kind, bash.shape), (Kind::Activity, Shape::Silent));
         let post = parse(
             Agent::Codex,
             &json!({"hook_event_name": "PostToolUse", "session_id": "s", "tool_name": "apply_patch"}),
         );
-        assert_eq!(
-            (post.kind, post.shape),
-            (Kind::Activity(CallPhase::Tick), Shape::Silent)
-        );
+        assert_eq!((post.kind, post.shape), (Kind::Activity, Shape::Silent));
         let bash_done = parse(
             Agent::Claude,
             &json!({"hook_event_name": "PostToolUse", "session_id": "s", "tool_name": "Bash"}),
@@ -4199,7 +4111,7 @@ mod tests {
         // either an after-the-fact check or an end that says it could not tell.
         assert_eq!(
             (bash_done.kind, bash_done.shape, bash_done.observed),
-            (Kind::Activity(CallPhase::End), Shape::Silent, None)
+            (Kind::Activity, Shape::Silent, None)
         );
         let shell_end = |agent, event: &str, tool: &str, observed: Value| {
             parse(
@@ -4232,7 +4144,7 @@ mod tests {
         assert_eq!(
             (failed.kind, failed.shape, failed.observed),
             (
-                Kind::Activity(CallPhase::End),
+                Kind::Activity,
                 Shape::Hook("PostToolUseFailure"),
                 Some(Observed::Unknown("git_failed"))
             )
@@ -4243,10 +4155,7 @@ mod tests {
             Agent::Claude,
             &json!({"hook_event_name": "PostToolUseFailure", "session_id": "s", "tool_name": "Bash"}),
         );
-        assert_eq!(
-            (quiet.kind, quiet.shape),
-            (Kind::Activity(CallPhase::End), Shape::Silent)
-        );
+        assert_eq!((quiet.kind, quiet.shape), (Kind::Activity, Shape::Silent));
         let other = parse(
             Agent::Claude,
             &json!({"hook_event_name": "PostToolUseFailure", "tool_name": "Read"}),
@@ -4259,23 +4168,20 @@ mod tests {
             "Read",
             json!({"outcome": "changed", "paths": ["a.rs"]}),
         );
-        assert_eq!(
-            (read.kind, read.observed),
-            (Kind::Activity(CallPhase::Tick), None)
-        );
+        assert_eq!((read.kind, read.observed), (Kind::Activity, None));
         let cursor_pre = parse(
             Agent::Cursor,
             &json!({"hook_event_name": "preToolUse", "tool_name": "Write"}),
         );
         assert_eq!(
             (cursor_pre.kind, cursor_pre.shape),
-            (Kind::Activity(CallPhase::Tick), Shape::Allow)
+            (Kind::Activity, Shape::Allow)
         );
         let cursor_post = parse(
             Agent::Cursor,
             &json!({"hook_event_name": "postToolUse", "tool_name": "Shell"}),
         );
-        assert_eq!(cursor_post.kind, Kind::Activity(CallPhase::Tick));
+        assert_eq!(cursor_post.kind, Kind::Activity);
         let camel_pre = parse(
             Agent::Copilot,
             &json!({"sessionId": "s", "cwd": "/r", "toolName": "edit",
@@ -4297,7 +4203,7 @@ mod tests {
             Agent::Copilot,
             &json!({"sessionId": "s", "toolName": "bash"}),
         );
-        assert_eq!(camel_bash.kind, Kind::Activity(CallPhase::Start));
+        assert_eq!(camel_bash.kind, Kind::Activity);
         assert!(claude.deny && !cursor_pre.deny);
         // Without a tool or reason, a Copilot event is a start only when it says how it began.
         let camel = |v| parse(Agent::Copilot, &v).kind;
@@ -4329,7 +4235,7 @@ mod tests {
                 "toolArgs": {"path": "/r/a.rs"}}),
         );
         // The check ran on preToolUse; a second one would use up the dedupe, so it is activity.
-        assert_eq!(camel_post.kind, Kind::Activity(CallPhase::Tick));
+        assert_eq!(camel_post.kind, Kind::Activity);
         let bad_session = parse(
             Agent::Codex,
             &json!({"hook_event_name": "SessionStart", "session_id": "a\nb"}),
@@ -4347,15 +4253,12 @@ mod tests {
             Agent::Generic,
             &json!({"event": "activity", "agent": "gemini", "session": "s"}),
         );
-        assert_eq!(
-            (tick.kind, tick.shape),
-            (Kind::Activity(CallPhase::Tick), Shape::Generic)
-        );
+        assert_eq!((tick.kind, tick.shape), (Kind::Activity, Shape::Generic));
         let shell = parse(
             Agent::Generic,
             &json!({"event": "activity", "phase": "end", "agent": "gemini", "session": "s"}),
         );
-        assert_eq!(shell.kind, Kind::Activity(CallPhase::End));
+        assert_eq!(shell.kind, Kind::Activity);
         let unreadable = Call::parse(Agent::Claude, b"[1]", None);
         assert_eq!(unreadable.shape, Shape::Unreadable);
         assert!(matches!(

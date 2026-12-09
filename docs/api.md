@@ -193,21 +193,18 @@ GitHub cannot be read. A refused move changes nothing.
 
 ## Hub: Work recovery
 
-The same recovery service for agents and people. A preview never writes; every apply re-checks
+Person recovery routes for web sessions. A preview never writes; every apply re-checks
 identity, permission, generation and `updated_seq` in its own transaction. See
 [stand-up](standup.md#recover-stuck-work).
 
 | Route | Caller | Effect |
 |---|---|---|
-| `POST /v1/hub/standup/recovery` | Agent or read-only bearer token | Body `RecoveryQuery` (`work_id`, `paths`, `after`, `limit`, `session`, all optional): the owner's unfinished Work page, live holds over the paths, resumable Work, typed remedies (including `prune_participants`) and per-Work `findings` (`kind`, `evidence`, `complete`, optional `proposed` and `pull_request`; kinds `lapsed_hold`, `abandoned_session`, `orphaned_requests`, `contradictory_blocker`, `participant_cap` and `hidden_hold`, a live hold that a merged pull request hides, report-only and naming the pull request when the stage read shows it merged, and `no_pr_link`, report-only, for retained Work known to have no pull request link, and `issue_completed`, for retained Work whose issue was closed as completed after it began, and `quiet_week`, for retained Work quiet for 7 days with no pull request open or merged and no issue closed as completed, proposing `abandon`). `all_owners` is refused here |
-| `POST /v1/hub/standup/recovery/preview` | Agent or read-only bearer token | Body `work_id`, `remedy`, optional `session`, `scope` (handover) and `superseded_by` (supersede): effects, fences and the apply call |
 | `POST /v1/hub/standup/work-transitions` | Writable agent token | Body `session` and up to 25 `items`; one outcome per item. An item may carry `participants` (`token`, `session`) for `prune_participants` or `paths` for `release_paths` |
 | `POST /v1/hub/session/work/recovery` | Web sign-in with CSRF | The person's inspection in `repository`: their own Work, anyone's by `work_id` as a Hub administrator. Optional `all_owners: true`, for a Hub administrator only and not with `work_id`, pages every owner's unfinished Work; others get 400 "only a Hub administrator can inspect every owner's Work" |
 | `POST /v1/hub/session/work/recovery/preview` | Web sign-in with CSRF | The person's preview; `repository`, `work_id`, `remedy`, optional `scope` and `superseded_by` |
 | `POST /v1/hub/session/work/transitions` | Web sign-in with CSRF | The person's batch: `repository` and up to 25 `items`; an item may carry `participants` for `prune_participants` or `paths` for `release_paths` |
 
-MCP exposes the same service as `agentscm_work_recovery`, `agentscm_work_recovery_preview` and
-`agentscm_work_transitions`.
+MCP exposes `agentscm_work_transitions` for agent transition batches.
 
 ## Hub retention
 
@@ -718,12 +715,12 @@ A later Hub can also add a value to a reply field that takes one of a set of val
 | Client | With a value it does not know |
 |---|---|
 | A command that prints the reply as JSON (`--json`, `work start`, `work transitions`, `promise`) | Prints the reply as the Hub sent it. `work start` also exits non-zero when `item.state` is unknown, because the claim is not confirmed |
-| `work status`, `work recovery` and `skill status` as text | Print the reply as JSON, and on standard error name the field and the value |
+| `work status` and `skill status` as text | Print the reply as JSON, and on standard error name the field and the value |
 | A client that acts on the whole reply (managed Work, change capture, agent tasks, the hosted workflow client) | Stops with an error that names the field and the value |
 
 If you write your own client, do the same: ignore a field you do not know, and treat a value you do not know as unknown.
 
-This applies to `agentscm` from the release that adds this section. An `agentscm` installed before it reads replies strictly, and `work status`, `work start` and `work recovery` fail there when a reply has a field they do not know.
+This applies to `agentscm` from the release that adds this section. An `agentscm` installed before it reads replies strictly, and `work status` and `work start` fail there when a reply has a field they do not know.
 
 ## Hub errors
 
@@ -745,8 +742,8 @@ Per-code keys that already existed (`current_seq` on `work_checkpoint_sequence_c
 `overlaps`, `preflight` and `coordination_request` payloads, `limit` on `work_storage_capacity`)
 stay where they were. An untyped internal `Invalid` reason is never forwarded over HTTP: the
 caller gets `invalid_request` with `fields` when a request field can be named, and the cause goes
-to the Hub log with the reference. Session, lead-session and lease refusals are typed
-(`session_required`, `lead_session_mismatch`, `lease_lapsed`) and keep their messages. A caller with
+to the Hub log with the reference. Session and lead-session refusals are typed
+(`session_required`, `lead_session_mismatch`) and keep their messages. A caller with
 no valid token always gets the same `unauthorized` body, and an unknown resource and one the caller
 cannot see both answer `not_found`; another owner's session, Work or token never appears in an
 error (the viewer rules in [session privacy](hub.md) are applied before the error is built).
@@ -791,7 +788,6 @@ An incomplete catch-up continuation returns `catchup_continuation_incomplete`. S
 | `work_checkpoint_sequence_conflict` | 409 | no | `inspect_work` |
 | `session_required` | 400 | no | `start_session` |
 | `lead_session_mismatch` | 400 | no | `inspect_work` |
-| `lease_lapsed` | 400 | no | `inspect_work` |
 | `not_your_agent` | 403 | no | `ask_owner` |
 | `not_your_work` | 403 | no | `ask_owner` |
 | `login_failed` | 400 | no | `sign_in` |

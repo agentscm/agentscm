@@ -298,9 +298,6 @@ pub struct WorkCheckpointResult {
     pub item: WorkItem,
     /// The immutable commit identity for the requested operation.
     pub receipt: CheckpointReceipt,
-    /// Lapsed holds a scope change took the scope of.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub reclaimed: Vec<ReclaimedHold>,
     /// Overlapping live Work found when updating scope (advisory).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub overlaps: Vec<WorkScopeOverlap>,
@@ -369,18 +366,6 @@ pub fn delivery_cuts(
     (event, raised(old_merge_floor, new_merge_floor))
 }
 
-/// A lapsed hold whose scope an admission took. Its lead's branch may hold edits it never pushed;
-/// the Hub cannot see them.
-#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
-#[serde(deny_unknown_fields)]
-pub struct ReclaimedHold {
-    pub work_id: String,
-    pub lead_agent: String,
-    pub branch: Option<String>,
-    pub lapsed_at: i64,
-    pub notice: String,
-}
-
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct WorkStartResult {
@@ -398,9 +383,6 @@ pub struct WorkStartResult {
     pub coordination_request: Option<CoordinationRequest>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub preflight: Option<WorkPreflightResult>,
-    /// Lapsed holds this admission took the scope of.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub reclaimed: Vec<ReclaimedHold>,
     /// Overlapping live Work found when admitting or re-admitting this Work (advisory).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub overlaps: Vec<WorkScopeOverlap>,

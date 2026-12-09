@@ -1772,30 +1772,18 @@ pub trait Store: Send + Sync + std::any::Any {
     /// Whether this token's unnamed `default` session is bound to one native hook session, so
     /// edit hooks link Work led by `default` to that one conversation's edits only.
     fn default_session_bound(&self, token: &str) -> Result<bool>;
-    /// A tool call a hook reported that is not an edit check: a touch of the session, which
-    /// renews its leases, and for a shell call the start or end that keeps them live while it
-    /// runs, up to the in-flight cap. Returns the `LEASE_LAPSED` text the session's next edit
-    /// would meet when the hold of Work it leads has lapsed, so the hook can say so first.
-    fn session_activity(
-        &self,
-        token: &str,
-        call: &SessionCall,
-        phase: super::work_lifecycle::CallPhase,
-        now: i64,
-    ) -> Result<Option<String>> {
-        self.session_activity_with_transport(token, call, phase, None, now)
+    /// A tool call a hook reported that is not an edit check: touches the session so its
+    /// liveness stays current.
+    fn session_activity(&self, token: &str, call: &SessionCall, now: i64) -> Result<()> {
+        self.session_activity_with_transport(token, call, None, now)
     }
     fn session_activity_with_transport(
         &self,
         token: &str,
         call: &SessionCall,
-        phase: super::work_lifecycle::CallPhase,
         incarnation: Option<&str>,
         now: i64,
-    ) -> Result<Option<String>>;
-    /// Records that the Hub's clock reads `now`. After a gap longer than a lease since the last
-    /// observation, every reservation that was live then gets one lease of grace.
-    fn observe_lease_clock(&self, now: i64) -> Result<()>;
+    ) -> Result<()>;
     fn work_briefing(&self, token: &str, query: &BriefingQuery, now: i64) -> Result<Briefing>;
     /// Side-effect-free current page for hooks and implicit contexts; never ackable, with an
     /// isolated explicit subscriber/session cursor.

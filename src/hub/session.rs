@@ -51,7 +51,7 @@ pub struct SessionCall {
     /// Files to add (repo-relative; no `dir/**`). May be empty: a pure heartbeat.
     pub paths: Vec<String>,
     /// The caller runs before an edit and can refuse it (used for `WORK_UNDECLARED`,
-    /// `LEASE_LAPSED`, `EDIT_UNLINKED`, and checkout conflicts; live and stale holds never refuse).
+    /// `EDIT_UNLINKED` and checkout conflicts; live and stale holds never refuse).
     pub deny: bool,
     /// The caller can show the reply's text to the agent; handoffs are delivered only then.
     pub report: bool,

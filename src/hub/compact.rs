@@ -282,7 +282,7 @@ pub(super) fn start_work(work: &super::work::WorkStartResult) -> Value {
         "conflict": work.conflict.as_ref().map(conflict),
         "coordination_request": work.coordination_request.as_ref().map(coordination),
         "preflight": work.preflight.as_ref().map(preflight),
-        "reclaimed": work.reclaimed, "holder_intents": work.holder_intents});
+        "holder_intents": work.holder_intents});
     if !work.overlaps.is_empty() {
         value["overlaps"] = json!(
             work.overlaps

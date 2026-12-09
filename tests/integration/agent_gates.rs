@@ -396,13 +396,6 @@ const REGISTER: &[Gate] = &[
                  reads the others in the MCP instructions (comment)",
     },
     Gate {
-        file: "src/hub/work_lifecycle.rs",
-        item: "of",
-        agents: "cursor",
-        reason: "host limit: Cursor reports edits only after the call (docs/agents.md, Edit \
-                 check)",
-    },
-    Gate {
         file: "src/message_wait.rs",
         item: "can_wait",
         agents: "copilot",

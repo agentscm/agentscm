@@ -758,18 +758,7 @@ fn start_claim_conflicts_keep_json_and_exit_nonzero() {
             .revoke_agent_token(&first_client.token_id)
             .unwrap()
     );
-    // A revoked lead token no longer renews, but another owner waits for the lease to lapse.
-    conflict_result(
-        &second_client.start(&request.to_string()),
-        WorkConflictKind::ClaimHeld,
-    );
-    hub.sqlite()
-        .execute(
-            "UPDATE hub_work_items SET reservation_expires_at = ?2 WHERE id = ?1",
-            rusqlite::params![first_result.item.id, unix_now() - 1],
-        )
-        .unwrap();
-    hub.store.observe_lease_clock(unix_now()).unwrap();
+    // Revoking the lead token makes the claim stale, so takeover is offered (requiring generation).
     let stale = conflict_result(
         &second_client.start(&request.to_string()),
         WorkConflictKind::StaleTakeoverRequired,
@@ -1068,7 +1057,7 @@ fn shared_status_cli_has_text_and_json_without_generated_prose() {
 }
 
 #[test]
-fn recovery_cli_inspects_previews_and_applies_a_batch_with_per_item_outcomes() {
+fn transitions_cli_applies_a_batch_with_per_item_outcomes_and_recovery_subcommands_are_retired() {
     let hub = Hub::start();
     let client = hub.bound_client(902, "synthetic-recovery-owner", 101);
     let started = client.start(r#"{"request_key":"recover-cli","title":"Obsolete task","session":"old-session","scope":["src/old.rs"]}"#);
@@ -1086,59 +1075,18 @@ fn recovery_cli_inspects_previews_and_applies_a_batch_with_per_item_outcomes() {
             .output()
             .unwrap()
     };
-    // Text and JSON inspection, with the live hold over the path listed exactly.
-    let text = run(&[
-        "work",
-        "recovery",
-        "--session",
-        "new-session",
-        "--path",
-        "src/old.rs",
-    ]);
-    assert!(text.status.success(), "{text:?}");
-    let text = String::from_utf8(text.stdout).unwrap();
-    assert!(text.starts_with("AgentSCM recovery: 1 active"), "{text}");
-    assert!(
-        text.contains(&format!("conflict {id} on src/old.rs")),
-        "{text}"
-    );
-    let json = run(&["work", "recovery", "--json", "--session", "new-session"]);
-    assert!(json.status.success(), "{json:?}");
-    let page: serde_json::Value = serde_json::from_slice(&json.stdout).unwrap();
-    assert_eq!(page["work"][0]["work_id"], id.as_str());
-    assert_eq!(page["work"][0]["standing"], "owner");
-
-    let preview = run(&[
-        "work",
-        "recovery-preview",
-        "--work-id",
-        &id,
-        "--remedy",
-        "release",
-        "--session",
-        "new-session",
-    ]);
-    assert!(preview.status.success(), "{preview:?}");
-    let preview: serde_json::Value = serde_json::from_slice(&preview.stdout).unwrap();
-    assert_eq!(preview["permitted"], true);
-    assert_eq!(preview["effects"]["follow_up"]["unfinished"], true);
-    let unknown = run(&[
-        "work",
-        "recovery-preview",
-        "--work-id",
-        &id,
-        "--remedy",
-        "steal",
-    ]);
-    assert!(!unknown.status.success());
+    for retired in ["recovery", "recovery-preview", "repair"] {
+        let out = run(&["work", retired]);
+        assert!(!out.status.success(), "work {retired} should be retired");
+    }
 
     // One item applies; a second with a stale fence is refused and the command exits non-zero.
     let batch = serde_json::json!({"session": "new-session", "items": [
-        {"work_id": id, "operation_id": "cli-release", "generation": preview["generation"],
-         "expected_updated_seq": preview["expected_updated_seq"], "transition": "release",
+        {"work_id": id, "operation_id": "cli-release", "generation": start.item.generation,
+         "expected_updated_seq": start.item.updated_seq, "transition": "release",
          "reason": "its session is gone"},
-        {"work_id": id, "operation_id": "cli-abandon", "generation": preview["generation"],
-         "expected_updated_seq": preview["expected_updated_seq"], "transition": "abandon",
+        {"work_id": id, "operation_id": "cli-abandon", "generation": start.item.generation,
+         "expected_updated_seq": start.item.updated_seq, "transition": "abandon",
          "reason": "stale read"}
     ]});
     let applied = client.request("transitions", &batch.to_string());
@@ -1156,56 +1104,6 @@ fn recovery_cli_inspects_previews_and_applies_a_batch_with_per_item_outcomes() {
         stderr.contains("1 of 2 transitions were not applied"),
         "{stderr}"
     );
-}
-
-#[test]
-fn repair_cli_plans_without_changing_and_applies_nothing_for_healthy_work() {
-    let hub = Hub::start();
-    let client = hub.bound_client(903, "synthetic-repair-owner", 101);
-    let started = client.start(
-        r#"{"request_key":"repair-cli","title":"Healthy task","session":"live-session","scope":["src/live.rs"]}"#,
-    );
-    assert!(started.status.success(), "{started:?}");
-    let run = |args: &[&str]| {
-        Command::new(env!("CARGO_BIN_EXE_agentscm"))
-            .args(args)
-            .env_clear()
-            .env("HOME", client.config.path())
-            .env("XDG_CONFIG_HOME", client.config.path())
-            .env("AGENTSCM_HUB_URL", &client.url)
-            .env("AGENTSCM_HUB_TOKEN_FILE", &client.token_file)
-            .output()
-            .unwrap()
-    };
-    let dry = run(&["work", "repair", "--json", "--session", "other-session"]);
-    assert!(dry.status.success(), "{dry:?}");
-    let report: serde_json::Value = serde_json::from_slice(&dry.stdout).unwrap();
-    assert_eq!(report["applied"], false);
-    assert_eq!(report["complete"], true);
-    assert_eq!(report["planned"], serde_json::json!([]));
-    assert_eq!(report["results"], serde_json::json!([]));
-    let text = run(&["work", "repair", "--session", "other-session"]);
-    assert!(text.status.success(), "{text:?}");
-    assert!(
-        String::from_utf8_lossy(&text.stdout).contains("Dry run: 0 planned, 0 skipped."),
-        "{text:?}"
-    );
-    let applied = run(&[
-        "work",
-        "repair",
-        "--apply",
-        "--json",
-        "--session",
-        "other-session",
-    ]);
-    assert!(applied.status.success(), "{applied:?}");
-    let report: serde_json::Value = serde_json::from_slice(&applied.stdout).unwrap();
-    assert_eq!(report["applied"], true);
-    assert_eq!(report["results"], serde_json::json!([]));
-    // The healthy Work still holds its claim.
-    let after = run(&["work", "recovery", "--json", "--session", "other-session"]);
-    let page: serde_json::Value = serde_json::from_slice(&after.stdout).unwrap();
-    assert_eq!(page["work"][0]["bucket"], "active");
 }
 
 #[test]

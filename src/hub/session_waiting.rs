@@ -28,8 +28,10 @@ use sha2::{Digest, Sha256};
 
 use super::onboarding::same_repository;
 use super::store::{ForgeIdentity, Principal, Store, User};
-use super::work_lifecycle::IN_FLIGHT_CAP_SECONDS;
 use super::{HubError, Result};
+
+/// Maximum duration (1 hour) an unseen running call or subagent is treated as in-flight.
+pub(super) const IN_FLIGHT_CAP_SECONDS: i64 = 60 * 60;
 
 /// A wait shorter than this is someone already at the keyboard, so it is never shown.
 pub const GRACE_SECONDS: i64 = 60;

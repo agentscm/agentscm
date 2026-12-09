@@ -10,7 +10,6 @@ use agentscm::hub::HubError;
 use agentscm::hub::session::SessionCall;
 use agentscm::hub::store::{self, ForgeIdentity, Store, mint_bound_agent_token, unix_now};
 use agentscm::hub::work::{CheckpointKind, WorkCheckpoint, WorkRole, WorkStart};
-use agentscm::hub::work_lifecycle::LEASE_SECONDS;
 use agentscm::hub::work_transition::{
     WorkTransitionActor, WorkTransitionKind, WorkTransitionRequest,
 };
@@ -22,8 +21,6 @@ use tempfile::TempDir;
 const REPO: &str = "acme/widgets";
 const REPOSITORY_ID: i64 = 101;
 const TTL: i64 = 3 * 86_400;
-/// A lead renews its lease at most this often.
-const RENEW_INTERVAL: i64 = 60;
 const AGENTS: usize = 2;
 /// Scopes by index: two disjoint folders and their parent, which overlaps both.
 const SCOPES: [&str; 3] = ["src/a/**", "src/b/**", "src/**"];
@@ -100,10 +97,7 @@ fn cmd() -> impl Strategy<Value = Cmd> {
 struct ModelWork {
     scope: usize,
     finished: bool,
-    /// The reservation is recorded, live or lapsed.
     held: bool,
-    renewed: i64,
-    expires: i64,
     generation: i64,
     seq: i64,
 }
@@ -116,11 +110,10 @@ struct Model {
 
 impl Model {
     fn live(&self, work: &ModelWork) -> bool {
-        work.held && work.expires > self.now
+        work.held
     }
 
-    /// The admission rule: Work may hold `scope` for `agent` unless another agent's live hold
-    /// overlaps it. A policy change between advisory overlap and exclusive locks changes only this.
+    /// The admission rule: Work overlaps if another agent holds an overlapping scope.
     fn admits(&self, agent: usize, scope: usize) -> bool {
         !self.works.iter().enumerate().any(|(other, work)| {
             other != agent
@@ -128,41 +121,6 @@ impl Model {
                     .as_ref()
                     .is_some_and(|work| self.live(work) && overlaps(work.scope, scope))
         })
-    }
-
-    /// An admission of `scope` takes it from every lapsed hold that overlaps it; returns their
-    /// agents. Taking a hold writes to that Work, so its `updated_seq` moves too.
-    fn admit(&mut self, agent: usize, scope: usize) -> Vec<usize> {
-        let now = self.now;
-        let mut reclaimed = Vec::new();
-        for (other, work) in self.works.iter_mut().enumerate() {
-            if let Some(work) = work
-                && other != agent
-                && work.held
-                && work.expires <= now
-                && overlaps(work.scope, scope)
-            {
-                work.held = false;
-                // Its old lead is fenced out.
-                work.generation += 1;
-                reclaimed.push(other);
-            }
-        }
-        reclaimed
-    }
-
-    /// The lead session's call renews its live, unfinished hold at most once a minute.
-    fn renew(&mut self, agent: usize) {
-        let now = self.now;
-        if let Some(work) = &mut self.works[agent]
-            && work.held
-            && !work.finished
-            && work.expires > now
-            && work.renewed <= now - RENEW_INTERVAL
-        {
-            work.renewed = now;
-            work.expires = work.expires.max(now + LEASE_SECONDS);
-        }
     }
 }
 
@@ -205,10 +163,10 @@ impl Db {
         })
     }
 
-    /// State, generation, updated_seq, reservation basis and expiry of one Work item, as stored.
+    /// State, generation, updated_seq, and reservation basis of one Work item, as stored.
     fn stored(&self, id: &str) -> Stored {
         let sql = format!(
-            "SELECT state, generation, updated_seq, reservation_basis, reservation_expires_at
+            "SELECT state, generation, updated_seq, reservation_basis
              FROM hub_work_items WHERE id = '{id}'"
         );
         let row: Vec<Option<String>> = if self.pg.is_some() {
@@ -230,7 +188,7 @@ impl Db {
             let conn =
                 rusqlite::Connection::open(self.url.strip_prefix("sqlite://").unwrap()).unwrap();
             conn.query_row(&sql, [], |row| {
-                (0..5)
+                (0..4)
                     .map(|i| {
                         Ok(match row.get::<_, rusqlite::types::Value>(i)? {
                             rusqlite::types::Value::Null => None,
@@ -249,7 +207,6 @@ impl Db {
             generation: int(1).unwrap(),
             seq: int(2).unwrap(),
             basis: row[3].clone(),
-            expires: int(4),
         }
     }
 }
@@ -260,7 +217,6 @@ struct Stored {
     generation: i64,
     seq: i64,
     basis: Option<String>,
-    expires: Option<i64>,
 }
 
 fn new_agent(store: &dyn Store, n: usize) -> Agent {
@@ -343,12 +299,9 @@ fn run(db: &Db, cmds: &[Cmd]) -> Vec<String> {
         now: unix_now(),
         ..Model::default()
     };
-    store.observe_lease_clock(model.now).unwrap();
     let mut trace = Vec::with_capacity(cmds.len());
     for (step, cmd) in cmds.iter().enumerate() {
         let now = model.now;
-        // Agents whose lapsed hold this step reclaimed: the store wrote to their Work.
-        let mut resync = Vec::new();
         let outcome = match *cmd {
             Cmd::Start { agent, scope } => {
                 if model.works[agent]
@@ -374,16 +327,12 @@ fn run(db: &Db, cmds: &[Cmd]) -> Vec<String> {
                         has_live_overlap,
                         "step {step}: {cmd:?} advisory overlaps mismatch"
                     );
-                    resync = model.admit(agent, scope);
-                    assert_eq!(result.reclaimed.len(), resync.len(), "step {step}");
                     a.work_id = Some(result.item.id.clone());
                     a.last = None;
                     model.works[agent] = Some(ModelWork {
                         scope,
                         finished: false,
                         held: true,
-                        renewed: now,
-                        expires: now + LEASE_SECONDS,
                         generation: result.item.generation,
                         seq: result.item.updated_seq,
                     });
@@ -429,7 +378,6 @@ fn run(db: &Db, cmds: &[Cmd]) -> Vec<String> {
                             w.seq = result.item.updated_seq;
                             w.generation = result.item.generation;
                             a.last = Some(Sent::Checkpoint(checkpoint));
-                            model.renew(agent);
                             "ok".to_owned()
                         }
                         Err(error) => {
@@ -486,13 +434,9 @@ fn run(db: &Db, cmds: &[Cmd]) -> Vec<String> {
                                         has_live_overlap,
                                         "step {step}: {cmd:?} advisory reopen overlaps mismatch"
                                     );
-                                    resync = model.admit(agent, work.scope);
-                                    assert_eq!(result.reclaimed.len(), resync.len(), "step {step}");
                                     let w = model.works[agent].as_mut().unwrap();
                                     w.finished = false;
                                     w.held = true;
-                                    w.renewed = now;
-                                    w.expires = now + LEASE_SECONDS;
                                 }
                                 WorkTransitionKind::Release => w.held = false,
                                 _ => {
@@ -561,22 +505,14 @@ fn run(db: &Db, cmds: &[Cmd]) -> Vec<String> {
                         now,
                     )
                     .unwrap();
-                model.renew(agent);
                 "touched".to_owned()
             }
             Cmd::Advance { minutes } => {
-                for _ in 0..minutes {
-                    model.now += 60;
-                    store.observe_lease_clock(model.now).unwrap();
-                }
+                model.now += minutes * 60;
                 "advanced".to_owned()
             }
         };
         trace.push(outcome);
-        for other in resync {
-            let id = agents[other].work_id.as_ref().unwrap();
-            model.works[other].as_mut().unwrap().seq = db.stored(id).seq;
-        }
         check(db, &model, &agents, step);
     }
     trace
@@ -603,13 +539,6 @@ fn check(db: &Db, model: &Model, agents: &[Agent], step: usize) {
             work.held,
             "step {step}: {stored:?} vs {work:?}"
         );
-        if work.held {
-            assert_eq!(
-                stored.expires,
-                Some(work.expires),
-                "step {step}: lease expiry"
-            );
-        }
         assert_eq!(stored.generation, work.generation, "step {step}");
         // A refused or replayed command leaves the sequence the model last saw.
         assert_eq!(stored.seq, work.seq, "step {step}: Work changed unseen");

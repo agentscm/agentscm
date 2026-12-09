@@ -169,7 +169,6 @@ pub(super) fn decide_issue_link_set(
                 event_seq: op.event_seq,
                 replayed: true,
             },
-            reclaimed: Vec::new(),
             overlaps: Vec::new(),
         })));
     }
@@ -232,7 +231,6 @@ impl IssueLinkWrite {
                     event_seq: seq,
                     replayed: false,
                 },
-                reclaimed: Vec::new(),
                 overlaps: Vec::new(),
             },
         ))

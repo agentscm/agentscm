@@ -91,8 +91,7 @@ src/skill_cli.rs let kind: EvidenceKind = serde_json::from_value(json!(args.kind
 # src/telemetry.rs: the telemetry config file
 src/telemetry.rs let config: Config = serde_json::from_slice(&bytes).map_err(|_| {
 
-# src/work_cli.rs: a command-line argument, the caller's request file, strict because it becomes a request
-src/work_cli.rs let remedy: RemedyKind = serde_json::from_value(json!(remedy)).map_err(|_| {
+# src/work_cli.rs: the caller's request file, strict because it becomes a request
 src/work_cli.rs serde_json::from_str(&text).map_err(|error| {
 
 # src/workflow_library.rs: rows of the local workflow library database, an action declaration

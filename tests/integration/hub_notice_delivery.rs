@@ -521,32 +521,13 @@ fn contract(database: &str) {
             .is_err()
     );
 
-    let expiring = reopened.notice_refresh(&token, &query, now + 901).unwrap();
-    let expiry = expiring
-        .notices
-        .iter()
-        .find(|notice| {
-            notice.source.kind == SourceKind::Operational
-                && notice.source.id == dependent.id
-                && notice.source.version.starts_with("reservation-expiring:")
-        })
-        .expect("a held reservation inside the warning window has one durable pointer");
-    let repeated = reopened.notice_refresh(&token, &query, now + 902).unwrap();
-    assert_eq!(
-        repeated
+    // Reservations carry no leases, so no reservation-expiring notice is created.
+    let refreshed = reopened.notice_refresh(&token, &query, now + 901).unwrap();
+    assert!(
+        refreshed
             .notices
             .iter()
-            .filter(|notice| notice.id == expiry.id)
-            .count(),
-        1,
-        "the same lease version is deduplicated"
-    );
-    assert!(
-        reopened
-            .notice_offer(&token, &ordinary, now + 1201)
-            .unwrap()
-            .is_none(),
-        "an observed expiration withdraws its warning instead of waking again"
+            .all(|notice| !notice.source.version.starts_with("reservation-expiring:"))
     );
 
     let source = NoticeSource {
@@ -1122,26 +1103,7 @@ fn ledger_history_and_terminal_contract(database: &str) {
         "pending overflow is explicit, never a truncated empty result"
     );
     assert!(store.notice_owner_pending(&reader, now).is_err());
-    // A hold its lead deliberately kept outlives its session; any other ends with it.
-    let item = store.work_get(&token, &dependent.id, now).unwrap().unwrap();
-    store
-        .work_transition(
-            &WorkTransitionActor::Agent { token: &token },
-            &WorkTransitionRequest {
-                work_id: item.id.clone(),
-                operation_id: "keep".into(),
-                generation: item.generation,
-                expected_updated_seq: item.updated_seq,
-                session: Some("dependent".into()),
-                transition: WorkTransitionKind::Retain,
-                reason: "keep the scope while away".into(),
-                superseded_by: None,
-                participants: Vec::new(),
-                paths: Vec::new(),
-            },
-            now,
-        )
-        .unwrap();
+    // Ending the session pauses its active Work and releases its reservation.
     let end = LifecycleEnd {
         session: "dependent".into(),
         incarnation: incarnation.clone(),
@@ -1190,15 +1152,6 @@ fn ledger_history_and_terminal_contract(database: &str) {
             .unwrap()
             .is_empty()
     );
-    let pending = store.notice_owner_pending(&reader, now + 3).unwrap();
-    assert!(
-        pending
-            .iter()
-            .any(|receipt| receipt.source.kind == SourceKind::Operational
-                && receipt.source.id == dependent.id
-                && receipt.terminal_at.is_some()),
-        "terminal recovery receipt remains durable despite lifetime history and pending overflow"
-    );
     let raised = |work: &str, at: i64| {
         store
             .notice_owner_pending(&reader, at)
@@ -1206,14 +1159,7 @@ fn ledger_history_and_terminal_contract(database: &str) {
             .iter()
             .any(|receipt| receipt.source.id == work)
     };
-    assert!(
-        !raised(
-            &dependent.id,
-            now + agentscm::hub::work_lifecycle::RETAIN_CAP_SECONDS + 60
-        ),
-        "a kept hold that lapsed asks nothing of its owner"
-    );
-    assert!(raised(&dependent.id, now + 3));
+    assert!(!raised(&dependent.id, now + 3));
     let item = store
         .work_get(&token, &dependent.id, now + 3)
         .unwrap()

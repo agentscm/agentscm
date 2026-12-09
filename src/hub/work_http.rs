@@ -55,8 +55,6 @@ pub fn routes() -> Router<HubState> {
         .route("/v1/hub/standup/checkpoint", post(checkpoint))
         .route("/v1/hub/standup/work-transition", post(work_transition))
         .route("/v1/hub/standup/work-transitions", post(work_transitions))
-        .route("/v1/hub/standup/recovery", post(recovery))
-        .route("/v1/hub/standup/recovery/preview", post(recovery_preview))
         .route("/v1/hub/standup/operational", get(operational_overview))
         .route(
             "/v1/hub/standup/work/{id}/operational",
@@ -299,22 +297,6 @@ impl OperationalFlag {
     }
 }
 
-/// `?reclaimed=1` asks for the lapsed holds an admission took the scope of, in `reclaimed`.
-/// Without it the response has no `reclaimed` key, so a strict older client decodes it unchanged,
-/// and an older Hub ignores the parameter.
-#[derive(serde::Deserialize)]
-pub(super) struct ReclaimedFlag {
-    reclaimed: Option<u8>,
-}
-
-impl ReclaimedFlag {
-    pub(super) fn requested(
-        flag: std::result::Result<Query<ReclaimedFlag>, QueryRejection>,
-    ) -> Result<bool, ApiError> {
-        parse_flag(flag.map_err(|_| ApiError::invalid())?.0.reclaimed)
-    }
-}
-
 fn parse_flag(value: Option<u8>) -> Result<bool, ApiError> {
     match value {
         None | Some(0) => Ok(false),
@@ -327,7 +309,6 @@ fn parse_flag(value: Option<u8>) -> Result<bool, ApiError> {
 #[derive(serde::Deserialize)]
 struct StartFlags {
     operational: Option<u8>,
-    reclaimed: Option<u8>,
     overlaps: Option<u8>,
     dependencies: Option<u8>,
     intent: Option<u8>,
@@ -428,14 +409,12 @@ async fn work_transition(
     State(state): State<HubState>,
     Authenticated(principal): Authenticated,
     flag: std::result::Result<Query<OperationalFlag>, QueryRejection>,
-    reclaimed: std::result::Result<Query<ReclaimedFlag>, QueryRejection>,
     overlaps: std::result::Result<Query<OverlapsFlag>, QueryRejection>,
     intent: std::result::Result<Query<IntentFlag>, QueryRejection>,
     JsonBody(request): JsonBody<WorkTransitionRequest>,
 ) -> Result<Json<WorkTransitionResult>, ApiError> {
     let intent = intent.map_err(|_| ApiError::invalid())?.0.requested()?;
     let operational = flag.map_err(|_| ApiError::invalid())?.0.requested()?;
-    let reclaimed = ReclaimedFlag::requested(reclaimed)?;
     let overlaps = OverlapsFlag::requested(overlaps)?;
     let store = state.store.clone();
     let result = blocking(&state, move || {
@@ -450,9 +429,6 @@ async fn work_transition(
         if operational && let Some(conflict) = &mut result.conflict {
             conflict.operational =
                 operational_for_overlaps(&*store, &principal.token_id, &conflict.overlaps, now)?;
-        }
-        if !reclaimed {
-            result.reclaimed.clear();
         }
         if intent {
             result.holder_intents = Some(work_intent::for_transition(
@@ -471,62 +447,6 @@ async fn work_transition(
     .await?;
     super::coordination_http::CHANGED.notify_waiters();
     Ok(Json(result))
-}
-
-/// What the token's owner can recover: a pure read that read-only tokens may make. Every
-/// remedy it lists for a read-only token is refused as `read_only`.
-async fn recovery(
-    State(state): State<HubState>,
-    Reader(principal): Reader,
-    JsonBody(query): JsonBody<super::work_recovery::RecoveryQuery>,
-) -> Result<Json<super::work_recovery::WorkRecoveryV1>, ApiError> {
-    let store = state.store.clone();
-    Ok(Json(
-        blocking(&state, move || {
-            let now = unix_now();
-            let mut recovery = super::work_recovery::inspect(
-                &*store,
-                &super::work_recovery::RecoveryCaller::Agent {
-                    token: &principal.token_id,
-                    session: query.session.as_deref(),
-                },
-                &query,
-                now,
-            )?;
-            super::merged_holds::annotate_conflicts(&*store, &principal, &mut recovery, now);
-            super::merged_holds::annotate_findings(
-                &*store,
-                &super::merged_holds::FindingsReader::Agent(&principal),
-                &mut recovery,
-                now,
-            );
-            Ok(recovery)
-        })
-        .await?,
-    ))
-}
-
-/// What one remedy would change and the exact call that applies it. Never writes.
-async fn recovery_preview(
-    State(state): State<HubState>,
-    Reader(principal): Reader,
-    JsonBody(request): JsonBody<super::work_recovery::RemedyPreviewRequest>,
-) -> Result<Json<super::work_recovery::RemedyPreviewV1>, ApiError> {
-    let store = state.store.clone();
-    Ok(Json(
-        blocking(&state, move || {
-            super::work_recovery::preview(
-                &*store,
-                &super::work_recovery::RecoveryCaller::Agent {
-                    token: &principal.token_id,
-                    session: request.session.as_deref(),
-                },
-                &request,
-                unix_now(),
-            )
-        })
-        .await?,
-    ))
 }
 
 /// Up to 25 transitions, each applied in its own transaction with its own outcome.
@@ -921,20 +841,18 @@ async fn start(
     JsonBody(mut request): JsonBody<WorkStart>,
 ) -> Response {
     request.checkout_id = checkout_id;
-    let (intent, dependencies, operational, reclaimed, overlaps) =
-        match (|| -> Result<_, ApiError> {
-            let Query(f) = flags.map_err(|_| ApiError::invalid())?;
-            Ok((
-                parse_flag(f.intent)?,
-                parse_flag(f.dependencies)?,
-                parse_flag(f.operational)?,
-                parse_flag(f.reclaimed)?,
-                parse_flag(f.overlaps)?,
-            ))
-        })() {
-            Ok(parsed) => parsed,
-            Err(error) => return error.into_response(),
-        };
+    let (intent, dependencies, operational, overlaps) = match (|| -> Result<_, ApiError> {
+        let Query(f) = flags.map_err(|_| ApiError::invalid())?;
+        Ok((
+            parse_flag(f.intent)?,
+            parse_flag(f.dependencies)?,
+            parse_flag(f.operational)?,
+            parse_flag(f.overlaps)?,
+        ))
+    })() {
+        Ok(parsed) => parsed,
+        Err(error) => return error.into_response(),
+    };
     let store = state.store.clone();
     let viewer = principal.owner.id.clone();
     match blocking(&state, move || {
@@ -954,9 +872,6 @@ async fn start(
         }
         super::coordination_http::CHANGED.notify_waiters();
         result.context = Some(context);
-        if !reclaimed {
-            result.reclaimed.clear();
-        }
         if operational && let Some(conflict) = &mut result.conflict {
             conflict.operational =
                 operational_for_overlaps(&*store, &principal.token_id, &conflict.overlaps, now)?;
@@ -992,7 +907,6 @@ async fn checkpoint(
     State(state): State<HubState>,
     WriterCheckout(principal, checkout_id): WriterCheckout,
     headers: HeaderMap,
-    reclaimed: std::result::Result<Query<ReclaimedFlag>, QueryRejection>,
     overlaps: std::result::Result<Query<OverlapsFlag>, QueryRejection>,
     intent: std::result::Result<Query<IntentFlag>, QueryRejection>,
     JsonBody(mut request): JsonBody<WorkCheckpoint>,
@@ -1002,7 +916,6 @@ async fn checkpoint(
         .map_err(|_| ApiError::invalid())
         .and_then(|f| f.0.requested())
         .map_err(IntoResponse::into_response)?;
-    let reclaimed = ReclaimedFlag::requested(reclaimed).map_err(IntoResponse::into_response)?;
     let overlaps = OverlapsFlag::requested(overlaps).map_err(IntoResponse::into_response)?;
     let store = state.store.clone();
     let viewer = principal.owner.id.clone();
@@ -1018,9 +931,6 @@ async fn checkpoint(
                 }
                 error
             })?;
-        if !reclaimed {
-            result.reclaimed.clear();
-        }
         if !overlaps {
             result.overlaps.clear();
         }

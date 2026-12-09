@@ -11,8 +11,8 @@ use super::catchup::{CatchupPage, CatchupPreview};
 use super::coordination::{CoordinationAgent, CoordinationInbox, CoordinationRequest};
 use super::store::session_key;
 use super::work::{
-    Briefing, Checkpoint, ReclaimedHold, SourceRef, WorkCheckpointResult, WorkItem, WorkOverview,
-    WorkParticipant, WorkScopeOverlap, WorkStartConflict, WorkStartResult,
+    Briefing, Checkpoint, SourceRef, WorkCheckpointResult, WorkItem, WorkOverview, WorkParticipant,
+    WorkScopeOverlap, WorkStartConflict, WorkStartResult,
 };
 use super::work_http::actionable_status::{ActionableStatus, StatusRecipient};
 use super::work_links::{WorkPrLinkResult, WorkPrLinkView};
@@ -210,13 +210,6 @@ impl Shown for WorkStartConflict {
     }
 }
 
-/// A lapsed hold names no owner, so its label is masked for everyone.
-impl Shown for ReclaimedHold {
-    fn show(&mut self, _: Viewer<'_>) {
-        self.lead_agent = masked_label(&self.lead_agent);
-    }
-}
-
 impl Shown for WorkPreflightResult {
     fn show(&mut self, viewer: Viewer<'_>) {
         self.subject_match.show(viewer);
@@ -231,7 +224,6 @@ impl Shown for WorkStartResult {
         self.context.show(viewer);
         self.coordination_request.show(viewer);
         self.preflight.show(viewer);
-        self.reclaimed.show(viewer);
         self.overlaps.show(viewer);
     }
 }
@@ -239,7 +231,6 @@ impl Shown for WorkStartResult {
 impl Shown for WorkCheckpointResult {
     fn show(&mut self, viewer: Viewer<'_>) {
         self.item.show(viewer);
-        self.reclaimed.show(viewer);
         self.overlaps.show(viewer);
     }
 }
@@ -248,7 +239,6 @@ impl Shown for WorkTransitionResult {
     fn show(&mut self, viewer: Viewer<'_>) {
         self.item.show(viewer);
         self.conflict.show(viewer);
-        self.reclaimed.show(viewer);
         self.overlaps.show(viewer);
     }
 }

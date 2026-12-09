@@ -34,7 +34,6 @@ impl ReviewedRejection {
             code,
             ErrorCode::SessionRequired
                 | ErrorCode::LeadSessionMismatch
-                | ErrorCode::LeaseLapsed
                 | ErrorCode::InvalidOrChanged
         ));
         Self {
@@ -66,10 +65,6 @@ impl HubError {
             ErrorCode::LeadSessionMismatch,
             message,
         ))
-    }
-
-    pub(super) fn lease_lapsed(message: String) -> Self {
-        Self::Rejected(ReviewedRejection::new(ErrorCode::LeaseLapsed, message))
     }
 
     /// A Work-route refusal whose Hub-authored reason (a fence, a missing field, a current
@@ -747,10 +742,6 @@ mod tests {
             (
                 HubError::lead_session_mismatch("LEAD_SESSION_MISMATCH".into()),
                 ErrorCode::LeadSessionMismatch,
-            ),
-            (
-                HubError::lease_lapsed("LEASE_LAPSED".into()),
-                ErrorCode::LeaseLapsed,
             ),
             (HubError::Input(Vec::new()), ErrorCode::InvalidRequest),
             (HubError::Unauthorized, ErrorCode::Unauthorized),

@@ -293,14 +293,11 @@ pub(super) fn end(
         return Err(contract::changed());
     }
     let mut paused_work = Vec::new();
-    let mut retained = Vec::new();
-    for item in &items {
-        if let Some(row)=tx.query_opt("SELECT reservation_renewed_at,reservation_expires_at,reservation_grace_at FROM hub_work_items WHERE id=$1 AND reservation_basis='retained'",&[&item.id])? {retained.push((item.id.clone(),row.get::<_,Option<i64>>(0),row.get::<_,Option<i64>>(1),row.get::<_,Option<i64>>(2)));}
-    }
     for item in items {
+        let mut paused = item.clone();
         if item.state == WorkState::Active {
             // Preserve later recorded activity without promoting replay time to liveness.
-            work_checkpoint_in(
+            paused = work_checkpoint_in(
                 tx,
                 token,
                 &WorkCheckpoint::auto_pause(&item, "observed-exit"),
@@ -308,13 +305,16 @@ pub(super) fn end(
                     .observed_at
                     .max(item.updated_at)
                     .max(item.last_checkin_at),
-            )?;
+            )?
+            .item;
             paused_work.push(item.id.clone());
         }
-        tx.execute("UPDATE hub_work_items SET reservation_expires_at=LEAST(reservation_expires_at,$3),reservation_grace_at=NULL WHERE id=$1 AND generation=$2 AND reservation_basis IS NOT NULL AND reservation_basis<>'retained'",&[&item.id,&item.generation,&request.observed_at])?;
-    }
-    for (id, renewed, expires, grace) in retained {
-        tx.execute("UPDATE hub_work_items SET reservation_renewed_at=$2,reservation_expires_at=$3,reservation_grace_at=$4 WHERE id=$1 AND reservation_basis='retained'",&[&id,&renewed,&expires,&grace])?;
+        if work_holds_reservation(tx, &paused.id)? {
+            set_work_reservation(tx, &paused.id, None, None)?;
+            let cause = work_transition::ReleaseCause::session_end(&who.owner.id);
+            let cleanup = release_work_holds(tx, &paused, &cause, request.observed_at)?;
+            record_work_payload_delta(tx, &who, cleanup, request.observed_at)?;
+        }
     }
     let ended = end_session_in(tx, token, &domain_session, request.observed_at)?;
     let result = LifecycleEndResult {

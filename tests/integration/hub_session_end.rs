@@ -20,7 +20,6 @@ use agentscm::hub::store::{
 use agentscm::hub::work::{
     CheckpointKind, WorkCheckpoint, WorkItem, WorkRole, WorkStart, WorkState,
 };
-use agentscm::hub::work_lifecycle::SESSION_END_LEASE_SECONDS;
 use agentscm::hub::work_transition::{
     WorkTransitionActor, WorkTransitionKind, WorkTransitionRequest,
 };
@@ -504,44 +503,6 @@ fn a_session_with_no_work_still_releases_its_intent(db: &Db) {
     assert!(!again.ended && !again.paused && again.work.is_none());
 }
 
-fn a_retained_reservation_stays_retained(db: &Db) {
-    let store = db.open();
-    let alice = agent(&*store, 1);
-    let now = unix_now();
-    let item = leading(&*store, &alice, "s-a", "src", now);
-    store
-        .work_transition(
-            &WorkTransitionActor::Agent {
-                token: &alice.token,
-            },
-            &WorkTransitionRequest {
-                work_id: item.id.clone(),
-                operation_id: "keep".into(),
-                generation: item.generation,
-                expected_updated_seq: item.updated_seq,
-                session: Some("s-a".into()),
-                transition: WorkTransitionKind::Retain,
-                reason: "keep the scope while away".into(),
-                superseded_by: None,
-                participants: Vec::new(),
-                paths: Vec::new(),
-            },
-            now + 2,
-        )
-        .unwrap();
-    assert_eq!(db.basis(&item.id), "retained");
-
-    let end = store
-        .end_session_pausing(&alice.token, Some("s-a"), "mcp", now + 10)
-        .unwrap();
-    assert!(end.ended && end.paused);
-    assert_eq!(
-        work(&*store, &alice, &item.id, now + 10).state,
-        WorkState::Paused
-    );
-    assert_eq!(db.basis(&item.id), "retained");
-}
-
 fn an_unnamed_end_resolves_the_session_like_end_session(db: &Db) {
     let store = db.open();
     let alice = agent(&*store, 1);
@@ -623,28 +584,14 @@ fn a_token_that_can_no_longer_act_on_work_still_ends_its_session(db: &Db) {
     assert!(live(&*store, now + 6).is_empty());
 }
 
-/// A hook's end may be only the gap between two turns of one session. Work whose hold is live
-/// goes on and nothing is written for it; the cases above cover the pause `done` still writes.
+/// A hook's end may be only the gap between two turns of one session. Active Work stays active
+/// and nothing is written for it; the cases above cover the pause `done` still writes.
 fn a_hooks_end_leaves_work_with_a_live_hold_as_it_is(db: &Db) {
-    const LEASE: i64 = 1_200;
     let store = db.open();
     let alice = agent(&*store, 1);
     let now = unix_now();
-    store.observe_lease_clock(now).unwrap();
     let item = leading(&*store, &alice, "s-a", "src", now);
-    let gone = leading(&*store, &alice, "s-b", "docs", now);
     let seen = events(&*store).len();
-    // One session ends and never comes back.
-    let end = store
-        .end_session_pausing(&alice.token, Some("s-b"), "hook:claude", now + 60)
-        .unwrap();
-    assert!(end.ended && !end.paused);
-    let expires = || {
-        db.text(&format!(
-            "SELECT reservation_expires_at FROM hub_work_items WHERE id = '{}'",
-            item.id
-        ))
-    };
 
     // Two turns of a client that ends its session after each one.
     for turn in [100, 300] {
@@ -661,11 +608,7 @@ fn a_hooks_end_leaves_work_with_a_live_hold_as_it_is(db: &Db) {
             (after.state, after.updated_seq),
             (WorkState::Active, item.updated_seq)
         );
-        // Its lease is cut to the short one that runs from the end (#613 A16).
-        assert_eq!(
-            expires(),
-            (now + turn + SESSION_END_LEASE_SECONDS).to_string()
-        );
+        assert_eq!(db.basis(&item.id), "admitted");
         // The session comes back and edits on under the same Work.
         let back = touch(&*store, &alice, "s-a", "src/lib.rs", now + turn + 50);
         assert_eq!(back.intent.unwrap().task, item.title);
@@ -677,185 +620,13 @@ fn a_hooks_end_leaves_work_with_a_live_hold_as_it_is(db: &Db) {
         "{:?}",
         &events(&*store)[seen..]
     );
-
-    // Once the hold has lapsed no lease bounds the wait, so the end pauses as it always did.
-    let lapsed = now + 2 * LEASE;
-    let mut at = now;
-    while at < lapsed {
-        at = (at + LEASE / 2).min(lapsed);
-        store.observe_lease_clock(at).unwrap();
-    }
-    let end = store
-        .end_session_pausing(&alice.token, Some("s-a"), "hook:claude", lapsed)
-        .unwrap();
-    assert!(end.ended && end.paused);
-    let paused = work(&*store, &alice, &item.id, lapsed);
-    assert_eq!(paused.state, WorkState::Paused);
-    assert_eq!(paused.current.as_ref().unwrap().summary, PAUSE_SUMMARY);
-
-    // The Work of the session that never came back is still active, as that of a session that
-    // was killed: the Work admitted over its files pauses it.
-    assert_eq!(
-        work(&*store, &alice, &gone.id, lapsed).state,
-        WorkState::Active
-    );
-    let next = store
-        .work_start(&alice.token, &start("docs-next", "s-c", "docs/**"), lapsed)
-        .unwrap();
-    assert!(next.created && next.conflict.is_none());
-    assert_eq!(
-        work(&*store, &alice, &gone.id, lapsed).state,
-        WorkState::Paused
-    );
 }
 
-/// Walks the lease clock to `to` in steps, as a running Hub observes it.
-fn walk(store: &dyn Store, from: i64, to: i64) {
-    let mut at = from;
-    while at < to {
-        at = (at + 60).min(to);
-        store.observe_lease_clock(at).unwrap();
-    }
-}
-
-/// #613 A16: a session that ends with no done call stops holding its files after a short lease.
-/// The waiter's start then takes them and is told whose hold lapsed; that Work shows as paused.
-fn a_session_that_ends_without_done_lets_its_hold_lapse_after_a_short_lease(db: &Db) {
-    let store = db.open();
-    let (alice, bob) = (agent(&*store, 1), agent(&*store, 2));
-    let now = unix_now();
-    store.observe_lease_clock(now).unwrap();
-    let item = leading(&*store, &alice, "s-a", "src", now);
-    let end = store
-        .end_session_pausing(&alice.token, Some("s-a"), "hook:claude", now + 10)
-        .unwrap();
-    assert!(end.ended && !end.paused);
-
-    // Inside the short lease the files are still held (advisory overlap, not reclaimed).
-    let inside = now + 10 + SESSION_END_LEASE_SECONDS - 1;
-    walk(&*store, now, inside);
-    let early = store
-        .work_start(&bob.token, &start("bob-early", "s-b", "src/**"), inside)
-        .unwrap();
-    assert!(early.created && !early.overlaps.is_empty() && early.reclaimed.is_empty());
-
-    // After it they are free: another start reclaims the lapsed hold.
-    let late = now + 10 + SESSION_END_LEASE_SECONDS + 1;
-    walk(&*store, inside, late);
-    let next = store
-        .work_start(&bob.token, &start("bob-late", "s-b2", "src/**"), late)
-        .unwrap();
-    assert!(next.created && next.conflict.is_none());
-    assert_eq!(next.reclaimed.len(), 1);
-    assert_eq!(next.reclaimed[0].work_id, item.id);
-    assert_eq!(
-        work(&*store, &alice, &item.id, late).state,
-        WorkState::Paused
-    );
-}
-
-/// #613 A16: a holder that resumes inside the short lease loses nothing.
-fn a_holder_that_resumes_inside_the_short_lease_keeps_its_hold(db: &Db) {
-    let store = db.open();
-    let (alice, bob) = (agent(&*store, 1), agent(&*store, 2));
-    let now = unix_now();
-    store.observe_lease_clock(now).unwrap();
-    let item = leading(&*store, &alice, "s-a", "src", now);
-    store
-        .end_session_pausing(&alice.token, Some("s-a"), "hook:claude", now + 10)
-        .unwrap();
-    let back = now + 100;
-    walk(&*store, now, back);
-    touch(&*store, &alice, "s-a", "src/lib.rs", back);
-
-    let late = now + 10 + SESSION_END_LEASE_SECONDS + 60;
-    walk(&*store, back, late);
-    let waiter = store
-        .work_start(&bob.token, &start("bob", "s-b", "src/**"), late)
-        .unwrap();
-    assert!(waiter.created && !waiter.overlaps.is_empty() && waiter.reclaimed.is_empty());
-    assert_eq!(
-        work(&*store, &alice, &item.id, late).state,
-        WorkState::Active
-    );
-}
-
-/// The result of the session's edit of `path`, as the hook makes it.
-fn try_touch(
-    store: &dyn Store,
-    who: &Agent,
-    session: &str,
-    path: &str,
-    now: i64,
-) -> Result<Touched, HubError> {
-    store.touch_session(
-        &who.token,
-        &SessionCall {
-            session: Some(session.into()),
-            via: "hook:claude".into(),
-            task: None,
-            paths: vec![path.into()],
-            deny: false,
-            report: true,
-        },
-        now,
-    )
-}
-
-/// #613 A16: a live session idle past the short lease, with nobody else on its files, takes its
-/// hold back with its next edit instead of being refused.
-fn a_holder_that_returns_after_the_short_lease_with_no_taker_takes_its_hold_back(db: &Db) {
-    let store = db.open();
-    let (alice, bob) = (agent(&*store, 1), agent(&*store, 2));
-    let now = unix_now();
-    store.observe_lease_clock(now).unwrap();
-    let item = leading(&*store, &alice, "s-a", "src", now);
-    store
-        .end_session_pausing(&alice.token, Some("s-a"), "hook:claude", now + 10)
-        .unwrap();
-    let back = now + 10 + SESSION_END_LEASE_SECONDS + 600;
-    walk(&*store, now, back);
-    try_touch(&*store, &alice, "s-a", "src/lib.rs", back).unwrap();
-    assert_eq!(
-        work(&*store, &alice, &item.id, back).state,
-        WorkState::Active
-    );
-    let waiter = store
-        .work_start(&bob.token, &start("bob", "s-b", "src/**"), back + 1)
-        .unwrap();
-    assert!(waiter.created && !waiter.overlaps.is_empty() && waiter.reclaimed.is_empty());
-}
-
-/// #613 A16: once another session took the files, the returning holder is refused and the Work
-/// stays paused.
-fn a_holder_that_returns_after_another_session_took_its_files_is_refused(db: &Db) {
-    let store = db.open();
-    let (alice, bob) = (agent(&*store, 1), agent(&*store, 2));
-    let now = unix_now();
-    store.observe_lease_clock(now).unwrap();
-    let item = leading(&*store, &alice, "s-a", "src", now);
-    store
-        .end_session_pausing(&alice.token, Some("s-a"), "hook:claude", now + 10)
-        .unwrap();
-    let late = now + 10 + SESSION_END_LEASE_SECONDS + 1;
-    walk(&*store, now, late);
-    let next = store
-        .work_start(&bob.token, &start("bob", "s-b", "src/**"), late)
-        .unwrap();
-    assert!(next.created);
-    assert!(try_touch(&*store, &alice, "s-a", "src/lib.rs", late + 5).is_err());
-    assert_eq!(
-        work(&*store, &alice, &item.id, late + 5).state,
-        WorkState::Paused
-    );
-}
-
-/// #613 A16: a pause or a blocker is a deliberate stop, so a session end shortens nothing.
+/// A pause or a blocker keeps its reservation basis through a hook session end.
 fn a_pause_or_blocker_keeps_its_hold_through_a_session_end(db: &Db) {
     let store = db.open();
     let alice = agent(&*store, 1);
     let now = unix_now();
-    store.observe_lease_clock(now).unwrap();
     for (n, kind) in [CheckpointKind::Blocker, CheckpointKind::Pause]
         .into_iter()
         .enumerate()
@@ -870,18 +641,12 @@ fn a_pause_or_blocker_keeps_its_hold_through_a_session_end(db: &Db) {
             )
             .unwrap()
             .item;
-        let before = db.text(&format!(
-            "SELECT reservation_expires_at FROM hub_work_items WHERE id = '{}'",
-            held.id
-        ));
+        let before = db.basis(&held.id);
+        assert!(!before.is_empty());
         store
             .end_session_pausing(&alice.token, Some(&session), "hook:claude", now + 10)
             .unwrap();
-        let after = db.text(&format!(
-            "SELECT reservation_expires_at FROM hub_work_items WHERE id = '{}'",
-            held.id
-        ));
-        assert_eq!(before, after, "{kind:?}");
+        assert_eq!(before, db.basis(&held.id), "{kind:?}");
     }
 }
 
@@ -1056,11 +821,7 @@ fn observed_exit_pauses_once_and_replay_does_not_renew(db: &Db) {
     assert!(live(&*store, now + 11).is_empty());
     assert_eq!(db.sessions(), "0");
     let before = events(&*store);
-    let expires = db.text(&format!(
-        "SELECT reservation_expires_at FROM hub_work_items WHERE id='{}'",
-        item.id
-    ));
-    assert!(expires.parse::<i64>().unwrap() <= now + 10);
+    assert!(db.basis(&item.id).is_empty());
     assert_eq!(
         store
             .lifecycle_end(&alice.token, &request, now + 100)
@@ -1068,13 +829,7 @@ fn observed_exit_pauses_once_and_replay_does_not_renew(db: &Db) {
         result
     );
     assert_eq!(events(&*store), before);
-    assert_eq!(
-        db.text(&format!(
-            "SELECT reservation_expires_at FROM hub_work_items WHERE id='{}'",
-            item.id
-        )),
-        expires
-    );
+    assert!(db.basis(&item.id).is_empty());
     assert!(!before.iter().any(|kind| kind == "work_completed"));
 }
 
@@ -1108,64 +863,7 @@ fn observed_exit_preserves_blocked_report_and_retained_authority(db: &Db) {
     assert!(result.paused_work.is_empty());
     assert_eq!(work(&*store, &alice, &item.id, now + 11), blocked);
     assert!(live(&*store, now + 11).is_empty());
-    assert!(
-        db.text(&format!(
-            "SELECT reservation_expires_at FROM hub_work_items WHERE id='{}'",
-            item.id
-        ))
-        .parse::<i64>()
-        .unwrap()
-            <= now + 10
-    );
-
-    let other = leading(&*store, &alice, "retained", "docs", now + 20);
-    let retained = store
-        .work_transition(
-            &WorkTransitionActor::Agent {
-                token: &alice.token,
-            },
-            &WorkTransitionRequest {
-                work_id: other.id.clone(),
-                operation_id: "retain".into(),
-                generation: other.generation,
-                expected_updated_seq: other.updated_seq,
-                session: Some("retained".into()),
-                transition: WorkTransitionKind::Retain,
-                reason: "keep deliberately".into(),
-                superseded_by: None,
-                participants: vec![],
-                paths: Vec::new(),
-            },
-            now + 21,
-        )
-        .unwrap()
-        .item;
-    let expires = db.text(&format!(
-        "SELECT reservation_expires_at FROM hub_work_items WHERE id='{}'",
-        other.id
-    ));
-    let view = store
-        .lifecycle_register(
-            &alice.token,
-            &registration("retained", "two", None, now + 22),
-            now + 22,
-        )
-        .unwrap();
-    store
-        .lifecycle_end(
-            &alice.token,
-            &exit_request(&view, &retained, now + 23),
-            now + 23,
-        )
-        .unwrap();
-    assert_eq!(db.basis(&other.id), "retained");
-    assert_eq!(
-        db.text(&format!(
-            "SELECT reservation_expires_at FROM hub_work_items WHERE id='{}'",
-            other.id
-        )),
-        expires
-    );
+    assert!(db.basis(&item.id).is_empty());
 }
 
 fn legacy_calls_make_mixed_sticky_and_terminal_cannot_be_resurrected(db: &Db) {
@@ -1271,10 +969,7 @@ fn registration_and_qualification_replay_do_not_touch_activity(db: &Db) {
     let now = unix_now();
     let item = leading(&*store, &alice, "s-a", "src", now);
     let activity = db.text("SELECT updated_at FROM hub_sessions WHERE session='s-a'");
-    let expires = db.text(&format!(
-        "SELECT reservation_expires_at FROM hub_work_items WHERE id='{}'",
-        item.id
-    ));
+    let basis = db.basis(&item.id);
     let mut reg = registration("s-a", "one", None, now + 1);
     reg.qualified = false;
     let unknown = store
@@ -1314,13 +1009,7 @@ fn registration_and_qualification_replay_do_not_touch_activity(db: &Db) {
         db.text("SELECT updated_at FROM hub_sessions WHERE session='s-a'"),
         activity
     );
-    assert_eq!(
-        db.text(&format!(
-            "SELECT reservation_expires_at FROM hub_work_items WHERE id='{}'",
-            item.id
-        )),
-        expires
-    );
+    assert_eq!(db.basis(&item.id), basis);
 }
 
 fn present_transport_selects_latest_native_in_an_ambiguous_domain(db: &Db) {
@@ -1834,11 +1523,11 @@ fn batch_keeps_the_native_fence(db: &Db) {
         session: Some("s-a".into()),
         items: vec![BatchTransitionItem {
             work_id: item.id.clone(),
-            operation_id: "native-retain".into(),
+            operation_id: "native-release".into(),
             generation: item.generation,
             expected_updated_seq: item.updated_seq,
-            transition: WorkTransitionKind::Retain,
-            reason: "keep deliberately".into(),
+            transition: WorkTransitionKind::Release,
+            reason: "release deliberately".into(),
             superseded_by: None,
             participants: vec![],
             paths: Vec::new(),
@@ -2101,14 +1790,9 @@ conformance!(
     an_edit_after_the_row_is_removed_takes_the_title_of_the_led_work,
     settled_work_is_left_as_it_is_and_the_session_ends,
     a_session_with_no_work_still_releases_its_intent,
-    a_retained_reservation_stays_retained,
     an_unnamed_end_resolves_the_session_like_end_session,
     a_token_that_can_no_longer_act_on_work_still_ends_its_session,
     a_hooks_end_leaves_work_with_a_live_hold_as_it_is,
-    a_session_that_ends_without_done_lets_its_hold_lapse_after_a_short_lease,
-    a_holder_that_resumes_inside_the_short_lease_keeps_its_hold,
-    a_holder_that_returns_after_the_short_lease_with_no_taker_takes_its_hold_back,
-    a_holder_that_returns_after_another_session_took_its_files_is_refused,
     a_pause_or_blocker_keeps_its_hold_through_a_session_end,
     observed_exit_pauses_once_and_replay_does_not_renew,
     observed_exit_preserves_blocked_report_and_retained_authority,

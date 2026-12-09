@@ -1411,8 +1411,8 @@ mod tests {
 
     use super::super::work::{Checkpoint, ClaimStatus, WorkSource, WorkState};
     use super::super::work_lifecycle::{
-        MergeStatus, OperationalFacts, OutcomeFact, OutcomeProvenance, RenewalCoverage,
-        ReservationBasis, TerminalOutcome, work_operational,
+        MergeStatus, OperationalFacts, OutcomeFact, OutcomeProvenance, ReservationBasis,
+        TerminalOutcome, work_operational,
     };
     use super::*;
 
@@ -1489,12 +1489,10 @@ mod tests {
         let operational = work_operational(&OperationalFacts {
             item,
             lifecycle: super::super::work_lifecycle::WorkLifecycleState::from_operational_parts(
-                item.state, outcome, basis, None,
+                item.state, outcome, basis,
             ),
             hidden_by_merged_pr: false,
             merge: MergeStatus::Unknown,
-            coverage: RenewalCoverage::Unknown,
-            now: 0,
         });
         ReconcileFacts {
             item,
@@ -1799,7 +1797,7 @@ mod tests {
         assert!(held.merged_holding_reservation);
         assert_eq!(held.reservation.status, ReservationStatus::Held);
         assert_eq!(held.reservation.scope, it.scope);
-        for basis in [ReservationBasis::Retained, ReservationBasis::LegacyImplicit] {
+        for basis in [ReservationBasis::Admitted, ReservationBasis::LegacyImplicit] {
             let out = run(&it, Some(&l), Some(true), None, Some(basis), &[]);
             assert!(out.merged_holding_reservation, "{basis:?}");
         }

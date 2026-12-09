@@ -131,11 +131,8 @@ fn operational_rows(
         "w.reservation_basis IS NOT NULL"
     };
     let sql = format!(
-        "SELECT w.snapshot, w.terminal_outcome, w.reservation_basis, {settled},
-                w.reservation_renewed_at, w.reservation_expires_at,
-                s.via, s.tool_activity_at IS NOT NULL, w.reservation_grace_at
+        "SELECT w.snapshot, w.terminal_outcome, w.reservation_basis, {settled}
          FROM hub_work_items w
-         LEFT JOIN hub_sessions s ON s.token = w.lead_token AND s.session = w.lead_session
          WHERE w.provider = ?1 AND w.host = ?2 AND w.repository = ?3 AND w.repository_id IS ?4
            AND {filter} ORDER BY w.id LIMIT 101"
     );
@@ -162,20 +159,6 @@ fn operational_rows(
                     row.get::<_, Option<String>>(1)?,
                     row.get::<_, Option<String>>(2)?,
                     row.get::<_, bool>(3)?,
-                    {
-                        let grace_at = row.get::<_, Option<i64>>(8)?;
-                        row.get::<_, Option<i64>>(4)?
-                            .zip(row.get::<_, Option<i64>>(5)?)
-                            .map(|(renewed_at, expires_at)| Lease {
-                                renewed_at,
-                                expires_at,
-                                grace_at,
-                            })
-                    },
-                    RenewalCoverage::of(
-                        row.get::<_, Option<String>>(6)?.as_deref(),
-                        row.get::<_, bool>(7)?,
-                    ),
                 ))
             },
         )?;
@@ -191,19 +174,17 @@ fn operational_rows(
         .collect::<Result<Vec<_>>>()?;
     project_claims(tx, &mut items, now)?;
     let mut rows = Vec::new();
-    for (item, (_, outcome, basis, hidden, lease, coverage)) in items.into_iter().zip(found) {
+    for (item, (_, outcome, basis, hidden)) in items.into_iter().zip(found) {
         let lifecycle = WorkLifecycleState::try_from_operational_columns(
             item.state,
             outcome.as_deref(),
             basis.as_deref(),
-            lease,
             || terminal_provenance(tx, &item.id),
         )?;
         rows.push(OperationalRow {
             item,
             lifecycle,
             hidden_by_merged_pr: hidden,
-            coverage,
         });
     }
     Ok((rows, more))
@@ -865,7 +846,6 @@ impl SqliteStore {
             rows,
             forge_window_from,
             more,
-            now,
             crate::hub::viewer::Viewer(&who.owner.id),
         ))
     }
@@ -1953,8 +1933,7 @@ impl SqliteStore {
                 .as_ref()
                 .filter(|_| eligible)
                 .map(|work| work.id.as_str());
-            let fresh = super::work_leases::lease_clock_fresh(&tx, now)?;
-            super::work_leases::check_checkout_available(&tx, &who, checkout, exclude, now, fresh)?;
+            super::work_leases::check_checkout_available(&tx, &who, checkout, exclude)?;
         }
         let uncovered_scope = if eligible {
             item.as_ref().map_or_else(

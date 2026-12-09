@@ -234,8 +234,13 @@ fn message_mode(
     Ok(mode)
 }
 
-fn holds_live(tx: &mut postgres::Transaction<'_>, work: &str, now: i64) -> Result<bool> {
-    Ok(tx.query_one("SELECT reservation_basis IS NOT NULL AND COALESCE(reservation_expires_at>$2,false) FROM hub_work_items WHERE id=$1",&[&work,&now])?.get(0))
+fn holds_live(tx: &mut postgres::Transaction<'_>, work: &str) -> Result<bool> {
+    Ok(tx
+        .query_one(
+            "SELECT reservation_basis IS NOT NULL FROM hub_work_items WHERE id=$1",
+            &[&work],
+        )?
+        .get(0))
 }
 
 fn current(
@@ -282,7 +287,7 @@ fn current(
     }
     if receipt.source.kind == SourceKind::Coordination {
         if let Some(id) = &receipt.recipient.work_id
-            && !holds_live(tx, id, now)?
+            && !holds_live(tx, id)?
         {
             return Ok(false);
         }
@@ -314,7 +319,7 @@ fn current(
         && let Some(incarnation) = receipt.source.version.strip_prefix("ended:")
     {
         // A session that ended holding nothing keeps no one off its files, so its owner owes nothing.
-        if !holds_live(tx, &receipt.source.id, now)? {
+        if !holds_live(tx, &receipt.source.id)? {
             return Ok(false);
         }
         let view = session_lifecycle::current_for_domain(
@@ -328,16 +333,9 @@ fn current(
         }));
     }
     if receipt.source.kind == SourceKind::Operational
-        && let Some((generation, expires_at)) = receipt
-            .source
-            .version
-            .strip_prefix("reservation-expiring:")
-            .and_then(|value| value.split_once(':'))
-        && let (Ok(generation), Ok(expires_at)) =
-            (generation.parse::<i64>(), expires_at.parse::<i64>())
+        && receipt.source.version.starts_with("reservation-expiring:")
     {
-        let row=tx.query_opt("SELECT generation=$2 AND reservation_basis IS NOT NULL AND reservation_expires_at=$3 AND reservation_expires_at>$4 FROM hub_work_items WHERE id=$1", &[&receipt.source.id,&generation,&expires_at,&now])?;
-        return Ok(row.is_some_and(|row| row.get(0)));
+        return Ok(false);
     }
     if receipt.source.kind == SourceKind::Dependency {
         let value = tx.query_opt(
@@ -984,13 +982,6 @@ impl PgStore {
                 &[&token,&domain,&query.after.as_deref().unwrap_or(""),&((query.limit+1) as i64)])?
                 .iter().map(|row|row.get(0)).collect();
             let mut page=refresh_items(&mut tx,&who,ids,query.limit,now)?;
-            let rows=tx.query("SELECT id,snapshot,reservation_expires_at FROM hub_work_items WHERE lead_token=$1 AND lead_session=$2 AND state IN ('active','blocked') AND reservation_basis IS NOT NULL AND reservation_expires_at>$3 AND reservation_expires_at<=$4 ORDER BY id LIMIT 101", &[&token,&domain,&now,&now.saturating_add(RESERVATION_EXPIRY_NOTICE_SECS)])?;
-            if rows.len()>100{return Err(HubError::Unavailable("Reservation expiry notice coverage exceeds its bound.".into()));}
-            for row in rows {
-                let id:String=row.get(0); let item:WorkItem=json_value(&row.get::<_,String>(1))?; let expires_at:i64=row.get(2);
-                let receipt=record(&mut tx,&who,NoticeSource{kind:SourceKind::Operational,id,version:format!("reservation-expiring:{}:{expires_at}",item.generation)},NoticeRecipient{token:token.into(),session:domain.clone(),work_id:Some(item.id),generation:Some(item.generation)},now)?;
-                page.notices.push(receipt);
-            }
             let owner_kind=json_string(&SourceKind::OwnerNotice)?;
             let mut rows=tx.query("SELECT n.snapshot FROM hub_owner_notices n WHERE n.recipient_owner=$1 AND n.provider=$2 AND n.host=$3 AND n.repository_id IS NOT DISTINCT FROM $4 AND (n.snapshot::jsonb->>'acknowledged_at') IS NULL AND NOT EXISTS (SELECT 1 FROM hub_notice_deliveries d WHERE d.token=$5 AND d.session=$6 AND d.source_kind=$7 AND d.source_id=n.id AND d.source_version=n.created_at::text) ORDER BY n.id LIMIT 100", &[&who.owner.id,&who.owner.identity.provider,&who.owner.identity.host,&who.repository_id,&token,&domain,&owner_kind])?;
             if rows.is_empty(){rows=tx.query("SELECT snapshot FROM hub_owner_notices WHERE recipient_owner=$1 AND provider=$2 AND host=$3 AND repository_id IS NOT DISTINCT FROM $4 AND (snapshot::jsonb->>'acknowledged_at') IS NULL ORDER BY id LIMIT 100", &[&who.owner.id,&who.owner.identity.provider,&who.owner.identity.host,&who.repository_id])?;}

@@ -280,7 +280,7 @@ fn transition_actor_replay_and_prior_helpers_match_store_rules() {
         prior.lifecycle,
         crate::hub::work_lifecycle::WorkLifecycleState::Unfinished {
             state: crate::hub::work_lifecycle::UnfinishedState::Active,
-            reservation: Some(ReservationBasis::Retained),
+            reservation: Some(ReservationBasis::Admitted),
         }
     );
     // Finished Work drops a stray reservation_basis column at the storage boundary.

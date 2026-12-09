@@ -120,21 +120,17 @@ use super::store::{
 use super::why::{self, WhyAnswer, WhyPullRequest, WhyRelation, WhySubject};
 use super::work::{
     AUTO_PAUSE_SUMMARY, Briefing, BriefingAck, BriefingQuery, CheckpointReceipt, ClaimStatus,
-    MAX_BRIEFING_BYTES, ReclaimedHold, SourceRef, WORK_DELIVERY_RESERVATION_BYTES,
-    WORK_PAYLOAD_CAPACITY_BYTES, WorkCheckpoint, WorkCheckpointResult, WorkCompaction,
-    WorkConflictKind, WorkEnded, WorkEvent, WorkItem, WorkOutcome, WorkOutcomeKind, WorkOverview,
-    WorkOverviewQuery, WorkParticipant, WorkReader, WorkRepositoryScope, WorkRole, WorkScopeCheck,
-    WorkScopeOverlap, WorkSearchItem, WorkSearchPage, WorkSource, WorkStart, WorkStartConflict,
-    WorkStartResult, WorkState, WorkWho, check_work_delivery_page, check_work_payload_capacity,
-    claim_status, delivery_cuts, fit_json_budget, normalized_scope, scope_overlap_reasons,
-    state_name, uncovered_scope, work_event_payload_bytes, work_overlap_pairs,
-    work_payload_row_bytes, work_transition_payload_bytes,
+    MAX_BRIEFING_BYTES, SourceRef, WORK_DELIVERY_RESERVATION_BYTES, WORK_PAYLOAD_CAPACITY_BYTES,
+    WorkCheckpoint, WorkCheckpointResult, WorkCompaction, WorkConflictKind, WorkEnded, WorkEvent,
+    WorkItem, WorkOutcome, WorkOutcomeKind, WorkOverview, WorkOverviewQuery, WorkParticipant,
+    WorkReader, WorkRepositoryScope, WorkRole, WorkScopeCheck, WorkScopeOverlap, WorkSearchItem,
+    WorkSearchPage, WorkSource, WorkStart, WorkStartConflict, WorkStartResult, WorkState, WorkWho,
+    check_work_delivery_page, check_work_payload_capacity, claim_status, delivery_cuts,
+    fit_json_budget, normalized_scope, scope_overlap_reasons, state_name, uncovered_scope,
+    work_event_payload_bytes, work_overlap_pairs, work_payload_row_bytes,
+    work_transition_payload_bytes,
 };
-use super::work_lifecycle::{
-    CallPhase, IN_FLIGHT_CAP_SECONDS, LEASE_SECONDS, Lease, OperationalRow, RENEW_INTERVAL_SECONDS,
-    RenewalCoverage, SESSION_END_LEASE_SECONDS, Unheld, WorkLifecycleState, lapsed_refusal_text,
-    lapsed_unheld_text, lease_seconds, operational_page, reclaimed_hold,
-};
+use super::work_lifecycle::{OperationalRow, WorkLifecycleState, operational_page};
 use super::work_links::{
     self, WorkPrLinkQuery, WorkPrLinkResult, WorkPrLinkUpdate, WorkPrLinkView,
 };
@@ -168,10 +164,8 @@ use self::pickups::pickup_in;
 use self::publications::publication_by_id;
 use self::session_intents::{end_session_in, session_name};
 use self::work_leases::{
-    lapse_notice, lapse_reservations, lapsed_at, lapsed_hold_refusal, lapsed_overlapping,
-    lease_lapsed, renew_leases, revive_lease, session_tool_call, set_work_basis,
-    set_work_reservation, shorten_leases, work_holds_reservation, work_reservation_basis,
-    work_scope_overlaps,
+    check_checkout_available, set_work_basis, set_work_reservation, work_holds_reservation,
+    work_reservation_basis, work_scope_overlaps,
 };
 use self::work_lifecycle::{release_work_holds, work_checkpoint_in, work_transition_in};
 use self::work_queries::{

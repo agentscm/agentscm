@@ -8,12 +8,10 @@ use agentscm::hub::HubError;
 use agentscm::hub::catchup::CatchupQuery;
 use agentscm::hub::store::{self, ForgeIdentity, Store, User, mint_bound_agent_token, unix_now};
 use agentscm::hub::work::{
-    BriefingQuery, CheckpointKind, WorkCheckpoint, WorkItem, WorkRepositoryScope, WorkRole,
-    WorkStart, WorkState,
+    BriefingQuery, CLAIM_STALE_SECONDS as LEASE_SECONDS, CheckpointKind, WorkCheckpoint, WorkItem,
+    WorkRepositoryScope, WorkRole, WorkStart, WorkState,
 };
-use agentscm::hub::work_lifecycle::{
-    ActivityStatus, LEASE_SECONDS, Recipient, ReservationStatus, WorkTransitionKind,
-};
+use agentscm::hub::work_lifecycle::{ActivityStatus, ReservationStatus, WorkTransitionKind};
 use agentscm::hub::work_recovery::{
     BatchItemV1, BatchOutcome, BatchTransitionItem, FindingKind, RecoveryBucket, RecoveryCaller,
     RecoveryQuery, RefusalCode, RemedyKind, RemedyPreviewRequest, Standing, WorkRecoveryV1,
@@ -217,15 +215,7 @@ fn item(
     }
 }
 
-/// The Hub's clock heartbeat once a minute from `from` through `to`.
-fn tick(store: &dyn Store, from: i64, to: i64) {
-    let mut at = from;
-    while at < to {
-        store.observe_lease_clock(at).unwrap();
-        at += 60;
-    }
-    store.observe_lease_clock(to).unwrap();
-}
+fn tick(_store: &dyn Store, _from: i64, _to: i64) {}
 
 /// A harness agent retires its owner's obsolete reservation from a new session: the preview
 /// shows what it frees and keeps, the batch applies it once, and a retry replays it.
@@ -233,7 +223,6 @@ fn an_owner_retires_an_obsolete_hold_and_keeps_its_follow_up(db: &Db) {
     let store = db.open();
     let alice = agent(&*store, 1);
     let now = unix_now();
-    store.observe_lease_clock(now).unwrap();
     let old = store
         .work_start(&alice.token, &start("old", "s-dead", "src/old/**"), now)
         .unwrap()
@@ -244,7 +233,7 @@ fn an_owner_retires_an_obsolete_hold_and_keeps_its_follow_up(db: &Db) {
     assert_eq!(entry.work_id, old.id);
     assert_eq!(entry.standing, Standing::Owner);
     assert_eq!(entry.bucket, RecoveryBucket::Active);
-    assert!(entry.why.contains("holds its scope"), "{}", entry.why);
+    assert!(entry.why.contains("holds active scope"), "{}", entry.why);
     let open = permitted(&page, &old.id);
     assert!(open.contains(&RemedyKind::Release), "{open:?}");
     // The other session's hold is live, so no takeover start is offered.
@@ -307,19 +296,16 @@ fn an_owner_retires_an_obsolete_hold_and_keeps_its_follow_up(db: &Db) {
     assert!(entry.follow_up.unfinished);
 }
 
-/// A new session of the owner resumes Work whose hold lapsed, through the exact call the preview
-/// names; the old session's start is fenced.
+/// A new session of the owner resumes stale Work through the exact call the preview names.
 fn the_owner_resumes_expired_work_after_a_session_restart(db: &Db) {
     let store = db.open();
     let alice = agent(&*store, 1);
     let now = unix_now();
-    store.observe_lease_clock(now).unwrap();
     let held = store
         .work_start(&alice.token, &start("a", "s-old", "src/**"), now)
         .unwrap()
         .item;
     let later = now + LEASE_SECONDS + 1;
-    tick(&*store, now, later);
     // A Hub restart in between: a fresh store on the same database reads the same thing.
     let store = db.open();
     let me = caller(&alice, "s-restarted");
@@ -327,26 +313,15 @@ fn the_owner_resumes_expired_work_after_a_session_restart(db: &Db) {
     let entry = &page.work[0];
     assert_eq!(
         entry.operational.reservation.status,
-        ReservationStatus::Lapsed
+        ReservationStatus::Held
     );
-    assert_eq!(entry.bucket, RecoveryBucket::Resumable);
-    assert_eq!(entry.operational.actionable.recipient, Recipient::None);
+    assert_eq!(entry.bucket, RecoveryBucket::Active);
     let resume = entry
         .remedies
         .iter()
         .find(|remedy| remedy.remedy == RemedyKind::Resume)
         .unwrap();
     assert!(resume.permitted, "{resume:?}");
-    // Retain cannot revive a lapsed hold.
-    let retain = entry
-        .remedies
-        .iter()
-        .find(|remedy| remedy.remedy == RemedyKind::Retain)
-        .unwrap();
-    assert_eq!(
-        retain.refusal.as_ref().map(|r| r.code),
-        Some(RefusalCode::LeaseLapsed)
-    );
     let call = resume.apply.as_ref().unwrap();
     assert_eq!(call.tool.as_deref(), Some("agentscm_start"));
     let generation = call.arguments["takeover_generation"].as_i64().unwrap();
@@ -366,16 +341,15 @@ fn the_owner_resumes_expired_work_after_a_session_restart(db: &Db) {
     let entry = one(&*store, &me, &held.id, later + 2).work.remove(0);
     assert_eq!(entry.standing, Standing::Lead);
     assert_eq!(entry.bucket, RecoveryBucket::Active);
-    assert_eq!(entry.operational.activity.status, ActivityStatus::Live);
+    assert_eq!(entry.operational.activity.status, ActivityStatus::Unknown);
 }
 
 /// Another owner's live hold is listed with its exact overlapping paths and what to do, but no
-/// remedy takes it over, and a batch release of it is refused.
+/// remedy takes it over while its claim is current, and a batch release of it is refused.
 fn another_owners_live_conflict_is_identified_not_taken(db: &Db) {
     let store = db.open();
     let (alice, bob) = (agent(&*store, 1), agent(&*store, 2));
     let now = unix_now();
-    store.observe_lease_clock(now).unwrap();
     let theirs = store
         .work_start(&bob.token, &start("b", "s-bob", "src/shared/**"), now)
         .unwrap()
@@ -396,9 +370,8 @@ fn another_owners_live_conflict_is_identified_not_taken(db: &Db) {
     assert!(!conflict.mine);
     assert_eq!(conflict.paths[0].your_path, "src/shared/lib.rs");
     assert_eq!(conflict.paths[0].their_path, "src/shared/**");
-    assert_eq!(conflict.lease_expires_at, Some(now + LEASE_SECONDS));
     assert!(
-        conflict.next.contains("Do not take it over"),
+        conflict.next.contains("Coordinate with its lead"),
         "{}",
         conflict.next
     );
@@ -422,7 +395,7 @@ fn another_owners_live_conflict_is_identified_not_taken(db: &Db) {
     )
     .unwrap();
     assert!(!resume.permitted);
-    assert_eq!(resume.refusal.unwrap().code, RefusalCode::HoldLive);
+    assert_eq!(resume.refusal.unwrap().code, RefusalCode::ClaimCurrent);
     let refused = apply_batch(
         &*store,
         &WorkTransitionActor::Agent {
@@ -452,9 +425,25 @@ fn another_owners_live_conflict_is_identified_not_taken(db: &Db) {
         )
         .unwrap();
     assert_eq!(held.work[0].reservation.status, ReservationStatus::Held);
-    // Once the lease lapsed, the hold blocks nobody and is no longer a conflict.
-    let later = now + LEASE_SECONDS + 1;
-    tick(&*store, now, later);
+    // Once Bob releases the hold, it is no longer a conflict.
+    store
+        .work_transition(
+            &WorkTransitionActor::Agent { token: &bob.token },
+            &WorkTransitionRequest {
+                work_id: theirs.id.clone(),
+                operation_id: "bob-release".into(),
+                generation: theirs.generation,
+                expected_updated_seq: theirs.updated_seq,
+                session: Some("s-bob".into()),
+                transition: WorkTransitionKind::Release,
+                reason: "done".into(),
+                superseded_by: None,
+                participants: Vec::new(),
+                paths: Vec::new(),
+            },
+            now + 5,
+        )
+        .unwrap();
     let page = read(
         &*store,
         &me,
@@ -462,7 +451,7 @@ fn another_owners_live_conflict_is_identified_not_taken(db: &Db) {
             paths: vec!["src/shared/lib.rs".into()],
             ..RecoveryQuery::default()
         },
-        later,
+        now + 6,
     );
     assert!(page.conflicts.is_empty());
 }
@@ -474,7 +463,6 @@ fn read_only_callers_cannot_escalate(db: &Db) {
     let alice = agent(&*store, 1);
     let reader = token(&*store, &alice.user, 9, true);
     let now = unix_now();
-    store.observe_lease_clock(now).unwrap();
     let work = store
         .work_start(&alice.token, &start("a", "s-a", "src/**"), now)
         .unwrap()
@@ -519,7 +507,6 @@ fn a_partly_applied_batch_explains_each_item_and_retries_safely(db: &Db) {
     let store = db.open();
     let alice = agent(&*store, 1);
     let now = unix_now();
-    store.observe_lease_clock(now).unwrap();
     let a = store
         .work_start(&alice.token, &start("a", "s-a", "src/a/**"), now)
         .unwrap()
@@ -613,7 +600,6 @@ fn the_owners_unfinished_work_pages_in_order(db: &Db) {
     let store = db.open();
     let (alice, bob) = (agent(&*store, 1), agent(&*store, 2));
     let now = unix_now();
-    store.observe_lease_clock(now).unwrap();
     let mut ids: Vec<String> = (0..5)
         .map(|n| {
             store
@@ -680,132 +666,11 @@ fn the_owners_unfinished_work_pages_in_order(db: &Db) {
     assert_eq!(seen, ids);
 }
 
-/// Restart grace is the Hub's doing, not the lead's: the projection says so until the lead
-/// renews, and a lapse after it names it.
-fn restart_grace_is_never_reported_as_a_renewal(db: &Db) {
-    let store = db.open();
-    let alice = agent(&*store, 1);
-    let now = unix_now();
-    store.observe_lease_clock(now).unwrap();
-    let held = store
-        .work_start(&alice.token, &start("a", "s-a", "src/**"), now)
-        .unwrap()
-        .item;
-    // The Hub is down for an hour, then restarts on the same database.
-    let back = now + 3600;
-    let store = db.open();
-    store.observe_lease_clock(back).unwrap();
-    let view = |store: &dyn Store, at: i64| {
-        store
-            .work_operational(
-                &WorkLifecycleReader::Token(&alice.token),
-                &OperationalSelect::One(&held.id),
-                at,
-            )
-            .unwrap()
-            .work
-            .remove(0)
-    };
-    let graced = view(&*store, back + 1);
-    assert_eq!(graced.reservation.status, ReservationStatus::Held);
-    assert_eq!(graced.activity.lease_grace_at, Some(back));
-    assert_eq!(graced.activity.lease_renewed_at, Some(now));
-    assert!(
-        graced
-            .activity
-            .reason
-            .starts_with("The Hub, not the lead session"),
-        "{}",
-        graced.activity.reason
-    );
-    // A renewal by the lead session clears the grace mark.
-    store
-        .touch_session(
-            &alice.token,
-            &agentscm::hub::session::SessionCall {
-                session: Some("s-a".into()),
-                via: "hook:claude".into(),
-                task: None,
-                paths: Vec::new(),
-                deny: false,
-                report: false,
-            },
-            back + 120,
-        )
-        .unwrap();
-    let renewed = view(&*store, back + 121);
-    assert_eq!(renewed.activity.lease_grace_at, None);
-    assert_eq!(renewed.activity.lease_renewed_at, Some(back + 120));
-    assert!(
-        renewed
-            .activity
-            .reason
-            .starts_with("The lead session renewed")
-    );
-}
-
-/// Paused Work whose lease ran out is reported lapsed, never held, and names nobody.
-fn lapsed_or_paused_work_is_not_reported_held(db: &Db) {
-    let store = db.open();
-    let alice = agent(&*store, 1);
-    let now = unix_now();
-    store.observe_lease_clock(now).unwrap();
-    let work = store
-        .work_start(&alice.token, &start("a", "s-a", "src/**"), now)
-        .unwrap()
-        .item;
-    store
-        .work_checkpoint(
-            &alice.token,
-            &WorkCheckpoint {
-                work_id: work.id.clone(),
-                operation_id: "pause".into(),
-                generation: work.generation,
-                session: "s-a".into(),
-                expected_updated_seq: Some(work.updated_seq),
-                kind: CheckpointKind::Pause,
-                summary: "stepping away".into(),
-                next_action: None,
-                scope: None,
-                branch: None,
-                branches: None,
-                worktree: None,
-                checkout_id: None,
-                resolve_blocker: false,
-                source_refs: vec![],
-                depends_on: vec![],
-                related_work: vec![],
-                finished_paths: None,
-            },
-            now + 1,
-        )
-        .unwrap();
-    let me = caller(&alice, "s-b");
-    let paused = one(&*store, &me, &work.id, now + 2).work.remove(0);
-    // Just paused, the lease is live: it still blocks, so it is held and the owner decides.
-    assert_eq!(
-        paused.operational.reservation.status,
-        ReservationStatus::Held
-    );
-    assert_eq!(paused.bucket, RecoveryBucket::NeedsYou);
-    let later = now + 1 + LEASE_SECONDS;
-    tick(&*store, now, later);
-    let lapsed = one(&*store, &me, &work.id, later).work.remove(0);
-    assert_eq!(
-        lapsed.operational.reservation.status,
-        ReservationStatus::Lapsed
-    );
-    assert_eq!(lapsed.operational.actionable.recipient, Recipient::None);
-    assert_eq!(lapsed.bucket, RecoveryBucket::Resumable);
-    assert!(lapsed.why.contains("lapsed"), "{}", lapsed.why);
-}
-
 /// A scoped handover frees only the paths it drops; the next lead takes the rest.
 fn a_scoped_handover_frees_only_what_it_drops(db: &Db) {
     let store = db.open();
     let (alice, bob) = (agent(&*store, 1), agent(&*store, 2));
     let now = unix_now();
-    store.observe_lease_clock(now).unwrap();
     let mut first = start("a", "s-a", "src/a/**");
     first.scope.push("src/b/**".into());
     let work = store.work_start(&alice.token, &first, now).unwrap().item;
@@ -892,7 +757,6 @@ fn ending_work_names_the_requests_and_dependents_it_reaches(db: &Db) {
     let store = db.open();
     let (alice, bob) = (agent(&*store, 1), agent(&*store, 2));
     let now = unix_now();
-    store.observe_lease_clock(now).unwrap();
     let base = store
         .work_start(&alice.token, &start("base", "s-a", "src/**"), now)
         .unwrap()
@@ -945,7 +809,6 @@ fn people_use_the_same_service(db: &Db) {
     let stranger = user(&*store, 7);
     let admin = user(&*store, 8);
     let now = unix_now();
-    store.observe_lease_clock(now).unwrap();
     let work = store
         .work_start(&alice.token, &start("a", "s-a", "src/**"), now)
         .unwrap()
@@ -974,7 +837,6 @@ fn people_use_the_same_service(db: &Db) {
             RemedyKind::Abandon,
             RemedyKind::Complete,
             RemedyKind::Release,
-            RemedyKind::Retain,
             RemedyKind::Supersede
         ]
     );
@@ -1056,7 +918,6 @@ fn a_helper_moving_updated_seq_cannot_starve_owner_cleanup(db: &Db) {
     let alice = agent(&*store, 1);
     let bob = agent(&*store, 2);
     let now = unix_now();
-    store.observe_lease_clock(now).unwrap();
     let work = store
         .work_start(&alice.token, &start("a", "s-a", "src/a/**"), now)
         .unwrap()
@@ -1083,7 +944,6 @@ fn a_non_join_change_after_the_observed_seq_still_refuses(db: &Db) {
     let alice = agent(&*store, 1);
     let bob = agent(&*store, 2);
     let now = unix_now();
-    store.observe_lease_clock(now).unwrap();
     let work = store
         .work_start(&alice.token, &start("a", "s-a", "src/a/**"), now)
         .unwrap()
@@ -1135,7 +995,6 @@ fn an_unrecorded_expected_seq_is_not_accepted_over_joins(db: &Db) {
     let alice = agent(&*store, 1);
     let bob = agent(&*store, 2);
     let now = unix_now();
-    store.observe_lease_clock(now).unwrap();
     let work = store
         .work_start(&alice.token, &start("a", "s-a", "src/a/**"), now)
         .unwrap()
@@ -1270,7 +1129,6 @@ fn a_full_participant_list_is_repairable_and_resumable(db: &Db) {
     let store = db.open();
     let alice = agent(&*store, 1);
     let now = unix_now();
-    store.observe_lease_clock(now).unwrap();
     let work = store
         .work_start(&alice.token, &start("a", "s-lead", "src/a/**"), now)
         .unwrap()
@@ -1285,7 +1143,7 @@ fn a_full_participant_list_is_repairable_and_resumable(db: &Db) {
         "maximum of 100 participants",
     );
     let before = db.scalar(&format!(
-        "SELECT COALESCE(reservation_basis, '') || ':' || reservation_expires_at FROM hub_work_items WHERE id = '{}'",
+        "SELECT COALESCE(reservation_basis, '') FROM hub_work_items WHERE id = '{}'",
         work.id
     ));
     let pruned = store
@@ -1377,10 +1235,10 @@ fn a_full_participant_list_is_repairable_and_resumable(db: &Db) {
         "98"
     );
     let after = db.scalar(&format!(
-        "SELECT COALESCE(reservation_basis, '') || ':' || reservation_expires_at FROM hub_work_items WHERE id = '{}'",
+        "SELECT COALESCE(reservation_basis, '') FROM hub_work_items WHERE id = '{}'",
         work.id
     ));
-    assert_eq!(before, after, "a prune leaves the reservation lease alone");
+    assert_eq!(before, after, "a prune leaves the reservation basis alone");
     let resumed = takeover(&*store, &alice, &pruned.item, "s-new", later + 3).unwrap();
     assert!(resumed.took_over);
 
@@ -1439,7 +1297,6 @@ fn legacy_over_share_work_repairs(db: &Db) {
     let store = db.open();
     let (alice, bob, carol) = (agent(&*store, 1), agent(&*store, 2), agent(&*store, 3));
     let now = unix_now();
-    store.observe_lease_clock(now).unwrap();
     let work = store
         .work_start(&alice.token, &start("a", "s-lead", "src/a/**"), now)
         .unwrap()
@@ -1517,7 +1374,6 @@ fn only_the_owner_or_an_admin_prunes_and_nothing_is_partly_pruned(db: &Db) {
     let (alice, bob) = (agent(&*store, 1), agent(&*store, 2));
     let admin = user(&*store, 8);
     let now = unix_now();
-    store.observe_lease_clock(now).unwrap();
     let work = store
         .work_start(&alice.token, &start("a", "s-lead", "src/a/**"), now)
         .unwrap()
@@ -1710,7 +1566,6 @@ fn an_admin_inventories_every_owner_and_owners_see_their_own(db: &Db) {
     let (alice, bob) = (agent(&*store, 1), agent(&*store, 2));
     let (stranger, admin) = (user(&*store, 7), user(&*store, 8));
     let now = unix_now();
-    store.observe_lease_clock(now).unwrap();
     let a = store
         .work_start(&alice.token, &start("a", "s-a", "src/a/**"), now)
         .unwrap()
@@ -1796,14 +1651,11 @@ fn inventory_never_proposes_complete_from_age(db: &Db) {
     let (alice, bob) = (agent(&*store, 1), agent(&*store, 2));
     let admin = user(&*store, 8);
     let now = unix_now();
-    store.observe_lease_clock(now).unwrap();
     let work = store
         .work_start(&alice.token, &start("a", "s-a", "src/a/**"), now)
         .unwrap()
         .item;
     let later = now + 2 * 86_400;
-    tick(&*store, now, now + LEASE_SECONDS + 1);
-    store.observe_lease_clock(later).unwrap();
 
     let mine = read(
         &*store,
@@ -1812,20 +1664,8 @@ fn inventory_never_proposes_complete_from_age(db: &Db) {
         later,
     );
     let kinds = finding_kinds(&mine, &work.id);
-    assert!(kinds.contains(&FindingKind::LapsedHold), "{kinds:?}");
     assert!(kinds.contains(&FindingKind::AbandonedSession), "{kinds:?}");
     let entry = &mine.work[0];
-    let lapsed = entry
-        .findings
-        .iter()
-        .find(|finding| finding.kind == FindingKind::LapsedHold)
-        .unwrap();
-    assert_eq!(lapsed.proposed, Some(RemedyKind::Release));
-    assert!(
-        lapsed.evidence.contains("lapsed at Unix"),
-        "{}",
-        lapsed.evidence
-    );
     let abandoned = entry
         .findings
         .iter()
@@ -1878,7 +1718,6 @@ fn read_only_inventory_changes_nothing(db: &Db) {
     let alice = agent(&*store, 1);
     let admin = user(&*store, 8);
     let now = unix_now();
-    store.observe_lease_clock(now).unwrap();
     let work = store
         .work_start(&alice.token, &start("a", "s-a", "src/a/**"), now)
         .unwrap()
@@ -1918,7 +1757,6 @@ fn the_inventory_proposes_a_prune_that_frees_a_full_list(db: &Db) {
     let store = db.open();
     let alice = agent(&*store, 1);
     let now = unix_now();
-    store.observe_lease_clock(now).unwrap();
     let work = store
         .work_start(&alice.token, &start("a", "s-lead", "src/a/**"), now)
         .unwrap()
@@ -2016,7 +1854,6 @@ fn a_healthy_work_lists_no_prune_option(db: &Db) {
     let store = db.open();
     let alice = agent(&*store, 1);
     let now = unix_now();
-    store.observe_lease_clock(now).unwrap();
     let work = store
         .work_start(&alice.token, &start("a", "s-lead", "src/a/**"), now)
         .unwrap()
@@ -2056,7 +1893,6 @@ fn other_owners_items_are_refused_not_taken(db: &Db) {
     let store = db.open();
     let (alice, bob) = (agent(&*store, 1), agent(&*store, 2));
     let now = unix_now();
-    store.observe_lease_clock(now).unwrap();
     let work = store
         .work_start(&alice.token, &start("a", "s-lead", "src/a/**"), now)
         .unwrap()
@@ -2117,7 +1953,6 @@ fn other_owners_items_are_refused_not_taken(db: &Db) {
 /// One Work of the owner whose participant list is full, read after its lead went quiet.
 fn crowded(store: &dyn Store, alice: &Agent) -> (String, i64) {
     let now = unix_now();
-    store.observe_lease_clock(now).unwrap();
     let work = store
         .work_start(&alice.token, &start("a", "s-lead", "src/a/**"), now)
         .unwrap()
@@ -2249,7 +2084,6 @@ fn a_recorded_seq_below_the_event_floor_is_refused(db: &Db) {
     let alice = agent(&*store, 1);
     let bob = agent(&*store, 2);
     let now = unix_now();
-    store.observe_lease_clock(now).unwrap();
     let work = store
         .work_start(&alice.token, &start("a", "s-a", "src/a/**"), now)
         .unwrap()
@@ -2294,7 +2128,6 @@ fn pruning_finished_work_keeps_its_outcome_and_provenance(db: &Db) {
     let alice = agent(&*store, 1);
     let bob = agent(&*store, 2);
     let now = unix_now();
-    store.observe_lease_clock(now).unwrap();
     let work = store
         .work_start(&alice.token, &start("a", "s-a", "src/a/**"), now)
         .unwrap()
@@ -2351,7 +2184,6 @@ fn a_prune_refuses_after_a_rejoin_since_the_plan(db: &Db) {
     let alice = agent(&*store, 1);
     let bob = agent(&*store, 2);
     let now = unix_now();
-    store.observe_lease_clock(now).unwrap();
     let work = store
         .work_start(&alice.token, &start("a", "s-a", "src/a/**"), now)
         .unwrap()
@@ -2498,8 +2330,6 @@ conformance!(
     read_only_callers_cannot_escalate,
     a_partly_applied_batch_explains_each_item_and_retries_safely,
     the_owners_unfinished_work_pages_in_order,
-    restart_grace_is_never_reported_as_a_renewal,
-    lapsed_or_paused_work_is_not_reported_held,
     a_scoped_handover_frees_only_what_it_drops,
     ending_work_names_the_requests_and_dependents_it_reaches,
     people_use_the_same_service,

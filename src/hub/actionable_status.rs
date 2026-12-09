@@ -1904,7 +1904,6 @@ mod tests {
     use crate::hub::session_waiting::LeadWait::NotWaiting;
     use crate::hub::store::{self, ForgeIdentity, agent_token_digest, mint_bound_agent_token};
     use crate::hub::work::{CheckpointKind, WorkCheckpoint, WorkStart};
-    use crate::hub::work_lifecycle::{LEASE_SECONDS, Lease, RenewalCoverage};
     use crate::hub::work_lifecycle::{
         MergeStatus, OperationalFacts, ReservationBasis, work_operational,
     };
@@ -2220,19 +2219,12 @@ mod tests {
         }
     }
     fn op(item: &WorkItem, held: bool, merged: bool) -> WorkOperationalV1 {
-        // A held reservation has a live lease, renewed on every tool call.
-        let lease = held.then_some(Lease {
-            renewed_at: 100,
-            expires_at: 100 + LEASE_SECONDS,
-            grace_at: None,
-        });
         work_operational(&OperationalFacts {
             item,
             lifecycle: crate::hub::work_lifecycle::WorkLifecycleState::from_operational_parts(
                 item.state,
                 None,
                 held.then_some(ReservationBasis::Admitted),
-                lease,
             ),
             hidden_by_merged_pr: merged,
             merge: if merged {
@@ -2240,8 +2232,6 @@ mod tests {
             } else {
                 MergeStatus::Unknown
             },
-            coverage: RenewalCoverage::ToolCalls,
-            now: 100,
         })
     }
     fn owner_dependency_queue_contract(store: &dyn Store) {
@@ -2665,11 +2655,7 @@ mod tests {
         let mut item = item(WorkState::Handover);
         // Words in a reported next step do not constitute a structured blocker.
         item.next_action = Some("Ask owner for permission; merged PR may be partial".into());
-        for reservation in [
-            ReservationStatus::Held,
-            ReservationStatus::Lapsed,
-            ReservationStatus::None,
-        ] {
+        for reservation in [ReservationStatus::Held, ReservationStatus::None] {
             for merge in [
                 MergeStatus::Observed,
                 MergeStatus::Unknown,
@@ -3078,26 +3064,7 @@ mod tests {
     fn merged_work_that_holds_nothing_waits_only_to_be_closed() {
         let mut item = item(WorkState::Paused);
         item.claim_status = ClaimStatus::Stale;
-        // Its lease lapsed, so the reservation it still names blocks nobody.
-        let lapsed = work_operational(&OperationalFacts {
-            item: &item,
-            lifecycle: crate::hub::work_lifecycle::WorkLifecycleState::from_operational_parts(
-                item.state,
-                None,
-                Some(ReservationBasis::Admitted),
-                Some(Lease {
-                    renewed_at: 100,
-                    expires_at: 100 + LEASE_SECONDS,
-                    grace_at: None,
-                }),
-            ),
-            hidden_by_merged_pr: true,
-            merge: MergeStatus::Observed,
-            coverage: RenewalCoverage::ToolCalls,
-            now: 100 + LEASE_SECONDS,
-        });
-        assert_eq!(lapsed.reservation.status, ReservationStatus::Lapsed);
-        for operational in [lapsed, op(&item, false, true), op(&item, true, true)] {
+        for operational in [op(&item, false, true), op(&item, true, true)] {
             // Its lead agent is named to close it; no person is asked for what an agent settles.
             for viewer in ["usr_owner", "usr_lead"] {
                 let row = project_work(&item, operational.clone(), None, NotWaiting, viewer);
@@ -4932,10 +4899,6 @@ mod tests {
             1,
             "the third person's overdue request asks that person, not the viewer"
         );
-        // Once the paused Work's hold has lapsed nothing waits on the request to it.
-        let lapsed = now + crate::hub::work_lifecycle::LEASE_SECONDS + 1;
-        let after = read(store, &viewer, lapsed).unwrap();
-        assert!(after.actions.iter().all(|a| a.kind != "directed_request"));
         // What the viewer dismissed or snoozed is not counted for them while it is unchanged.
         let row = status
             .work
@@ -5058,7 +5021,7 @@ mod tests {
                     .item;
             }
         }
-        for at in [now, now + LEASE_SECONDS + 1] {
+        for at in [now, now + 1201] {
             let token = read(store, &principal, at).unwrap();
             let person = read_person(store, &user, "acme/widgets", 101, at).unwrap();
             assert_eq!(token, person);
@@ -5650,7 +5613,7 @@ mod tests {
         stale.freshness = ClaimStatus::Stale;
         stale.needs_you = false;
         stale.recipient = StatusRecipient::none();
-        stale.operational.reservation.status = ReservationStatus::Lapsed;
+        stale.operational.reservation.status = ReservationStatus::None;
         status.work = vec![stale.clone(); 30];
         let mut held = stale.clone();
         held.title = "Live reservation".into();

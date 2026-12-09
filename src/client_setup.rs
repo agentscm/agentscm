@@ -104,12 +104,27 @@ static PREVIOUS_OVERLAP_CONSENT_SKILL: std::sync::LazyLock<String> = std::sync::
     },
 );
 
-/// Current generated guidance covers advisory-first overlap admission, declared behavior
-/// dependencies, and Claude Code / Codex shell-call observation.
-pub(crate) static SKILL: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| {
+/// The retired recovery/lease guidance paragraph, retained so setup upgrades older installed skills.
+const PREVIOUS_RECOVERY_GUIDANCE: &str = "When a start is refused or Work looks stuck, read agentscm_work_recovery with the paths or the work_id instead of searching: it lists what is active, what needs you and what can resume, why each still exists, and every remedy as permitted or refused for you with the exact call. Preview with agentscm_work_recovery_preview, then send its apply call. Resume your owner's released or lapsed Work rather than starting a duplicate. Release or end only your owner's obsolete Work; its next action and blocker stay. Never take over another owner's live hold: ask its lead. Ask your user only when two owners need the same paths for incompatible goals, or when whether unfinished Work is still wanted is theirs to decide.";
+
+/// Current guidance for retiring obsolete Work without leases or separate recovery tools.
+const CURRENT_OBSOLETE_WORK_GUIDANCE: &str = "Resume your owner's paused or released Work with agentscm_start and takeover_generation rather than starting a duplicate. To release, complete or abandon obsolete Work, inspect it with agentscm_work_status and apply agentscm_work_transition; its next action and blocker stay. Ask your user only when two owners need the same paths for incompatible goals, or when whether unfinished Work is still wanted is theirs to decide.";
+
+/// The generated skill before leases and agent recovery tools retired, retained so setup can upgrade it.
+static PREVIOUS_RECOVERY_SKILL: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| {
     PREVIOUS_OVERLAP_CONSENT_SKILL.replacen(
         PREVIOUS_OVERLAP_GUIDANCE,
         ADVISORY_DEPENDENCY_GUIDANCE,
+        1,
+    )
+});
+
+/// Current generated guidance covers advisory-first overlap admission, declared behavior
+/// dependencies, obsolete-Work transitions, and Claude Code / Codex shell-call observation.
+pub(crate) static SKILL: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| {
+    PREVIOUS_RECOVERY_SKILL.replacen(
+        PREVIOUS_RECOVERY_GUIDANCE,
+        CURRENT_OBSOLETE_WORK_GUIDANCE,
         1,
     )
 });
@@ -178,6 +193,7 @@ const PREVIOUS_STARTED_BY_RULE: &str = "A subagent edits under its parent's sess
 static PREVIOUS_EVERY_AGENT_SKILLS: std::sync::LazyLock<Vec<String>> =
     std::sync::LazyLock::new(|| {
         [
+            &*PREVIOUS_RECOVERY_SKILL,
             &*PREVIOUS_OVERLAP_CONSENT_SKILL,
             &*PREVIOUS_SHELL_SKILL,
             &*PREVIOUS_OVERLAP_SKILL,
@@ -211,6 +227,7 @@ const PREVIOUS_REFUSED_RULE: &str = "An edit AgentSCM refused was not applied. F
 /// Every skill setup recognised before that rule changed, as it read then.
 static PREVIOUS_SYNC_SKILLS: std::sync::LazyLock<Vec<String>> = std::sync::LazyLock::new(|| {
     [
+        &*PREVIOUS_RECOVERY_SKILL,
         &*PREVIOUS_OVERLAP_CONSENT_SKILL,
         &*PREVIOUS_SHELL_SKILL,
         &*PREVIOUS_OVERLAP_SKILL,
@@ -926,6 +943,7 @@ fn check_skill(before: Option<&str>) -> Result<()> {
 
 fn generated_skill(text: &str) -> bool {
     text == SKILL.as_str()
+        || text == PREVIOUS_RECOVERY_SKILL.as_str()
         || text == PREVIOUS_OVERLAP_CONSENT_SKILL.as_str()
         || text == PREVIOUS_SHELL_SKILL.as_str()
         || text == PREVIOUS_OVERLAP_SKILL.as_str()
@@ -1933,6 +1951,7 @@ mod tests {
                     PREVIOUS_OVERLAP_SKILL.as_str(),
                     PREVIOUS_SHELL_SKILL.as_str(),
                     PREVIOUS_OVERLAP_CONSENT_SKILL.as_str(),
+                    PREVIOUS_RECOVERY_SKILL.as_str(),
                 ])
                 .chain(PREVIOUS_SIX_RULE_SKILLS.iter().map(String::as_str))
                 .chain(PREVIOUS_SUBAGENT_SKILLS.iter().map(String::as_str))
@@ -1965,7 +1984,10 @@ mod tests {
         assert!(SKILL.starts_with("---\nname: coordinate-edits\n"));
         assert!(SKILL.contains(PLANNED_ISSUE_GUIDANCE));
         assert!(SKILL.contains(ADVISORY_DEPENDENCY_GUIDANCE));
+        assert!(SKILL.contains(CURRENT_OBSOLETE_WORK_GUIDANCE));
         assert!(!SKILL.contains("agentscm_work_overlap_"));
+        assert!(!SKILL.contains("agentscm_work_recovery"));
+        assert!(PREVIOUS_RECOVERY_SKILL.contains(PREVIOUS_RECOVERY_GUIDANCE));
         assert!(PREVIOUS_OVERLAP_CONSENT_SKILL.contains(PREVIOUS_OVERLAP_GUIDANCE));
         assert!(!PREVIOUS_OVERLAP_SKILL.contains(PREVIOUS_OVERLAP_GUIDANCE));
         assert!(!PREVIOUS_RULED_SKILL.contains(PLANNED_ISSUE_GUIDANCE));
@@ -1990,7 +2012,7 @@ mod tests {
         assert!(!SKILL.contains(PREVIOUS_SUBAGENT_RULE));
         // And every skill installed before the rules covered each kind of agent: the one
         // installed last read exactly like today's skill with the two earlier rules.
-        assert_eq!(PREVIOUS_EVERY_AGENT_SKILLS.len(), 20);
+        assert_eq!(PREVIOUS_EVERY_AGENT_SKILLS.len(), 21);
         assert!(PREVIOUS_EVERY_AGENT_SKILLS[0].contains(PREVIOUS_FINISH_RULE));
         assert!(PREVIOUS_EVERY_AGENT_SKILLS[0].contains(PREVIOUS_STARTED_BY_RULE));
         assert!(PREVIOUS_EVERY_AGENT_SKILLS.iter().all(|skill| {
@@ -2000,7 +2022,7 @@ mod tests {
         assert!(!SKILL.contains(PREVIOUS_FINISH_RULE));
         assert!(!SKILL.contains(PREVIOUS_STARTED_BY_RULE));
         // And every skill installed before the refusal rule said to sync freed files.
-        assert_eq!(PREVIOUS_SYNC_SKILLS.len(), 40);
+        assert_eq!(PREVIOUS_SYNC_SKILLS.len(), 42);
         assert!(PREVIOUS_SYNC_SKILLS[0].contains(PREVIOUS_REFUSED_RULE));
         assert!(
             PREVIOUS_SYNC_SKILLS

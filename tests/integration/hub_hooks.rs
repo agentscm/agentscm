@@ -775,7 +775,6 @@ async fn session_end_leaves_held_work_active_without_claiming_completion() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_session_end_naming_no_session_pauses_no_work() {
-    use agentscm::hub::work_lifecycle::LEASE_SECONDS;
     let mut hub = Hub::start().await;
     let secret = hub.agent();
     let principal = hub
@@ -783,11 +782,6 @@ async fn a_session_end_naming_no_session_pauses_no_work() {
         .authenticate(&agent_token_digest(&secret).unwrap(), unix_now())
         .unwrap()
         .unwrap();
-    // Started two leases ago and never renewed: its hold has lapsed, so no lease bounds a wait
-    // and the end of its own session pauses it. The lease clock is walked there in steps, as a
-    // running Hub observes it, so no reservation is given grace for a gap.
-    let begun = unix_now() - 2 * LEASE_SECONDS;
-    hub.store.observe_lease_clock(begun).unwrap();
     let started = hub
         .store
         .work_start_auto(
@@ -811,14 +805,9 @@ async fn a_session_end_naming_no_session_pauses_no_work() {
                 issue_choice: None,
                 preflight: None,
             },
-            begun,
+            unix_now(),
         )
         .unwrap();
-    for step in 1..=4 {
-        hub.store
-            .observe_lease_clock(begun + step * LEASE_SECONDS / 2)
-            .unwrap();
-    }
     let state = |hub: &Hub| {
         hub.store
             .work_get(&principal.token_id, &started.item.id, unix_now())
@@ -827,7 +816,8 @@ async fn a_session_end_naming_no_session_pauses_no_work() {
             .state
     };
 
-    // The session an omitted name resolves to is not the call's own, so its Work is kept.
+    // Hook session-end leaves active Work active (whether unnamed or named); explicit non-hook
+    // end pauses it.
     hub.hook("generic", &secret, &json!({"event": "done"}));
     assert_eq!(state(&hub), WorkState::Active);
     hub.hook(
@@ -835,6 +825,10 @@ async fn a_session_end_naming_no_session_pauses_no_work() {
         &secret,
         &json!({"event": "done", "session": "default"}),
     );
+    assert_eq!(state(&hub), WorkState::Active);
+    hub.store
+        .end_session_pausing(&principal.token_id, Some("default"), "mcp", unix_now())
+        .unwrap();
     assert_eq!(state(&hub), WorkState::Paused);
 }
 
@@ -1955,13 +1949,11 @@ async fn handoff_tracks_branch_movement_disappeared_holder_and_abandoned_wait() 
             .is_none()
     );
 
-    // 3. Holder disappears after a durable checkpoint carrying a commit (no coordination_reply):
-    //    once its lease lapses, the waiter's edit still gets agentscm_handoff with the
-    //    checkpoint's revision and response_id null.
-    use agentscm::hub::work_lifecycle::LEASE_SECONDS;
+    // 3. Holder releases after a durable checkpoint carrying a commit (no coordination_reply):
+    //    the waiter's edit still gets agentscm_handoff with the checkpoint's revision and
+    //    response_id null.
     let third = "c".repeat(40);
-    let begun = now - 2 * LEASE_SECONDS;
-    hub.store.observe_lease_clock(begun).unwrap();
+    let begun = now - 60;
     let held_two = hub
         .store
         .work_start(
@@ -1978,7 +1970,8 @@ async fn handoff_tracks_branch_movement_disappeared_holder_and_abandoned_wait() 
         begun,
     )
     .unwrap();
-    hub.store
+    let updated_two = hub
+        .store
         .work_checkpoint(
             &lead_token,
             &WorkCheckpoint {
@@ -2006,11 +1999,26 @@ async fn handoff_tracks_branch_movement_disappeared_holder_and_abandoned_wait() 
             },
             begun + 1,
         )
+        .unwrap()
+        .item;
+    hub.store
+        .work_transition(
+            &agentscm::hub::work_transition::WorkTransitionActor::Agent { token: &lead_token },
+            &agentscm::hub::work_transition::WorkTransitionRequest {
+                work_id: updated_two.id.clone(),
+                operation_id: "release-checkpoint".into(),
+                generation: updated_two.generation,
+                expected_updated_seq: updated_two.updated_seq,
+                session: Some(session.into()),
+                transition: agentscm::hub::work_lifecycle::WorkTransitionKind::Release,
+                reason: "done with checkpoint".into(),
+                superseded_by: None,
+                participants: Vec::new(),
+                paths: Vec::new(),
+            },
+            begun + 2,
+        )
         .unwrap();
-    // Walk the lease clock forward to `now` in steps (as a running Hub does) so the hold lapses.
-    for step in [begun + LEASE_SECONDS, now] {
-        hub.store.observe_lease_clock(step).unwrap();
-    }
     let cp_handoff = ask_file(&hub, "src/checkpoint.rs");
     assert_eq!(
         cp_handoff["agentscm_handoff"]["revision"],
@@ -2328,141 +2336,6 @@ async fn a_partial_release_shows_once_per_released_set() {
     );
 }
 
-/// A tool call that edits nothing still renews the lead session's lease, silently, so a busy
-/// agent that only reads and runs commands keeps its hold. Another session renews nothing.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn every_tool_call_renews_only_its_own_sessions_lease() {
-    use agentscm::hub::work_lifecycle::LEASE_SECONDS;
-    use agentscm::hub::work_transition::{OperationalSelect, WorkLifecycleReader};
-    let mut hub = Hub::start().await;
-    let lead = hub.agent();
-    let token = hub
-        .store
-        .authenticate(&agent_token_digest(&lead).unwrap(), unix_now())
-        .unwrap()
-        .unwrap()
-        .token_id;
-    let session = "11111111-2222-3333-4444-555555555555";
-    // Started ten minutes ago, so its lease ends ten minutes from now.
-    let started = unix_now() - 600;
-    let item = hub
-        .store
-        .work_start(
-            &token,
-            &WorkStart {
-                issue_choice: None,
-                work_id: None,
-                source: None,
-                request_key: Some("busy".into()),
-                title: "busy".into(),
-                description: None,
-                session: session.into(),
-                role: WorkRole::Lead,
-                scope: vec!["src/widget.rs".into()],
-                branch: None,
-                worktree: None,
-                checkout_id: None,
-                next_action: None,
-                depends_on: Vec::new(),
-                related_work: Vec::new(),
-                takeover_generation: None,
-                preflight: None,
-            },
-            started,
-        )
-        .unwrap()
-        .item;
-    let expiry = |hub: &Hub| {
-        hub.store
-            .work_operational(
-                &WorkLifecycleReader::Token(&token),
-                &OperationalSelect::One(&item.id),
-                unix_now(),
-            )
-            .unwrap()
-            .work[0]
-            .activity
-            .lease_expires_at
-            .unwrap()
-    };
-    assert_eq!(expiry(&hub), started + LEASE_SECONDS);
-    let other = json!({"hook_event_name":"PostToolUse", "session_id":"another-session",
-        "tool_name":"Bash", "cwd":"/work/acme-widgets"});
-    assert_eq!(hub.hook("claude", &lead, &other), json!({}));
-    assert_eq!(expiry(&hub), started + LEASE_SECONDS);
-    let before = unix_now();
-    let bash = json!({"hook_event_name":"PreToolUse", "session_id":session,
-        "tool_name":"Bash", "tool_input":{"command":"cargo test"}, "cwd":"/work/acme-widgets"});
-    assert_eq!(hub.hook("claude", &lead, &bash), json!({}));
-    assert!(expiry(&hub) >= before + LEASE_SECONDS);
-}
-
-/// A subagent's tool calls carry its parent's session and renew the parent's lease as the
-/// parent's own calls do, whatever the tool (#542 item 1).
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_subagents_tool_calls_renew_its_parent_sessions_lease() {
-    use agentscm::hub::work_lifecycle::LEASE_SECONDS;
-    use agentscm::hub::work_transition::{OperationalSelect, WorkLifecycleReader};
-    let mut hub = Hub::start().await;
-    let lead = hub.agent();
-    let token = hub
-        .store
-        .authenticate(&agent_token_digest(&lead).unwrap(), unix_now())
-        .unwrap()
-        .unwrap()
-        .token_id;
-    let session = "11111111-2222-3333-4444-555555555555";
-    let started = unix_now() - 600;
-    let item = hub
-        .store
-        .work_start(
-            &token,
-            &WorkStart {
-                issue_choice: None,
-                work_id: None,
-                source: None,
-                request_key: Some("delegating".into()),
-                title: "delegating".into(),
-                description: None,
-                session: session.into(),
-                role: WorkRole::Lead,
-                scope: vec!["src/widget.rs".into()],
-                branch: None,
-                worktree: None,
-                checkout_id: None,
-                next_action: None,
-                depends_on: Vec::new(),
-                related_work: Vec::new(),
-                takeover_generation: None,
-                preflight: None,
-            },
-            started,
-        )
-        .unwrap()
-        .item;
-    let expiry = |hub: &Hub| {
-        hub.store
-            .work_operational(
-                &WorkLifecycleReader::Token(&token),
-                &OperationalSelect::One(&item.id),
-                unix_now(),
-            )
-            .unwrap()
-            .work[0]
-            .activity
-            .lease_expires_at
-            .unwrap()
-    };
-    assert_eq!(expiry(&hub), started + LEASE_SECONDS);
-    let before = unix_now();
-    let read = json!({"hook_event_name":"PostToolUse", "session_id":session,
-        "agent_id":"sub-1", "agent_type":"general-purpose",
-        "tool_name":"Read", "tool_input":{"file_path":"/work/acme-widgets/src/lib.rs"},
-        "cwd":"/work/acme-widgets"});
-    assert_eq!(hub.hook("claude", &lead, &read), json!({}));
-    assert!(expiry(&hub) >= before + LEASE_SECONDS);
-}
-
 /// A shell call's end reports what the hook client observed. Files it changed are applied, so
 /// a session with no Work is told to declare it every time, never that anything was refused.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -2574,8 +2447,6 @@ async fn observed_shell_changes_without_work_ask_for_a_start_every_time() {
 /// failed call as for a finished one.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn observed_shell_changes_name_a_holder_and_a_failed_call_still_ends() {
-    use agentscm::hub::work_lifecycle::{IN_FLIGHT_CAP_SECONDS, LEASE_SECONDS};
-    use agentscm::hub::work_transition::{OperationalSelect, WorkLifecycleReader};
     let mut hub = Hub::start().await;
     let holder = hub.agent();
     let lead = hub.agent();
@@ -2587,8 +2458,7 @@ async fn observed_shell_changes_name_a_holder_and_a_failed_call_still_ends() {
         .unwrap()
         .token_id;
     let session = "11111111-2222-3333-4444-555555555555";
-    let item = hub
-        .store
+    hub.store
         .work_start(
             &token,
             &WorkStart {
@@ -2612,24 +2482,8 @@ async fn observed_shell_changes_name_a_holder_and_a_failed_call_still_ends() {
             },
             unix_now(),
         )
-        .unwrap()
-        .item;
-    let expiry = |hub: &Hub| {
-        hub.store
-            .work_operational(
-                &WorkLifecycleReader::Token(&token),
-                &OperationalSelect::One(&item.id),
-                unix_now(),
-            )
-            .unwrap()
-            .work[0]
-            .activity
-            .lease_expires_at
-            .unwrap()
-    };
-    let before = unix_now();
+        .unwrap();
     hub.hook("claude", &lead, &fixture("claude-PreToolUse-Bash"));
-    assert!(expiry(&hub) >= before + IN_FLIGHT_CAP_SECONDS);
     let mut failed = fixture("claude-PostToolUse-Bash");
     failed["hook_event_name"] = json!("PostToolUseFailure");
     failed["observed"] =
@@ -2646,70 +2500,6 @@ async fn observed_shell_changes_name_a_holder_and_a_failed_call_still_ends() {
     // This session has Work covering the files, so it is not asked to start any.
     assert!(!text.contains("This session has no Work"), "{answer}");
     assert!(!text.contains("not applied"), "{answer}");
-    assert!(expiry(&hub) <= unix_now() + LEASE_SECONDS, "call not ended");
-}
-
-/// Files a shell call changed on Work whose hold lapsed are already changed: the reply says to
-/// hold the scope again before the next change, never that anything was refused or not applied.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn observed_shell_changes_on_lapsed_work_are_reported_as_applied() {
-    use agentscm::hub::work_lifecycle::LEASE_SECONDS;
-    let mut hub = Hub::start().await;
-    let lead = hub.agent();
-    let token = hub
-        .store
-        .authenticate(&agent_token_digest(&lead).unwrap(), unix_now())
-        .unwrap()
-        .unwrap()
-        .token_id;
-    let session = "11111111-2222-3333-4444-555555555555";
-    let begun = unix_now() - 2 * LEASE_SECONDS;
-    hub.store.observe_lease_clock(begun).unwrap();
-    hub.store
-        .work_start(
-            &token,
-            &WorkStart {
-                issue_choice: None,
-                work_id: None,
-                source: None,
-                request_key: Some("lapsed".into()),
-                title: "lapsed".into(),
-                description: None,
-                session: session.into(),
-                role: WorkRole::Lead,
-                scope: vec!["src/widget.rs".into()],
-                branch: None,
-                worktree: None,
-                checkout_id: None,
-                next_action: None,
-                depends_on: Vec::new(),
-                related_work: Vec::new(),
-                takeover_generation: None,
-                preflight: None,
-            },
-            begun,
-        )
-        .unwrap();
-    for step in 1..=4 {
-        hub.store
-            .observe_lease_clock(begun + step * LEASE_SECONDS / 2)
-            .unwrap();
-    }
-    let mut end = fixture("claude-PostToolUse-Bash");
-    end["session_id"] = json!(session);
-    end["observed"] = json!({"outcome": "changed", "paths": ["src/widget.rs"], "truncated": false});
-    let answer = hub.hook_raw("claude", &lead, &end);
-    let text = text_at(&answer, CLAUDE_CONTEXT);
-    // The wording depends on the Hub's lapsed-hold messages; this fails if they drift.
-    assert!(text.contains("LEASE_LAPSED"), "{answer}");
-    assert!(text.contains("before the next change"), "{answer}");
-    for refused in ["before editing", "not applied", "was refused"] {
-        assert!(!text.contains(refused), "{refused}: {answer}");
-    }
-    assert!(
-        !answer.to_string().contains("permissionDecision"),
-        "{answer}"
-    );
 }
 
 /// Starts or resumes Work for `session` at `at`, as `agentscm_start` does.
@@ -2877,7 +2667,6 @@ async fn scope_refusals_follow_the_declared_scope_not_the_tool_or_file() {
 /// generation and its current fence, not the lapsed ones.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_scope_refusal_after_a_resume_quotes_the_current_fences() {
-    use agentscm::hub::work_lifecycle::LEASE_SECONDS;
     let mut hub = Hub::start().await;
     let lead = hub.agent();
     let token = hub
@@ -2887,23 +2676,37 @@ async fn a_scope_refusal_after_a_resume_quotes_the_current_fences() {
         .unwrap()
         .token_id;
     let session = "11111111-2222-3333-4444-555555555555";
-    let begun = unix_now() - 2 * LEASE_SECONDS;
-    hub.store.observe_lease_clock(begun).unwrap();
-    let lapsed = start_work(&hub, &token, session, &["src/widget.rs"], None, begun);
-    for step in 1..=4 {
-        hub.store
-            .observe_lease_clock(begun + step * LEASE_SECONDS / 2)
-            .unwrap();
-    }
+    let begun = unix_now() - 60;
+    let initial = start_work(&hub, &token, session, &["src/widget.rs"], None, begun);
+    let released = hub
+        .store
+        .work_transition(
+            &agentscm::hub::work_transition::WorkTransitionActor::Agent { token: &token },
+            &agentscm::hub::work_transition::WorkTransitionRequest {
+                work_id: initial.id.clone(),
+                operation_id: "rel-before-resume".into(),
+                generation: initial.generation,
+                expected_updated_seq: initial.updated_seq,
+                session: Some(session.into()),
+                transition: agentscm::hub::work_lifecycle::WorkTransitionKind::Release,
+                reason: "release".into(),
+                superseded_by: None,
+                participants: Vec::new(),
+                paths: Vec::new(),
+            },
+            begun + 1,
+        )
+        .unwrap()
+        .item;
     let resumed = start_work(
         &hub,
         &token,
         session,
         &["src/widget.rs"],
-        Some((&lapsed.id, lapsed.generation)),
+        Some((&released.id, released.generation)),
         unix_now(),
     );
-    assert!(resumed.generation > lapsed.generation);
+    assert!(resumed.generation > released.generation);
     for child in [false, true] {
         let mut payload = edit_of("Edit", session, "src/lib.rs");
         if child {
@@ -2933,62 +2736,6 @@ async fn a_scope_refusal_after_a_resume_quotes_the_current_fences() {
             );
         }
     }
-}
-
-/// #542 item 9: the lead's next tool call after its hold lapsed says so once, before any edit
-/// is refused. A subagent's call says nothing, since its context ends with it.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_lapsed_hold_is_told_to_its_lead_once_on_its_next_tool_call() {
-    use agentscm::hub::work_lifecycle::LEASE_SECONDS;
-    let mut hub = Hub::start().await;
-    let lead = hub.agent();
-    let token = hub
-        .store
-        .authenticate(&agent_token_digest(&lead).unwrap(), unix_now())
-        .unwrap()
-        .unwrap()
-        .token_id;
-    let session = "11111111-2222-3333-4444-555555555555";
-    let begun = unix_now() - 2 * LEASE_SECONDS;
-    hub.store.observe_lease_clock(begun).unwrap();
-    let item = start_work(&hub, &token, session, &["src/widget.rs"], None, begun);
-    for step in 1..=4 {
-        hub.store
-            .observe_lease_clock(begun + step * LEASE_SECONDS / 2)
-            .unwrap();
-    }
-    let read = |agent_id: Option<&str>| {
-        let mut call = json!({"hook_event_name":"PostToolUse", "session_id":session,
-            "tool_name":"Read", "tool_input":{"file_path":"/work/acme-widgets/src/lib.rs"},
-            "cwd":"/work/acme-widgets"});
-        if let Some(id) = agent_id {
-            call["agent_id"] = json!(id);
-        }
-        call
-    };
-    assert_eq!(
-        hub.hook_raw("claude", &lead, &read(Some("sub-1"))),
-        json!({})
-    );
-    // Copilot CLI's own event names have no field for added context.
-    let mut cli = fixture("copilot-postToolUse");
-    cli["sessionId"] = json!(session);
-    assert_eq!(hub.hook_raw("copilot", &lead, &cli), json!({}));
-    // Every host that sends the tool event by this name takes the notice, not only Claude Code.
-    let answer = hub.hook_raw("codex", &lead, &read(None));
-    assert_eq!(answer["hookSpecificOutput"]["hookEventName"], "PostToolUse");
-    let text = text_at(&answer, CLAUDE_CONTEXT);
-    assert!(text.contains("its next edit is refused"), "{answer}");
-    assert!(text.contains("LEASE_LAPSED"), "{answer}");
-    assert!(
-        text.contains(&format!(
-            "work_id {}, takeover_generation {}",
-            item.id, item.generation
-        )),
-        "{answer}"
-    );
-    assert!(!text.contains("when this was refused"), "{answer}");
-    assert_eq!(hub.hook_raw("claude", &lead, &read(None)), json!({}));
 }
 
 /// The hook's side of answering a permission prompt from the Hub. A request needs its session's
@@ -3294,7 +3041,6 @@ mod merged_prompts {
         /// Work led by `LEAD` on `branch`, linked to issue 7, whose pull request 41 merged.
         fn merged_work(&self) -> String {
             let store = &self.hub.store;
-            store.observe_lease_clock(unix_now()).unwrap();
             let item = store
                 .work_start(
                     &self.token,
@@ -3644,7 +3390,6 @@ mod merged_prompts {
 mod stale_holds {
     use super::*;
     use agentscm::hub::work::{ClaimStatus, WorkCheckpoint};
-    use agentscm::hub::work_transition::{WorkTransitionActor, WorkTransitionRequest};
 
     fn edit_payload(session: &str, path: &str) -> Value {
         let mut edit = fixture("claude-PreToolUse-Edit");
@@ -3851,46 +3596,26 @@ mod stale_holds {
             "second file under same stale folder hold must not repeat stale note: {folder_repeat_other}"
         );
 
-        // 3. Stale paused+retained hold (25 min old, 2h retain lease): passes through with note.
+        // 3. Stale paused Work no longer holds files: passes through silently.
         let retained_at = now - 1_500;
         let retained_start: WorkStart = serde_json::from_value(json!({
-            "request_key": "stale-retained",
-            "title": "Retained pause task",
-            "session": "holder-retained",
+            "request_key": "stale-paused",
+            "title": "Paused task",
+            "session": "holder-paused",
             "scope": ["src/retained.rs"],
-            "branch": "feat/retained-work"
+            "branch": "feat/paused-work"
         }))
         .unwrap();
         let retained_work = hub
             .store
             .work_start(&holder_p.token_id, &retained_start, retained_at)
             .unwrap();
-        let retain_req: WorkTransitionRequest = serde_json::from_value(json!({
+        let pause_cp: WorkCheckpoint = serde_json::from_value(json!({
             "work_id": retained_work.item.id,
-            "operation_id": "retain-op-1",
+            "operation_id": "pause-op-1",
             "generation": retained_work.item.generation,
             "expected_updated_seq": retained_work.item.updated_seq,
-            "session": "holder-retained",
-            "transition": "retain",
-            "reason": "keep while paused"
-        }))
-        .unwrap();
-        let retained_done = hub
-            .store
-            .work_transition(
-                &WorkTransitionActor::Agent {
-                    token: &holder_p.token_id,
-                },
-                &retain_req,
-                retained_at,
-            )
-            .unwrap();
-        let pause_cp: WorkCheckpoint = serde_json::from_value(json!({
-            "work_id": retained_done.item.id,
-            "operation_id": "pause-op-1",
-            "generation": retained_done.item.generation,
-            "expected_updated_seq": retained_done.item.updated_seq,
-            "session": "holder-retained",
+            "session": "holder-paused",
             "kind": "pause",
             "summary": "pausing"
         }))
@@ -3901,24 +3626,15 @@ mod stale_holds {
         let retained_edit = hub.hook_raw(
             "claude",
             &editor,
-            &edit_payload("editor-retained", "src/retained.rs"),
+            &edit_payload("editor-paused", "src/retained.rs"),
         );
         assert!(
             !is_denied(&retained_edit),
-            "stale paused+retained hold must pass through: {retained_edit}"
-        );
-        let retained_note = hook_context(&retained_edit);
-        assert!(
-            retained_note.contains("Retained pause task"),
-            "{retained_note}"
+            "paused Work must pass through: {retained_edit}"
         );
         assert!(
-            retained_note.contains("feat/retained-work"),
-            "{retained_note}"
-        );
-        assert!(
-            retained_note.contains("last check-in 25 min ago"),
-            "{retained_note}"
+            hook_context(&retained_edit).is_empty(),
+            "paused Work must not emit a hold note: {retained_edit}"
         );
 
         // 4. Fresh hold passes through with a live-hold note (not a stale-hold note and not refused).
@@ -4082,7 +3798,6 @@ mod stale_holds {
 mod live_holds {
     use super::*;
     use agentscm::hub::work::{WorkCheckpoint, WorkState};
-    use agentscm::hub::work_transition::{WorkTransitionActor, WorkTransitionRequest};
 
     fn edit_payload(session: &str, path: &str) -> Value {
         let mut edit = fixture("claude-PreToolUse-Edit");
@@ -4113,8 +3828,8 @@ mod live_holds {
         holder_told_once_as_fact: bool,
         holder_second_silent: bool,
         handoff_count: usize,
-        paused_retained_denied: bool,
-        paused_retained_noted: bool,
+        paused_denied: bool,
+        paused_silent: bool,
     }
 
     fn run_live_hold_suite(mut hub: Hub) -> LiveSuiteOutcome {
@@ -4281,10 +3996,10 @@ mod live_holds {
             !is_denied(&folder_second) && hook_context(&folder_second).is_empty();
         assert!(folder_second_silent, "{folder_second}");
 
-        // 5. Fresh paused+retained Work hold also passes through with the live-hold note.
+        // 5. Paused Work does not hold files: passes through silently without a hold note.
         let paused_start: WorkStart = serde_json::from_value(json!({
             "request_key": "live-paused-715",
-            "title": "Paused live retained work",
+            "title": "Paused live work",
             "session": "holder-paused",
             "scope": ["src/paused.rs"],
             "branch": "feat/paused-live"
@@ -4295,33 +4010,12 @@ mod live_holds {
             .work_start(&holder_p.token_id, &paused_start, now - 60)
             .unwrap()
             .item;
-        let retain: WorkTransitionRequest = serde_json::from_value(json!({
-            "work_id": paused_item.id,
-            "operation_id": "retain-live",
-            "generation": paused_item.generation,
-            "expected_updated_seq": paused_item.updated_seq,
-            "session": "holder-paused",
-            "transition": "retain",
-            "reason": "waiting on review"
-        }))
-        .unwrap();
-        let retained_item = hub
-            .store
-            .work_transition(
-                &WorkTransitionActor::Agent {
-                    token: &holder_p.token_id,
-                },
-                &retain,
-                now - 30,
-            )
-            .unwrap()
-            .item;
         let pause_cp: WorkCheckpoint = serde_json::from_value(json!({
-            "work_id": retained_item.id,
+            "work_id": paused_item.id,
             "operation_id": "pause-live",
-            "generation": retained_item.generation,
+            "generation": paused_item.generation,
             "session": "holder-paused",
-            "expected_updated_seq": retained_item.updated_seq,
+            "expected_updated_seq": paused_item.updated_seq,
             "kind": "pause",
             "summary": "Waiting for CI check"
         }))
@@ -4343,14 +4037,8 @@ mod live_holds {
             &editor,
             &edit_payload("editor-paused", "src/paused.rs"),
         );
-        let paused_note = hook_context(&paused_reply);
-        let paused_retained_noted = paused_note.contains("Paused live retained work")
-            && paused_note.contains("on branch feat/paused-live")
-            && paused_note.contains("latest checkpoint: \"Waiting for CI check\"");
-        assert!(
-            !is_denied(&paused_reply) && paused_retained_noted,
-            "{paused_reply}"
-        );
+        let paused_silent = !is_denied(&paused_reply) && hook_context(&paused_reply).is_empty();
+        assert!(paused_silent, "{paused_reply}");
 
         LiveSuiteOutcome {
             first_denied: is_denied(&first),
@@ -4363,8 +4051,8 @@ mod live_holds {
             holder_told_once_as_fact,
             holder_second_silent,
             handoff_count,
-            paused_retained_denied: is_denied(&paused_reply),
-            paused_retained_noted,
+            paused_denied: is_denied(&paused_reply),
+            paused_silent,
         }
     }
 
@@ -4392,8 +4080,8 @@ mod live_holds {
                 && outcome.holder_told_once_as_fact
                 && outcome.holder_second_silent
                 && outcome.handoff_count == 0
-                && !outcome.paused_retained_denied
-                && outcome.paused_retained_noted
+                && !outcome.paused_denied
+                && outcome.paused_silent
         );
     }
 

@@ -3617,14 +3617,8 @@ fn repository_namespace_repair(fixture: &Fixture, collision: bool) {
         0
     );
     assert_eq!(fixture.store.latest_event_seq().unwrap(), before_repeat);
-    // The old lead token can no longer renew, so the hold opens to takeover once its lease lapses.
-    let lapsed = now + 4 + agentscm::hub::work_lifecycle::LEASE_SECONDS + 1;
-    let mut at = now + 4;
-    while at < lapsed {
-        fixture.store.observe_lease_clock(at).unwrap();
-        at += 60;
-    }
-    fixture.store.observe_lease_clock(lapsed).unwrap();
+    // Once the old lead's claim is stale, the Work opens to takeover.
+    let lapsed = now + 4 + agentscm::hub::work::CLAIM_STALE_SECONDS + 1;
     let mut takeover = start("retained", "src/retained.rs");
     takeover.takeover_generation = Some(original.generation);
     let resumed = fixture

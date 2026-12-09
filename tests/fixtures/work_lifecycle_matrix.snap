@@ -1,4 +1,4 @@
-# Golden transition matrix for decide_transition + work_transition::apply (648 rows)
+# Golden transition matrix for decide_transition + work_transition::apply (567 rows)
 # state | transition | actor | via | reservation | result
 active | release | lead | agent | unheld | err:no_reservation
 active | release | lead | agent | held | ok -> paused (unheld)
@@ -18,24 +18,6 @@ active | release | admin | person | unheld | err:no_reservation
 active | release | admin | person | held | ok -> paused (unheld)
 active | release | admin | policy | unheld | err:not_authorized
 active | release | admin | policy | held | err:not_authorized
-active | retain | lead | agent | unheld | err:no_reservation
-active | retain | lead | agent | held | ok -> active (held)
-active | retain | lead | person | unheld | err:not_authorized
-active | retain | lead | person | held | err:not_authorized
-active | retain | lead | policy | unheld | err:not_authorized
-active | retain | lead | policy | held | err:not_authorized
-active | retain | owner | agent | unheld | err:no_reservation
-active | retain | owner | agent | held | ok -> active (held)
-active | retain | owner | person | unheld | err:no_reservation
-active | retain | owner | person | held | ok -> active (held)
-active | retain | owner | policy | unheld | err:not_authorized
-active | retain | owner | policy | held | err:not_authorized
-active | retain | admin | agent | unheld | err:not_authorized
-active | retain | admin | agent | held | err:not_authorized
-active | retain | admin | person | unheld | err:not_authorized
-active | retain | admin | person | held | err:not_authorized
-active | retain | admin | policy | unheld | err:not_authorized
-active | retain | admin | policy | held | err:not_authorized
 active | complete | lead | agent | unheld | ok -> finished (unheld)
 active | complete | lead | agent | held | ok -> finished (unheld)
 active | complete | lead | person | unheld | err:not_authorized
@@ -162,24 +144,6 @@ blocked | release | admin | person | unheld | err:no_reservation
 blocked | release | admin | person | held | ok -> blocked (unheld)
 blocked | release | admin | policy | unheld | err:not_authorized
 blocked | release | admin | policy | held | err:not_authorized
-blocked | retain | lead | agent | unheld | err:no_reservation
-blocked | retain | lead | agent | held | ok -> blocked (held)
-blocked | retain | lead | person | unheld | err:not_authorized
-blocked | retain | lead | person | held | err:not_authorized
-blocked | retain | lead | policy | unheld | err:not_authorized
-blocked | retain | lead | policy | held | err:not_authorized
-blocked | retain | owner | agent | unheld | err:no_reservation
-blocked | retain | owner | agent | held | ok -> blocked (held)
-blocked | retain | owner | person | unheld | err:no_reservation
-blocked | retain | owner | person | held | ok -> blocked (held)
-blocked | retain | owner | policy | unheld | err:not_authorized
-blocked | retain | owner | policy | held | err:not_authorized
-blocked | retain | admin | agent | unheld | err:not_authorized
-blocked | retain | admin | agent | held | err:not_authorized
-blocked | retain | admin | person | unheld | err:not_authorized
-blocked | retain | admin | person | held | err:not_authorized
-blocked | retain | admin | policy | unheld | err:not_authorized
-blocked | retain | admin | policy | held | err:not_authorized
 blocked | complete | lead | agent | unheld | ok -> finished (unheld)
 blocked | complete | lead | agent | held | ok -> finished (unheld)
 blocked | complete | lead | person | unheld | err:not_authorized
@@ -306,24 +270,6 @@ paused | release | admin | person | unheld | err:no_reservation
 paused | release | admin | person | held | ok -> paused (unheld)
 paused | release | admin | policy | unheld | err:not_authorized
 paused | release | admin | policy | held | err:not_authorized
-paused | retain | lead | agent | unheld | err:no_reservation
-paused | retain | lead | agent | held | ok -> paused (held)
-paused | retain | lead | person | unheld | err:not_authorized
-paused | retain | lead | person | held | err:not_authorized
-paused | retain | lead | policy | unheld | err:not_authorized
-paused | retain | lead | policy | held | err:not_authorized
-paused | retain | owner | agent | unheld | err:no_reservation
-paused | retain | owner | agent | held | ok -> paused (held)
-paused | retain | owner | person | unheld | err:no_reservation
-paused | retain | owner | person | held | ok -> paused (held)
-paused | retain | owner | policy | unheld | err:not_authorized
-paused | retain | owner | policy | held | err:not_authorized
-paused | retain | admin | agent | unheld | err:not_authorized
-paused | retain | admin | agent | held | err:not_authorized
-paused | retain | admin | person | unheld | err:not_authorized
-paused | retain | admin | person | held | err:not_authorized
-paused | retain | admin | policy | unheld | err:not_authorized
-paused | retain | admin | policy | held | err:not_authorized
 paused | complete | lead | agent | unheld | ok -> finished (unheld)
 paused | complete | lead | agent | held | ok -> finished (unheld)
 paused | complete | lead | person | unheld | err:not_authorized
@@ -450,24 +396,6 @@ handover | release | admin | person | unheld | err:no_reservation
 handover | release | admin | person | held | ok -> handover (unheld)
 handover | release | admin | policy | unheld | err:not_authorized
 handover | release | admin | policy | held | err:not_authorized
-handover | retain | lead | agent | unheld | err:no_reservation
-handover | retain | lead | agent | held | ok -> handover (held)
-handover | retain | lead | person | unheld | err:not_authorized
-handover | retain | lead | person | held | err:not_authorized
-handover | retain | lead | policy | unheld | err:not_authorized
-handover | retain | lead | policy | held | err:not_authorized
-handover | retain | owner | agent | unheld | err:no_reservation
-handover | retain | owner | agent | held | ok -> handover (held)
-handover | retain | owner | person | unheld | err:no_reservation
-handover | retain | owner | person | held | ok -> handover (held)
-handover | retain | owner | policy | unheld | err:not_authorized
-handover | retain | owner | policy | held | err:not_authorized
-handover | retain | admin | agent | unheld | err:not_authorized
-handover | retain | admin | agent | held | err:not_authorized
-handover | retain | admin | person | unheld | err:not_authorized
-handover | retain | admin | person | held | err:not_authorized
-handover | retain | admin | policy | unheld | err:not_authorized
-handover | retain | admin | policy | held | err:not_authorized
 handover | complete | lead | agent | unheld | ok -> finished (unheld)
 handover | complete | lead | agent | held | ok -> finished (unheld)
 handover | complete | lead | person | unheld | err:not_authorized
@@ -585,15 +513,6 @@ finished | release | owner | policy | unheld | err:wrong_state
 finished | release | admin | agent | unheld | err:not_authorized
 finished | release | admin | person | unheld | err:wrong_state
 finished | release | admin | policy | unheld | err:not_authorized
-finished | retain | lead | agent | unheld | err:wrong_state
-finished | retain | lead | person | unheld | err:not_authorized
-finished | retain | lead | policy | unheld | err:not_authorized
-finished | retain | owner | agent | unheld | err:wrong_state
-finished | retain | owner | person | unheld | err:wrong_state
-finished | retain | owner | policy | unheld | err:not_authorized
-finished | retain | admin | agent | unheld | err:not_authorized
-finished | retain | admin | person | unheld | err:not_authorized
-finished | retain | admin | policy | unheld | err:not_authorized
 finished | complete | lead | agent | unheld | err:wrong_state
 finished | complete | lead | person | unheld | err:not_authorized
 finished | complete | lead | policy | unheld | err:not_authorized

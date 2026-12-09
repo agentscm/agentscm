@@ -297,14 +297,14 @@ the Hub. The self-hosted Hub serves no bundled web interface of its own; the web
   - `POST /v1/hub/session/work/transition` (`repository`, `work_id`, `operation_id`, `generation`,
     `expected_updated_seq`, `transition`, `reason`, optional `superseded_by`, `participants` and `paths`; web sign-in and CSRF
     token, no agent token) is `POST /v1/hub/standup/work-transition` for a person. The owner may
-    release, retain, complete, abandon, supersede, prune participants or release named paths; a Hub administrator may
+    release, complete, abandon, supersede, prune participants or release named paths; a Hub administrator may
     release, abandon, supersede or prune participants. Anyone else gets 403 `not_your_work`. A person cannot reopen. A task's page offers
     these as **Release or end this task**, after a preview. See
     [stand-up](standup.md#recover-stuck-work).
   - `POST /v1/hub/session/work/recovery`, `POST /v1/hub/session/work/recovery/preview` and
-    `POST /v1/hub/session/work/transitions` are the agent recovery routes for a person, with
-    `repository` in the body and the same allow-list and role check. They read and apply through
-    the same service as `agentscm_work_recovery`: the owner's Work and, for a Hub administrator,
+    `POST /v1/hub/session/work/transitions` are the person recovery routes for web sessions, with
+    `repository` in the body and the same allow-list and role check. They read and apply for the
+    owner's Work and, for a Hub administrator,
     anyone's. A batch item another person may not apply is `refused` with code `unauthorized`.
 - `GET /v1/hub/session/repositories` (cookie only; experimental) lists the connected repositories
   on the person's forge host that they can read now.
@@ -674,7 +674,7 @@ on no others:
 - MCP `initialize`, `ping`, `tools/list`, and the tools
   `agentscm_work_status`, `agentscm_work_briefing`, `agentscm_work_overview`,
   `agentscm_work_catchup`, `agentscm_work_catchup_ack`, `agentscm_briefing_read`, `agentscm_briefing_pending`,
-  `agentscm_work_preflight`, `agentscm_work_intent`, `agentscm_work_recovery`, `agentscm_work_recovery_preview`,
+  `agentscm_work_preflight`, `agentscm_work_intent`,
   `agentscm_work_dependency_notices`, `agentscm_work_declarations`,
   `agentscm_work_reconciliation`, `agentscm_work_insight`, `agentscm_work_insights`,
   `agentscm_work_usage_reports`, `agentscm_value_metrics`, `agentscm_contribution_receipt`,
@@ -914,13 +914,12 @@ as a request it must answer.
 A Work hold whose claim is stale (the same freshness rule that shows `claim Stale`
 in `agentscm_work_status`: no check-in within 15 minutes or an invalid lead token,
 with no live lead session call within 20 minutes and no active wait) also passes
-through without refusal—whether the Work is active, blocked, or paused with a
-retained hold, whether it holds an exact file or a folder (`src/**`), and whether
+through without refusal—whether the Work is active or blocked, whether it holds an exact file or a folder (`src/**`), and whether
 it belongs to another owner or the same owner. Its one-time note (once per
 session per holder) names the holder, its task, its branch (when known) and its
 last check-in, and tells the agent to fetch and bring in that branch if it has
 pushed changes. The holder's Work and its claim are left untouched: nothing is
-released, reclaimed or reassigned.
+released or reassigned.
 
 The Hub has no hunk data: the agent judges from the holder's task text and
 latest checkpoint, and a patch to other lines can still clash when the lines are
@@ -931,7 +930,7 @@ quotes; names and branches are filtered the same way.
 
 A file that Git reports as unmerged in the editing agent's checkout is not checked while its
 conflict lasts. The connected hook client leaves that path out of its call, so
-`EDIT_UNLINKED`, `LEASE_LAPSED` and `WORK_UNDECLARED` do not apply to the edit that resolves the
+`EDIT_UNLINKED` and `WORK_UNDECLARED` do not apply to the edit that resolves the
 conflict, and the edit holds nothing. The [agents guide](agents.md) gives the reason and the
 limits, under "An edit that resolves a Git conflict is not checked".
 
@@ -1079,7 +1078,7 @@ Tools:
 | `agentscm_start` | `task`, `description?`, `paths?`, `session?` | Once at the start of a task: records the task (a short plain title) and, for new Work, a description of what it changes and why ([details](standup.md#work-identity-and-claims)); returns who else is working in the repository. Overlapping scope is admitted with an advisory note carrying each overlapping peer's task, branch and latest checkpoint (and peers are told on their next call) instead of refusing. In a hook-connected session it says that edits are checked automatically. |
 | `agentscm_check` | `paths` (1 to 50), `session?` | Before editing a file not yet edited in this session: who else is working on it, as a note. It never refuses. |
 | `agentscm_status` | `session?` | The other agents and the repository's open pull requests. |
-| `agentscm_done` | `session?`, `outcome?`, `summary?`, `branch?` | Releases the session's files and, in the same step, pauses the active Work the session leads; the paused Work holds no files unless its owner retained them. When `branch` is passed, records it on the led Work (best-effort; a failure never blocks release). With `outcome: complete` it first completes the unfinished Work the session leads (active, blocked or paused), recording `summary` as the reason; the Hub reads its generation and sequence, so the agent passes no `work_id` or fences. |
+| `agentscm_done` | `session?`, `outcome?`, `summary?`, `branch?` | Releases the session's files and, in the same step, pauses the active Work the session leads; the paused Work holds no files. When `branch` is passed, records it on the led Work (best-effort; a failure never blocks release). With `outcome: complete` it first completes the unfinished Work the session leads (active, blocked or paused), recording `summary` as the reason; the Hub reads its generation and sequence, so the agent passes no `work_id` or fences. |
 | `agentscm_ask` | `path`, `note?` (at most 200 characters), `session?` | Asks the agent that holds a file to hand it over to this session (see [Handoff](#handoff)). |
 | `agentscm_handoff` | `path`, `accept`, `reason?` (at most 200 characters, with `accept` false), `session?` | Answers a request for a file this session holds: `true` hands it over, `false` keeps it. |
 | `agentscm_workflow_status` | `run_id` | Reads a retained skill workflow from the operator-mapped native repository, with historical state and present applicability separate. |
@@ -1124,7 +1123,7 @@ only the read tools listed under [Read-only tokens](#read-only-tokens); operator
 that agent's hook JSON, at most 1 MiB. The reply is **always** HTTP 200 with
 JSON in that agent's hook output format, also for a missing or rejected token,
 a wrong `repo`, a bad or oversized body, a busy hub and a 5-second hub-side
-timeout. The only permission decisions it returns are `WORK_UNDECLARED` once per MCP-connected session on an unheld file, managed-Work `LEASE_LAPSED` / `EDIT_UNLINKED`, and checkout conflicts; another session's live or stale hold and a pending coordination request are always non-blocking notes, it never asks, and a failure never refuses. File paths are made repo-relative by text alone. The root comes from
+timeout. The only permission decisions it returns are `WORK_UNDECLARED` once per MCP-connected session on an unheld file, managed-Work `EDIT_UNLINKED`, and checkout conflicts; another session's live or stale hold and a pending coordination request are always non-blocking notes, it never asks, and a failure never refuses. File paths are made repo-relative by text alone. The root comes from
 the `X-Agentscm-Root` header when the hook sends one (an absolute path of at
 most 1024 bytes; for Claude Code, a header set from `$CLAUDE_PROJECT_DIR`),
 else from the payload's `cwd` (Cursor: `workspace_roots`); a relative payload
@@ -1390,7 +1389,7 @@ offer its pointer; a qualified native waiter can attempt idle delivery. Neither 
 agent read it. The Hub raises unresolved requests for the person after their pickup deadline, or
 when it observes a terminal recipient while the requested hold remains. Sharing one owner does
 not suppress that recovery action. Only the recipient's acknowledgement clears the unread
-condition; a lease renewal or checkpoint does not. See
+condition; a checkpoint does not. See
 [messages and continuation notices](agent-messages.md#deadlines-and-recovery) for the bounds and
 native capability limits. Read `agentscm_work_status` and `agentscm_coordination_inbox` for current
 hold and reply state; a deadline grants no takeover authority.
@@ -2261,7 +2260,7 @@ The container test does not include a forge. Pull-request overlaps (webhook and 
 - Nothing is locked: an intent or Work hold never refuses an edit; supported
   pre-edit hooks let the edit through with a one-time [warn-once](#warn-once)
   advisory note naming the holder, task, branch and latest checkpoint. (Pre-edit
-  refusals apply only to `WORK_UNDECLARED`, `LEASE_LAPSED`, `EDIT_UNLINKED` and
+  refusals apply only to `WORK_UNDECLARED`, `EDIT_UNLINKED` and
   checkout conflicts.) Notices are only for agents
   that poll; there is no push to a client, and no notice when an intent
   expires or a holder's token is revoked.
@@ -2347,10 +2346,7 @@ What the hub keeps, in its database and object store:
   and last seen, and how far it has read its notices. For warn-once, each
   session also keeps the hold-note and `WORK_UNDECLARED` keys it has already
   seen (`denied`, at most 200; `deny_times` is a legacy column retained in the
-  schema). It also keeps when a hook last reported one of its tool
-  calls (`tool_activity_at`) and how many of its shell calls are running
-  (`open_calls`, the last started at `open_call_at`), which keep its Work
-  leases live. A session row is deleted when the session ends, and rows
+  schema). A session row is deleted when the session ends, and rows
   untouched for 7 days are deleted the next time the same token is used.
 - The task from a hook payload. A prompt in a `SessionStart` payload
   (`initial_prompt`, or `initialPrompt` in a Copilot CLI one) is not stored:

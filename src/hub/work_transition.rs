@@ -162,9 +162,6 @@ pub struct WorkTransitionResult {
     /// Absent when a transition changed nothing.
     pub receipt: Option<CheckpointReceipt>,
     pub conflict: Option<WorkStartConflict>,
-    /// Lapsed holds a reopen took the scope of.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub reclaimed: Vec<super::work::ReclaimedHold>,
     /// Overlapping live Work found when reopening this Work (advisory).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub overlaps: Vec<super::work::WorkScopeOverlap>,
@@ -443,7 +440,7 @@ pub(super) fn apply(
     now: i64,
 ) -> Result<Columns> {
     use WorkTransitionKind::{
-        Abandon, Complete, PruneParticipants, Release, ReleasePaths, Reopen, Retain, Supersede,
+        Abandon, Complete, PruneParticipants, Release, ReleasePaths, Reopen, Supersede,
     };
     debug_assert_eq!(item.state, prior.lifecycle.work_state());
     let lead = acting.kind == WorkActorKind::Lead;
@@ -467,19 +464,6 @@ pub(super) fn apply(
                 reservation: None,
             };
             item.state = lifecycle.work_state();
-            Columns {
-                lifecycle,
-                removed: Vec::new(),
-            }
-        }
-        Retain => {
-            let WorkLifecycleState::Unfinished { state, .. } = prior.lifecycle else {
-                return Err(invalid("the Work state does not allow this transition"));
-            };
-            let lifecycle = WorkLifecycleState::Unfinished {
-                state,
-                reservation: Some(ReservationBasis::Retained),
-            };
             Columns {
                 lifecycle,
                 removed: Vec::new(),
@@ -690,15 +674,6 @@ impl ReleaseCause {
         }
     }
 
-    /// A lease that expired, cleared by the Hub at another Work's admission over its scope.
-    pub(super) fn lapse() -> Self {
-        Self {
-            transition: "lapse",
-            actor: json!({"kind": "lease"}),
-            paths: Vec::new(),
-        }
-    }
-
     /// A checkpoint by the lead session of an agent token owned by `owner` that narrowed the
     /// scope and dropped these keys.
     pub(super) fn narrowing(owner: &str, dropped: &[String]) -> Self {
@@ -745,7 +720,7 @@ pub(super) fn released_target_event(
 }
 
 /// The basis a pause or handover checkpoint leaves behind. Only a basis that was never an
-/// explicit decision becomes implicit; a retained reservation and an implicit one stay as they are.
+/// explicit decision becomes implicit; an implicit one stays as it is.
 pub(super) fn basis_after_pause(prior: Option<ReservationBasis>) -> Option<ReservationBasis> {
     match prior {
         Some(ReservationBasis::Admitted) => Some(ReservationBasis::LegacyImplicit),

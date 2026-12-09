@@ -3101,20 +3101,6 @@ async fn a_web_session_releases_or_ends_work_without_any_agent_token() {
         (403, Some("not_your_work"))
     );
 
-    // The route takes the same `reclaimed` opt-in as the agent routes.
-    assert_eq!(
-        page_post(
-            &env,
-            &alice,
-            true,
-            &format!("{TRANSITION}?reclaimed=2"),
-            release.clone()
-        )
-        .await
-        .0,
-        400
-    );
-
     // Unknown fields and an unconnected repository are refused.
     let mut stray = release.clone();
     stray["session"] = json!("someone");
@@ -4732,10 +4718,7 @@ async fn an_owner_recovers_a_dead_sessions_work_from_the_hub_through_the_shared_
         .filter(|remedy| remedy["permitted"] == true)
         .map(|remedy| remedy["remedy"].as_str().unwrap())
         .collect();
-    assert_eq!(
-        permitted,
-        ["abandon", "complete", "release", "retain", "supersede"]
-    );
+    assert_eq!(permitted, ["abandon", "complete", "release", "supersede"]);
     // A person never leads, so a resume is refused with what to do instead.
     let resume = entry["remedies"]
         .as_array()

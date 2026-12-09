@@ -332,19 +332,12 @@ pub fn closed_issue(item: &WorkItem, facts: &MergedFacts) -> Option<(u64, i64)> 
 /// How long Work must be quiet before the Hub proposes abandoning it.
 pub const QUIET_WEEK_SECONDS: i64 = 7 * 24 * 60 * 60;
 
-/// When active or paused Work was last heard from (check-in, checkpoint or lease renewal at
-/// `renewed_at`), if that was at least a week before `now` and nothing says it shipped: its read
-/// settled with no pull request open, merged or unknown (`facts.working`), it declares no pull
-/// request (`declared`), and its source issue's stored close is not "completed". Work that
-/// shipped without the Hub seeing it is left to its owner. Its `next_action` does not keep it.
-/// Blocked and handed-over Work stays; whether a session holds it live is the caller's to check.
-pub fn quiet_week(
-    item: &WorkItem,
-    facts: &MergedFacts,
-    declared: bool,
-    renewed_at: Option<i64>,
-    now: i64,
-) -> Option<i64> {
+/// When active or paused Work was last heard from (check-in or checkpoint), if that was at least
+/// a week before `now` and nothing says it shipped: its read settled with no pull request open,
+/// merged or unknown (`facts.working`), it declares no pull request (`declared`), and its source
+/// issue's stored close is not "completed". Work that shipped without the Hub seeing it is left to
+/// its owner. Its `next_action` does not keep it. Blocked and handed-over Work stays.
+pub fn quiet_week(item: &WorkItem, facts: &MergedFacts, declared: bool, now: i64) -> Option<i64> {
     let completed = facts
         .closure
         .is_some_and(|c| c.state == IssueState::Closed && c.reason == CloseReason::Completed);
@@ -355,15 +348,16 @@ pub fn quiet_week(
     {
         return None;
     }
-    let last = quiet_since(item, renewed_at);
+    let last = quiet_since(item);
     (last <= now - QUIET_WEEK_SECONDS).then_some(last)
 }
 
-/// When Work was last heard from: its last check-in, checkpoint or lease renewal (`renewed_at`).
-fn quiet_since(item: &WorkItem, renewed_at: Option<i64>) -> i64 {
-    [item.current.as_ref().map(|c| c.at), renewed_at]
+/// When Work was last heard from: its last check-in or checkpoint.
+fn quiet_since(item: &WorkItem) -> i64 {
+    item.current
+        .as_ref()
+        .map(|c| c.at)
         .into_iter()
-        .flatten()
         .fold(item.last_checkin_at, i64::max)
 }
 
@@ -846,7 +840,7 @@ pub fn lapse_quiet(
             continue;
         };
         // The lease renewal is checked against the current read in `complete_one`.
-        let Some(since) = quiet_week(item, facts, !declared.is_empty(), None, now) else {
+        let Some(since) = quiet_week(item, facts, !declared.is_empty(), now) else {
             continue;
         };
         if complete_one(store, repo, item, Completion::Lapse(since), true, None, now) {
@@ -917,7 +911,7 @@ fn settle_shipped_for(
     idle: impl Fn(&User) -> Vec<(String, String)>,
     now: i64,
 ) -> super::Result<Vec<String>> {
-    use super::work_lifecycle::{ActivityStatus, ReservationStatus};
+    use super::work::ClaimStatus;
     use sha2::{Digest, Sha256};
     let found = repository_facts_where(store, provider, repo, now, |item| {
         owner_id.is_none_or(|id| item.owner == id)
@@ -949,14 +943,13 @@ fn settle_shipped_for(
             repository_id: repo.repository_id,
         };
         let overview = store.work_operational(&reader, &OperationalSelect::One(&item.id), now)?;
-        let Some(current) = overview.work.first().filter(|w| {
+        let Some(_current) = overview.work.first().filter(|w| {
             matches!(w.state, WorkState::Active | WorkState::Paused)
-                && w.activity.status != ActivityStatus::Live
-                && w.reservation.status != ReservationStatus::Held
+                && w.freshness != ClaimStatus::Active
         }) else {
             continue;
         };
-        let since = quiet_since(item, current.activity.lease_renewed_at);
+        let since = quiet_since(item);
         if since > now - QUIET_WEEK_SECONDS {
             continue;
         }
@@ -979,7 +972,7 @@ fn settle_shipped_for(
             continue;
         };
         let note = format!(
-            "Work {id} has been quiet since Unix {since}, and {shipped}, but nothing ended it. Read it with agentscm_work_recovery (work_id {id}). If it is done, complete it with agentscm_work_transition; if it was dropped, abandon it; cite this message and the evidence in the reason. If work remains, leave it open and checkpoint the next step.",
+            "Work {id} has been quiet since Unix {since}, and {shipped}, but nothing ended it. Read it with agentscm_work_status (work_id {id}). If it is done, complete it with agentscm_work_transition; if it was dropped, abandon it; cite this message and the evidence in the reason. If work remains, leave it open and checkpoint the next step.",
             id = item.id,
         );
         if !store.claim_merge_prompt(&item.id, &marker, now)? {
@@ -1109,7 +1102,7 @@ pub(super) const ISSUE_CLOSE_OPERATION: &str = "hub-observed-issue-close:";
 pub(super) const LAPSE_OPERATION: &str = "hub-lapsed:";
 
 /// Ends one Work for `cause`, once ever, as the policy actor for its owner. With `quiet_only` a
-/// Work whose lease is live is left to its lead. True when it ended.
+/// Work with an active claim is left to its lead. True when it ended.
 fn complete_one(
     store: &dyn Store,
     repo: &ConnectedRepository,
@@ -1119,7 +1112,7 @@ fn complete_one(
     guard: Option<(&str, Option<&str>, Option<&str>)>,
     now: i64,
 ) -> bool {
-    use super::work_lifecycle::ActivityStatus;
+    use super::work::ClaimStatus;
     use super::work_transition::{WorkTransitionActor, WorkTransitionKind, WorkTransitionRequest};
     let attempt = || -> super::Result<bool> {
         let Some(owner) = store.user_by_id(&item.owner)?.filter(|u| !u.disabled) else {
@@ -1137,24 +1130,16 @@ fn complete_one(
         let Some(current) = overview
             .work
             .first()
-            .filter(|w| open(w) && !(quiet_only && w.activity.status == ActivityStatus::Live))
+            .filter(|w| open(w) && !(quiet_only && w.freshness == ClaimStatus::Active))
         else {
             return Ok(false);
         };
         let lapse = matches!(cause, Completion::Lapse(_));
         // A Work its lead resumed after the policy released it holds again on purpose; a week of
-        // quiet since is new evidence. A lease renewed within the week keeps it.
+        // quiet since is new evidence.
         if !lapse
             && current.reservation.basis.is_some()
             && store.merge_prompt_claimed(&item.id, POLICY_RELEASE)?
-        {
-            return Ok(false);
-        }
-        if lapse
-            && current
-                .activity
-                .lease_renewed_at
-                .is_some_and(|at| at > now - QUIET_WEEK_SECONDS)
         {
             return Ok(false);
         }
@@ -1172,7 +1157,7 @@ fn complete_one(
             Completion::Lapse(since) => (
                 LAPSE_OPERATION,
                 format!(
-                    "Abandoned by the Hub after 7 quiet days: nothing checked in, checkpointed or renewed a lease on this Work since Unix {since}, and it has no pull request open or merged."
+                    "Abandoned by the Hub after 7 quiet days: nothing checked in or checkpointed on this Work since Unix {since}, and it has no pull request open or merged."
                 ),
             ),
         };
@@ -1425,7 +1410,7 @@ pub fn annotate_conflicts(
                 "To free these paths, release"
             };
             conflict.next.push_str(&format!(
-                " {obsolete} it without a join request: agentscm_work_recovery_preview with work_id {id}, remedy release and your session, then send the apply call it returns (agentscm_work_transition).",
+                " {obsolete} it without a join request using agentscm_work_transition (work_id {id}, transition release).",
                 id = conflict.work_id
             ));
         }
@@ -1460,7 +1445,7 @@ pub fn annotate_findings(
         work.findings.iter().any(|f| {
             matches!(
                 f.kind,
-                FindingKind::HiddenHold | FindingKind::LapsedHold | FindingKind::AbandonedSession
+                FindingKind::HiddenHold | FindingKind::AbandonedSession
             )
         })
     };
@@ -1524,12 +1509,10 @@ pub fn annotate_findings(
                 finding.name_merged_pull(number);
             }
         }
-        let retained = work.findings.iter().any(|f| {
-            matches!(
-                f.kind,
-                FindingKind::LapsedHold | FindingKind::AbandonedSession
-            )
-        });
+        let retained = work
+            .findings
+            .iter()
+            .any(|f| f.kind == FindingKind::AbandonedSession);
         // `Working` is only reached from a link read as absent with no limit; a declared link
         // or another open candidate still leaves the Work unsettled.
         // A declared link (kept apart from the explicit target) is a link too, merged or not.
@@ -1563,13 +1546,6 @@ pub fn annotate_findings(
                     .iter()
                     .any(|r| r.remedy == remedy && r.permitted)
             };
-            // A lapse that may not mean the session stopped leaves these unsure too.
-            let complete = work
-                .findings
-                .iter()
-                .all(|f| f.kind != FindingKind::LapsedHold || f.complete);
-            // A Work the Hub completes on its merge needs no second reason, and Work that is done
-            // is not proposed for abandoning.
             let finding = if completes_on_merge(&facts).is_some() {
                 None
             } else if let Some((issue, at)) = closed_issue(item, &facts) {
@@ -1577,17 +1553,11 @@ pub fn annotate_findings(
                     (issue, at),
                     facts.merged_pull,
                     !declared.is_empty(),
-                    (complete, permitted(RemedyKind::Complete)),
+                    (true, permitted(RemedyKind::Complete)),
                 ))
             } else {
-                quiet_week(
-                    item,
-                    &facts,
-                    !declared.is_empty(),
-                    work.operational.activity.lease_renewed_at,
-                    now,
-                )
-                .map(|at| FindingV1::quiet_week(at, (complete, permitted(RemedyKind::Abandon))))
+                quiet_week(item, &facts, !declared.is_empty(), now)
+                    .map(|at| FindingV1::quiet_week(at, (true, permitted(RemedyKind::Abandon))))
             };
             work.findings.extend(finding);
         }

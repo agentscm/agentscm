@@ -239,8 +239,12 @@ fn message_mode(tx: &Transaction<'_>, who: &WorkWho) -> Result<crate::hub::agent
     Ok(mode)
 }
 
-fn holds_live(tx: &Transaction<'_>, work: &str, now: i64) -> Result<bool> {
-    Ok(tx.query_row("SELECT reservation_basis IS NOT NULL AND COALESCE(reservation_expires_at>?2,0) FROM hub_work_items WHERE id=?1",params![work,now],|row|row.get(0))?)
+fn holds_live(tx: &Transaction<'_>, work: &str) -> Result<bool> {
+    Ok(tx.query_row(
+        "SELECT reservation_basis IS NOT NULL FROM hub_work_items WHERE id=?1",
+        params![work],
+        |row| row.get(0),
+    )?)
 }
 
 fn current(tx: &Transaction<'_>, who: &WorkWho, receipt: &NoticeReceipt, now: i64) -> Result<bool> {
@@ -286,7 +290,7 @@ fn current(tx: &Transaction<'_>, who: &WorkWho, receipt: &NoticeReceipt, now: i6
     }
     if receipt.source.kind == SourceKind::Coordination {
         if let Some(id) = &receipt.recipient.work_id
-            && !holds_live(tx, id, now)?
+            && !holds_live(tx, id)?
         {
             return Ok(false);
         }
@@ -318,7 +322,7 @@ fn current(tx: &Transaction<'_>, who: &WorkWho, receipt: &NoticeReceipt, now: i6
         && let Some(incarnation) = receipt.source.version.strip_prefix("ended:")
     {
         // A session that ended holding nothing keeps no one off its files, so its owner owes nothing.
-        if !holds_live(tx, &receipt.source.id, now)? {
+        if !holds_live(tx, &receipt.source.id)? {
             return Ok(false);
         }
         let view = session_lifecycle::current_for_domain(
@@ -332,16 +336,9 @@ fn current(tx: &Transaction<'_>, who: &WorkWho, receipt: &NoticeReceipt, now: i6
         }));
     }
     if receipt.source.kind == SourceKind::Operational
-        && let Some((generation, expires_at)) = receipt
-            .source
-            .version
-            .strip_prefix("reservation-expiring:")
-            .and_then(|value| value.split_once(':'))
-        && let (Ok(generation), Ok(expires_at)) =
-            (generation.parse::<i64>(), expires_at.parse::<i64>())
+        && receipt.source.version.starts_with("reservation-expiring:")
     {
-        let current = tx.query_row("SELECT generation=?2 AND reservation_basis IS NOT NULL AND reservation_expires_at=?3 AND reservation_expires_at>?4 FROM hub_work_items WHERE id=?1", params![receipt.source.id,generation,expires_at,now], |row| row.get::<_,bool>(0)).optional()?;
-        return Ok(current.unwrap_or(false));
+        return Ok(false);
     }
     if receipt.source.kind == SourceKind::Dependency {
         let value = tx
@@ -1046,35 +1043,6 @@ impl SqliteStore {
             )?
             .collect::<std::result::Result<Vec<String>, _>>()?;
         let mut page = refresh_items(&tx, &who, ids, query.limit, now)?;
-        let expiring = tx
-            .prepare("SELECT id, snapshot, reservation_expires_at FROM hub_work_items WHERE lead_token=?1 AND lead_session=?2 AND state IN ('active','blocked') AND reservation_basis IS NOT NULL AND reservation_expires_at>?3 AND reservation_expires_at<=?4 ORDER BY id LIMIT 101")?
-            .query_map(params![token,domain,now,now.saturating_add(RESERVATION_EXPIRY_NOTICE_SECS)], |row| Ok((row.get::<_,String>(0)?,row.get::<_,String>(1)?,row.get::<_,i64>(2)?)))?
-            .collect::<std::result::Result<Vec<_>,_>>()?;
-        if expiring.len() > 100 {
-            return Err(HubError::Unavailable(
-                "Reservation expiry notice coverage exceeds its bound.".into(),
-            ));
-        }
-        for (id, snapshot, expires_at) in expiring {
-            let item: WorkItem = json_value(&snapshot)?;
-            let receipt = record(
-                &tx,
-                &who,
-                NoticeSource {
-                    kind: SourceKind::Operational,
-                    id,
-                    version: format!("reservation-expiring:{}:{expires_at}", item.generation),
-                },
-                NoticeRecipient {
-                    token: token.into(),
-                    session: domain.clone(),
-                    work_id: Some(item.id),
-                    generation: Some(item.generation),
-                },
-                now,
-            )?;
-            page.notices.push(receipt);
-        }
         let owner_kind = json_string(&SourceKind::OwnerNotice)?;
         let mut owner_notices = tx
             .prepare("SELECT n.snapshot FROM hub_owner_notices n WHERE n.recipient_owner=?1 AND n.provider=?2 AND n.host=?3 AND n.repository_id IS ?4 AND json_extract(n.snapshot,'$.acknowledged_at') IS NULL AND NOT EXISTS (SELECT 1 FROM hub_notice_deliveries d WHERE d.token=?5 AND d.session=?6 AND d.source_kind=?7 AND d.source_id=n.id AND d.source_version=CAST(n.created_at AS TEXT)) ORDER BY n.id LIMIT 100")?

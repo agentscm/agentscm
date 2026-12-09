@@ -557,11 +557,10 @@ impl Store for SqliteStore {
         &self,
         token: &str,
         call: &SessionCall,
-        phase: CallPhase,
         incarnation: Option<&str>,
         now: i64,
-    ) -> Result<Option<String>> {
-        SqliteStore::session_activity_with_transport(self, token, call, phase, incarnation, now)
+    ) -> Result<()> {
+        SqliteStore::session_activity_with_transport(self, token, call, incarnation, now)
     }
 
     fn end_session(&self, token: &str, session: Option<&str>, now: i64) -> Result<bool> {
@@ -1719,10 +1718,6 @@ impl Store for SqliteStore {
         now: i64,
     ) -> Result<Option<WorkItem>> {
         SqliteStore::capture_work_for_session_at(self, token, session, work_id, now)
-    }
-
-    fn observe_lease_clock(&self, now: i64) -> Result<()> {
-        SqliteStore::observe_lease_clock(self, now)
     }
 
     fn session_name_for(&self, token: &str, session: Option<&str>, now: i64) -> Result<String> {

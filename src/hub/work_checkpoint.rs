@@ -56,7 +56,6 @@ pub(super) fn replay_checkpoint(
         item.check_writing_checkout(checkpoint.checkout_id.as_deref())?;
     }
     Ok(WorkCheckpointResult {
-        reclaimed: Vec::new(),
         overlaps: Vec::new(),
         item,
         receipt: CheckpointReceipt {
@@ -300,7 +299,6 @@ pub(super) fn replay_transition(
     let committed: WorkItem = decode_json(&op.committed_snapshot)?;
     Ok(WorkTransitionResult {
         holder_intents: None,
-        reclaimed: Vec::new(),
         overlaps: Vec::new(),
         item,
         receipt: Some(CheckpointReceipt {

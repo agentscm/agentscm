@@ -13,8 +13,8 @@ use std::sync::Mutex;
 use std::sync::atomic::{AtomicI64, Ordering};
 
 use super::session::SESSION_TTL_SECONDS;
+use super::session_waiting::IN_FLIGHT_CAP_SECONDS;
 use super::store::Principal;
-use super::work_lifecycle::IN_FLIGHT_CAP_SECONDS;
 use crate::third_party::ThirdPartyText;
 
 const MAX_SESSIONS: usize = 1024;

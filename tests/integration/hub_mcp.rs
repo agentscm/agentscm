@@ -1333,8 +1333,6 @@ async fn protocol_basics() {
             "agentscm_work_checkpoint",
             "agentscm_work_transition",
             "agentscm_work_transitions",
-            "agentscm_work_recovery",
-            "agentscm_work_recovery_preview",
             "agentscm_owner_notice_list",
             "agentscm_owner_notice_status",
             "agentscm_owner_notice_send",
@@ -1539,8 +1537,6 @@ async fn protocol_basics() {
         "agentscm_work_insights",
         "agentscm_work_intent",
         "agentscm_coordination_inbox",
-        "agentscm_work_recovery",
-        "agentscm_work_recovery_preview",
     ] {
         assert_eq!(tool(name)["annotations"]["readOnlyHint"], true);
     }
@@ -2188,77 +2184,6 @@ async fn a_refused_agent_asks_and_the_holder_hands_the_file_over() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn an_unnamed_start_renews_and_readmits_nothing() {
-    use agentscm::hub::session::SessionCall;
-    let hub = Hub::start().await;
-    let (lead_id, alice) = hub.secret_with_id(1, "alice-agent");
-    let named = json!({"task": "billing", "session": "lead-s", "request_key": "billing-key",
-        "paths": ["src/billing.rs"]});
-    let started = hub
-        .tool_result(&alice, "agentscm_start", named.clone())
-        .await;
-    assert_eq!(started["isError"], false, "{started}");
-    let work_id = started["structuredContent"]["work"]["item"]["id"]
-        .as_str()
-        .unwrap()
-        .to_owned();
-    // The lead session is a hook session, so a call that names no session resolves to it.
-    let hook = SessionCall {
-        session: Some("lead-s".into()),
-        via: "hook:claude".into(),
-        task: None,
-        paths: Vec::new(),
-        deny: false,
-        report: false,
-    };
-    hub.store
-        .touch_session(&lead_id, &hook, unix_now())
-        .unwrap();
-    let db = rusqlite::Connection::open(hub._dir.path().join("hub.sqlite")).unwrap();
-    let expiry = |db: &rusqlite::Connection| -> i64 {
-        db.query_row(
-            "SELECT reservation_expires_at FROM hub_work_items WHERE id = ?1",
-            [&work_id],
-            |row| row.get(0),
-        )
-        .unwrap()
-    };
-    let set_lease = |renewed: i64, expires: i64| {
-        db.execute(
-            "UPDATE hub_work_items SET reservation_renewed_at = ?2, reservation_expires_at = ?3
-             WHERE id = ?1",
-            rusqlite::params![work_id, renewed, expires],
-        )
-        .unwrap();
-    };
-    let now = unix_now();
-    set_lease(now - 600, now + 600);
-    let mut unnamed = named.clone();
-    unnamed.as_object_mut().unwrap().remove("session");
-    // Repeating the lead's start without naming the session renews nothing.
-    let repeated = hub
-        .tool_result(&alice, "agentscm_start", unnamed.clone())
-        .await;
-    assert_eq!(repeated["isError"], false, "{repeated}");
-    assert_eq!(expiry(&db), now + 600);
-    // Once the lease lapsed, it cannot hold the scope again either.
-    set_lease(now - 1300, now - 1);
-    hub.store.observe_lease_clock(unix_now()).unwrap();
-    let refused = hub.tool_result(&alice, "agentscm_start", unnamed).await;
-    assert_eq!(refused["isError"], true, "{refused}");
-    let text = refused["content"][0]["text"].as_str().unwrap();
-    assert!(
-        text.contains("LEASE_LAPSED") && text.contains("names no session"),
-        "{text}"
-    );
-    assert_eq!(expiry(&db), now - 1);
-    // The lead naming its session holds it again.
-    let again = hub.tool_result(&alice, "agentscm_start", named).await;
-    assert_eq!(again["isError"], false, "{again}");
-    assert!(expiry(&db) > now, "{again}");
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn work_transition_releases_replays_and_fences_the_old_session() {
     let hub = Hub::start().await;
     let (lead_id, alice) = hub.secret_with_id(1, "alice-agent");
@@ -2404,26 +2329,23 @@ async fn done_pauses_retained_work_without_dropping_the_retained_reservation() {
             json!({"task": "billing", "paths": ["src/billing.rs"]}),
         )
         .await;
-    let item = started["structuredContent"]["work"]["item"].clone();
-    let retain = json!({"work_id": item["id"], "operation_id": "keep",
-        "generation": item["generation"], "expected_updated_seq": item["updated_seq"],
-        "session": item["lead_session"], "transition": "retain",
-        "reason": "keep the scope while I step away"});
-    let retained = hub
-        .tool_result(&alice, "agentscm_work_transition", retain)
-        .await;
-    assert_eq!(retained["isError"], false, "{retained}");
+    assert_eq!(started["isError"], false, "{started}");
 
-    // The MCP stop releases the intent and pauses the Work through an ordinary pause checkpoint.
+    // The MCP stop releases the reservation and pauses the Work.
     let (done, _) = hub.tool(&alice, "/mcp", "agentscm_done", json!({})).await;
     assert!(done.contains("paused"), "{done}");
     let overview = hub
         .tool_result(&alice, "agentscm_work_overview", json!({"detail": "full"}))
         .await;
-    let held = &overview["structuredContent"]["operational"]["work"][0];
-    assert_eq!(held["state"], "paused", "{overview}");
-    assert_eq!(held["reservation"]["status"], "held");
-    assert_eq!(held["reservation"]["basis"], "retained", "{held}");
+    assert_eq!(
+        overview["structuredContent"]["current"][0]["state"], "paused",
+        "{overview}"
+    );
+    assert_eq!(
+        overview["structuredContent"]["operational"]["work"],
+        json!([]),
+        "{overview}"
+    );
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -3548,7 +3470,7 @@ async fn default_tool_list_cost() {
     eprintln!("default tools: {count}, description chars: {chars}, serialized bytes: {bytes}");
     // Before the core profile: 51 tools, 23,319 description characters, 53,455 bytes.
     // A tool joins every session's default list only by being named here.
-    const CORE: [&str; 44] = [
+    const CORE: [&str; 42] = [
         "agentscm_ask",
         "agentscm_briefing_pending",
         "agentscm_briefing_prepare",
@@ -3586,8 +3508,6 @@ async fn default_tool_list_cost() {
         "agentscm_work_issue_link_set",
         "agentscm_work_overview",
         "agentscm_work_preflight",
-        "agentscm_work_recovery",
-        "agentscm_work_recovery_preview",
         "agentscm_work_repositories",
         "agentscm_work_search",
         "agentscm_work_status",
@@ -4654,25 +4574,13 @@ async fn recovery_resolves_existing_work_before_a_duplicate_and_matches_http() {
     let item = started["structuredContent"]["work"]["item"].clone();
     let work_id = item["id"].as_str().unwrap().to_owned();
     // Alice's session goes away; her next session releases the obsolete hold, keeping the Work.
-    let preview = hub
-        .tool_result(
-            &alice,
-            "agentscm_work_recovery_preview",
-            json!({"work_id": work_id, "remedy": "release", "session": "session-b"}),
-        )
-        .await;
-    let preview = &preview["structuredContent"];
-    assert_eq!(preview["permitted"], true, "{preview}");
-    assert_eq!(preview["effects"]["follow_up"]["unfinished"], true);
-    let call = &preview["apply"];
-    assert_eq!(call["tool"], "agentscm_work_transition");
     let batch = hub
         .tool_result(
             &alice,
             "agentscm_work_transitions",
             json!({"session": "session-b", "items": [{"work_id": work_id,
-                "operation_id": "mcp-release", "generation": call["arguments"]["generation"],
-                "expected_updated_seq": call["arguments"]["expected_updated_seq"],
+                "operation_id": "mcp-release", "generation": item["generation"],
+                "expected_updated_seq": item["updated_seq"],
                 "transition": "release", "reason": "old session is gone"}]}),
         )
         .await;
@@ -4758,40 +4666,8 @@ async fn recovery_resolves_existing_work_before_a_duplicate_and_matches_http() {
         .unwrap()
         .to_owned();
 
-    // Bob inspects recovery for `src/billing.rs`: it names Alice's live hold, its exact paths and
-    // what Bob may do, without taking it over.
+    // Retired agent recovery HTTP routes and MCP tools are absent.
     let query = json!({"paths": ["src/billing.rs"], "session": "session-r"});
-    let mcp = hub
-        .tool_result(&bob, "agentscm_work_recovery", query.clone())
-        .await;
-    let recovery = &mcp["structuredContent"];
-    assert_eq!(
-        recovery["conflicts"][0]["work_id"],
-        invoices.as_str(),
-        "{mcp}"
-    );
-    assert_eq!(recovery["conflicts"][0]["mine"], false);
-    assert_eq!(
-        recovery["conflicts"][0]["paths"][0]["their_path"],
-        "src/billing.rs"
-    );
-    let inspect_invoices = hub
-        .tool_result(
-            &bob,
-            "agentscm_work_recovery",
-            json!({"work_id": invoices, "session": "session-r"}),
-        )
-        .await;
-    assert!(
-        inspect_invoices["structuredContent"]["work"][0]["remedies"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .all(|remedy| remedy["permitted"] == false),
-        "{inspect_invoices}"
-    );
-
-    // The HTTP route answers from the same service.
     let http = hub
         .send(
             reqwest::Method::POST,
@@ -4800,12 +4676,16 @@ async fn recovery_resolves_existing_work_before_a_duplicate_and_matches_http() {
             &query.to_string(),
         )
         .await;
-    assert_eq!(http.status, 200, "{}", http.text);
-    let mut http = http.json();
-    let mut mcp = mcp["structuredContent"].clone();
-    http["observed_at"] = json!(0);
-    mcp["observed_at"] = json!(0);
-    assert_eq!(http, mcp);
+    assert_eq!(http.status, 404, "{}", http.text);
+    let http_preview = hub
+        .send(
+            reqwest::Method::POST,
+            "/v1/hub/standup/recovery/preview",
+            Some(&bob),
+            &json!({"work_id": invoices, "remedy": "release", "session": "session-r"}).to_string(),
+        )
+        .await;
+    assert_eq!(http_preview.status, 404, "{}", http_preview.text);
 
     // Bob's overlapping start is admitted with advisory overlap naming Alice's live Work.
     let rival = hub
@@ -4827,7 +4707,7 @@ async fn recovery_resolves_existing_work_before_a_duplicate_and_matches_http() {
         "{rival}"
     );
 
-    // A read-only token sees the recovery tools and can read, never apply.
+    // A read-only token sees neither the retired recovery tools nor transition batches.
     let identity = ForgeIdentity {
         provider: "github".into(),
         host: "github.com".into(),
@@ -4837,10 +4717,6 @@ async fn recovery_resolves_existing_work_before_a_duplicate_and_matches_http() {
     let (_, reader, _) =
         mint_bound_agent_token(&*hub.store, &owner.id, "reader", REPO, 1, 3600, true).unwrap();
     let reader = reader.expose().to_owned();
-    let read = hub
-        .tool_result(&reader, "agentscm_work_recovery", json!({}))
-        .await;
-    assert_eq!(read["structuredContent"]["read_only"], true, "{read}");
     let list = json!({"jsonrpc": "2.0", "id": 1, "method": "tools/list"});
     let tools = hub.rpc(&reader, &list).await.json();
     let names: Vec<&str> = tools["result"]["tools"]
@@ -4849,7 +4725,8 @@ async fn recovery_resolves_existing_work_before_a_duplicate_and_matches_http() {
         .iter()
         .map(|tool| tool["name"].as_str().unwrap())
         .collect();
-    assert!(names.contains(&"agentscm_work_recovery"));
+    assert!(!names.contains(&"agentscm_work_recovery"));
+    assert!(!names.contains(&"agentscm_work_recovery_preview"));
     assert!(!names.contains(&"agentscm_work_transitions"));
     let body = json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call",
         "params": {"name": "agentscm_work_transitions", "arguments": {"session": "s", "items": []}}});

@@ -12,7 +12,7 @@ Use the durable version-2 declarations and reconciliation surfaces for structure
 
 Every unfinished Work item holding a reservation stays visible in current overview and briefing pages, including merged Work. Its overlap remains visible within the normal page and completeness bounds. `settled_count` counts only nonholding Work hidden by the legacy branch-merge heuristic. Hiding never releases a claim, and branch reuse or fork branches cannot grant completion or scope authority.
 
-Durable reconciliation records `held_owner_decision_required` when an exact declared Work link merged but scope is still held. An explicit retain decision remains `explicitly_retained`; released Work remains released. Existing lifecycle transitions and their actor authorization decide release, retain or completion. Lease expiry and recovery policy belong to the separate lifecycle work, not merge evidence.
+Durable reconciliation records `held_owner_decision_required` when an exact declared Work link merged but scope is still held. Released Work remains released. Existing lifecycle transitions and their actor authorization decide release or completion. Recovery policy belongs to the separate lifecycle work, not merge evidence.
 
 ## Compatibility version-1 report
 
@@ -75,7 +75,7 @@ MCP exposes `agentscm_work_declarations`, `agentscm_work_declarations_set`, `age
 
 Reading the version-2 projection never applies reconciliation or acknowledges a reassessment; the agent's report and blocker stay separate. Existing catch-up audit events use the `work_pr_link` kind with explicit `declarations_set` or `reconciliation_applied` operations; these are evidence/declaration changes, not new agent reports or completions. Declared behavior dependencies now use the bounded, version-deduplicated [both-lead notice mailbox](work-overlaps.md#declare-behavior-dependencies). Preflight/start can expose fresh conditions without path overlap. Notice refresh follows explicit Work/declaration/reconciliation mutations; reads and provider polling alone emit none. There is no autonomous delivery worker.
 
-No live GitHub/GitLab synchronization, installed harness session, hosted Hub, lease expiry, or production recovery qualification is claimed by these synthetic checks. There is no background reconciliation worker: synchronize provider evidence and explicitly apply with freshly read Work and declaration fences. Historical evaluations remain inspectable and never become current merely because a read succeeded.
+No live GitHub/GitLab synchronization, installed harness session, hosted Hub, or production recovery qualification is claimed by these synthetic checks. There is no background reconciliation worker: synchronize provider evidence and explicitly apply with freshly read Work and declaration fences. Historical evaluations remain inspectable and never become current merely because a read succeeded.
 
 Merged observation recovery requires retained raw `provider_number` and `provider_base_repository_id` from the provider response, matched to the requested PR and authorized stable repository identity. The lookup key alone is not provider identity evidence. Legacy tombstones without these fields remain unconfirmed until a newer qualified provider read.
 

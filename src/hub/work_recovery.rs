@@ -16,9 +16,9 @@ use super::work::{
     ClaimStatus, WorkItem, WorkParticipant, WorkPathOverlap, WorkRole, WorkState, validate_id,
 };
 use super::work_lifecycle::{
-    ActorVia, LEASE_LAPSED, MAX_OTHER_OWNER_PARTICIPANTS, MergeStatus, OperationalRow,
-    OutcomeValue, ReservationStatus, WorkActorKind, WorkOperationalV1, WorkTransitionKind,
-    decide_transition, operational_page,
+    ActorVia, MAX_OTHER_OWNER_PARTICIPANTS, MergeStatus, OperationalRow, OutcomeValue,
+    ReservationStatus, WorkActorKind, WorkOperationalV1, WorkTransitionKind, decide_transition,
+    operational_page,
 };
 use super::work_transition::{
     MAX_PARTICIPANTS, ParticipantRef, WorkLifecycleReader, WorkTransitionActor,
@@ -179,7 +179,7 @@ pub enum RecoveryBucket {
     Active,
     /// A live hold the lead or owner must decide about: blocked, paused, handed over, or merged.
     NeedsYou,
-    /// Unfinished and holding nothing live: released, or its hold lapsed. It can be resumed.
+    /// Unfinished and holding nothing live: released. It can be resumed.
     Resumable,
     Finished,
     /// Another owner's Work the caller cannot change.
@@ -191,7 +191,6 @@ pub enum RecoveryBucket {
 #[serde(rename_all = "snake_case")]
 pub enum RemedyKind {
     Release,
-    Retain,
     Complete,
     Abandon,
     Supersede,
@@ -206,7 +205,7 @@ pub enum RemedyKind {
 }
 
 impl RemedyKind {
-    pub const ALL: [Self; 9] = [
+    pub const ALL: [Self; 8] = [
         Self::Abandon,
         Self::Complete,
         Self::Handover,
@@ -214,14 +213,12 @@ impl RemedyKind {
         Self::Release,
         Self::Reopen,
         Self::Resume,
-        Self::Retain,
         Self::Supersede,
     ];
 
     fn transition(self) -> Option<WorkTransitionKind> {
         Some(match self {
             Self::Release => WorkTransitionKind::Release,
-            Self::Retain => WorkTransitionKind::Retain,
             Self::Complete => WorkTransitionKind::Complete,
             Self::Abandon => WorkTransitionKind::Abandon,
             Self::Supersede => WorkTransitionKind::Supersede,
@@ -244,15 +241,11 @@ pub enum RefusalCode {
     NeedsSession,
     WrongState,
     NoReservation,
-    /// Another session's hold is live; it opens only once its lease lapses.
-    HoldLive,
-    /// The lease lapsed; only fresh admission holds the scope again.
-    LeaseLapsed,
     /// Only the lead session can do this.
     NotLead,
     /// The caller already leads it and holds its scope.
     AlreadyLead,
-    /// Work that holds nothing is open to another owner only once its claim is stale.
+    /// The lead session checked in recently; takeover opens once its claim is stale.
     ClaimCurrent,
 }
 
@@ -311,11 +304,9 @@ pub struct PartyV1 {
 #[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum FindingKind {
-    /// Unfinished Work whose lease lapsed and that nothing ended.
-    LapsedHold,
     /// Unfinished Work whose lead stopped checking in and that holds nothing live.
     AbandonedSession,
-    /// Open coordination requests name Work that is finished or whose hold lapsed.
+    /// Open coordination requests name finished Work.
     OrphanedRequests,
     /// A recorded blocker on finished Work, or blocked Work that records none.
     ContradictoryBlocker,
@@ -445,7 +436,6 @@ pub struct RecoveryConflictV1 {
     pub owner_login: String,
     pub mine: bool,
     pub holder_agent: String,
-    pub lease_expires_at: Option<i64>,
     pub paths: Vec<WorkPathOverlap>,
     /// What the caller can do about it.
     pub next: String,
@@ -778,10 +768,6 @@ impl Subject<'_> {
         self.operational.reservation.status != ReservationStatus::None
     }
 
-    fn lapsed(&self) -> bool {
-        self.operational.reservation.status == ReservationStatus::Lapsed
-    }
-
     fn live(&self) -> bool {
         self.operational.reservation.status == ReservationStatus::Held
     }
@@ -859,7 +845,7 @@ fn decide(
                         "Only an agent session of the owner can reopen Work, because it becomes the lead."
                     }
                     _ => {
-                        "A Hub administrator can release, abandon or supersede Work, not complete or retain it."
+                        "A Hub administrator can release, abandon or supersede Work, not complete it."
                     }
                 },
             ),
@@ -873,11 +859,7 @@ fn decide(
             ),
             Err(Refusal::NoReservation) => refusal(
                 RefusalCode::NoReservation,
-                "The Work holds no reservation, so there is nothing to release or retain.",
-            ),
-            Ok(()) if kind == WorkTransitionKind::Retain && subject.lapsed() => refusal(
-                RefusalCode::LeaseLapsed,
-                "The hold lapsed; a retain cannot revive it. Resume the Work to hold its scope again.",
+                "The Work holds no active scope, so there is nothing to release.",
             ),
             Ok(()) if kind == WorkTransitionKind::PruneParticipants && subject.prune.is_empty() => {
                 refusal(
@@ -928,37 +910,17 @@ fn resume_refusal(subject: &Subject<'_>, viewer: &RecoveryViewer) -> Option<Reme
     }
     let own = item.owner == viewer.owner;
     let own_paused = item.lead_token == viewer.token && item.state == WorkState::Paused;
-    let open = if subject.held() {
-        subject.lapsed()
-    } else {
-        item.claim_status == ClaimStatus::Stale
-    };
+    let open = item.claim_status == ClaimStatus::Stale;
     if (own && !subject.held()) || own_paused || open || item.state == WorkState::Handover {
         return None;
     }
-    if subject.live() {
-        refusal(
-            RefusalCode::HoldLive,
-            format!(
-                "{} holds the scope with a live lease{}; it opens only when that lapses. Ask its lead with agentscm_ask or a coordination request, or work elsewhere.",
-                agent_name(&item.lead_agent),
-                subject
-                    .operational
-                    .activity
-                    .lease_expires_at
-                    .map(|at| format!(" until Unix {at}"))
-                    .unwrap_or_default()
-            ),
-        )
-    } else {
-        refusal(
-            RefusalCode::ClaimCurrent,
-            format!(
-                "This Work holds nothing, but its lead checked in recently; only its owner {} resumes it now.",
-                ThirdPartyText::name(&item.owner_login, 64)
-            ),
-        )
-    }
+    refusal(
+        RefusalCode::ClaimCurrent,
+        format!(
+            "{} checked in recently; takeover opens once its claim is stale, or start your own Work over overlapping paths.",
+            agent_name(&item.lead_agent),
+        ),
+    )
 }
 
 fn apply_call(
@@ -1094,23 +1056,12 @@ fn why(subject: &Subject<'_>) -> String {
             "Finished as {}; it holds nothing and stays as history.",
             word(&operational.outcome.value)
         ),
-        ReservationStatus::Held => match operational.activity.lease_expires_at {
-            Some(at) => format!(
-                "Unfinished and {}: {lead} holds its scope with a lease that lapses at Unix {at} unless renewed.",
-                word(&item.state)
-            ),
-            None => format!(
-                "Unfinished and {}: {lead} holds its scope; no lease is known.",
-                word(&item.state)
-            ),
-        },
-        ReservationStatus::Lapsed => format!(
-            "Unfinished and {}: the hold of {lead} lapsed at Unix {}, so it blocks nobody, but nothing ended it.",
-            word(&item.state),
-            operational.activity.lease_expires_at.unwrap_or_default()
+        ReservationStatus::Held => format!(
+            "Unfinished and {}: {lead} holds active scope.",
+            word(&item.state)
         ),
         ReservationStatus::None => format!(
-            "Unfinished and {} with no reservation: it was released, or its lapsed hold was taken, and nobody ended it.",
+            "Unfinished and {} with no active scope: it was released and nobody ended it.",
             word(&item.state)
         ),
     }
@@ -1138,13 +1089,12 @@ fn bounded(mut ids: Vec<String>) -> (Vec<String>, bool) {
 }
 
 /// The projection of every row the store read, in work id order.
-fn projections(facts: &RecoveryFacts, now: i64) -> Vec<WorkOperationalV1> {
+fn projections(facts: &RecoveryFacts) -> Vec<WorkOperationalV1> {
     let rows = facts.rows.iter().map(|row| row.row.clone()).collect();
     operational_page(
         rows,
         facts.forge_window_from,
         false,
-        now,
         super::viewer::Viewer(&facts.viewer.owner),
     )
     .work
@@ -1194,28 +1144,6 @@ fn findings(
             .then_some(remedy)
     };
     let mut found = Vec::new();
-    if subject.lapsed() && !finished {
-        let expires = operational.activity.lease_expires_at;
-        found.push(FindingV1 {
-            kind: FindingKind::LapsedHold,
-            evidence: match expires {
-                Some(at) => format!(
-                    "The hold of {lead} lapsed at Unix {at} and nothing ended the {} Work.",
-                    word(&item.state)
-                ),
-                None => format!(
-                    "The hold of {lead} lapsed at a time the Hub did not record and nothing ended the {} Work.",
-                    word(&item.state)
-                ),
-            },
-            complete: expires.is_some()
-                && !operational.completeness.unknown.iter().any(|name| {
-                    name == "activity_coverage" || name == "activity"
-                }),
-            proposed: permitted(RemedyKind::Release),
-            pull_request: None,
-        });
-    }
     if !finished && subject.live() && operational.merge.hidden_by_merged_pr {
         found.push(FindingV1 {
             kind: FindingKind::HiddenHold,
@@ -1228,11 +1156,16 @@ fn findings(
             pull_request: None,
         });
     }
-    if !finished && item.claim_status == ClaimStatus::Stale && !subject.live() {
+    if !finished && item.claim_status == ClaimStatus::Stale {
+        let holds = if subject.live() {
+            "the Work still holds scope"
+        } else {
+            "the Work holds no active scope"
+        };
         found.push(FindingV1 {
             kind: FindingKind::AbandonedSession,
             evidence: format!(
-                "The lead {lead} last checked in at Unix {} and its claim is stale; the Work holds no live reservation.",
+                "The lead {lead} last checked in at Unix {} and its claim is stale; {holds}.",
                 item.last_checkin_at
             ),
             complete: true,
@@ -1242,23 +1175,18 @@ fn findings(
             pull_request: None,
         });
     }
-    if !requests.is_empty() && (finished || subject.lapsed()) {
+    if !requests.is_empty() && finished {
         let count = requests.len().min(MAX_RECOVERY_LISTED);
         found.push(FindingV1 {
             kind: FindingKind::OrphanedRequests,
             evidence: format!(
-                "{}{count} open coordination {} this Work, which {}; withdrawing or resolving a request is the requester's or the target's action.",
+                "{}{count} open coordination {} this Work, which is finished; withdrawing or resolving a request is the requester's or the target's action.",
                 if requests_complete { "" } else { "At least " },
                 if count == 1 {
                     "request names"
                 } else {
                     "requests name"
                 },
-                if finished {
-                    "is finished"
-                } else {
-                    "no longer holds its scope"
-                }
             ),
             complete: requests_complete,
             proposed: None,
@@ -1347,7 +1275,7 @@ pub fn inspect(
         ));
     }
     let facts = store.work_recovery_read(&caller.reader(), &read, now)?;
-    let projections = projections(&facts, now);
+    let projections = projections(&facts);
     let find = |id: &str| row_and_view(&facts, &projections, id);
     let work: Vec<RecoveryWorkV1> = facts
         .page
@@ -1381,13 +1309,11 @@ pub fn inspect(
         .map(|overlap| {
             let item = &overlap.item;
             let mine = item.owner == facts.viewer.owner;
-            let expires = find(&item.id).and_then(|(_, view)| view.activity.lease_expires_at);
             RecoveryConflictV1 {
                 work_id: item.id.clone(),
                 owner_login: item.owner_login.clone(),
                 mine,
                 holder_agent: agent_name(&item.lead_agent),
-                lease_expires_at: expires,
                 paths: overlap.reasons.clone(),
                 next: conflict_next(mine, &item.id, &item.owner_login, &item.lead_agent),
             }
@@ -1435,7 +1361,7 @@ pub fn preview(
     }
     .validate()?;
     let facts = store.work_recovery_read(&caller.reader(), &read, now)?;
-    let projections = projections(&facts, now);
+    let projections = projections(&facts);
     let (row, operational) = row_and_view(&facts, &projections, &request.work_id)
         .ok_or_else(|| invalid("unknown work item"))?;
     let item = &row.row.item;
@@ -1548,10 +1474,6 @@ fn effects(
             effects.kept_paths.clear();
             effects.summary = "Frees the scope and keeps the Work unfinished with its reports, next action and blocker; every current session is fenced and its file claims are released. Requests that target it record the change and stay open.".to_owned();
         }
-        RemedyKind::Retain => {
-            effects.reservation = ReservationStatus::Held;
-            effects.summary = "Keeps the reservation on purpose for up to two hours without lead activity; nothing else changes.".to_owned();
-        }
         RemedyKind::Complete | RemedyKind::Abandon | RemedyKind::Supersede => {
             effects.state = WorkState::Finished;
             effects.reservation = ReservationStatus::None;
@@ -1608,7 +1530,7 @@ fn effects(
                 effects.freed_paths =
                     super::intent::display_all(&super::work::uncovered_scope(scope, &item.scope));
             }
-            effects.summary = "Hands the Work over: it stays unfinished, open to the next lead's takeover start, and keeps only the kept paths; the freed paths are open to others at once. A live lease restarts; a lapsed one stays lapsed.".to_owned();
+            effects.summary = "Hands the Work over: it stays unfinished, open to the next lead's takeover start, and keeps only the kept paths; the freed paths are open to others at once.".to_owned();
         }
     }
     effects
@@ -1616,7 +1538,7 @@ fn effects(
 
 /// A stable code and retry advice for one refused or failed batch item.
 fn classify_failure(error: &HubError) -> (BatchOutcome, &'static str, String, &'static str) {
-    const REREAD: &str = "Read the Work again (agentscm_work_recovery with its work_id), then retry with its current generation and updated_seq and a new operation_id if the change still applies.";
+    const REREAD: &str = "Read the Work again (agentscm_work_status with its work_id), then retry with its current generation and updated_seq and a new operation_id if the change still applies.";
     match error {
         HubError::Unauthorized => (
             BatchOutcome::Refused,
@@ -1631,9 +1553,7 @@ fn classify_failure(error: &HubError) -> (BatchOutcome, &'static str, String, &'
             "Retry this item with the same operation_id: if it applied, the retry returns its receipt and changes nothing.",
         ),
         HubError::Invalid(message) => {
-            let code = if message.starts_with(LEASE_LAPSED) {
-                "lease_lapsed"
-            } else if message.contains("generation is fenced") {
+            let code = if message.contains("generation is fenced") {
                 "generation_changed"
             } else if message.contains("updated_seq") {
                 "work_changed"
@@ -1651,16 +1571,13 @@ fn classify_failure(error: &HubError) -> (BatchOutcome, &'static str, String, &'
                 "invalid"
             };
             let retry = match code {
-                "generation_changed" | "work_changed" | "lease_lapsed" => REREAD,
+                "generation_changed" | "work_changed" => REREAD,
                 "operation_reused" => {
                     "Use a new operation_id for a different request; the earlier one stays as it was."
                 }
                 _ => "Do not retry unchanged: the request itself was refused.",
             };
-            // Only fixed sentences and the lapse refusal, which every surface passes through,
-            // leave the Hub; other refusal texts stay behind the shared error rules.
             let message = match code {
-                "lease_lapsed" => message.clone(),
                 "generation_changed" => {
                     "Another change advanced the Work's generation first; nothing changed."
                         .to_owned()
@@ -1671,7 +1588,7 @@ fn classify_failure(error: &HubError) -> (BatchOutcome, &'static str, String, &'
                 }
                 "not_authorized" => "This caller may not request this transition.".to_owned(),
                 "wrong_state" => "The Work's state does not allow this transition.".to_owned(),
-                "no_reservation" => "The Work holds no reservation.".to_owned(),
+                "no_reservation" => "The Work holds no active scope.".to_owned(),
                 "not_found" => "No such Work in this repository.".to_owned(),
                 _ => "The request was refused.".to_owned(),
             };
@@ -1949,10 +1866,9 @@ fn repair_item(
         return Err(format!("needs input from the caller: {}", extra.join(", ")));
     }
     if !finding.complete {
-        return Err(match finding.kind {
-            FindingKind::LapsedHold => "its facts are incomplete: lease renewal is not hook-covered, so the lapse may not mean the session stopped; inspect it with agentscm work recovery, and release it with agentscm work transitions if it is obsolete".to_owned(),
-            _ => "its facts are incomplete; inspect it with agentscm work recovery".to_owned(),
-        });
+        return Err(
+            "its facts are incomplete; inspect the Work before applying a transition".to_owned(),
+        );
     }
     let args = &apply.arguments;
     let (Some(generation), Some(seq)) = (
@@ -2057,7 +1973,7 @@ pub(super) fn conflict_next(mine: bool, work_id: &str, owner_login: &str, agent:
         )
     } else {
         format!(
-            "{}'s {} holds these paths live. Do not take it over: ask its lead with agentscm_ask or the coordination request a start creates, narrow your paths, or wait until the lease lapses.",
+            "{}'s {} holds these paths live. Coordinate with its lead via agentscm_ask or narrow your paths; overlapping starts proceed with an advisory note.",
             ThirdPartyText::name(owner_login, 64),
             ThirdPartyText::name(&agent_name(agent), 64)
         )
@@ -2145,7 +2061,7 @@ pub fn render_text(recovery: &WorkRecoveryV1) -> String {
     }
     if !recovery.resumable.is_empty() {
         lines.push(format!(
-            "Resume one of {} instead of starting new Work over these paths: agentscm_work_recovery_preview with remedy resume names the call.",
+            "Resume one of {} instead of starting new Work over these paths using agentscm_start with work_id and takeover_generation.",
             recovery.resumable.join(", ")
         ));
     }
@@ -2156,7 +2072,7 @@ pub fn render_text(recovery: &WorkRecoveryV1) -> String {
 mod tests {
     use super::*;
     use crate::hub::work::{WorkParticipant, WorkSource};
-    use crate::hub::work_lifecycle::{Lease, RenewalCoverage, ReservationBasis, work_operational};
+    use crate::hub::work_lifecycle::{ReservationBasis, work_operational};
 
     const OWNER: &str = "user-owner";
 
@@ -2207,21 +2123,14 @@ mod tests {
         }
     }
 
-    fn view(item: &WorkItem, basis: Option<ReservationBasis>, expires: i64) -> WorkOperationalV1 {
-        let lease = basis.map(|_| Lease {
-            renewed_at: 50,
-            expires_at: expires,
-            grace_at: None,
-        });
+    fn view(item: &WorkItem, basis: Option<ReservationBasis>, _unused: i64) -> WorkOperationalV1 {
         work_operational(&super::super::work_lifecycle::OperationalFacts {
             item,
             lifecycle: super::super::work_lifecycle::WorkLifecycleState::from_operational_parts(
-                item.state, None, basis, lease,
+                item.state, None, basis,
             ),
             hidden_by_merged_pr: false,
             merge: super::super::work_lifecycle::MergeStatus::Unknown,
-            coverage: RenewalCoverage::ToolCalls,
-            now: 100,
         })
     }
 
@@ -2287,28 +2196,22 @@ mod tests {
             &other,
         )
         .unwrap();
-        assert_eq!(resume.code, RefusalCode::HoldLive);
-        assert!(
-            resume.message.contains("until Unix 200"),
-            "{}",
-            resume.message
-        );
+        assert_eq!(resume.code, RefusalCode::ClaimCurrent);
     }
 
     #[test]
-    fn a_lapsed_hold_can_be_resumed_but_not_retained() {
+    fn released_work_can_be_resumed_by_owner() {
         let item = item(WorkState::Paused);
-        let lapsed = view(&item, Some(ReservationBasis::LegacyImplicit), 100);
-        assert_eq!(lapsed.reservation.status, ReservationStatus::Lapsed);
+        let unheld = view(&item, None, 0);
+        assert_eq!(unheld.reservation.status, ReservationStatus::None);
         let owner = viewer(OWNER, "tok-owner-2", false);
         let caller = agent("tok-owner-2", "s-new");
-        let open = permitted(&item, &lapsed, &caller, &owner);
+        let open = permitted(&item, &unheld, &caller, &owner);
         assert!(open.contains(&RemedyKind::Resume), "{open:?}");
-        assert!(open.contains(&RemedyKind::Release));
-        assert!(!open.contains(&RemedyKind::Retain));
+        assert!(!open.contains(&RemedyKind::Release));
         let subject = Subject {
             item: &item,
-            operational: &lapsed,
+            operational: &unheld,
             standing: Standing::Owner,
             prune: Vec::new(),
         };
@@ -2363,7 +2266,6 @@ mod tests {
                 RemedyKind::Abandon,
                 RemedyKind::Complete,
                 RemedyKind::Release,
-                RemedyKind::Retain,
                 RemedyKind::Supersede
             ]
         );
@@ -2591,10 +2493,10 @@ mod tests {
         let caller = agent("tok-owner-2", "s-new");
         let mut stale = item(WorkState::Blocked);
         stale.claim_status = ClaimStatus::Stale;
-        let lapsed = view(&stale, Some(ReservationBasis::Admitted), 100);
+        let unheld = view(&stale, None, 0);
         let subject = Subject {
             item: &stale,
-            operational: &lapsed,
+            operational: &unheld,
             standing: Standing::Owner,
             prune: Vec::new(),
         };
@@ -2604,40 +2506,31 @@ mod tests {
         assert_eq!(
             kinds,
             [
-                FindingKind::LapsedHold,
                 FindingKind::AbandonedSession,
-                FindingKind::OrphanedRequests,
                 FindingKind::ContradictoryBlocker
             ]
         );
-        assert_eq!(found[0].proposed, Some(RemedyKind::Release));
-        assert!(found[0].complete);
-        assert!(
-            found[0].evidence.contains("Unix 100"),
-            "{}",
-            found[0].evidence
-        );
-        assert_eq!(found[1].proposed, Some(RemedyKind::Resume));
-        assert_eq!(found[2].proposed, None);
-        assert!(found[3].evidence.contains("records no blocker"));
+        assert_eq!(found[0].proposed, Some(RemedyKind::Resume));
+        assert!(found[1].evidence.contains("records no blocker"));
         assert!(
             found
                 .iter()
                 .all(|f| f.proposed != Some(RemedyKind::Complete))
         );
-        // A read-only token is proposed nothing, and a cut-short list says so.
+        // Finished Work with open requests reports orphaned_requests, and a read-only token is proposed nothing.
+        let finished = item(WorkState::Finished);
+        let done = view(&finished, None, 0);
         let reader = viewer(OWNER, "tok-owner-2", true);
-        let found = findings(&subject, &caller, &reader, &requests, false);
-        assert!(found.iter().all(|f| f.proposed.is_none()));
-        assert!(!found[2].complete && found[2].evidence.starts_with("At least"));
-        // A lease with no coverage claim is not proof the session is gone.
-        let mut unknown = lapsed.clone();
-        unknown.completeness.unknown = vec!["activity_coverage".to_owned()];
-        let subject = Subject {
-            operational: &unknown,
-            ..subject
+        let done_subject = Subject {
+            item: &finished,
+            operational: &done,
+            standing: Standing::Owner,
+            prune: Vec::new(),
         };
-        assert!(!findings(&subject, &caller, &owner, &[], true)[0].complete);
+        let found = findings(&done_subject, &caller, &reader, &requests, false);
+        assert!(found.iter().all(|f| f.proposed.is_none()));
+        assert_eq!(found[0].kind, FindingKind::OrphanedRequests);
+        assert!(!found[0].complete && found[0].evidence.starts_with("At least"));
     }
 
     #[test]
@@ -2730,8 +2623,8 @@ mod tests {
             remedy,
             permitted,
             refusal: (!permitted).then(|| RemedyRefusalV1 {
-                code: RefusalCode::HoldLive,
-                message: "a live hold".to_owned(),
+                code: RefusalCode::ClaimCurrent,
+                message: "a current claim".to_owned(),
             }),
             apply: permitted.then(|| ApplyV1 {
                 tool: None,
@@ -2801,14 +2694,20 @@ mod tests {
     #[test]
     fn a_repair_plan_is_deterministic_and_skips_everything_it_must_not_apply() {
         let (a, b, c, d, e, f) = ("wrk_a", "wrk_b", "wrk_c", "wrk_d", "wrk_e", "wrk_f");
-        let mut incomplete = finding(FindingKind::LapsedHold, Some(RemedyKind::Release));
+        let mut incomplete = finding(
+            FindingKind::ParticipantCap,
+            Some(RemedyKind::PruneParticipants),
+        );
         incomplete.complete = false;
         let all = inventory(vec![
             recovered(
                 a,
                 Standing::Owner,
-                vec![finding(FindingKind::LapsedHold, Some(RemedyKind::Release))],
-                vec![option(RemedyKind::Release, a, 9, true)],
+                vec![finding(
+                    FindingKind::ParticipantCap,
+                    Some(RemedyKind::PruneParticipants),
+                )],
+                vec![option(RemedyKind::PruneParticipants, a, 9, true)],
             ),
             recovered(
                 b,
@@ -2824,26 +2723,32 @@ mod tests {
             recovered(
                 c,
                 Standing::Other,
-                vec![finding(FindingKind::LapsedHold, Some(RemedyKind::Release))],
-                vec![option(RemedyKind::Release, c, 1, true)],
+                vec![finding(
+                    FindingKind::ParticipantCap,
+                    Some(RemedyKind::PruneParticipants),
+                )],
+                vec![option(RemedyKind::PruneParticipants, c, 1, true)],
             ),
             recovered(
                 d,
                 Standing::Owner,
-                vec![finding(FindingKind::LapsedHold, Some(RemedyKind::Release))],
-                vec![option(RemedyKind::Release, d, 1, false)],
+                vec![finding(
+                    FindingKind::ParticipantCap,
+                    Some(RemedyKind::PruneParticipants),
+                )],
+                vec![option(RemedyKind::PruneParticipants, d, 1, false)],
             ),
             recovered(
                 e,
                 Standing::Owner,
                 vec![incomplete],
-                vec![option(RemedyKind::Release, e, 1, true)],
+                vec![option(RemedyKind::PruneParticipants, e, 1, true)],
             ),
             recovered(
                 f,
                 Standing::Owner,
                 vec![
-                    finding(FindingKind::LapsedHold, Some(RemedyKind::Release)),
+                    finding(FindingKind::AbandonedSession, Some(RemedyKind::Release)),
                     finding(
                         FindingKind::ParticipantCap,
                         Some(RemedyKind::PruneParticipants),
@@ -2864,9 +2769,12 @@ mod tests {
             .collect();
         assert_eq!(
             ids,
-            ["repair:wrk_a:4:9:release", "repair:wrk_f:4:3:release"]
+            [
+                "repair:wrk_a:4:9:prune_participants",
+                "repair:wrk_f:4:3:release",
+            ]
         );
-        assert_eq!(plan.planned[0].item.reason, "repair: lapsed_hold");
+        assert_eq!(plan.planned[0].item.reason, "repair: participant_cap");
         assert!(
             plan.planned
                 .iter()
@@ -2884,10 +2792,9 @@ mod tests {
         assert!(reason(b, FindingKind::AbandonedSession).starts_with("needs a fresh start"));
         assert!(reason(b, FindingKind::OrphanedRequests).starts_with("report only"));
         assert!(reason(b, FindingKind::ContradictoryBlocker).starts_with("report only"));
-        assert!(reason(c, FindingKind::LapsedHold).starts_with("another owner's Work"));
-        assert!(reason(d, FindingKind::LapsedHold).contains("hold_live"));
-        assert!(reason(e, FindingKind::LapsedHold).contains("not hook-covered"));
-        assert!(reason(e, FindingKind::LapsedHold).contains("agentscm work transitions"));
+        assert!(reason(c, FindingKind::ParticipantCap).starts_with("another owner's Work"));
+        assert!(reason(d, FindingKind::ParticipantCap).contains("claim_current"));
+        assert!(reason(e, FindingKind::ParticipantCap).contains("incomplete"));
         assert!(reason(f, FindingKind::ParticipantCap).contains("planned first"));
         assert_eq!(plan.skipped.len(), 8);
     }
@@ -2905,7 +2812,7 @@ mod tests {
             "wrk_a",
             Standing::Owner,
             vec![finding(
-                FindingKind::LapsedHold,
+                FindingKind::ParticipantCap,
                 Some(RemedyKind::Supersede),
             )],
             vec![supersede],

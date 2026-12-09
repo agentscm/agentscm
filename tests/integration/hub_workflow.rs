@@ -2132,16 +2132,8 @@ fn assert_managed_touch_transitions_are_atomic(database: &str) {
         .item;
     drop(setup);
 
-    // Takeover needs the old lead's lease to have lapsed on the Hub's own clock.
-    let takeover_at = now + 3 + agentscm::hub::work_lifecycle::LEASE_SECONDS + 1;
-    let clock = store::open(database).unwrap();
-    let mut at = now;
-    while at < takeover_at {
-        clock.observe_lease_clock(at).unwrap();
-        at += 60;
-    }
-    clock.observe_lease_clock(takeover_at).unwrap();
-    drop(clock);
+    // Takeover needs the old lead's claim to be stale.
+    let takeover_at = now + 3 + agentscm::hub::work::CLAIM_STALE_SECONDS + 1;
 
     let barrier = Arc::new(Barrier::new(3));
     let old_store = store::open(database).unwrap();
@@ -2193,16 +2185,16 @@ fn assert_managed_touch_transitions_are_atomic(database: &str) {
         )
     });
     barrier.wait();
-    // The old lead's edit never lands: before the takeover its lease has lapsed, and after it the
-    // assignment is gone.
-    let error = touch.join().unwrap().unwrap_err();
-    assert!(
-        matches!(&error, agentscm::hub::HubError::Invalid(message)
-        if message.contains("not covered by a current unfinished assignment")
-             )
-            || matches!(&error, agentscm::hub::HubError::Rejected(rejection) if rejection.code() == agentscm::hub::error_envelope::ErrorCode::LeaseLapsed),
-        "unexpected managed touch error: {error:?}"
-    );
+    // Either the old lead's touch ran before takeover (succeeding as a live edit) or after
+    // takeover (refused because the assignment moved). Either way takeover succeeds and no
+    // standalone session intent holds the path afterwards.
+    if let Err(error) = touch.join().unwrap() {
+        assert!(
+            matches!(&error, agentscm::hub::HubError::Invalid(message)
+            if message.contains("not covered by a current unfinished assignment")),
+            "unexpected managed touch error: {error:?}"
+        );
+    }
     assert!(takeover.join().unwrap().unwrap().took_over);
 
     let after_takeover = store::open(database).unwrap();
@@ -3235,27 +3227,19 @@ async fn a_waiters_edit_refusal_names_the_holder_not_work_undeclared() {
             .unwrap();
 
         if mode == "paused-retained" {
-            let retained = hub
-                .mcp(
-                    &holder,
-                    "agentscm_work_transition",
-                    json!({
-                        "work_id": work_id,
-                        "operation_id": "retain-1",
-                        "generation": 1,
-                        "expected_updated_seq": seq,
-                        "session": sh,
-                        "transition": "retain",
-                        "reason": "keeping scope while paused"
-                    }),
-                )
-                .await;
-            assert_eq!(retained["isError"], false, "{retained}");
             let paused = hub
                 .mcp(
                     &holder,
-                    "agentscm_done",
-                    json!({"session": sh, "outcome": "pause", "summary": "pausing with retain"}),
+                    "agentscm_work_checkpoint",
+                    json!({
+                        "work_id": work_id,
+                        "operation_id": "pause-1",
+                        "generation": 1,
+                        "expected_updated_seq": seq,
+                        "session": sh,
+                        "kind": "pause",
+                        "summary": "pausing while keeping scope"
+                    }),
                 )
                 .await;
             assert_eq!(paused["isError"], false, "{paused}");

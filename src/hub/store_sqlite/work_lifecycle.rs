@@ -94,7 +94,6 @@ fn start_in(
                 if existing.role == start.role && participant_generation == Some(item.generation) {
                     return Ok(WorkStartResult {
                         holder_intents: None,
-                        reclaimed: Vec::new(),
                         overlaps: Vec::new(),
                         item,
                         created: false,
@@ -176,7 +175,6 @@ fn start_in(
             work_dependencies::changed(tx, who, &item, now)?;
             return Ok(WorkStartResult {
                 holder_intents: None,
-                reclaimed: Vec::new(),
                 overlaps: Vec::new(),
                 item,
                 created: false,
@@ -200,12 +198,6 @@ fn start_in(
             if !scope.is_empty() {
                 item.check_writing_checkout(start.checkout_id.as_deref())?;
             }
-            // A woken lead whose scope another Work took gets the answer the edit guard gives it.
-            if !work_holds_reservation(tx, &item.id)?
-                && let Some(refusal) = lapsed_hold_refusal(tx, who, &start.session, Some(&item.id))?
-            {
-                return Err(HubError::lease_lapsed(refusal));
-            }
             // The description is set when the Work is created; a later start's is not compared, so a lead
             // resuming Work made before descriptions existed is not refused for adding one.
             if item.title != start.title
@@ -218,7 +210,6 @@ fn start_in(
             {
                 return Ok(WorkStartResult {
                     holder_intents: None,
-                    reclaimed: Vec::new(),
                     overlaps: Vec::new(),
                     conflict: Some(WorkStartConflict {
                         kind: WorkConflictKind::MetadataChanged,
@@ -240,34 +231,8 @@ fn start_in(
             } else {
                 Vec::new()
             };
-            // The lead asking again for its own lapsed Work is a fresh admission. A call that named
-            // no session is not the lead's own, so it cannot hold the scope again.
-            let mut reclaimed = Vec::new();
-            if let Some((renewed, expired)) = lapsed_at(tx, &item.id, now)? {
-                if !named {
-                    return Err(HubError::lease_lapsed(lapsed_unheld_text(
-                        &item.id,
-                        item.generation,
-                        renewed,
-                        expired,
-                        Unheld::UnnamedStart,
-                    )));
-                }
-                let lapsed = lapsed_overlapping(
-                    tx,
-                    who,
-                    &item.scope,
-                    Some(&item.id),
-                    item.checkout_id.as_deref(),
-                    now,
-                )?;
-                set_work_reservation(tx, &item.id, None, Some("admitted"), now)?;
-                reclaimed = lapse_reservations(tx, who, &lapsed, &item.id, now)?;
-                emit_overlap_notices(tx, who, &item, &start.session, &[], &overlaps, now)?;
-            }
             return Ok(WorkStartResult {
                 holder_intents: None,
-                reclaimed,
                 overlaps,
                 item,
                 created: false,
@@ -280,22 +245,15 @@ fn start_in(
             });
         }
         let held = work_holds_reservation(tx, &item.id)?;
-        // A held reservation is open to takeover only once its lease lapsed: a revoked lead token
-        // may still be carried to its successor (#337), and a stale progress report alone never
-        // opens it. Work that holds nothing keeps the claim-age rule. Active Work this token
-        // started without naming a session passes to the same token's first named session that
-        // asks, so an unnamed start can be linked to the conversation whose hooks check its edits.
+        // Active Work this token started without naming a session passes to the same token's first
+        // named session that asks, so an unnamed start can be linked to the conversation whose
+        // hooks check its edits. Otherwise takeover opens once the claim is stale.
         let adopting_default = named
             && item.lead_token == who.token
             && item.lead_session == DEFAULT_SESSION
             && start.session != DEFAULT_SESSION
             && matches!(item.state, WorkState::Active | WorkState::Blocked);
-        let open = adopting_default
-            || if held {
-                lease_lapsed(tx, &item.id, now)?
-            } else {
-                item.claim_status == ClaimStatus::Stale
-            };
+        let open = adopting_default || item.claim_status == ClaimStatus::Stale;
         let fenced = start.takeover_generation == Some(item.generation)
             || (adopting_default && start.takeover_generation.is_none());
         if !fenced {
@@ -308,7 +266,6 @@ fn start_in(
             };
             return Ok(WorkStartResult {
                 holder_intents: None,
-                reclaimed: Vec::new(),
                 overlaps: Vec::new(),
                 conflict: Some(WorkStartConflict {
                     kind,
@@ -335,7 +292,6 @@ fn start_in(
         if !resuming_own_paused && !open && item.state != WorkState::Handover {
             return Ok(WorkStartResult {
                 holder_intents: None,
-                reclaimed: Vec::new(),
                 overlaps: Vec::new(),
                 conflict: Some(WorkStartConflict {
                     kind: WorkConflictKind::ClaimHeld,
@@ -352,28 +308,20 @@ fn start_in(
                 preflight: None,
             });
         }
-        // Work that holds no live reservation, released or lapsed, must win the scope again before
-        // anyone leads it.
-        let own_lapse = if held {
-            lapsed_at(tx, &item.id, now)?
-        } else {
-            None
-        };
         if !item.scope.is_empty()
             && item.checkout_id.is_some()
-            && (start.checkout_id.is_none() || (held && own_lapse.is_none()))
+            && (start.checkout_id.is_none() || held)
         {
             item.check_writing_checkout(start.checkout_id.as_deref())?;
         }
         let checkout = start.checkout_id.as_deref().or(item.checkout_id.as_deref());
-        let mut lapsed = Vec::new();
         let mut overlaps = Vec::new();
-        if !held
-            || own_lapse.is_some()
-            || start.takeover_generation.is_some()
-            || checkout != item.checkout_id.as_deref()
-        {
-            lapsed = lapsed_overlapping(tx, who, &item.scope, Some(&item.id), checkout, now)?;
+        if !held || start.takeover_generation.is_some() || checkout != item.checkout_id.as_deref() {
+            if !item.scope.is_empty()
+                && let Some(checkout) = checkout
+            {
+                check_checkout_available(tx, who, checkout, Some(&item.id))?;
+            }
             overlaps = work_scope_overlaps(tx, who, &item.scope, Some(&item.id), now)?;
         }
         // A session leads one active or blocked goal, so it pauses or ends that one first.
@@ -382,7 +330,6 @@ fn start_in(
         {
             return Ok(WorkStartResult {
                 holder_intents: None,
-                reclaimed: Vec::new(),
                 overlaps: Vec::new(),
                 conflict: Some(WorkStartConflict {
                     kind: WorkConflictKind::SessionGoalChanged,
@@ -399,10 +346,6 @@ fn start_in(
                 preflight: None,
             });
         }
-        // Its previous lead may have unpushed edits too, so another taker is told before it leads.
-        let own_reclaimed = own_lapse
-            .filter(|_| item.lead_token != who.token || item.lead_session != start.session)
-            .map(|(_, expired)| reclaimed_hold(&item, expired));
         let previous_item_bytes = stored_work_item_bytes(tx, &item.id)?;
         if start.checkout_id.is_some() {
             item.checkout_id.clone_from(&start.checkout_id);
@@ -480,9 +423,7 @@ fn start_in(
             ],
         )?;
         let snapshot = save_work_version(tx, &item, seq)?;
-        set_work_reservation(tx, &item.id, None, Some("admitted"), now)?;
-        let mut reclaimed: Vec<ReclaimedHold> = own_reclaimed.into_iter().collect();
-        reclaimed.extend(lapse_reservations(tx, who, &lapsed, &item.id, now)?);
+        set_work_reservation(tx, &item.id, None, Some("admitted"))?;
         // Requests follow a new lead; the same lead resuming keeps them as they are.
         if previous_lead_token != who.token || previous_lead_session != start.session {
             retarget_coordination_requests(
@@ -502,7 +443,6 @@ fn start_in(
         emit_overlap_notices(tx, who, &item, &start.session, &[], &overlaps, now)?;
         return Ok(WorkStartResult {
             holder_intents: None,
-            reclaimed,
             overlaps,
             item,
             created: false,
@@ -520,7 +460,6 @@ fn start_in(
     if let Some(item) = unfinished_for_session(tx, who, &start.session, now)? {
         return Ok(WorkStartResult {
             holder_intents: None,
-            reclaimed: Vec::new(),
             overlaps: Vec::new(),
             conflict: Some(WorkStartConflict {
                 kind: WorkConflictKind::SessionGoalChanged,
@@ -537,7 +476,11 @@ fn start_in(
             preflight: None,
         });
     }
-    let lapsed = lapsed_overlapping(tx, who, &scope, None, start.checkout_id.as_deref(), now)?;
+    if !scope.is_empty()
+        && let Some(checkout) = start.checkout_id.as_deref()
+    {
+        check_checkout_available(tx, who, checkout, None)?;
+    }
     let overlaps = work_scope_overlaps(tx, who, &scope, None, now)?;
     relation_targets(tx, who, &start.depends_on)?;
     relation_targets(tx, who, &start.related_work)?;
@@ -627,10 +570,10 @@ fn start_in(
              lead_session, generation, source_provider, source_host, source_repository,
              source_issue, request_key, title, state, scope, branch, worktree, next_action,
              current_checkpoint, snapshot, created_at, updated_at, created_seq, updated_seq,
-             reservation_basis, reservation_renewed_at, reservation_expires_at, checkout_id)
+             reservation_basis, checkout_id)
          VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, 1, ?10, ?11, ?12, ?13, ?14,
                  ?15, 'active', ?16, ?17, ?18, ?19, NULL, ?20, ?21, ?21, ?22, ?22, 'admitted',
-                 ?21, ?21 + ?23, ?24)",
+                 ?23)",
         params![
             item.id,
             who.owner.identity.provider,
@@ -654,7 +597,6 @@ fn start_in(
             json_string(&item)?,
             now,
             seq,
-            LEASE_SECONDS,
             item.checkout_id
         ],
     )?;
@@ -685,12 +627,10 @@ fn start_in(
         now,
     )?;
     work_dependencies::changed(tx, who, &item, now)?;
-    let reclaimed = lapse_reservations(tx, who, &lapsed, &id, now)?;
     bind_coordination_request(tx, who, &start.session, &item, now)?;
     emit_overlap_notices(tx, who, &item, &start.session, &[], &overlaps, now)?;
     Ok(WorkStartResult {
         holder_intents: None,
-        reclaimed,
         overlaps,
         item,
         created: true,
@@ -769,32 +709,16 @@ pub(super) fn work_transition_in(
         request,
         only_joins_since,
     )?;
-    if request.transition == work_transition::WorkTransitionKind::Retain
-        && let Some((renewed, expired)) = lapsed_at(tx, &item.id, now)?
-    {
-        return Err(HubError::lease_lapsed(lapsed_unheld_text(
-            &item.id,
-            item.generation,
-            renewed,
-            expired,
-            Unheld::Retain,
-        )));
-    }
     if let Some(by) = &request.superseded_by {
         relation_targets(tx, &who, std::slice::from_ref(by))?;
     }
-    let mut lapsed = Vec::new();
     let mut overlaps = Vec::new();
     if request.transition == work_transition::WorkTransitionKind::Reopen {
-        // Reopening is a fresh admission whatever the client checked beforehand.
-        lapsed = lapsed_overlapping(
-            tx,
-            &who,
-            &item.scope,
-            Some(&item.id),
-            item.checkout_id.as_deref(),
-            now,
-        )?;
+        if !item.scope.is_empty()
+            && let Some(checkout) = item.checkout_id.as_deref()
+        {
+            check_checkout_available(tx, &who, checkout, Some(&item.id))?;
+        }
         overlaps = work_scope_overlaps(tx, &who, &item.scope, Some(&item.id), now)?;
     }
     let previous_item_bytes = stored_work_item_bytes(tx, &item.id)?;
@@ -803,8 +727,6 @@ pub(super) fn work_transition_in(
     let seq = append(tx, &event)?;
     item.updated_seq = seq;
     let snapshot = save_work_version(tx, &item, seq)?;
-    // A prune or a partial release changes neither the outcome nor the reservation, so its
-    // lease is not reset.
     if !matches!(
         request.transition,
         work_transition::WorkTransitionKind::PruneParticipants
@@ -821,10 +743,8 @@ pub(super) fn work_transition_in(
                 .lifecycle
                 .reservation_basis()
                 .map(work_transition::ReservationBasis::column),
-            now,
         )?;
     }
-    let reclaimed = lapse_reservations(tx, &who, &lapsed, &item.id, now)?;
     if request.superseded_by.is_some() {
         replace_relations(tx, &who, &item.id, &item.depends_on, &item.related_work)?;
     }
@@ -903,7 +823,6 @@ pub(super) fn work_transition_in(
     }
     Ok(WorkTransitionResult {
         holder_intents: None,
-        reclaimed,
         overlaps,
         receipt: Some(CheckpointReceipt {
             work_id: item.id.clone(),
@@ -1118,7 +1037,6 @@ pub(super) fn work_checkpoint_in(
         &item.finished_paths,
         normalized_scope.as_ref().unwrap_or(&item.scope),
     )?;
-    let mut lapsed = Vec::new();
     let mut overlaps = Vec::new();
     let previous_scope = item.scope.clone();
     if let Some(scope) = normalized_scope.clone() {
@@ -1134,14 +1052,11 @@ pub(super) fn work_checkpoint_in(
         }
         // Work without a reservation claims nothing, so its scope change has nothing to check.
         if held && checkpoint.kind != crate::hub::work::CheckpointKind::Finish {
-            lapsed = lapsed_overlapping(
-                tx,
-                &who,
-                &scope,
-                Some(&item.id),
-                item.checkout_id.as_deref(),
-                now,
-            )?;
+            if !scope.is_empty()
+                && let Some(checkout) = item.checkout_id.as_deref()
+            {
+                check_checkout_available(tx, &who, checkout, Some(&item.id))?;
+            }
             overlaps = work_scope_overlaps(tx, &who, &scope, Some(&item.id), now)?;
         }
     }
@@ -1150,8 +1065,6 @@ pub(super) fn work_checkpoint_in(
         // A refused checkpoint returns before this point and writes nothing.
         carry_lead_credential(tx, &who, &mut item, now)?;
     }
-    // After a carry the lead token is the caller's, so the renewal follows the credential.
-    renew_leases(tx, token, &checkpoint.session, now)?;
     let previous_item_bytes = stored_work_item_bytes(tx, &item.id)?;
     let referenced = crate::hub::work_checkpoint::referenced_work_ids(checkpoint);
     relation_targets(tx, &who, &referenced)?;
@@ -1188,25 +1101,15 @@ pub(super) fn work_checkpoint_in(
     }
     match checkpoint.kind {
         crate::hub::work::CheckpointKind::Finish => {
-            set_work_reservation(tx, &item.id, Some("completed"), None, now)?;
+            set_work_reservation(tx, &item.id, Some("completed"), None)?;
         }
         crate::hub::work::CheckpointKind::Pause | crate::hub::work::CheckpointKind::Handover => {
             if let Some(basis) = work_transition::basis_after_pause(prior_basis) {
-                // A pause reports on a live lease; it never revives a lapsed one.
-                if lease_lapsed(tx, &item.id, now)? {
-                    set_work_basis(tx, &item.id, basis.column())?;
-                } else {
-                    set_work_reservation(tx, &item.id, None, Some(basis.column()), now)?;
-                }
+                set_work_basis(tx, &item.id, basis.column())?;
             }
         }
         _ => {}
     }
-    let reclaimed = if checkpoint.kind != crate::hub::work::CheckpointKind::Finish {
-        lapse_reservations(tx, &who, &lapsed, &item.id, now)?
-    } else {
-        Vec::new()
-    };
     tx.execute(
         &store_sql::sqlite(store_sql::WORK_OP_INSERT),
         params![item.id, checkpoint.operation_id, request, seq],
@@ -1242,7 +1145,6 @@ pub(super) fn work_checkpoint_in(
         )?;
     }
     Ok(WorkCheckpointResult {
-        reclaimed,
         overlaps,
         item,
         receipt: CheckpointReceipt {
@@ -1363,7 +1265,6 @@ impl SqliteStore {
             });
             let result = WorkStartResult {
                 holder_intents: None,
-                reclaimed: Vec::new(),
                 overlaps: Vec::new(),
                 item,
                 created: false,

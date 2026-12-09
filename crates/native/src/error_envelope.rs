@@ -120,7 +120,6 @@ error_codes! {
     WorkCheckpointSequenceConflict => ("work_checkpoint_sequence_conflict", 409, false, InspectWork, "The Work sequence changed and the checkpoint was not committed; inspect current Work before preparing a new request."),
     SessionRequired => ("session_required", 400, false, StartSession, "A session is required; pass your own native session ID on every AgentSCM call."),
     LeadSessionMismatch => ("lead_session_mismatch", 400, false, InspectWork, "The current session does not lead this Work; inspect Work before joining or taking over."),
-    LeaseLapsed => ("lease_lapsed", 400, false, InspectWork, "The Work reservation lapsed; request fresh admission before editing."),
     NotYourAgent => ("not_your_agent", 403, false, AskOwner, "That agent is not yours, or it is no longer connected"),
     NotYourWork => ("not_your_work", 403, false, AskOwner, "Only the Work's owner or a Hub administrator can change it"),
     LoginFailed => ("login_failed", 400, false, SignIn, "Sign-in did not finish; start signing in again."),

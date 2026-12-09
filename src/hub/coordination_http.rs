@@ -453,16 +453,14 @@ struct PersonTransition {
     paths: Vec<String>,
 }
 
-/// A signed-in person releases, retains or ends Work they own, or, as a Hub administrator,
+/// A signed-in person releases or ends Work they own, or, as a Hub administrator,
 /// releases or ends anyone's. No agent token is involved, so a revoked lead token does not
 /// stop them. The store derives owner or admin from the Work and refuses anyone else.
 async fn person_transition(
     State(state): State<HubState>,
     human: HumanSession,
-    reclaimed: std::result::Result<Query<super::work_http::ReclaimedFlag>, QueryRejection>,
     JsonBody(body): JsonBody<PersonTransition>,
 ) -> std::result::Result<Json<super::work_transition::WorkTransitionResult>, ApiError> {
-    let reclaimed = super::work_http::ReclaimedFlag::requested(reclaimed)?;
     let user = human.web_user()?.clone();
     let viewer = user.id.clone();
     let is_admin = human.admin().is_ok();
@@ -489,7 +487,7 @@ async fn person_transition(
         paths: body.paths,
     };
     let store = state.store.clone();
-    let mut result = blocking(&state, move || {
+    let result = blocking(&state, move || {
         store.work_transition(
             &super::work_transition::WorkTransitionActor::Person {
                 user: &user,
@@ -507,9 +505,6 @@ async fn person_transition(
             .with_message("Only the Work's owner or a Hub administrator can change it"),
         other => person_error(other),
     })?;
-    if !reclaimed {
-        result.reclaimed.clear();
-    }
     CHANGED.notify_waiters();
     Ok(Json(shown(result, &viewer)))
 }

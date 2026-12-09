@@ -328,7 +328,6 @@ fn guard_managed_touch(
     who: &WorkWho,
     name: &str,
     keys: &[String],
-    now: i64,
 ) -> Result<Option<WorkItem>> {
     // The state and generation columns are rewritten with every snapshot, so SQL can filter them.
     // Two rows are enough: more than one eligible assignment is already ambiguous.
@@ -373,35 +372,13 @@ fn guard_managed_touch(
         eligible.push(json_value::<WorkItem>(&row.get::<_, String>(0))?);
     }
     if keys.is_empty() {
-        // A heartbeat refuses nothing; a lapsed or ambiguous hold holds nothing.
         return Ok(match eligible.len() {
-            1 if lapsed_at(tx, &eligible[0].id, now)?.is_none() => eligible.pop(),
+            1 => eligible.pop(),
             _ => None,
         });
     }
     if eligible.len() != 1 || !uncovered_scope(&eligible[0].scope, keys).is_empty() {
-        if let Some(refusal) = lapsed_hold_refusal(tx, who, name, None)? {
-            return Err(HubError::lease_lapsed(refusal));
-        }
         return Err(HubError::Invalid("These files are not covered by a current unfinished assignment. Start or explicitly rejoin the work, or checkpoint the scope before editing.".into()));
-    }
-    // A lapsed lease no longer holds the scope. If nobody else holds any of these files, the
-    // session end cut it short and the session only went quiet, so its own edit takes the hold
-    // back; otherwise it needs fresh admission first.
-    if let Some((renewed, expired)) = lapsed_at(tx, &eligible[0].id, now)? {
-        let taken = work_holds_on(tx, who, keys, false, now)?
-            .iter()
-            .any(|other| other.id != eligible[0].id);
-        if !taken && revive_lease(tx, &eligible[0].id, now)? {
-            return Ok(eligible.pop());
-        }
-        return Err(HubError::lease_lapsed(lapsed_unheld_text(
-            &eligible[0].id,
-            eligible[0].generation,
-            renewed,
-            expired,
-            Unheld::Edit,
-        )));
     }
     Ok(eligible.pop())
 }
@@ -446,7 +423,7 @@ fn touch_in(
     {
         name = alias_hook_session(tx, token, observed, now)?;
     }
-    let work_hold = guard_managed_touch(tx, &work, &name, &call.keys, now)?;
+    let work_hold = guard_managed_touch(tx, &work, &name, &call.keys)?;
     let mut row = session_row(tx, token, &name)?;
     if row.is_none() && name != DEFAULT_SESSION && call.via.starts_with("hook:") {
         // An agent that called agentscm_start before its first hook keeps that session.
@@ -629,11 +606,6 @@ fn touch_in(
     } else {
         carry_identified_leads(tx, &work, &name, now)?
     };
-    // After the carry above, so a session whose token changed renews in the same touch. Only a
-    // named call renews: an unnamed one resolves to whichever session the token used last.
-    if named {
-        renew_leases(tx, token, &name, now)?;
-    }
     let touched = guarded.touched(token, &name, announced, notices, handoffs, lead_notes);
     let noticed: Vec<Overlap> = touched
         .overlaps
@@ -673,7 +645,7 @@ fn ask_in(
     // Work that names the file holds it; Work that covers it only by a folder reserves it.
     let mut own = row.intent.clone();
     let work = work_who(tx, token, now)?;
-    for item in work_holds_on(tx, &work, &[key.to_owned()], false, now)? {
+    for item in work_holds_on(tx, &work, &[key.to_owned()])? {
         if !item.scope.iter().any(|entry| entry == key) {
             continue;
         }
@@ -823,7 +795,6 @@ fn held_by_work(
     work: &str,
     token: &str,
     session: &str,
-    now: i64,
 ) -> Result<Option<WorkItem>> {
     let Some(row) = tx.query_opt(
         "SELECT snapshot FROM hub_work_items
@@ -834,9 +805,6 @@ fn held_by_work(
     else {
         return Ok(None);
     };
-    if lapsed_at(tx, work, now)?.is_some() {
-        return Ok(None);
-    }
     Ok(Some(json_value(&row.get::<_, String>(0))?))
 }
 
@@ -850,18 +818,18 @@ fn work_hold(
     waiting: &crate::hub::session_waiting::WaitingLeads,
 ) -> Result<Intent> {
     let row = tx.query_one(
-        "SELECT w.reservation_expires_at, u.id, u.provider, u.host, u.forge_user_id, u.login
-         FROM hub_work_items w JOIN hub_users u ON u.id = $2 WHERE w.id = $1",
-        &[&item.id, &item.owner],
+        "SELECT u.id, u.provider, u.host, u.forge_user_id, u.login
+         FROM hub_users u WHERE u.id = $1",
+        &[&item.owner],
     )?;
     let owner = User {
-        id: row.get(1),
+        id: row.get(0),
         identity: ForgeIdentity {
-            provider: row.get(2),
-            host: row.get(3),
-            user_id: row.get(4),
+            provider: row.get(1),
+            host: row.get(2),
+            user_id: row.get(3),
         },
-        login: row.get(5),
+        login: row.get(4),
         name: None,
         disabled: false,
     };
@@ -889,7 +857,7 @@ fn work_hold(
         waiting.contains(&item.owner, &item.lead_token, &item.lead_session),
     );
     let session = session.map(|(via, created_at, _)| (via, created_at));
-    crate::hub::intent::work_hold_intent(item, scope, row.get(0), owner, session, effective)
+    crate::hub::intent::work_hold_intent(item, scope, None, owner, session, effective)
 }
 
 /// The held reservations of working Work (active or blocked) in one repository, as holds, at
@@ -901,19 +869,17 @@ fn live_work_holds(
     now: i64,
     limit: usize,
 ) -> Result<Vec<Intent>> {
-    const HELD: &str = "reservation_basis IS NOT NULL AND reservation_expires_at > $1
-        AND state IN ('active', 'blocked')";
+    const HELD: &str = "reservation_basis IS NOT NULL AND state IN ('active', 'blocked')";
     let limit = i64::try_from(limit).unwrap_or(i64::MAX);
     let (rows, scope) = match within {
         HoldsIn::Repository(who) => (
             tx.query(
                 &format!(
                     "SELECT snapshot, repository, repository_id FROM hub_work_items
-                     WHERE {HELD} AND provider = $2 AND host = $3 AND repository = $4
-                       AND repository_id IS NOT DISTINCT FROM $5 ORDER BY id LIMIT $6"
+                     WHERE {HELD} AND provider = $1 AND host = $2 AND repository = $3
+                       AND repository_id IS NOT DISTINCT FROM $4 ORDER BY id LIMIT $5"
                 ),
                 &[
-                    &now,
                     &who.owner.identity.provider,
                     &who.owner.identity.host,
                     &who.repository,
@@ -933,21 +899,21 @@ fn live_work_holds(
                 Some(id) => tx.query(
                     &format!(
                         "SELECT snapshot, repository, repository_id FROM hub_work_items
-                         WHERE {HELD} AND host = $2 AND (repository_id = $3
+                         WHERE {HELD} AND host = $1 AND (repository_id = $2
                            OR (repository_id IS NULL AND lower(repository) IN (
                                SELECT lower(full_name) FROM hub_repositories
-                               WHERE host = $2 AND repository_id = $3)))
-                         ORDER BY id LIMIT $4"
+                               WHERE host = $1 AND repository_id = $2)))
+                         ORDER BY id LIMIT $3"
                     ),
-                    &[&now, &host, &id, &limit],
+                    &[&host, &id, &limit],
                 )?,
                 None => tx.query(
                     &format!(
                         "SELECT snapshot, repository, repository_id FROM hub_work_items
-                         WHERE {HELD} AND host = $2 AND repository_id IS NULL
-                           AND lower(repository) = lower($3) ORDER BY id LIMIT $4"
+                         WHERE {HELD} AND host = $1 AND repository_id IS NULL
+                           AND lower(repository) = lower($2) ORDER BY id LIMIT $3"
                     ),
-                    &[&now, &host, &name, &limit],
+                    &[&host, &name, &limit],
                 )?,
             };
             (rows, Some((host, scope)))
@@ -980,36 +946,25 @@ fn work_holds_on(
     tx: &mut postgres::Transaction<'_>,
     who: &WorkWho,
     keys: &[String],
-    include_paused_retained: bool,
-    now: i64,
 ) -> Result<Vec<WorkItem>> {
     if keys.is_empty() {
         return Ok(Vec::new());
     }
-    let state_filter = if include_paused_retained {
-        "(w.state IN ('active', 'blocked') OR (w.state = 'paused' AND w.reservation_basis = 'retained'))"
-    } else {
-        "w.state IN ('active', 'blocked')"
-    };
     let rows = tx.query(
-        &format!(
-            "SELECT DISTINCT w.id, w.snapshot FROM hub_work_items w,
-                 jsonb_array_elements_text(w.scope::jsonb) j(value), unnest($5::text[]) k(value)
-             WHERE w.provider = $1 AND w.host = $2 AND w.repository = $3
-               AND w.repository_id IS NOT DISTINCT FROM $4
-               AND w.reservation_basis IS NOT NULL AND w.reservation_expires_at > $6
-               AND {state_filter}
-               AND (j.value = k.value
-                    OR (right(j.value, 1) = '/' AND left(k.value, length(j.value)) = j.value))
-             ORDER BY w.id LIMIT $7"
-        ),
+        "SELECT DISTINCT w.id, w.snapshot FROM hub_work_items w,
+             jsonb_array_elements_text(w.scope::jsonb) j(value), unnest($5::text[]) k(value)
+         WHERE w.provider = $1 AND w.host = $2 AND w.repository = $3
+           AND w.repository_id IS NOT DISTINCT FROM $4
+           AND w.reservation_basis IS NOT NULL AND w.state IN ('active', 'blocked')
+           AND (j.value = k.value
+                OR (right(j.value, 1) = '/' AND left(k.value, length(j.value)) = j.value))
+         ORDER BY w.id LIMIT $6",
         &[
             &who.owner.identity.provider,
             &who.owner.identity.host,
             &who.repository,
             &who.repository_id,
             &keys,
-            &now,
             &(crate::hub::intent::MAX_LIVE_INTENTS as i64),
         ],
     )?;
@@ -1033,7 +988,7 @@ fn holders(
     let loaded = load_intents(tx, &ids)?;
     let mut found = current_intents(tx, loaded)?;
     let work = work_who(tx, &who.token, now)?;
-    for item in work_holds_on(tx, &work, keys, true, now)? {
+    for item in work_holds_on(tx, &work, keys)? {
         if item.id == own || eligible_on(tx, &item.id, &who.token, name)? {
             continue;
         }
@@ -1135,7 +1090,6 @@ fn handoffs_in(
              SELECT 1 FROM hub_work_items w
              WHERE w.id = hub_handoffs.holder_intent AND w.reservation_basis IS NOT NULL
                AND w.state IN ('active', 'blocked')
-               AND w.reservation_expires_at > $4
                AND hub_handoffs.path IN (SELECT jsonb_array_elements_text(w.scope::jsonb)))",
         &[&token, &session, &cutoff(now), &now],
     )?;
@@ -1155,7 +1109,6 @@ fn handoffs_in(
                                   jsonb_array_elements_text(w.scope::jsonb) j(value)
                            WHERE w.reservation_basis IS NOT NULL
                              AND w.state IN ('active', 'blocked')
-                             AND w.reservation_expires_at > $4
                              AND (j.value = h.path
                                   OR (right(j.value, 1) = '/'
                                       AND left(h.path, length(j.value)) = j.value))
@@ -1281,17 +1234,16 @@ impl PgStore {
         &self,
         token: &str,
         call: &SessionCall,
-        phase: CallPhase,
         incarnation: Option<&str>,
         now: i64,
-    ) -> Result<Option<String>> {
+    ) -> Result<()> {
         let call = check(call)?;
         self.run(false, |client| {
             let mut tx = client.transaction()?;
             let native_session = session_name(&mut tx, token, call.session.as_deref(), now)?;
             session_lifecycle::check(&mut tx, token, &native_session, incarnation, now)?;
             let who = active_token(&mut tx, token, now)?;
-            let touched = touch_in(
+            touch_in(
                 &mut tx,
                 &who,
                 &call,
@@ -1299,26 +1251,8 @@ impl PgStore {
                 &crate::hub::session_waiting::WaitingLeads::default(),
                 now,
             )?;
-            let mut lapsed = None;
-            if call.session.is_some() {
-                session_tool_call(&mut tx, token, &touched.session, phase, now)?;
-                // Advice only: the touch's renewal must not depend on it. A failed statement
-                // aborts a PostgreSQL transaction, so the read runs in a savepoint that is
-                // rolled back on its own.
-                let mut savepoint = tx.transaction()?;
-                lapsed = match lapse_notice(&mut savepoint, token, &touched.session, now) {
-                    Ok(found) => {
-                        savepoint.commit()?;
-                        found
-                    }
-                    Err(error) => {
-                        eprintln!("hub: lapse notice not read: {error}");
-                        None
-                    }
-                };
-            }
             tx.commit()?;
-            Ok(lapsed)
+            Ok(())
         })
     }
 
@@ -1372,15 +1306,12 @@ impl PgStore {
             // same session cannot deadlock with the end.
             let paused = match &work {
                 Some(item) if item.state == WorkState::Active => {
-                    // A hook's end may be only the gap between two turns of one session. Work
-                    // whose hold is live goes on as it is, its lease running from this call, so
-                    // a client that ends its session every turn writes no Work event per turn.
+                    // A hook's end may be only the gap between two turns of one session: leave
+                    // active Work as it is so a client that ends its session every turn writes no
+                    // Work event per turn. Explicit non-hook ends auto-pause and release scope.
                     let between_turns = via.starts_with("hook:")
-                        && work_reservation_basis(&mut tx, &item.id)?.is_some()
-                        && !lease_lapsed(&mut tx, &item.id, now)?;
-                    if between_turns {
-                        shorten_leases(&mut tx, token, &name, now)?;
-                    } else {
+                        && work_reservation_basis(&mut tx, &item.id)?.is_some();
+                    if !between_turns {
                         let paused = work_checkpoint_in(
                             &mut tx,
                             token,
@@ -1388,14 +1319,8 @@ impl PgStore {
                             now,
                         )?
                         .item;
-                        // A session that stopped holds nothing: the paused Work keeps its record
-                        // and scope, and its lead starts again to resume. A deliberate `retained`
-                        // hold stays.
-                        if let Some(who) = &who
-                            && work_reservation_basis(&mut tx, &item.id)?
-                                != Some(work_transition::ReservationBasis::Retained)
-                        {
-                            set_work_reservation(&mut tx, &item.id, None, None, now)?;
+                        if let Some(who) = &who {
+                            set_work_reservation(&mut tx, &item.id, None, None)?;
                             // The same cleanup as a release, sized without a quota check.
                             let cause = work_transition::ReleaseCause::session_end(&who.owner.id);
                             let cleanup = release_work_holds(&mut tx, &paused, &cause, now)?;
@@ -1577,7 +1502,6 @@ impl PgStore {
                     &request.holder_hold,
                     token,
                     &request.holder_session,
-                    now,
                 )?
             } else {
                 None

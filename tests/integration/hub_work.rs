@@ -17,12 +17,12 @@ use agentscm::hub::coordination::{
 use agentscm::hub::store::{
     self, ForgeIdentity, Store, mint_agent_token, mint_bound_agent_token, unix_now,
 };
+use agentscm::hub::work::CLAIM_STALE_SECONDS as LEASE;
 use agentscm::hub::work::{
     BriefingAck, BriefingQuery, CLAIM_STALE_SECONDS, CheckpointKind, ClaimStatus, ForgeWorkRef,
     SourceRef, WORK_DELIVERY_RESERVATION_BYTES, WORK_PAYLOAD_CAPACITY_BYTES, WorkCheckpoint,
     WorkConflictKind, WorkOverviewQuery, WorkRepositoryScope, WorkRole, WorkStart, WorkState,
 };
-use agentscm::hub::work_lifecycle::LEASE_SECONDS as LEASE;
 use agentscm::hub::work_links::{
     WorkPrHeadStatus, WorkPrLinkQuery, WorkPrLinkTarget, WorkPrLinkUpdate, WorkPrSnapshotStatus,
 };
@@ -825,7 +825,18 @@ fn checkout_reservation_follows_write_scope_and_lease(db: &Db) {
             .work_checkpoint(&b.token, &expand, now + 2)
             .unwrap_err(),
     );
-    tick(&*store, now, now + LEASE / 2);
+    store
+        .work_transition(
+            &by_agent(&a),
+            &transition_request(
+                &first,
+                "release-first",
+                WorkTransitionKind::Release,
+                Some("one"),
+            ),
+            now + 3,
+        )
+        .unwrap();
     let refreshed = lead_checkpoint(
         &*store,
         &b,
@@ -833,22 +844,11 @@ fn checkout_reservation_follows_write_scope_and_lease(db: &Db) {
         "keep",
         "two",
         CheckpointKind::Progress,
-        now + LEASE / 2,
+        now + 4,
     );
     expand.expected_updated_seq = Some(refreshed.item.updated_seq);
-    tick(&*store, now + LEASE / 2, now + LEASE + 1);
-    let expanded = store
-        .work_checkpoint(&b.token, &expand, now + LEASE + 2)
-        .unwrap();
-    assert_eq!(
-        expanded
-            .reclaimed
-            .iter()
-            .map(|r| &r.work_id)
-            .collect::<Vec<_>>(),
-        vec![&first.id]
-    );
-    // A successful fresh start after an intervening lapse cannot revive the old writer.
+    let expanded = store.work_checkpoint(&b.token, &expand, now + 5).unwrap();
+    // Once B holds the checkout, A cannot check scope in the same checkout until B finishes.
     checkout_occupied(
         &store
             .work_scope_check_in_checkout(
@@ -856,7 +856,7 @@ fn checkout_reservation_follows_write_scope_and_lease(db: &Db) {
                 "one",
                 &original.scope,
                 original.checkout_id.as_deref(),
-                now + LEASE + 3,
+                now + 6,
             )
             .unwrap_err(),
     );
@@ -867,7 +867,7 @@ fn checkout_reservation_follows_write_scope_and_lease(db: &Db) {
         "release",
         "two",
         CheckpointKind::Finish,
-        now + LEASE + 4,
+        now + 7,
     );
     let mut third = native_start("new", "new", "three");
     third.checkout_id = original.checkout_id;
@@ -1128,18 +1128,9 @@ fn authorization_and_claim_projection_keep_old_claims_visible(db: &Db) {
             .claim_status,
         ClaimStatus::Stale
     );
-    // A stale report alone does not open takeover while the lead's lease is live.
+    // Once the claim is stale, takeover is offered with an explicit generation check.
     let contested = store
         .work_start(&viewer.token, &takeover(&id, "viewer", None), stale_at)
-        .unwrap();
-    assert_eq!(
-        contested.conflict.unwrap().kind,
-        WorkConflictKind::ClaimHeld
-    );
-    let lapsed_at = now + LEASE + 1;
-    tick(&*store, now, lapsed_at);
-    let contested = store
-        .work_start(&viewer.token, &takeover(&id, "viewer", None), lapsed_at)
         .unwrap();
     assert_eq!(
         contested.conflict.unwrap().kind,
@@ -2901,15 +2892,9 @@ conformance!(
     resuming_released_work_conflicts_on_overlap_without_mutation,
     reopen_by_another_session_retargets_open_requests,
     resuming_released_work_retargets_requests_only_when_the_lead_changes,
-    pause_and_handover_keep_a_retained_reservation,
     requests_that_propose_ended_work_are_marked_released_too,
     read_only_transition_on_an_unknown_id_is_unauthorized_in_both_stores,
     a_paused_item_frees_its_session_for_another_goal,
-    an_idle_lease_lapses_and_the_next_admission_clears_it,
-    lead_activity_renews_the_lease_without_reviving_it,
-    every_basis_lapses_and_retain_is_capped,
-    a_gap_in_the_clock_grants_one_lease_of_grace,
-    lease_migration_starts_existing_reservations_now,
     release_one_of_three,
     an_ask_lapses_when_its_work_releases_the_file,
     an_ask_lapses_when_release_paths_frees_the_file,
@@ -4573,7 +4558,7 @@ fn announce(store: &dyn Store, who: &Agent, session: &str, path: &str, now: i64)
 }
 
 fn transition_matrix_covers_every_actor_and_kind(db: &Db) {
-    use WorkTransitionKind::{Abandon, Complete, Release, Reopen, Retain, Supersede};
+    use WorkTransitionKind::{Abandon, Complete, Release, Reopen, Supersede};
     let store = db.open();
     let now = unix_now();
     let alice = agent(&*store, 1);
@@ -4584,7 +4569,6 @@ fn transition_matrix_covers_every_actor_and_kind(db: &Db) {
     // Columns: lead, owner agent, owner person, administrator.
     let table = [
         (Release, [true, true, true, true]),
-        (Retain, [true, true, true, false]),
         (Complete, [true, true, true, false]),
         (Abandon, [true, true, true, true]),
         (Supersede, [true, true, true, true]),
@@ -4667,15 +4651,6 @@ fn transition_matrix_covers_every_actor_and_kind(db: &Db) {
                     assert_eq!(after.generation, item.generation + 1, "{label}");
                     assert_eq!(db.reservation(&item.id), (None, None), "{label}");
                 }
-                Retain => {
-                    assert_eq!(after.state, WorkState::Active, "{label}");
-                    assert_eq!(after.generation, item.generation, "{label}");
-                    assert_eq!(
-                        db.reservation(&item.id),
-                        (None, Some("retained".into())),
-                        "{label}"
-                    );
-                }
                 Complete | Abandon | Supersede => {
                     assert_eq!(after.state, WorkState::Finished, "{label}");
                     assert_eq!(
@@ -4724,7 +4699,7 @@ fn transition_matrix_covers_every_actor_and_kind(db: &Db) {
 }
 
 fn transition_state_rules_refuse_without_mutation(db: &Db) {
-    use WorkTransitionKind::{Complete, Release, Reopen, Retain, Supersede};
+    use WorkTransitionKind::{Complete, Release, Reopen, Supersede};
     let store = db.open();
     let now = unix_now();
     let alice = agent(&*store, 1);
@@ -4742,8 +4717,10 @@ fn transition_state_rules_refuse_without_mutation(db: &Db) {
         |result: Result<_, HubError>| assert!(matches!(result, Err(HubError::Invalid(_))));
     // Reopen needs finished Work; a stale generation or sequence is fenced.
     invalid(try_it(&item, "r0", Reopen, &|_| {}));
-    invalid(try_it(&item, "g", Retain, &|r| r.generation += 1));
-    invalid(try_it(&item, "q", Retain, &|r| r.expected_updated_seq -= 1));
+    invalid(try_it(&item, "g", Release, &|r| r.generation += 1));
+    invalid(try_it(&item, "q", Release, &|r| {
+        r.expected_updated_seq -= 1
+    }));
     // Supersede names an existing, different Work of the repository.
     invalid(try_it(&item, "s0", Supersede, &|_| {}));
     invalid(try_it(&item, "s1", Supersede, &|r| {
@@ -4760,7 +4737,7 @@ fn transition_state_rules_refuse_without_mutation(db: &Db) {
         current_item(&*store, &alice, &item.id, now + 6).updated_seq,
         item.updated_seq
     );
-    // Released Work holds nothing to release or retain again.
+    // Released Work holds nothing to release again.
     let released = store
         .work_transition(
             &by_agent(&alice),
@@ -4769,10 +4746,8 @@ fn transition_state_rules_refuse_without_mutation(db: &Db) {
         )
         .unwrap()
         .item;
-    for (op, kind) in [("rel2", Release), ("ret", Retain)] {
-        let request = transition_request(&released, op, kind, Some("s-a"));
-        invalid(store.work_transition(&by_agent(&alice), &request, now + 7));
-    }
+    let request = transition_request(&released, "rel2", Release, Some("s-a"));
+    invalid(store.work_transition(&by_agent(&alice), &request, now + 7));
     let missing = WorkTransitionRequest {
         work_id: format!("wrk_{:032x}", 9),
         ..transition_request(&released, "missing", Release, Some("s-a"))
@@ -4784,7 +4759,7 @@ fn transition_state_rules_refuse_without_mutation(db: &Db) {
 }
 
 fn transition_refuses_foreign_read_only_and_unrelated_callers(db: &Db) {
-    use WorkTransitionKind::{Abandon, Release, Retain};
+    use WorkTransitionKind::{Abandon, Release};
     let store = db.open();
     let now = unix_now();
     let alice = agent(&*store, 1);
@@ -4808,7 +4783,7 @@ fn transition_refuses_foreign_read_only_and_unrelated_callers(db: &Db) {
     let before = serde_json::to_value(&item).unwrap();
     let before_columns = db.reservation(&item.id);
     let seq = store.latest_event_seq().unwrap();
-    for kind in [Release, Retain, Abandon] {
+    for kind in [Release, Abandon] {
         let mut request = transition_request(&item, "op", kind, Some("s-a"));
         let attempts = [
             store.work_transition(&by_agent(&bob), &request, now + 1),
@@ -5174,7 +5149,7 @@ fn concurrent_release_checkpoint_and_reopen_have_one_winner(db: &Db) {
 }
 
 fn transition_retries_replay_after_later_transitions(db: &Db) {
-    use WorkTransitionKind::{Complete, Release, Reopen, Retain, Supersede};
+    use WorkTransitionKind::{Complete, Release, Reopen, Supersede};
     let store = db.open();
     let now = unix_now();
     let alice = agent(&*store, 1);
@@ -5198,7 +5173,6 @@ fn transition_retries_replay_after_later_transitions(db: &Db) {
         (request, result.receipt.unwrap())
     };
     let history = [
-        step(by_agent(&alice), "t-retain", Retain, Some("s-a"), None),
         step(person(&owner, false), "t-release", Release, None, None),
         step(
             by_agent(&alice_b),
@@ -5217,7 +5191,6 @@ fn transition_retries_replay_after_later_transitions(db: &Db) {
         ),
     ];
     let actors = [
-        by_agent(&alice),
         person(&owner, false),
         by_agent(&alice_b),
         by_agent(&alice),
@@ -5443,11 +5416,20 @@ fn responded_request_stays_responded_after_release(db: &Db) {
 }
 
 fn release_succeeds_at_payload_quota_and_retain_refuses(db: &Db) {
-    use WorkTransitionKind::{Release, Retain};
+    use WorkTransitionKind::{Complete, Release, Reopen};
     let store = db.open();
     let now = unix_now();
     let alice = agent(&*store, 1);
     let item = start_in(&*store, &alice, "a", "s-a", "src/**", now);
+    let finished = start_in(&*store, &alice, "f", "s-f", "lib/**", now);
+    let finished = store
+        .work_transition(
+            &by_agent(&alice),
+            &transition_request(&finished, "fin", Complete, Some("s-f")),
+            now,
+        )
+        .unwrap()
+        .item;
     db.sql(&format!(
         "UPDATE hub_work_usage SET charged_bytes = {WORK_PAYLOAD_CAPACITY_BYTES}
          WHERE repository = '{REPO}'"
@@ -5456,7 +5438,7 @@ fn release_succeeds_at_payload_quota_and_retain_refuses(db: &Db) {
     assert!(matches!(
         store.work_transition(
             &by_agent(&alice),
-            &transition_request(&item, "ret", Retain, Some("s-a")),
+            &transition_request(&finished, "reop", Reopen, Some("s-f")),
             now + 1
         ),
         Err(HubError::WorkCapacity(c)) if c.limit == CapacityLimit::WorkStorage
@@ -6398,67 +6380,6 @@ fn reopen_by_another_session_retargets_open_requests(db: &Db) {
     assert_eq!(work_event_count(&*store, "coordination_retargeted"), 1);
 }
 
-fn pause_and_handover_keep_a_retained_reservation(db: &Db) {
-    use WorkTransitionKind::Retain;
-    let store = db.open();
-    let now = unix_now();
-    let alice = agent(&*store, 1);
-    let item = start_in(&*store, &alice, "a", "s-a", "src/**", now);
-    let retained = store
-        .work_transition(
-            &by_agent(&alice),
-            &transition_request(&item, "keep", Retain, Some("s-a")),
-            now + 1,
-        )
-        .unwrap()
-        .item;
-    assert_eq!(db.reservation(&item.id).1, Some("retained".into()));
-    // The automatic pause that ends a session is an ordinary pause checkpoint.
-    let paused = lead_checkpoint(
-        &*store,
-        &alice,
-        &retained,
-        "auto",
-        "s-a",
-        CheckpointKind::Pause,
-        now + 2,
-    )
-    .item;
-    assert_eq!(db.reservation(&item.id).1, Some("retained".into()));
-    let handed = lead_checkpoint(
-        &*store,
-        &alice,
-        &paused,
-        "hand",
-        "s-a",
-        CheckpointKind::Handover,
-        now + 3,
-    )
-    .item;
-    assert_eq!(db.reservation(&item.id).1, Some("retained".into()));
-    // An admitted reservation still becomes implicit, and a takeover admits it again.
-    let other = start_in(&*store, &alice, "b", "s-b", "lib/**", now + 4);
-    lead_checkpoint(
-        &*store,
-        &alice,
-        &other,
-        "pause-b",
-        "s-b",
-        CheckpointKind::Pause,
-        now + 5,
-    );
-    assert_eq!(db.reservation(&other.id).1, Some("legacy_implicit".into()));
-    let taken = store
-        .work_start(
-            &alice.token,
-            &takeover(&item.id, "s-new", Some(handed.generation)),
-            now + 6,
-        )
-        .unwrap();
-    assert!(taken.took_over);
-    assert_eq!(db.reservation(&item.id).1, Some("admitted".into()));
-}
-
 fn requests_that_propose_ended_work_are_marked_released_too(db: &Db) {
     use WorkTransitionKind::Release;
     let store = db.open();
@@ -6639,372 +6560,7 @@ fn a_paused_item_frees_its_session_for_another_goal(db: &Db) {
     assert_eq!(resumed.item.state, WorkState::Active);
 }
 
-/// The Hub's clock heartbeat once a minute from `from` through `to`, as `serve` runs it.
-fn tick(store: &dyn Store, from: i64, to: i64) {
-    let mut at = from;
-    while at < to {
-        store.observe_lease_clock(at).unwrap();
-        at += 60;
-    }
-    store.observe_lease_clock(to).unwrap();
-}
-
-/// The stored lease: last renewal and expiry, empty when no reservation is held.
-fn lease_of(db: &Db, id: &str) -> (String, String) {
-    let rows = db.rows(&format!(
-        "SELECT reservation_renewed_at, reservation_expires_at FROM hub_work_items
-         WHERE id = '{id}'"
-    ));
-    (rows[0][0].clone(), rows[0][1].clone())
-}
-
-fn activity(
-    store: &dyn Store,
-    who: &Agent,
-    id: &str,
-    now: i64,
-) -> agentscm::hub::work_lifecycle::ActivityV1 {
-    let page = store
-        .work_operational(
-            &agentscm::hub::work_transition::WorkLifecycleReader::Token(&who.token),
-            &OperationalSelect::One(id),
-            now,
-        )
-        .unwrap();
-    assert_eq!(page.schema_version, 2);
-    page.work.into_iter().next().unwrap().activity
-}
-
-/// An agent whose token outlives the hours these lease tests move the clock through.
-fn lasting_agent(store: &dyn Store, user_id: i64) -> Agent {
-    agent_with(
-        store,
-        AgentSpec {
-            provider: "github",
-            host: "github.com",
-            user_id,
-            repository: REPO,
-            repository_id: Some(REPOSITORY_ID),
-            read_only: false,
-            ttl: 3 * 86_400,
-        },
-    )
-}
-
-fn scoped(key: &str, session: &str, scope: &str) -> WorkStart {
-    let mut start = native_start(key, key, session);
-    start.scope = vec![scope.into()];
-    start
-}
-
-fn an_idle_lease_lapses_and_the_next_admission_clears_it(db: &Db) {
-    use agentscm::hub::work_lifecycle::{ActivityStatus, LEASE_SECONDS};
-    let store = db.open();
-    let alice = lasting_agent(&*store, 1);
-    let bob = lasting_agent(&*store, 2);
-    let now = unix_now();
-    store.observe_lease_clock(now).unwrap();
-    let held = start_in(&*store, &alice, "a", "s-a", "src/**", now);
-    announce(&*store, &alice, "s-a", "src/lib.rs", now);
-    assert_eq!(
-        activity(&*store, &alice, &held.id, now).status,
-        ActivityStatus::Live
-    );
-
-    // Within the lease the reservation blocks.
-    let edge = now + LEASE_SECONDS - 1;
-    tick(&*store, now, edge);
-    assert_live_overlap(&*store, &bob.token, &scoped("b1", "s-b", "src/**"), edge);
-    let after = now + LEASE_SECONDS + 1;
-    tick(&*store, edge, after);
-    assert_eq!(
-        activity(&*store, &alice, &held.id, after).status,
-        ActivityStatus::Lapsed
-    );
-    // A lapsed reservation is advice: it stays until an admission over it.
-    assert_eq!(db.reservation(&held.id), (None, Some("admitted".into())));
-    let admitted = store
-        .work_start(&bob.token, &scoped("b2", "s-b2", "src/**"), after)
-        .unwrap();
-    assert!(admitted.created && admitted.conflict.is_none());
-
-    // The same transaction cleared it, fenced the old lead and recorded what the Hub saw.
-    assert_eq!(db.reservation(&held.id), (None, None));
-    assert_eq!(lease_of(db, &held.id), (String::new(), String::new()));
-    let lapsed = current_item(&*store, &alice, &held.id, after);
-    assert_eq!(
-        (lapsed.state, lapsed.generation),
-        (WorkState::Paused, held.generation + 1)
-    );
-    let events: Vec<serde_json::Value> = store
-        .events_after(0, 1000)
-        .unwrap()
-        .iter()
-        .filter(|event| event.kind == "reservation_lapsed")
-        .map(|event| serde_json::from_str(&event.data).unwrap())
-        .collect();
-    assert_eq!(events.len(), 1);
-    let event = &events[0];
-    assert_eq!(event["lead"]["session"], "s-a");
-    assert_eq!(event["renewed_at"], now);
-    assert_eq!(event["expires_at"], now + LEASE_SECONDS);
-    assert_eq!(event["branch"], "feature/work");
-    assert_eq!(event["scope"], serde_json::json!(held.scope));
-    assert_eq!(event["seen_paths"], serde_json::json!(["src/lib.rs"]));
-    assert_eq!(event["push_state"], "unknown");
-    assert_eq!(event["admitted_by"], admitted.item.id.as_str());
-    assert_eq!(event["generation"], held.generation + 1);
-
-    // A late checkpoint at the old generation is fenced.
-    assert!(matches!(
-        store.work_checkpoint(
-            &alice.token,
-            &checkpoint(
-                &held.id,
-                "late",
-                held.generation,
-                "s-a",
-                CheckpointKind::Progress,
-                "late"
-            ),
-            after + 1,
-        ),
-        Err(HubError::Invalid(_))
-    ));
-    // The woken lead's edits are refused every time: lapse refusals never pass the refusal limit.
-    let edit = agentscm::hub::session::SessionCall {
-        session: Some("s-a".into()),
-        via: "hook:claude".into(),
-        task: None,
-        paths: vec!["src/lib.rs".into()],
-        deny: true,
-        report: true,
-    };
-    for minute in 0..5 {
-        assert!(matches!(
-            store.touch_session(&alice.token, &edit, after + 2 + minute * 60),
-            Err(HubError::Invalid(_) | HubError::Rejected(_))
-        ));
-    }
-    // Resuming needs fresh admission, and the scope is held again.
-    assert_scope_overlap(
-        &store
-            .work_start(
-                &alice.token,
-                &takeover(&held.id, "s-a", Some(held.generation + 1)),
-                after + 400,
-            )
-            .unwrap(),
-    );
-}
-
-fn lead_activity_renews_the_lease_without_reviving_it(db: &Db) {
-    use agentscm::hub::work_lifecycle::{ActivityStatus, LEASE_SECONDS};
-    let store = db.open();
-    let alice = lasting_agent(&*store, 1);
-    let bob = lasting_agent(&*store, 2);
-    let now = unix_now();
-    store.observe_lease_clock(now).unwrap();
-    let held = start_in(&*store, &alice, "a", "s-a", "src/**", now);
-    // The lead session works for 50 minutes, past the 30-minute intent cap; no absolute cap
-    // applies to the lease.
-    let mut at = now;
-    for step in 1..=5 {
-        let next = now + step * 600;
-        tick(&*store, at, next);
-        at = next;
-        announce(&*store, &alice, "s-a", "src/x.rs", at);
-        assert_live_overlap(
-            &*store,
-            &bob.token,
-            &scoped(&format!("b{step}"), "s-b", "src/**"),
-            at,
-        );
-    }
-    let renewed = at;
-    let expected = (renewed.to_string(), (renewed + LEASE_SECONDS).to_string());
-    assert_eq!(lease_of(db, &held.id), expected);
-    // At most one renewal a minute.
-    announce(&*store, &alice, "s-a", "src/x.rs", renewed + 30);
-    assert_eq!(lease_of(db, &held.id), expected);
-    // Neither another session of the lead token nor another token renews it.
-    tick(&*store, renewed, renewed + 600);
-    announce(&*store, &alice, "s-other", "docs/y.md", renewed + 600);
-    announce(&*store, &bob, "s-b", "docs/z.md", renewed + 600);
-    assert_eq!(lease_of(db, &held.id), expected);
-    // Once lapsed, a late touch of the lead does not revive it, and its edit needs fresh admission.
-    let late = renewed + LEASE_SECONDS + 1;
-    tick(&*store, renewed + 600, late);
-    store
-        .touch_session(
-            &alice.token,
-            &agentscm::hub::session::SessionCall {
-                session: Some("s-a".into()),
-                via: "mcp".into(),
-                task: None,
-                paths: Vec::new(),
-                deny: false,
-                report: false,
-            },
-            late,
-        )
-        .unwrap();
-    assert_eq!(lease_of(db, &held.id), expected);
-    assert_eq!(
-        activity(&*store, &alice, &held.id, late).status,
-        ActivityStatus::Lapsed
-    );
-    assert!(
-        store
-            .work_start(&bob.token, &scoped("b-late", "s-b", "src/**"), late)
-            .unwrap()
-            .created
-    );
-}
-
-fn every_basis_lapses_and_retain_is_capped(db: &Db) {
-    use agentscm::hub::work_lifecycle::{LEASE_SECONDS, RETAIN_CAP_SECONDS};
-    let store = db.open();
-    let alice = lasting_agent(&*store, 1);
-    let bob = lasting_agent(&*store, 2);
-    let now = unix_now();
-    store.observe_lease_clock(now).unwrap();
-    let retained = start_in(&*store, &alice, "r", "s-r", "kept/**", now);
-    let retain = store
-        .work_transition(
-            &by_agent(&alice),
-            &transition_request(&retained, "retain", WorkTransitionKind::Retain, Some("s-r")),
-            now,
-        )
-        .unwrap();
-    assert_eq!(db.reservation(&retained.id).1.as_deref(), Some("retained"));
-    assert_eq!(
-        lease_of(db, &retained.id).1,
-        (now + RETAIN_CAP_SECONDS).to_string()
-    );
-    let paused = start_in(&*store, &alice, "p", "s-p", "paused/**", now);
-    lead_checkpoint(
-        &*store,
-        &alice,
-        &paused,
-        "pause",
-        "s-p",
-        CheckpointKind::Pause,
-        now,
-    );
-    assert_eq!(
-        db.reservation(&paused.id).1.as_deref(),
-        Some("legacy_implicit")
-    );
-
-    // A pause's implicit reservation lapses on its own clock, even while its lead session keeps
-    // working; a retain outlasts the idle lease.
-    tick(&*store, now, now + 600);
-    let heartbeat = agentscm::hub::session::SessionCall {
-        session: Some("s-p".into()),
-        via: "mcp".into(),
-        task: None,
-        paths: Vec::new(),
-        deny: false,
-        report: false,
-    };
-    store
-        .touch_session(&alice.token, &heartbeat, now + 600)
-        .unwrap();
-    let idle = now + LEASE_SECONDS + 1;
-    tick(&*store, now + 600, idle);
-    assert!(
-        store
-            .work_start(&bob.token, &scoped("bp", "s-bp", "paused/**"), idle)
-            .unwrap()
-            .created
-    );
-    assert_eq!(db.reservation(&paused.id), (None, None));
-    assert_live_overlap(&*store, &bob.token, &scoped("br1", "s-br", "kept/**"), idle);
-    // The retain is capped; it never holds indefinitely.
-    let capped = now + RETAIN_CAP_SECONDS + 1;
-    tick(&*store, idle, capped);
-    assert!(
-        store
-            .work_start(&bob.token, &scoped("br2", "s-br2", "kept/**"), capped)
-            .unwrap()
-            .created
-    );
-    assert_eq!(db.reservation(&retained.id), (None, None));
-    assert!(retain.conflict.is_none());
-}
-
-fn a_gap_in_the_clock_grants_one_lease_of_grace(db: &Db) {
-    use agentscm::hub::work_lifecycle::LEASE_SECONDS;
-    let store = db.open();
-    let alice = lasting_agent(&*store, 1);
-    let bob = lasting_agent(&*store, 2);
-    let now = unix_now();
-    store.observe_lease_clock(now).unwrap();
-    let held = start_in(&*store, &alice, "a", "s-a", "src/**", now);
-    // The Hub is down for two hours. Before its first heartbeat the clock is stale, so a request
-    // lapses nothing.
-    let restart = now + 7200;
-    assert_live_overlap(&*store, &bob.token, &scoped("b1", "s-b", "src/**"), restart);
-    // The first heartbeat grants the reservation that was live one lease of grace.
-    store.observe_lease_clock(restart).unwrap();
-    assert_eq!(
-        lease_of(db, &held.id).1,
-        (restart + LEASE_SECONDS).to_string()
-    );
-    let edge = restart + LEASE_SECONDS - 1;
-    tick(&*store, restart, edge);
-    assert_live_overlap(&*store, &bob.token, &scoped("b2", "s-b", "src/**"), edge);
-    let after = restart + LEASE_SECONDS + 1;
-    tick(&*store, edge, after);
-    assert!(
-        store
-            .work_start(&bob.token, &scoped("b3", "s-b3", "src/**"), after)
-            .unwrap()
-            .created
-    );
-}
-
-fn lease_migration_starts_existing_reservations_now(db: &Db) {
-    use agentscm::hub::work_lifecycle::{LEASE_SECONDS, RETAIN_CAP_SECONDS};
-    let store = db.open();
-    let alice = lasting_agent(&*store, 1);
-    let now = unix_now();
-    let active = start_in(&*store, &alice, "a", "s-a", "src/**", now - 86_400);
-    let retained = start_in(&*store, &alice, "r", "s-r", "kept/**", now - 86_400);
-    store
-        .work_transition(
-            &by_agent(&alice),
-            &transition_request(&retained, "retain", WorkTransitionKind::Retain, Some("s-r")),
-            now - 86_400,
-        )
-        .unwrap();
-    drop(store);
-    rewind_overlap_migration(db);
-
-    // Rebuild the schema a binary without this change leaves behind.
-    db.sql(
-        "ALTER TABLE hub_work_items DROP COLUMN reservation_renewed_at;
-         ALTER TABLE hub_work_items DROP COLUMN reservation_expires_at;
-         DROP TABLE hub_lease_clock;
-         DELETE FROM hub_named_migrations WHERE name = 'work_reservation_leases';",
-    );
-    let before = unix_now();
-    let _store = db.open();
-    let after = unix_now();
-    // The clock starts at migration time, not at the day-old admission.
-    for (id, lease) in [
-        (&active.id, LEASE_SECONDS),
-        (&retained.id, RETAIN_CAP_SECONDS),
-    ] {
-        let (renewed, expires) = lease_of(db, id);
-        let renewed: i64 = renewed.parse().unwrap();
-        assert!((before..=after).contains(&renewed), "{renewed}");
-        assert_eq!(expires.parse::<i64>().unwrap(), renewed + lease);
-    }
-    let observed = db.rows("SELECT observed_at FROM hub_lease_clock");
-    assert!((before..=after).contains(&observed[0][0].parse::<i64>().unwrap()));
-}
+fn tick(_store: &dyn Store, _from: i64, _to: i64) {}
 
 fn issue_links_survive_compaction_with_correct_capacity(db: &Db) {
     use agentscm::hub::planned_issues::IssueIdentity;
@@ -7253,7 +6809,6 @@ fn release_one_of_three(db: &Db) {
 
     let before = current_item(&*store, &alice, &a.id, now + 3);
     let reservation = db.reservation(&a.id);
-    let lease = lease_of(db, &a.id);
     let seq = store.latest_event_seq().unwrap();
     let released = store
         .work_transition(
@@ -7269,11 +6824,6 @@ fn release_one_of_three(db: &Db) {
         (before.state, before.generation, "s-a")
     );
     assert_eq!(db.reservation(&a.id), reservation);
-    assert_eq!(
-        lease_of(db, &a.id),
-        lease,
-        "a partial release keeps the lease"
-    );
     let events = store.events_after(seq, 1000).unwrap();
     let transition: Vec<serde_json::Value> = events
         .iter()
@@ -7483,7 +7033,7 @@ fn release_paths_never_takes_another_works_file(db: &Db) {
     let bob = agent(&*store, 2);
     let a = start_scope(&*store, &alice, "a", "s-a", &["src/a.rs", "src/b.rs"], now).item;
     let b = start_scope(&*store, &bob, "b", "s-b", &["lib/x.rs"], now + 1).item;
-    let b_columns = (db.reservation(&b.id), lease_of(db, &b.id));
+    let b_columns = db.reservation(&b.id);
     assert_refused_naming(
         store.work_transition(
             &by_agent(&alice),
@@ -7502,7 +7052,7 @@ fn release_paths_never_takes_another_works_file(db: &Db) {
     assert_eq!(released.item.scope, ["src/b.rs"]);
     let b_after = current_item(&*store, &bob, &b.id, now + 4);
     assert_eq!(b_after.scope, ["lib/x.rs"]);
-    assert_eq!((db.reservation(&b.id), lease_of(db, &b.id)), b_columns);
+    assert_eq!(db.reservation(&b.id), b_columns);
     // Bob's file is still bob's: a third Work cannot take it.
     let carol = agent(&*store, 3);
     assert_scope_overlap(&start_scope(
@@ -7803,7 +7353,7 @@ fn advisory_start_checkpoint_and_reopen_admit_overlap_and_notify_peers(db: &Db) 
     assert!(reopened.overlaps.iter().any(|o| o.item.id == alice_work.id));
     assert_eq!(intent_notices_for(&alice_work.id).len(), 3);
 
-    // 5. Same-lead lapsed re-admission and takeover on overlapping scope both admit with overlaps.
+    // 5. Same-lead released resume and handover takeover on overlapping scope both admit with overlaps.
     let dave_work = start_scope(
         &*store,
         &dave,
@@ -7813,33 +7363,24 @@ fn advisory_start_checkpoint_and_reopen_admit_overlap_and_notify_peers(db: &Db) 
         now + 8,
     )
     .item;
-    let notices_before_lapse = intent_notices_for(&alice_work.id).len();
-    // Advance clock past Dave's lease while renewing Alice's lease so Alice stays live.
-    let mut t = now + 9;
-    let lapsed = now + 8 + LEASE + 10;
-    let mut alice_cur = current_item(&*store, &alice, &alice_work.id, now + 8);
-    let mut op_n = 0;
-    while t < lapsed {
-        store.observe_lease_clock(t).unwrap();
-        if t - alice_cur.updated_at >= LEASE / 2 {
-            op_n += 1;
-            alice_cur = lead_checkpoint(
-                &*store,
-                &alice,
-                &alice_cur,
-                &format!("keep-alice-{op_n}"),
-                "s-alice",
-                CheckpointKind::Progress,
-                t,
-            )
-            .item;
-        }
-        t += 60;
-    }
-    store.observe_lease_clock(lapsed).unwrap();
+    let dave_released = store
+        .work_transition(
+            &by_agent(&dave),
+            &transition_request(
+                &dave_work,
+                "dave-release",
+                WorkTransitionKind::Release,
+                Some("s-dave"),
+            ),
+            now + 9,
+        )
+        .unwrap()
+        .item;
+    let notices_before_resume = intent_notices_for(&alice_work.id).len();
+    let lapsed = now + 10;
 
-    // Same-lead lapsed re-admission for Dave:
-    let mut dave_readmit = native_start("dave-lapse", "dave-lapse", "s-dave");
+    // Same-lead released resume for Dave:
+    let mut dave_readmit = takeover(&dave_released.id, "s-dave", Some(dave_released.generation));
     dave_readmit.scope = vec!["src/shared.rs".into()];
     let readmitted = store
         .work_start(&dave.token, &dave_readmit, lapsed)
@@ -7852,7 +7393,7 @@ fn advisory_start_checkpoint_and_reopen_admit_overlap_and_notify_peers(db: &Db) 
             .iter()
             .any(|o| o.item.id == alice_work.id)
     );
-    assert!(intent_notices_for(&alice_work.id).len() > notices_before_lapse);
+    assert!(intent_notices_for(&alice_work.id).len() > notices_before_resume);
 
     // Handover + takeover for Dave onto Carol's session while Alice still holds src/shared.rs:
     let dave_handover = lead_checkpoint(
@@ -7961,12 +7502,27 @@ fn work_overlap_retire_migration_drops_table_trigger_and_column(db: &Db) {
         (alice, alice_work.id, alice_work.updated_seq, seeded.id)
     };
 
-    // Simulate an existing pre-#783 database that applied `work_overlap` with a stored consent row.
+    // Simulate an existing pre-#783 database that applied `work_reservation_leases` + `work_overlap`
+    // with a stored consent row and a `'retained'` reservation basis, before either retirement ran.
     if db._pg.is_some() {
+        db.sql(include_str!(
+            "../../src/hub/migrations/named/work_reservation_leases.pg.sql"
+        ));
+        db.sql("ALTER TABLE hub_work_items ADD COLUMN reservation_grace_at BIGINT;");
+        db.sql(include_str!(
+            "../../src/hub/migrations/named/session_tool_activity.pg.sql"
+        ));
         db.sql(include_str!(
             "../../src/hub/migrations/named/work_overlap.pg.sql"
         ));
     } else {
+        db.sql(include_str!(
+            "../../src/hub/migrations/named/work_reservation_leases.sqlite.sql"
+        ));
+        db.sql("ALTER TABLE hub_work_items ADD COLUMN reservation_grace_at INTEGER;");
+        db.sql(include_str!(
+            "../../src/hub/migrations/named/session_tool_activity.sqlite.sql"
+        ));
         db.sql(include_str!(
             "../../src/hub/migrations/named/work_overlap.sqlite.sql"
         ));
@@ -7974,7 +7530,8 @@ fn work_overlap_retire_migration_drops_table_trigger_and_column(db: &Db) {
     db.sql(&format!(
         "INSERT INTO hub_work_overlap_consents (id, request, target_work, operation_id, accepted_work, payload, snapshot)
          VALUES ('ovc_00000000000000000000000000000001', '{request_id}', '{alice_work_id}', 'op-1', NULL, '{{}}', '{{}}');
-         DELETE FROM hub_named_migrations WHERE name = 'work_overlap_retire';"
+         UPDATE hub_work_items SET reservation_basis = 'retained' WHERE id = '{alice_work_id}';
+         DELETE FROM hub_named_migrations WHERE name IN ('work_overlap_retire', 'work_reservation_leases_retire');"
     ));
 
     // Reopening applies `work_overlap_retire` and keeps `work_overlap` recorded.

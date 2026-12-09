@@ -972,7 +972,6 @@ fn merged_hold_refusal(
         RecoveryCaller, RecoveryQuery, RemedyKind, RemedyPreviewRequest, inspect, preview,
     };
     let mut ctx = setup(fixture);
-    ctx.store.observe_lease_clock(unix_now()).unwrap();
     let held = branch_work(&ctx, "m", "src/m", "feature/m");
     ctx.store
         .work_issue_link_set(
@@ -1138,18 +1137,17 @@ fn work_reconcile_merged_hold_refusal() {
         );
         assert!(
             owner.contains(&format!(
-                "release it without a join request: agentscm_work_recovery_preview with work_id {id}, remedy release"
+                "release it without a join request using agentscm_work_transition (work_id {id}, transition release)"
             )),
             "{owner}"
         );
-        assert!(owner.contains("agentscm_work_transition"), "{owner}");
         // A caller of another owner sees the facts and the existing guidance, not the remedy.
         assert!(stranger.contains("Its pull request #41 merged and #7 is closed"));
         assert!(
             !stranger.contains("release") && !stranger.contains("join request"),
             "{stranger}"
         );
-        assert!(stranger.contains("Do not take it over"), "{stranger}");
+        assert!(stranger.contains("Coordinate with its lead"), "{stranger}");
     }
     let fixtures = std::iter::once(StoreFixture::sqlite()).chain(StoreFixture::postgres());
     for fixture in fixtures {
@@ -1209,7 +1207,6 @@ fn release_work(ctx: &Ctx, id: &str, session: &str) {
 fn merged_unreserved_facts(fixture: &StoreFixture) {
     use agentscm::hub::merged_holds::{MergedHold, repository_facts};
     let ctx = setup(fixture);
-    ctx.store.observe_lease_clock(unix_now()).unwrap();
     let work = branch_work(&ctx, "u", "src/u", "feature/u");
     branch_merge(&ctx, 51, "feature/u", unix_now() + 5, true);
     let listed = |ctx: &Ctx| {

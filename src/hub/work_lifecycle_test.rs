@@ -91,17 +91,16 @@ fn all_enum_lists_are_exhaustive_and_unique() {
     );
     assert_wire_names(&WorkState::ALL, state_str);
 
-    let mut transitions = [false; 8];
+    let mut transitions = [false; 7];
     for kind in WorkTransitionKind::ALL {
         let slot = match kind {
             WorkTransitionKind::Release => 0,
-            WorkTransitionKind::Retain => 1,
-            WorkTransitionKind::Complete => 2,
-            WorkTransitionKind::Abandon => 3,
-            WorkTransitionKind::Supersede => 4,
-            WorkTransitionKind::Reopen => 5,
-            WorkTransitionKind::PruneParticipants => 6,
-            WorkTransitionKind::ReleasePaths => 7,
+            WorkTransitionKind::Complete => 1,
+            WorkTransitionKind::Abandon => 2,
+            WorkTransitionKind::Supersede => 3,
+            WorkTransitionKind::Reopen => 4,
+            WorkTransitionKind::PruneParticipants => 5,
+            WorkTransitionKind::ReleasePaths => 6,
         };
         assert!(
             !transitions[slot],
@@ -219,7 +218,6 @@ fn expected_decision(
     let authorized = match (actor, via) {
         (WorkActorKind::Lead, ActorVia::Agent) => match kind {
             WorkTransitionKind::Release
-            | WorkTransitionKind::Retain
             | WorkTransitionKind::Complete
             | WorkTransitionKind::Abandon
             | WorkTransitionKind::Supersede
@@ -229,7 +227,6 @@ fn expected_decision(
         },
         (WorkActorKind::Owner, ActorVia::Agent) => match kind {
             WorkTransitionKind::Release
-            | WorkTransitionKind::Retain
             | WorkTransitionKind::Complete
             | WorkTransitionKind::Abandon
             | WorkTransitionKind::Supersede
@@ -239,7 +236,6 @@ fn expected_decision(
         },
         (WorkActorKind::Owner, ActorVia::Person) => match kind {
             WorkTransitionKind::Release
-            | WorkTransitionKind::Retain
             | WorkTransitionKind::Complete
             | WorkTransitionKind::Abandon
             | WorkTransitionKind::Supersede
@@ -251,8 +247,7 @@ fn expected_decision(
             WorkTransitionKind::Release
             | WorkTransitionKind::Complete
             | WorkTransitionKind::Abandon => true,
-            WorkTransitionKind::Retain
-            | WorkTransitionKind::Supersede
+            WorkTransitionKind::Supersede
             | WorkTransitionKind::Reopen
             | WorkTransitionKind::PruneParticipants
             | WorkTransitionKind::ReleasePaths => false,
@@ -262,8 +257,7 @@ fn expected_decision(
             | WorkTransitionKind::Abandon
             | WorkTransitionKind::Supersede
             | WorkTransitionKind::PruneParticipants => true,
-            WorkTransitionKind::Retain
-            | WorkTransitionKind::Complete
+            WorkTransitionKind::Complete
             | WorkTransitionKind::Reopen
             | WorkTransitionKind::ReleasePaths => false,
         },
@@ -295,23 +289,17 @@ fn expected_decision(
             WorkLifecycleState::Unfinished { .. },
         ) => Ok(()),
         (
-            WorkTransitionKind::Release
-            | WorkTransitionKind::Retain
-            | WorkTransitionKind::ReleasePaths,
+            WorkTransitionKind::Release | WorkTransitionKind::ReleasePaths,
             WorkLifecycleState::Finished { .. },
         ) => Err(Refusal::WrongState),
         (
-            WorkTransitionKind::Release
-            | WorkTransitionKind::Retain
-            | WorkTransitionKind::ReleasePaths,
+            WorkTransitionKind::Release | WorkTransitionKind::ReleasePaths,
             WorkLifecycleState::Unfinished {
                 reservation: false, ..
             },
         ) => Err(Refusal::NoReservation),
         (
-            WorkTransitionKind::Release
-            | WorkTransitionKind::Retain
-            | WorkTransitionKind::ReleasePaths,
+            WorkTransitionKind::Release | WorkTransitionKind::ReleasePaths,
             WorkLifecycleState::Unfinished {
                 reservation: true, ..
             },
@@ -344,7 +332,7 @@ fn decide_transition_matrix_is_exhaustive() {
             * WorkActorKind::ALL.len()
             * ActorVia::ALL.len()
     );
-    assert_eq!(checked, 648);
+    assert_eq!(checked, 567);
 }
 
 #[test]
@@ -920,30 +908,24 @@ fn work_lifecycle_design_doc_matches_generated_table_and_mermaid() {
 
 #[test]
 fn operational_lifecycle_normalizes_invalid_storage_combinations() {
-    let lease = Lease {
-        renewed_at: 10,
-        expires_at: 20,
-        grace_at: None,
-    };
     let fact = OutcomeFact {
         outcome: TerminalOutcome::Completed,
         provenance: OutcomeProvenance::AgentReport,
     };
 
-    // Finished Work drops stray reservation basis and lease.
+    // Finished Work drops stray reservation basis.
     assert_eq!(
         WorkLifecycleState::from_operational_parts(
             WorkState::Finished,
             Some(fact),
             Some(ReservationBasis::Admitted),
-            Some(lease),
         ),
         WorkLifecycleState::Finished {
             outcome: Some(fact)
         }
     );
 
-    // Unfinished Work drops stray outcome and drops a lease when unheld.
+    // Unfinished Work drops stray outcome.
     for state in [
         WorkState::Active,
         WorkState::Blocked,
@@ -953,7 +935,7 @@ fn operational_lifecycle_normalizes_invalid_storage_combinations() {
         let unfinished = UnfinishedState::from_work_state(state).unwrap();
         assert_eq!(unfinished.work_state(), state);
         assert_eq!(
-            WorkLifecycleState::from_operational_parts(state, Some(fact), None, Some(lease)),
+            WorkLifecycleState::from_operational_parts(state, Some(fact), None),
             WorkLifecycleState::Unfinished {
                 state: unfinished,
                 reservation: None,
@@ -963,15 +945,11 @@ fn operational_lifecycle_normalizes_invalid_storage_combinations() {
             WorkLifecycleState::from_operational_parts(
                 state,
                 Some(fact),
-                Some(ReservationBasis::Retained),
-                Some(lease),
+                Some(ReservationBasis::LegacyImplicit),
             ),
             WorkLifecycleState::Unfinished {
                 state: unfinished,
-                reservation: Some(HeldReservation {
-                    basis: ReservationBasis::Retained,
-                    lease: Some(lease),
-                }),
+                reservation: Some(ReservationBasis::LegacyImplicit),
             }
         );
     }
@@ -982,7 +960,6 @@ fn operational_lifecycle_normalizes_invalid_storage_combinations() {
         WorkState::Active,
         Some("completed"),
         Some("admitted"),
-        Some(lease),
         || {
             provenance_calls += 1;
             Ok(OutcomeProvenance::AgentReport)
@@ -993,10 +970,7 @@ fn operational_lifecycle_normalizes_invalid_storage_combinations() {
         unfinished.unwrap(),
         WorkLifecycleState::Unfinished {
             state: UnfinishedState::Active,
-            reservation: Some(HeldReservation {
-                basis: ReservationBasis::Admitted,
-                lease: Some(lease),
-            }),
+            reservation: Some(ReservationBasis::Admitted),
         }
     );
 
@@ -1004,7 +978,6 @@ fn operational_lifecycle_normalizes_invalid_storage_combinations() {
         WorkState::Finished,
         Some("bogus"),
         Some("admitted"),
-        Some(lease),
         || {
             provenance_calls += 1;
             Ok(OutcomeProvenance::AgentReport)
@@ -1020,7 +993,6 @@ fn operational_lifecycle_normalizes_invalid_storage_combinations() {
         WorkState::Finished,
         Some("abandoned"),
         Some("admitted"),
-        Some(lease),
         || {
             provenance_calls += 1;
             Ok(OutcomeProvenance::Admin)
@@ -1046,7 +1018,7 @@ fn operational_lifecycle_normalizes_invalid_storage_combinations() {
         }
     );
     assert_eq!(
-        WorkLifecycleState::from_columns(WorkState::Finished, Some("superseded"), Some("retained")),
+        WorkLifecycleState::from_columns(WorkState::Finished, Some("superseded"), Some("implicit")),
         WorkLifecycleState::Finished {
             outcome: Some(TerminalOutcome::Superseded),
         }

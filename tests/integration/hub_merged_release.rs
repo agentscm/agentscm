@@ -25,9 +25,7 @@ use agentscm::hub::store::{
 };
 use agentscm::hub::work::{WorkCheckpoint, WorkItem, WorkStart, WorkState};
 use agentscm::hub::work_issues::WorkIssueLinkUpdate;
-use agentscm::hub::work_lifecycle::{
-    LEASE_SECONDS, OutcomeProvenance, OutcomeValue, ReservationStatus,
-};
+use agentscm::hub::work_lifecycle::{OutcomeProvenance, OutcomeValue, ReservationStatus};
 use agentscm::hub::work_links::{WorkPrLinkTarget, WorkPrLinkUpdate};
 use agentscm::hub::work_reconciliation::{
     DeclaredPrLink, WorkDeclarations, WorkDeclarationsUpdate,
@@ -169,7 +167,6 @@ fn world_on(db: &Db, provider: &str, host: &str, stored: Option<IssueClosure>) -
         .unwrap()
         .unwrap()
         .token_id;
-    store.observe_lease_clock(unix_now()).unwrap();
     let item = store
         .work_start(
             &token,
@@ -256,9 +253,11 @@ fn held(db: &Db, w: &World) -> (bool, WorkItem) {
         .work_operational(&reader, &OperationalSelect::One(&w.work), now)
         .unwrap();
     let operational = &overview.work[0];
-    assert_ne!(operational.reservation.status, ReservationStatus::Lapsed);
     assert_eq!(operational.outcome.value, OutcomeValue::None);
-    (operational.reservation.basis.is_some(), item)
+    (
+        operational.reservation.status == ReservationStatus::Held,
+        item,
+    )
 }
 
 fn release(db: &Db, w: &World) -> Vec<String> {
@@ -720,7 +719,7 @@ fn an_issue_closed_as_completed_completes_its_merged_work(db_with: impl Fn() -> 
     );
     // Once ever: a Work its lead reopened stays open on a later poll.
     reopen(&db, &w, at);
-    let later = at + LEASE_SECONDS + 300;
+    let later = at + agentscm::hub::work::CLAIM_STALE_SECONDS + 300;
     let before = db.store.latest_event_seq().unwrap();
     assert!(complete_read(&db, &w, later).is_empty());
     assert_eq!(db.store.latest_event_seq().unwrap(), before);
@@ -751,7 +750,7 @@ fn an_issue_closed_as_completed_completes_its_merged_work(db_with: impl Fn() -> 
 
 /// A moment after the lead's lease has lapsed.
 fn lapsed() -> i64 {
-    unix_now() + LEASE_SECONDS + 300
+    unix_now() + agentscm::hub::work::CLAIM_STALE_SECONDS + 300
 }
 
 fn the_hub_completes_merged_work_once_its_lease_lapses(db: &Db) {
@@ -836,7 +835,7 @@ fn a_reopened_or_resumed_work_is_not_completed_again(db_with: impl Fn() -> Db) {
     assert_eq!(complete(db, &w, at), vec![w.work.clone()]);
     // Its lead reopens it to do more, then goes quiet past its lease.
     reopen(db, &w, at);
-    let later = at + LEASE_SECONDS + 300;
+    let later = at + agentscm::hub::work::CLAIM_STALE_SECONDS + 300;
     let before = db.store.latest_event_seq().unwrap();
     assert!(complete(db, &w, later).is_empty());
     assert_eq!(db.store.latest_event_seq().unwrap(), before);
@@ -1593,7 +1592,6 @@ fn no_pr_link_is_reported_only_for_retained_work_known_to_have_no_link(db: &Db) 
                 .map(|f| f.kind)
                 .collect()
         };
-        assert!(kinds(&plain.id).contains(&FindingKind::LapsedHold));
         assert_eq!(
             kinds(&plain.id).contains(&FindingKind::NoPrLink),
             annotate,
@@ -2448,7 +2446,7 @@ fn the_hub_asks_an_idle_session_to_settle_shipped_work(db: &Db) {
         assert_eq!(m["session"], "idle-session");
         let note = m["note"].as_str().unwrap();
         assert!(note.contains("closed as completed"), "{note}");
-        assert!(note.contains("agentscm_work_recovery"), "{note}");
+        assert!(note.contains("agentscm_work_status"), "{note}");
     }
     assert!(!sent.iter().any(|m| m["work_id"] == unshipped.id.as_str()));
     // Once per evidence: the same facts ask nothing more; a new close asks again.

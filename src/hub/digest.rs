@@ -261,7 +261,6 @@ fn stale(store: &dyn Store, who: &Principal, now: i64) -> Result<StaleWork> {
             facts.rows.into_iter().map(|row| row.row).collect(),
             facts.forge_window_from,
             false,
-            now,
             Viewer(&facts.viewer.owner),
         );
         for view in views.work {

@@ -34,7 +34,7 @@ Dependency pointers follow durable Work declarations, including the exact reposi
 
 The existing waiter, eligible native/MCP calls, resident observation and authorized owner-status reads use the same bounded refresh. It observes stored forge evidence and creates a logical notice when condition meaning changes; it does not fetch fresh forge data itself. Polling timestamps and heartbeats do not create new logical versions. A baseline is not a new success event. A change from A to B and back to A creates two versions. Pagination or source-coverage limits remain explicit.
 
-Refresh never renews session activity or a Work lease, offers a notice, acknowledges a cursor, or advertises native wake capability. Without a resident, waiter or owner-status read, no background refresh is guaranteed; next-call recovery and existing lease expiry remain available.
+Refresh never renews session activity, offers a notice, acknowledges a cursor, or advertises native wake capability. Without a resident, waiter or owner-status read, no background refresh is guaranteed; next-call delivery remains available.
 
 ## Transport evidence and retry
 
@@ -84,9 +84,9 @@ a replacement session incarnation.
 
 A new dependency semantic notice has a fixed pickup deadline ten minutes after creation. Refresh does not extend it. Existing human message deadlines remain based on observed reachability: two minutes for `wake_now`, `unreachable` or `ended`, five for `wake_soon`, and ten for `next_step`. These labels are transport observations, not promised wake times.
 
-Only the actual recipient's domain/dependency acknowledgement clears the unread condition. Lease renewal, another tool call or queue acceptance cannot do so. A terminal session whose unresolved Work still has a live hold produces one owner recovery incident; only an intentionally retained hold outlives its session, so other ended Work asks nothing of its owner. Current unresolved requests against intentionally retained holds ask the owner immediately on observed terminal state, or after the pickup bound when the recipient is merely unreachable. Sharing one owner does not suppress escalation. The request/target generation deduplicates overlapping recovery paths.
+Only the actual recipient's domain/dependency acknowledgement clears the unread condition. Another tool call or queue acceptance cannot do so. A terminal session whose unresolved Work still holds a reservation produces one owner recovery incident; Work whose reservation was already released asks nothing of its owner. Current unresolved requests against held Work ask the owner immediately on observed terminal state, or after the pickup bound when the recipient is merely unreachable. Sharing one owner does not suppress escalation. The request/target generation deduplicates overlapping recovery paths.
 
-Use the permitted Work recovery preview to resume or release deliberately. A deadline never authorizes automatic takeover, source cleanup, completion or a forge merge. A genuine authorized resume changes the current state; stale pointers remain history.
+Inspect the Work with `agentscm_work_status` and use `agentscm_work_transition` (or the Hub UI task actions) to release, complete or abandon deliberately. A deadline never authorizes automatic takeover, source cleanup, completion or a forge merge. A genuine authorized resume changes the current state; stale pointers remain history.
 
 ## Interfaces
 

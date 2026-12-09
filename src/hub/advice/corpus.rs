@@ -467,7 +467,6 @@ fn recovery(name: &str) -> WorkRecoveryV1 {
             owner_login: name.to_owned(),
             mine: false,
             holder_agent: name.to_owned(),
-            lease_expires_at: None,
             paths: vec![WorkPathOverlap {
                 your_path: name.to_owned(),
                 their_path: name.to_owned(),
