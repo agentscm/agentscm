@@ -1425,7 +1425,8 @@ path: see [publishing a revision](#publishing-a-revision).
 Connecting. An administrator runs `agentscm hub github setup --name N [--org O]`
 (`POST /v1/hub/github/apps`), which prints a setup URL good for 10 minutes. Opening
 it while signed in to GitHub posts an app manifest to GitHub (permissions:
-contents, metadata read; pull requests and commit statuses write; events:
+actions, contents, issues, merge queues and metadata read; pull requests, commit statuses
+and deployments write; events:
 pull_request, push; not public). The names follow GitHub's documented manifest
 flow but were not checked against live documentation. After GitHub redirects
 back, the hub exchanges the code, writes `<secrets>/<con_id>.json` (app id, slug,
@@ -2112,9 +2113,9 @@ any other sync read; that stage re-reads its page next pass, and merge-detection
 before a stop in the run reads is kept. Any other 403
 (including one that carries rate-limit headers) skips the repository for this pass without
 blaming the connection or marking anything read. The token needs `actions: read` and `deployments: read` (a fine-grained
-PAT, or an App installation); the GitHub App manifest requests `deployments: write` but not
-`actions: read`, so an App installation reads deployments, gets 403 on workflow runs, and the
-repository is skipped for those. Naming a deploy workflow turns on the same reads; see
+PAT, or an App installation); the GitHub App manifest requests `deployments: write` and
+`actions: read`. An installation that has not yet approved `actions: read` reads deployments,
+gets 403 on workflow runs, and the repository is skipped for those. Naming a deploy workflow turns on the same reads; see
 [record a deployment](record-deployments.md).
 
 Observation only. The Hub never fetches logs or dispatches or reruns workflows, and creates a
@@ -2224,8 +2225,8 @@ The container test does not include a forge. Pull-request overlaps (webhook and 
   still list and revoke their tokens, though not mint.
 - Polled external CI and deployment outcomes are GitHub only (no webhook hints), tested only
   against an in-process fake and not live-verified; the GitHub App manifest requests
-  `deployments: write` but not `actions: read`, so workflow runs are read only with a PAT that
-  has it. `agentscm deployed` records deployments on GitHub and GitLab. GitLab pipelines and
+  `deployments: write` and `actions: read`, so an older installation reads workflow runs only
+  once its owner approves `actions: read` (or with a PAT that has it). `agentscm deployed` records deployments on GitHub and GitLab. GitLab pipelines and
   Jenkins are not polled.
 - GitLab: a merge without a merge commit (fast-forward or merged by push) records `merge_commit_sha` null. After a project is
   renamed, the stored name refreshes only when it is added again (`add-repo`), and

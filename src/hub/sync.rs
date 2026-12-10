@@ -3111,7 +3111,7 @@ fn manifest(name: &str, public: &str, connection: &str) -> Value {
         "redirect_url": format!("{public}/v1/hub/github/setup/callback"),
         "callback_urls": [format!("{public}/v1/hub/login/github/callback")],
         "public": false,
-        "default_permissions": {"contents": "read", "metadata": "read",
+        "default_permissions": {"actions": "read", "contents": "read", "metadata": "read",
             "pull_requests": "write", "statuses": "write", "merge_queues": "read", "issues": "read",
             "deployments": "write"}});
     if webhook_reachable(public) {
@@ -3790,6 +3790,7 @@ mod tests {
             json!(["pull_request", "push", "merge_group", "issue_comment"])
         );
         assert_eq!(public["default_permissions"]["issues"], "read");
+        assert_eq!(public["default_permissions"]["actions"], "read");
         for url in [
             "http://127.0.0.1:7332",
             "http://[::1]:7332",
