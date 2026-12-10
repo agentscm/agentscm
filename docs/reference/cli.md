@@ -136,7 +136,8 @@ committed yet names no commit.
 tells the Hub that a commit (default `HEAD`) is live in an environment. The Hub records the
 deployment on GitHub or GitLab with the credential it holds for the repository, so the command
 needs no forge token; it signs in to the Hub like the other client commands
-(`AGENTSCM_HUB_URL` and `AGENTSCM_HUB_TOKEN_FILE` on a machine with no client setup). The token's
+(`AGENTSCM_HUB_URL` with `AGENTSCM_HUB_TOKEN` or `AGENTSCM_HUB_TOKEN_FILE` on a machine with no
+client setup). The token's
 repository must match the checkout's `origin`. A repeat for the same commit, environment and
 status writes nothing. See [record a deployment from a script](../record-deployments.md).
 

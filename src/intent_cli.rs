@@ -205,6 +205,20 @@ impl Hub {
             })
         };
         let (env_url, env_file) = (var("AGENTSCM_HUB_URL"), var("AGENTSCM_HUB_TOKEN_FILE"));
+        // Like `AGENTSCM_HUB_TOKEN_FILE`, a token with the URL outranks the saved connection; the
+        // token goes before the file, as in an environment-configured hook.
+        let env_token = var("AGENTSCM_HUB_TOKEN")
+            .map(|token| token.trim().to_owned())
+            .filter(|token| !token.is_empty());
+        if let (Some(url), Some(token)) = (&env_url, env_token) {
+            return Ok(Self {
+                cwd: cwd.to_owned(),
+                client: forge_http::client().map_err(map_hub_error)?,
+                base: check_base_url(url).map_err(map_hub_error)?,
+                token,
+                limit,
+            });
+        }
         // The checkout's `client setup` connection is more specific than hub.json.
         let saved = (env_url.is_none() || env_file.is_none())
             .then(|| {

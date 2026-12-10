@@ -446,3 +446,79 @@ mod conflict {
         );
     }
 }
+
+/// Runs `agentscm work start` in `cwd` with `request` on standard input, the Hub URL and one
+/// token variable.
+fn work_start(cwd: &Path, hub: &str, token: (&str, &str), request: &str) -> std::process::Output {
+    let mut child = Command::new(env!("CARGO_BIN_EXE_agentscm"))
+        .current_dir(cwd)
+        .args(["work", "start", "--request", "-"])
+        .env_clear()
+        .envs(std::env::var_os("SystemRoot").map(|v| ("SystemRoot", v)))
+        .env("HOME", cwd)
+        .env("XDG_CONFIG_HOME", cwd)
+        .env("AGENTSCM_HUB_URL", hub)
+        .env(token.0, token.1)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(request.as_bytes())
+        .unwrap();
+    child.wait_with_output().unwrap()
+}
+
+/// The `WORK_UNDECLARED` refusal's CLI recovery works as printed, with either token variable.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_work_undeclared_refusals_work_start_succeeds_as_printed() {
+    let dir = TempDir::new().unwrap();
+    let (store, hub) = serve(&dir).await;
+    let secret = token(&*store, 1);
+    let init = reqwest::Client::new()
+        .post(format!("{hub}/mcp"))
+        .bearer_auth(&secret)
+        .header("content-type", "application/json")
+        .body(r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-11-25","capabilities":{},"clientInfo":{"name":"claude-code","version":"1.0"}}}"#)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(init.status(), 200);
+    let refused = claude_edit(&hub, &secret).await;
+    let reason = refused
+        .pointer("/hookSpecificOutput/permissionDecisionReason")
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .to_owned();
+    assert!(reason.contains("WORK_UNDECLARED"), "{refused}");
+    let request = reason
+        .split_once("`agentscm work start` inside this file's checkout with ")
+        .and_then(|(_, rest)| rest.split_once(" on standard input"))
+        .map(|(json, _)| json.to_owned())
+        .unwrap_or_else(|| panic!("no work start JSON in {reason}"));
+
+    let token_file = dir.path().join("agent.token");
+    std::fs::write(&token_file, &secret).unwrap();
+    let token_file = token_file.display().to_string();
+    for variable in [
+        ("AGENTSCM_HUB_TOKEN_FILE", token_file),
+        ("AGENTSCM_HUB_TOKEN", secret.clone()),
+    ] {
+        let (cwd, hub, input) = (dir.path().to_owned(), hub.clone(), request.clone());
+        let output = tokio::task::spawn_blocking(move || {
+            work_start(&cwd, &hub, (variable.0, &variable.1), &input)
+        })
+        .await
+        .unwrap();
+        assert!(
+            output.status.success(),
+            "{request} with {}: {}",
+            variable.0,
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+}

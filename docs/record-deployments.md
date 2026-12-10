@@ -19,7 +19,7 @@ It tells the Hub that the checkout's `HEAD` is live in `production`, and prints 
 Recorded 1f3c9a07b2de live in production for acme/widgets on GitHub.
 ```
 
-The Hub then records the deployment on GitHub or GitLab itself, with the credential it already holds for the repository: its GitHub App installation, or its GitLab connection's token. The script needs no GitHub or GitLab token. It signs in to the Hub the way every other client command does: the Hub connection `agentscm quickstart` or `agentscm client setup` saved for the checkout, or `AGENTSCM_HUB_URL` and `AGENTSCM_HUB_TOKEN_FILE` (an absolute path to a file holding an agent token for the repository) on a machine with no client setup, such as a CI runner. The token's repository must be the one the checkout's `origin` names.
+The Hub then records the deployment on GitHub or GitLab itself, with the credential it already holds for the repository: its GitHub App installation, or its GitLab connection's token. The script needs no GitHub or GitLab token. It signs in to the Hub the way every other client command does: the Hub connection `agentscm quickstart` or `agentscm client setup` saved for the checkout, or `AGENTSCM_HUB_URL` with `AGENTSCM_HUB_TOKEN` (an agent token for the repository) or `AGENTSCM_HUB_TOKEN_FILE` (an absolute path to a file holding one) on a machine with no client setup, such as a CI runner. The token's repository must be the one the checkout's `origin` names.
 
 ## Options
 

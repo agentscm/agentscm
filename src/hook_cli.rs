@@ -944,10 +944,23 @@ async fn finish_local_observation(
         None
     };
     let reply = match note {
-        Some(note) => with_local_note(reply, agent, payload, &note),
-        None => reply,
+        // Branch advice says edits remain allowed, which would contradict a refusal.
+        Some(note) if !refuses(&reply) => with_local_note(reply, agent, payload, &note),
+        _ => reply,
     };
     within_context_limit(reply)
+}
+
+/// Whether `reply` refuses the tool call, in any agent's refusal shape.
+fn refuses(reply: &Value) -> bool {
+    [
+        "/hookSpecificOutput/permissionDecision",
+        "/permissionDecision",
+        "/permission",
+        "/decision",
+    ]
+    .iter()
+    .any(|field| reply.pointer(field).and_then(Value::as_str) == Some("deny"))
 }
 
 /// The reply with each context field cut to what the host keeps (Claude Code: 10,000
@@ -5028,6 +5041,55 @@ mod tests {
         }
     }
 
+    #[tokio::test]
+    async fn branch_advice_never_rides_on_a_refusal() {
+        let finish = |reply: Value, agent: &'static str, event: &'static str| async move {
+            let observation: LocalObservation =
+                std::sync::Arc::new(std::sync::Mutex::new(Some(tokio::spawn(async {
+                    Some("Local advice: edits remain allowed.".to_owned())
+                }))));
+            let reply = finish_local_observation(
+                reply,
+                agent,
+                &json!({"hook_event_name": event}),
+                &observation,
+                Instant::now() + Duration::from_secs(1),
+            )
+            .await;
+            assert!(observation.lock().unwrap().is_none());
+            reply
+        };
+        for (agent, event, reply) in [
+            (
+                "claude",
+                "PreToolUse",
+                json!({"hookSpecificOutput": {
+                    "hookEventName":"PreToolUse", "additionalContext":"Hub coordination",
+                    "permissionDecision":"deny", "permissionDecisionReason":"Declare Work first"
+                }}),
+            ),
+            (
+                "claude",
+                "PreToolUse",
+                json!({"decision":"deny", "reason":"Declare Work first"}),
+            ),
+            (
+                "cursor",
+                "preToolUse",
+                json!({"permission":"deny", "agent_message":"Declare Work first"}),
+            ),
+        ] {
+            assert_eq!(finish(reply.clone(), agent, event).await, reply);
+        }
+        // An allowed call still gets the advice.
+        let allowed = json!({"additional_context":"Hub coordination", "permission":"allow"});
+        assert_eq!(
+            finish(allowed, "cursor", "postToolUse").await,
+            json!({"additional_context":"Hub coordination\n\nLocal advice: edits remain allowed.",
+                "permission":"allow"})
+        );
+    }
+
     #[test]
     fn local_advice_preserves_documented_context_and_permission_fields() {
         for (agent, event, reply, field) in [
@@ -5047,8 +5109,7 @@ mod tests {
                 "claude",
                 "PreToolUse",
                 json!({"hookSpecificOutput": {
-                    "hookEventName":"PreToolUse", "additionalContext":"Hub coordination",
-                    "permissionDecision":"deny", "permissionDecisionReason":"Coordinate the held file first"
+                    "hookEventName":"PreToolUse", "additionalContext":"Hub coordination"
                 }}),
                 "/hookSpecificOutput/additionalContext",
             ),
