@@ -2,6 +2,74 @@
 
 All notable changes are listed here, newest first. AgentSCM is alpha: any release may change the CLI, the HTTP API, storage and schemas without a migration.
 
+## [0.13.0](https://github.com/agentscm/agentscm/compare/v0.12.1...v0.13.0) - 2026-12-10
+
+### Added
+
+- Keep secret files and known secret values out of shared bodies
+- *(hub)* make work start, checkpoint, and reopen advisory on overlap
+- *(hub)* let edits through live holds with a one-time advisory note
+- *(backend)* optional per-key scope prefix for stored objects
+- *(skills)* Let independent review advance head and name stale step
+- *(hub)* Allow edits through stale holds with a one-time note
+- *(hub)* tell a waiting agent to bring in the last holder's change
+- *(hub)* link handoff source_revision and pickup into receipts
+- *(hub)* mirror MCP notices in structuredContent and harden pickup
+- *(hub)* check that a released waiter holds the holder's commit
+- *(hub)* carry the holder's source revision on a coordination handoff
+- *(hub)* Expose optional MCP tool completion metadata
+
+### Fixed
+
+- *(hook)* Hex-encode the Windows pipe name digest after sha2 0.11
+- Prune capture spool observations and report delivery health
+- *(hub)* complete merged work that nobody is left to finish
+- *(hub)* Keep cut-short merge windows unready; no own-Work briefing ask
+- *(hub)* make the first start on a fresh repository ready
+- *(hook)* route generic clients to the generic endpoint with --hub-url
+- *(hub)* Keep the read-only tool list to tools read-only can call
+- *(deps)* Clear the cargo-deny failures
+- *(test)* Allow the unix-only pickup field in hook_cli on Windows
+- *(hub)* refuse an owner notice to a recipient without a grant
+- *(hub)* flag an edit hook that has no MCP connection
+- *(engine)* Install the workflow Stop hook with the plugins
+- *(hub)* lapse the hold of a session that ends without a done call
+- *(hub)* note a same-owner file holder instead of refusing
+- *(engine)* Make skill stop enforce every adopted Stop-gated skill
+- *(hub)* Record holder branch on reply/done and return it on start
+- *(hub)* Tell a released waiter to bring in the holder's change
+- *(hub)* Let a lead ack and hand over without false refusals
+- *(hub)* Stop edit-hook deadlocks and false WORK_UNDECLARED refusals
+- Recover live Hub sessions after token failure
+- Release a paused session's files
+
+### Other
+
+- Record known release pitfalls and gates
+- *(hub)* export VALIDATION_DOMAIN and drop the remedies adapter
+- *(deps)* move to sha2 0.11 and update locked dependencies
+- *(deps)* Update dependencies
+- *(deps)* Update dependencies
+- *(deps)* Update dependencies
+- *(hub)* retire work reservation leases and agent recovery
+- *(hub)* retire overlap-consent handshake and update agent rules
+- Add Twilight theme and a Hosted vs Community Edition page
+- *(hub)* Model internal Work lifecycle as a tagged enum
+- Mark the reservation design notes as a superseded direction
+- *(hub)* extract work_checkpoint core and share SQL
+- *(hub)* extract change_records core and share SQL
+- *(hub)* share skills and accounts SQL across both Hub stores
+- *(hub)* extract work_issues and declarations cores and share SQL
+- *(hub)* extract work_dependencies core and share store SQL
+- *(hub)* extract pure work_links core and share store SQL
+- *(hub)* add exhaustive work lifecycle matrix and Mermaid diagram
+- Add proptest stateful model of Work across Hub stores
+- migrate agent config to pure .agents/ layout
+- Migrate service and container labels to dev.agentscm.*
+- Describe intents as refused once, not advisory
+- *(hub)* share usage-summary row mapping across both stores
+- Update README, agent support, and technical docs
+
 ## [0.12.1](https://github.com/agentscm/agentscm/compare/v0.12.0...v0.12.1) - 2026-12-04
 
 ### Fixed

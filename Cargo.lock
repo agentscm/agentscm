@@ -4,7 +4,7 @@ version = 4
 
 [[package]]
 name = "agentscm"
-version = "0.12.1"
+version = "0.13.0"
 dependencies = [
  "agentscm-client",
  "agentscm-hub",
@@ -32,7 +32,7 @@ dependencies = [
 
 [[package]]
 name = "agentscm-client"
-version = "0.12.1"
+version = "0.13.0"
 dependencies = [
  "agentscm-hub",
  "axum",
@@ -54,7 +54,7 @@ dependencies = [
 
 [[package]]
 name = "agentscm-hub"
-version = "0.12.1"
+version = "0.13.0"
 dependencies = [
  "agentscm-native",
  "axum",
@@ -83,7 +83,7 @@ dependencies = [
 
 [[package]]
 name = "agentscm-labs"
-version = "0.12.1"
+version = "0.13.0"
 dependencies = [
  "agentscm-client",
  "agentscm-hub",
