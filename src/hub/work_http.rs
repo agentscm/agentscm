@@ -758,6 +758,12 @@ async fn overview(
             .unwrap_or_else(|| WorkOverviewQuery::default().limit),
         after: params.after,
     };
+    // Like `recent_merges`, the pull requests no Work claims come with `stages=1`, first page only.
+    let find_unclaimed = stages && query.after.is_none();
+    let open = match find_unclaimed {
+        true => super::sync::open_pulls_of(&state, &principal).await,
+        false => None,
+    };
     let store = state.store.clone();
     let token = principal.token_id.clone();
     Ok(Json(
@@ -768,10 +774,20 @@ async fn overview(
             // Stages are opt-in: an older client decodes the overview strictly.
             let value = if stages {
                 let staged: Vec<_> = overview.current.iter().collect();
-                super::work_reconcile::overview_with_stages(
+                let mut read = super::work_reconcile::overview_with_stages(
                     &*store, &principal, &overview, &staged, now,
-                )
-                .value
+                );
+                if find_unclaimed {
+                    read.find_unclaimed(
+                        open.as_ref().map(|o| o.as_slice()),
+                        &overview,
+                        query.limit,
+                    );
+                }
+                match &read.unclaimed {
+                    Some(pulls) => super::work::attach_unclaimed_pulls(read.value, pulls),
+                    None => read.value,
+                }
             } else {
                 serde_json::to_value(&overview).unwrap_or(Value::Null)
             };

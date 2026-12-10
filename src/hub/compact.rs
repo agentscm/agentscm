@@ -134,6 +134,10 @@ pub(super) fn overview(
     let shown = current.len().min(page.size);
     let next_after = (shown > 0 && (current.len() > page.size || !overview.current_complete))
         .then(|| current[shown - 1].id.clone());
+    let (unclaimed, unclaimed_complete) = read
+        .unclaimed
+        .as_ref()
+        .map_or((&[][..], false), |(list, complete)| (&list[..], *complete));
     let current: Vec<Value> = current
         .iter()
         .take(page.size)
@@ -205,6 +209,9 @@ pub(super) fn overview(
         "stage_limits_listed": read.limits.len(),
         "held_reservations": held.work.len(), "held_reservations_complete": held.complete,
         "planned_issues": first.then(|| planned(&overview.planned_issues)),
+        "unclaimed_pulls": first.then(|| unclaimed.iter().take(LIST).collect::<Vec<_>>()),
+        "unclaimed_pulls_listed": unclaimed.len(),
+        "unclaimed_pulls_complete": first && unclaimed_complete && unclaimed.len() <= LIST,
         "pages": "The first page lists current Work, recent outcomes and at most five overlap pairs (all of them with detail full). Pass next_after or next_recent_before, with the same limit, to continue that list alone. Pages are not one snapshot.",
     })
 }
@@ -438,6 +445,7 @@ mod tests {
             &page(None),
         );
         assert_eq!(cut["next_after"], id(2));
+        assert_eq!(cut["unclaimed_pulls_listed"], 0);
         // Cut by the store's own bound: its last item is where the next read starts.
         let bounded = super::overview(
             &listed(&[3, 2], false),
@@ -455,10 +463,18 @@ mod tests {
         );
         assert_eq!(rest["current"][0]["id"], id(1));
         assert!(rest["next_after"].is_null());
+        // The pull requests no Work claims are on the first page only.
+        let with_pulls = crate::hub::work_reconcile::StagedOverview {
+            unclaimed: Some((vec![], true)),
+            ..Default::default()
+        };
+        let rest = super::overview(&listed(&[1], true), &held, &with_pulls, &page(Some(id(2))));
+        assert!(rest["unclaimed_pulls"].is_null(), "{rest}");
     }
 
     #[test]
     fn a_page_labels_stages_and_recent_merges_and_caps_stage_limits() {
+        use crate::hub::work::UnclaimedPull;
         use crate::hub::work_reconcile::{
             LinkBasis, Provenance, RecentBranchMerge, RecentMerges, StagedOverview, WorkStage,
             WorkStageV1,
@@ -510,6 +526,20 @@ mod tests {
                 }],
                 complete: true,
             },
+            unclaimed: Some((
+                (1..=6)
+                    .map(|number| UnclaimedPull {
+                        number,
+                        title: "T".into(),
+                        author: "a".into(),
+                        html_url: "https://x/p".into(),
+                        head_ref: "h".into(),
+                        files: 1,
+                        files_truncated: false,
+                    })
+                    .collect(),
+                true,
+            )),
             ..Default::default()
         };
         let page = super::Page {
@@ -518,6 +548,9 @@ mod tests {
             recent_before: None,
         };
         let value = super::overview(&overview, &held, &read, &page);
+        assert_eq!(value["unclaimed_pulls"].as_array().unwrap().len(), 5);
+        assert_eq!(value["unclaimed_pulls_listed"], 6);
+        assert_eq!(value["unclaimed_pulls_complete"], false);
         assert_eq!(value["current"][0]["stage"], "pull_request_open");
         assert_eq!(value["current"][0]["pull_request"], 12);
         assert_eq!(value["current"][0]["basis"], "branch_observed");

@@ -3014,6 +3014,12 @@ async fn call_inner(
             },
             after: page.after.clone(),
         };
+        // First page only, like the overlaps.
+        let find_unclaimed = query.after.is_none();
+        let open = match find_unclaimed {
+            true => super::sync::open_pulls_of(state, principal).await,
+            false => None,
+        };
         let store = state.store.clone();
         let token = principal.token_id.clone();
         let viewer = principal.owner.id.clone();
@@ -3035,13 +3041,22 @@ async fn call_inner(
                         .take(page.size)
                         .collect(),
                 };
-                let read = super::work_reconcile::overview_with_stages(
+                let mut read = super::work_reconcile::overview_with_stages(
                     &*store, &principal, &overview, &staged, now,
                 );
+                if find_unclaimed {
+                    read.find_unclaimed(open.as_ref().map(|o| o.as_slice()), &overview, query.limit);
+                }
                 Ok(match detail {
-                    Detail::Full => structured(&super::work_lifecycle::attach_operational(
-                        read.value, &held,
-                    )),
+                    Detail::Full => {
+                        let value = match &read.unclaimed {
+                            Some(pulls) => {
+                                super::work::attach_unclaimed_pulls(read.value.clone(), pulls)
+                            }
+                            None => read.value.clone(),
+                        };
+                        structured(&super::work_lifecycle::attach_operational(value, &held))
+                    }
                     Detail::Compact => {
                         let value = compact::overview(&overview, &held, &read, &page);
                         json!({"content": [{"type": "text", "text": compact::overview_text(&value)}],

@@ -1081,6 +1081,41 @@ pub(super) struct StagedOverview {
     pub stages: BTreeMap<String, WorkStageV1>,
     pub limits: BTreeSet<String>,
     pub merges: RecentMerges,
+    /// Pull requests no Work claims and whether that is all of them; first page only.
+    pub unclaimed: Option<(Vec<super::work::UnclaimedPull>, bool)>,
+}
+
+impl StagedOverview {
+    /// Fill `unclaimed` from the open pull requests: the claims are the branches of the
+    /// overview's current Work and the pull requests its stages link. Work the overview did not
+    /// list or stage claims nothing here, so the list is then incomplete.
+    pub(super) fn find_unclaimed(
+        &mut self,
+        open: Option<&[super::sync::OpenPull]>,
+        overview: &super::work::WorkOverview,
+        limit: usize,
+    ) {
+        let branches: Vec<&str> = overview
+            .current
+            .iter()
+            .flat_map(|w| w.branch_list())
+            .collect();
+        let numbers: Vec<i64> = self
+            .stages
+            .values()
+            .filter_map(|s| s.pull_request)
+            .collect();
+        let claims_complete = overview.current_complete
+            && self.limits.is_empty()
+            && self.stages.len() == overview.current.len();
+        self.unclaimed = Some(super::work::unclaimed_pulls(
+            open,
+            &branches,
+            &numbers,
+            claims_complete,
+            limit,
+        ));
+    }
 }
 
 /// The overview as JSON with the `stages` (keyed by Work id) of `staged`, any `stage_limits`,
@@ -1125,6 +1160,7 @@ pub(super) fn overview_with_stages(
         stages,
         limits,
         merges,
+        unclaimed: None,
     }
 }
 

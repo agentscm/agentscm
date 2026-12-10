@@ -319,6 +319,36 @@ const MAX_CACHED_REPOSITORIES: usize = 256;
 pub(super) struct OpenPull {
     summary: Value,
     files: Vec<String>,
+    /// How the overview lists it, and what Work claims are matched against.
+    pub(super) pull: super::work::UnclaimedPull,
+    pub(super) head_ref: String,
+    pub(super) head_repository_id: Option<i64>,
+    pub(super) repository_id: Option<i64>,
+}
+
+impl OpenPull {
+    pub(super) fn from_observation(pull: &Value) -> Self {
+        use crate::third_party::ThirdPartyText as T;
+        let text = |value: &Value| value.as_str().unwrap_or_default().to_owned();
+        let files = files_of(pull);
+        Self {
+            summary: json!({"number": pull["number"], "title": pull["title"],
+                "html_url": pull["html_url"], "author": pull["author"]}),
+            pull: super::work::UnclaimedPull {
+                number: pull["number"].as_i64().unwrap_or(0),
+                title: T::new(&text(&pull["title"]), 200).to_string(),
+                author: T::name(&text(&pull["author"]["login"]), 100).to_string(),
+                html_url: T::name(&text(&pull["html_url"]), 300).to_string(),
+                head_ref: T::name(&text(&pull["head_ref"]), 200).to_string(),
+                files: files.len(),
+                files_truncated: pull["files_truncated"].as_bool().unwrap_or(false),
+            },
+            head_ref: text(&pull["head_ref"]),
+            head_repository_id: pull["head_repository_id"].as_i64(),
+            repository_id: pull["repository_id"].as_i64(),
+            files,
+        }
+    }
 }
 
 #[derive(Default)]
@@ -2334,31 +2364,27 @@ async fn observed_pulls(
     host: &str,
     repository: &str,
     repository_id: Option<i64>,
-) -> Result<Arc<Vec<OpenPull>>> {
+) -> Result<Option<Arc<Vec<OpenPull>>>> {
     let (host, name) = (host.to_owned(), repository.to_owned());
     let sync = state.sync.clone();
     db(state, move |store| {
         let Some(repo) = find_repository(store, &host, &name, repository_id)? else {
-            return Ok(Arc::default());
+            return Ok(None);
         };
         let (generation, cached) = sync.cached_pulls(&repo.id);
         if let Some(pulls) = cached {
-            return Ok(pulls);
+            return Ok(Some(pulls));
         }
         let pulls: Arc<Vec<OpenPull>> = Arc::new(
             store
                 .observations(&repo.id, "pull_request")?
                 .iter()
                 .filter_map(|row| serde_json::from_str::<Value>(&row.data).ok())
-                .map(|pull| OpenPull {
-                    summary: json!({"number": pull["number"], "title": pull["title"],
-                        "html_url": pull["html_url"], "author": pull["author"]}),
-                    files: files_of(&pull),
-                })
+                .map(|pull| OpenPull::from_observation(&pull))
                 .collect(),
         );
         sync.cache_pulls(&repo.id, generation, pulls.clone());
-        Ok(pulls)
+        Ok(Some(pulls))
     })
     .await
 }
@@ -2371,7 +2397,9 @@ pub(super) async fn overlapping_pulls(
     repository_id: Option<i64>,
     specs: &[String],
 ) -> Result<Vec<Value>> {
-    let pulls = observed_pulls(state, host, repository, repository_id).await?;
+    let pulls = observed_pulls(state, host, repository, repository_id)
+        .await?
+        .unwrap_or_default();
     Ok(pulls
         .iter()
         .filter_map(|pull| {
@@ -2393,7 +2421,9 @@ pub(super) async fn open_pulls(
     repository: &str,
     repository_id: Option<i64>,
 ) -> Result<Vec<Value>> {
-    let pulls = observed_pulls(state, host, repository, repository_id).await?;
+    let pulls = observed_pulls(state, host, repository, repository_id)
+        .await?
+        .unwrap_or_default();
     Ok(pulls
         .iter()
         .map(|pull| {
@@ -2402,6 +2432,20 @@ pub(super) async fn open_pulls(
             found
         })
         .collect())
+}
+
+/// The open observed pull requests of the token's repository, or `None` when the token has no
+/// forge repository id, the Hub holds no forge row for it or the read failed.
+pub(super) async fn open_pulls_of(
+    state: &HubState,
+    principal: &super::store::Principal,
+) -> Option<Arc<Vec<OpenPull>>> {
+    principal.repository_id?;
+    let host = &principal.owner.identity.host;
+    observed_pulls(state, host, &principal.repository, principal.repository_id)
+        .await
+        .ok()
+        .flatten()
 }
 
 // ---- outbound ----
@@ -3762,10 +3806,9 @@ mod tests {
     fn a_pull_observation_invalidates_the_parsed_cache() {
         let sync = Sync::unconfigured();
         let pulls = || {
-            Arc::new(vec![OpenPull {
-                summary: json!({"number": 1}),
-                files: vec!["a.rs".into()],
-            }])
+            Arc::new(vec![OpenPull::from_observation(
+                &json!({"number": 1, "files": ["a.rs"]}),
+            )])
         };
         let (generation, cached) = sync.cached_pulls("repo");
         assert!(cached.is_none());

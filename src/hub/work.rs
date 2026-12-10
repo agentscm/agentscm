@@ -602,6 +602,69 @@ pub const MAX_WORK_SEARCH: usize = 50;
 /// holding it is not settled by a merge that predates the session's last check-in.
 pub(super) const AUTO_PAUSE_SUMMARY: &str = "Session ended without a reported final work outcome.";
 
+/// An open observed pull request no unfinished Work claims. Text is third-party and bounded.
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct UnclaimedPull {
+    pub number: i64,
+    pub title: String,
+    pub author: String,
+    pub html_url: String,
+    pub head_ref: String,
+    pub files: usize,
+    /// The forge cut the file list, so `files` is a lower bound.
+    pub files_truncated: bool,
+}
+
+/// Open pull requests that no Work claims, from `claimed_branches` and `claimed_numbers`. A
+/// branch claims only a pull request from the same repository, so a fork's pull request with that
+/// branch name stays unclaimed. Newest (highest number) first, cut at `limit`. The flag is true
+/// only when nothing was left out and nothing is unknown: `open` is `None` when the repository
+/// has no connected forge row, `claims_complete` is false when some Work's claims were not read,
+/// and a cut observation read may miss pull requests.
+pub(super) fn unclaimed_pulls(
+    open: Option<&[super::sync::OpenPull]>,
+    claimed_branches: &[&str],
+    claimed_numbers: &[i64],
+    claims_complete: bool,
+    limit: usize,
+) -> (Vec<UnclaimedPull>, bool) {
+    let Some(open) = open else {
+        return (Vec::new(), false);
+    };
+    let mut pulls: Vec<UnclaimedPull> = open
+        .iter()
+        .filter(|p| {
+            let by_branch = claimed_branches.contains(&p.head_ref.as_str())
+                && p.head_repository_id.is_some()
+                && p.head_repository_id == p.repository_id;
+            p.pull.number > 0 && !by_branch && !claimed_numbers.contains(&p.pull.number)
+        })
+        .map(|p| p.pull.clone())
+        .collect();
+    pulls.sort_by_key(|p| std::cmp::Reverse(p.number));
+    let complete =
+        pulls.len() <= limit && claims_complete && (open.len() as i64) < super::store::LIST_LIMIT;
+    pulls.truncate(limit);
+    (pulls, complete)
+}
+
+/// `value` (an overview reply) with the pull requests no Work claims beside it. Like
+/// `recent_merges` they stay out of `WorkOverview`, which older clients decode strictly.
+pub(super) fn attach_unclaimed_pulls(
+    mut value: serde_json::Value,
+    pulls: &(Vec<UnclaimedPull>, bool),
+) -> serde_json::Value {
+    if let Some(object) = value.as_object_mut() {
+        object.insert(
+            "unclaimed_pulls".to_owned(),
+            serde_json::to_value(&pulls.0).unwrap_or_default(),
+        );
+        object.insert("unclaimed_pulls_complete".to_owned(), pulls.1.into());
+    }
+    value
+}
+
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct WorkOverview {
@@ -1517,8 +1580,61 @@ pub(super) fn check_work_delivery_page(page: &str) -> Result<()> {
 mod tests {
     use super::{
         WORK_DELIVERY_RESERVATION_BYTES, WORK_PAYLOAD_ROW_BYTES, check_work_delivery_page,
-        check_work_payload_capacity, delivery_cuts,
+        check_work_payload_capacity, delivery_cuts, unclaimed_pulls,
     };
+    use crate::hub::sync::OpenPull;
+
+    fn pull(number: i64, head: &str) -> OpenPull {
+        pull_from(number, head, 7)
+    }
+
+    fn pull_from(number: i64, head: &str, head_repository: i64) -> OpenPull {
+        OpenPull::from_observation(&serde_json::json!({
+            "number": number, "title": "T", "head_ref": head,
+            "repository_id": 7, "head_repository_id": head_repository,
+            "author": {"login": "a"}, "html_url": "https://x/p", "files": ["f"],
+            "files_truncated": true}))
+    }
+
+    fn numbers(pulls: &[super::UnclaimedPull]) -> Vec<i64> {
+        pulls.iter().map(|p| p.number).collect()
+    }
+
+    #[test]
+    fn unclaimed_pulls_skip_claimed_branches_and_links() {
+        let open = [
+            pull(3, "cloud/c"),
+            pull(1, "mine"),
+            pull(2, "multi-b"),
+            pull(4, "linked"),
+            pull_from(5, "mine", 99),
+        ];
+        let (pulls, complete) =
+            unclaimed_pulls(Some(&open), &["mine", "multi-a", "multi-b"], &[4], true, 10);
+        // The fork's pull request (5) shares a claimed branch name but is not that branch.
+        assert_eq!(numbers(&pulls), [5, 3]);
+        assert_eq!((pulls[1].files, pulls[1].files_truncated), (1, true));
+        assert_eq!(pulls[1].author, "a");
+        assert!(complete);
+    }
+
+    #[test]
+    fn unclaimed_pulls_report_truncation_and_keep_the_newest() {
+        let open = [pull(2, "b"), pull(1, "a")];
+        let (pulls, complete) = unclaimed_pulls(Some(&open), &[], &[], true, 1);
+        assert_eq!(numbers(&pulls), [2]);
+        assert!(!complete);
+    }
+
+    #[test]
+    fn unclaimed_pulls_are_unknown_without_a_repository_or_full_claims() {
+        let open = [pull(1, "a")];
+        assert_eq!(unclaimed_pulls(None, &[], &[], true, 10), (vec![], false));
+        let (pulls, complete) = unclaimed_pulls(Some(&open), &[], &[], false, 10);
+        assert_eq!((numbers(&pulls), complete), (vec![1], false));
+        let many: Vec<_> = (1..=1000).map(|n| pull(n, "b")).collect();
+        assert!(!unclaimed_pulls(Some(&many), &[], &[], true, 5).1);
+    }
 
     #[test]
     fn compaction_ends_only_deliveries_below_a_raised_floor() {

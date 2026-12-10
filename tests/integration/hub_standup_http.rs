@@ -1754,6 +1754,44 @@ async fn overview_stages_are_opt_in_and_name_the_open_pull_request() {
         assert_eq!(status, 200, "{started}");
         ids.push(started["item"]["id"].as_str().unwrap().to_owned());
     }
+    // Finished Work claims nothing; Work with two branches claims both.
+    let body = json!({"request_key": "gone", "title": "Gone", "session": "s-g",
+        "scope": ["src/gone.rs"], "branch": "cloud/work", "next_action": "Continue"});
+    let (_, started) = hub
+        .call(Method::POST, "/v1/hub/standup/start", &lead, Some(body))
+        .await;
+    let (status, _) = hub
+        .call(
+            Method::POST,
+            "/v1/hub/standup/work-transition",
+            &lead,
+            Some(
+                json!({"work_id": started["item"]["id"], "operation_id": "gone-1",
+                "generation": started["item"]["generation"],
+                "expected_updated_seq": started["item"]["updated_seq"], "session": "s-g",
+                "transition": "complete", "reason": "synthetic reason"}),
+            ),
+        )
+        .await;
+    assert_eq!(status, 200);
+    let body = json!({"request_key": "multi", "title": "Multi", "session": "s-m",
+        "scope": ["src/multi.rs"], "branch": "multi/a", "next_action": "Continue"});
+    let (_, started) = hub
+        .call(Method::POST, "/v1/hub/standup/start", &lead, Some(body))
+        .await;
+    let body = json!({"work_id": started["item"]["id"], "operation_id": "multi-1",
+        "generation": started["item"]["generation"], "session": "s-m",
+        "expected_updated_seq": started["item"]["updated_seq"], "kind": "progress",
+        "summary": "Two branches", "branches": ["multi/a", "multi/b"]});
+    let (status, checkpoint) = hub
+        .call(
+            Method::POST,
+            "/v1/hub/standup/checkpoint",
+            &lead,
+            Some(body),
+        )
+        .await;
+    assert_eq!(status, 200, "{checkpoint}");
     let store = hub.store.clone();
     tokio::task::spawn_blocking(move || {
         let connection = store
@@ -1787,6 +1825,27 @@ async fn overview_stages_are_opt_in_and_name_the_open_pull_request() {
         store
             .observe(&repository.id, "pull_request", "12", &data, unix_now())
             .unwrap();
+        // 13 is a cloud agent's pull request; 14 is a fork's with a claimed branch name.
+        for (number, head_ref, head_repository_id) in [
+            (13, "cloud/work", 101),
+            (14, "feat/plain", 999),
+            (15, "multi/b", 101),
+        ] {
+            let data = json!({"number": number, "state": "open", "repository_id": 101,
+                "title": "Cloud", "author": {"login": "bot"}, "head_ref": head_ref,
+                "head_repository_id": head_repository_id, "files": ["a.rs"],
+                "files_truncated": true})
+            .to_string();
+            store
+                .observe(
+                    &repository.id,
+                    "pull_request",
+                    &number.to_string(),
+                    &data,
+                    unix_now(),
+                )
+                .unwrap();
+        }
     })
     .await
     .unwrap();
@@ -1796,6 +1855,7 @@ async fn overview_stages_are_opt_in_and_name_the_open_pull_request() {
         .await;
     assert_eq!(status, 200, "{plain}");
     assert!(plain.get("stages").is_none(), "{plain}");
+    assert!(plain.get("unclaimed_pulls").is_none(), "{plain}");
     serde_json::from_value::<WorkOverview>(plain).unwrap();
 
     let (status, staged) = hub
@@ -1813,6 +1873,56 @@ async fn overview_stages_are_opt_in_and_name_the_open_pull_request() {
         "{staged}"
     );
     assert_eq!(staged["stages"][&ids[1]]["stage"], "working", "{staged}");
+    // Newest first; 12 and 15 are claimed by branch (15 by a second branch), 13's Work is
+    // finished, and the fork's 14 does not share a claimed branch.
+    let numbers = |value: &Value| {
+        value["unclaimed_pulls"].as_array().map(|list| {
+            list.iter()
+                .map(|p| p["number"].as_i64().unwrap())
+                .collect::<Vec<_>>()
+        })
+    };
+    assert_eq!(numbers(&staged), Some(vec![14, 13]), "{staged}");
+    assert_eq!(staged["unclaimed_pulls_complete"], true);
+    assert_eq!(staged["unclaimed_pulls"][1]["files_truncated"], true);
+    // The MCP overview lists them too, on its first page.
+    let (_, mcp) = hub
+        .call(
+            Method::POST,
+            "/mcp",
+            &reader,
+            Some(json!({"jsonrpc":"2.0","id":1,"method":"tools/call",
+                "params":{"name":"agentscm_work_overview","arguments":{}}})),
+        )
+        .await;
+    let compact = &mcp["result"]["structuredContent"];
+    assert_eq!(numbers(compact), Some(vec![14, 13]), "{mcp}");
+    assert_eq!(compact["unclaimed_pulls_listed"], 2);
+    assert_eq!(compact["unclaimed_pulls_complete"], true);
+    // A continuation page carries none.
+    let (_, rest) = hub
+        .call(
+            Method::GET,
+            &format!("/v1/hub/standup/overview?stages=1&after={}", ids[0]),
+            &reader,
+            None,
+        )
+        .await;
+    assert_eq!(numbers(&rest), None, "{rest}");
+    // A repository the Hub holds no forge row for is unknown, not an empty complete list.
+    let (_, other) = hub
+        .token_in_repository(3, "acme/elsewhere", 202, true)
+        .await;
+    let (_, unknown) = hub
+        .call(
+            Method::GET,
+            "/v1/hub/standup/overview?stages=1",
+            &other,
+            None,
+        )
+        .await;
+    assert_eq!(numbers(&unknown), Some(vec![]), "{unknown}");
+    assert_eq!(unknown["unclaimed_pulls_complete"], false);
     let bad = hub
         .call(
             Method::GET,
