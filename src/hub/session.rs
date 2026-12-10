@@ -768,6 +768,97 @@ fn prior_changes(
     lines
 }
 
+/// POC decision trail: files a touch may look up, and decisions shown per touch.
+const DECISION_PATHS: usize = 3;
+const DECISION_LINES: usize = 3;
+
+/// Whether a decision applies to `key`: it names no path, or one of its paths is `key` or a
+/// folder holding it. Checkpoints store a folder as `dir/**`, as `spec_key` accepts it.
+/// Looser than `spec_key` on purpose (a bare `dir` counts as a folder): a decision shown too often costs one line.
+fn decision_applies(refs: &[super::work::SourceRef], key: &str) -> bool {
+    use super::work::SourceRef;
+    let paths: Vec<&str> = refs
+        .iter()
+        .filter_map(|r| match r {
+            SourceRef::RepositoryPath { path, .. } => Some(path.as_str()),
+            SourceRef::Commit {
+                path: Some(path), ..
+            } => Some(path.as_str()),
+            _ => None,
+        })
+        .collect();
+    paths.is_empty()
+        || paths.iter().any(|p| {
+            let dir = p.strip_suffix("/**").unwrap_or(p);
+            dir == key || key.starts_with(&format!("{dir}/"))
+        })
+}
+
+/// Decision checkpoints that other Work (live or finished) recorded for files this touch added,
+/// newest first, found through the same path lookup as `agentscm_why`. A touch adds a file once
+/// per session, so each session hears about a file's decisions once.
+fn recorded_decisions(
+    store: &dyn Store,
+    principal: &Principal,
+    touched: &Touched,
+    now: i64,
+) -> Vec<String> {
+    let paths: Vec<&String> = touched
+        .added
+        .iter()
+        .filter(|path| !path.ends_with("/**"))
+        .take(DECISION_PATHS)
+        .collect();
+    if paths.is_empty() {
+        return Vec::new();
+    }
+    let own = store
+        .work_for_session(&principal.token_id, &touched.session, now)
+        .inspect_err(super::error_envelope::log_internal)
+        .ok()
+        .flatten()
+        .map(|item| item.id);
+    let mut seen = BTreeSet::new();
+    let mut found = Vec::new();
+    for path in paths {
+        let Ok(key) = spec_key(path) else { continue };
+        let subject = super::why::WhySubject::Path(key.clone());
+        let answer = match store.work_why(&principal.token_id, &subject, now) {
+            Ok(answer) => answer,
+            Err(error) => {
+                super::error_envelope::log_internal(&error);
+                continue;
+            }
+        };
+        for work in answer.work {
+            if own.as_deref() == Some(work.id.as_str()) {
+                continue;
+            }
+            for decision in &work.decisions {
+                if decision_applies(&decision.source_refs, &key)
+                    && seen.insert((work.id.clone(), decision.event_seq))
+                {
+                    found.push((path.clone(), work.clone(), decision.clone()));
+                }
+            }
+        }
+    }
+    found.sort_by_key(|b| std::cmp::Reverse(b.2.at));
+    found.truncate(DECISION_LINES);
+    let shown: Vec<advice::RecordedDecision<'_>> = found
+        .iter()
+        .map(|(path, work, decision)| advice::RecordedDecision {
+            path,
+            who: advice::lead_name(&work.owner_login, &decision.agent),
+            title: &work.title,
+            finished: work.state == super::work::WorkState::Finished,
+            at: decision.at,
+            summary: &decision.summary,
+        })
+        .collect();
+    advice::recorded_decisions(&shown, now)
+}
+
 /// The Work this session's open coordination requests wait on (first inbox page).
 fn waited_on(
     store: &dyn Store,
@@ -820,7 +911,8 @@ async fn announce_with<T: Send + 'static>(
             now,
         )?;
         let read = read(&*store, &touched);
-        let prior = prior_changes(&*store, &caller, &touched, unix_now());
+        let mut prior = prior_changes(&*store, &caller, &touched, unix_now());
+        prior.extend(recorded_decisions(&*store, &caller, &touched, unix_now()));
         Ok((touched, read, prior))
     })
     .await?;
@@ -1138,6 +1230,28 @@ pub async fn done_pausing_native(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_decision_applies_to_its_own_files_and_folders_or_everywhere_when_it_names_none() {
+        use crate::hub::work::SourceRef;
+        let file = |p: &str| SourceRef::RepositoryPath {
+            path: p.into(),
+            line: None,
+        };
+        assert!(super::decision_applies(&[], "src/a.rs"));
+        assert!(super::decision_applies(&[file("src/a.rs")], "src/a.rs"));
+        assert!(super::decision_applies(&[file("src/**")], "src/a.rs"));
+        assert!(super::decision_applies(&[file("src/**")], "src/sub/a.rs"));
+        assert!(!super::decision_applies(&[file("docs/**")], "src/a.rs"));
+        assert!(!super::decision_applies(&[file("src/**")], "src2/a.rs"));
+        assert!(super::decision_applies(&[file("src")], "src/a.rs"));
+        assert!(!super::decision_applies(&[file("src/b.rs")], "src/a.rs"));
+        assert!(!super::decision_applies(&[file("sr")], "src/a.rs"));
+        let work = SourceRef::Work {
+            work_id: "w".into(),
+        };
+        assert!(super::decision_applies(&[work], "src/a.rs"));
+    }
+
     use super::*;
 
     fn call(via: &str, paths: &[&str]) -> SessionCall {

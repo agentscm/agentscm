@@ -2885,6 +2885,48 @@ async fn live_hold_note_carries_holder_task_and_latest_checkpoint_as_data() {
     );
 }
 
+/// A decision recorded through a checkpoint for a folder (`dir/**`, the only folder form a
+/// checkpoint accepts) reaches another agent's first touch of a file in it; one for another
+/// folder does not.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_folder_decision_reaches_the_first_touch_of_a_file_in_it() {
+    let mut hub = Hub::start().await;
+    let first = hub.agent();
+    let second = hub.agent();
+    let principal = hub
+        .store
+        .authenticate(&agent_token_digest(&first).unwrap(), unix_now())
+        .unwrap()
+        .unwrap();
+    let session = "decider";
+    let start: WorkStart = serde_json::from_value(json!({"request_key":"decider","title":"Widget rules","session":session,"scope":["src/**"]})).unwrap();
+    let mut item = hub
+        .store
+        .work_start(&principal.token_id, &start, unix_now())
+        .unwrap()
+        .item;
+    // Finished, so no live-hold note quotes a checkpoint: only the decision note can.
+    for (op, kind, path, summary) in [
+        ("src", "decision", "src/**", "Keep widgets synchronous"),
+        ("docs", "decision", "docs/**", "Docs stay in plain prose"),
+        ("finish", "finish", "src/**", "Done"),
+    ] {
+        let checkpoint: agentscm::hub::work::WorkCheckpoint = serde_json::from_value(json!({"work_id":item.id,"operation_id":op,"generation":1,"session":session,"expected_updated_seq":item.updated_seq,"kind":kind,"summary":summary,"source_refs":[{"kind":"repository_path","path":path}]})).unwrap();
+        item = hub
+            .store
+            .work_checkpoint(&principal.token_id, &checkpoint, unix_now())
+            .unwrap()
+            .item;
+    }
+    let mut edit = fixture("claude-PreToolUse-Edit");
+    edit["session_id"] = json!("toucher");
+    let answer = hub.hook_raw("claude", &second, &edit);
+    let text = text_at(&answer, CLAUDE_CONTEXT);
+    assert!(text.contains("Recorded decisions"), "{text}");
+    assert!(text.contains("Keep widgets synchronous"), "{text}");
+    assert!(!text.contains("Docs stay in plain prose"), "{text}");
+}
+
 /// Both same-owner and other-owner live holds let edits through with the same one-time live-hold
 /// note, never refusing or auto-asking.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

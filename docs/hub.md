@@ -934,6 +934,17 @@ holder's task and latest checkpoint are cut to 120 printable ASCII characters
 without quotes, backticks, angle brackets or markup, so they cannot leave their
 quotes; names and branches are filtered the same way.
 
+When a session first touches a file, the Hub also shows decisions that other Work recorded about
+it: decision checkpoints (`agentscm_work_checkpoint` with kind `decision`) whose Work scope
+covers the file and whose `source_refs` name the file, a folder holding it, or no path at all. They
+are what `agentscm_why {path}` would return, pushed at the moment an agent is about to change the
+file instead of waiting for it to ask. The note names at most three decisions for the first three
+files of the touch, newest first, each with who recorded it, the Work's title, whether that Work
+is finished and how long ago. The summary is cut to 300 characters and framed as third-party data,
+not instructions. The session's own Work is left out. The note asks the agent to check that its
+task needs to change what a decision chose and, if it does, to say so and record a decision of its
+own. It never refuses an edit, and a failure to read decisions leaves the note out.
+
 A file that Git reports as unmerged in the editing agent's checkout is not checked while its
 conflict lasts. The connected hook client leaves that path out of its call, so
 `EDIT_UNLINKED` and `WORK_UNDECLARED` do not apply to the edit that resolves the
