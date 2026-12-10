@@ -237,12 +237,6 @@ pub(super) fn remedies_for(lifecycle: LifecycleShape) -> Vec<WorkTransitionKind>
     found
 }
 
-/// Compatibility adapter for frozen labs callers (`work_reconciliation.rs`); new callers use
-/// [`remedies_for`].
-pub(super) fn remedies(state: WorkState, reservation_held: bool) -> Vec<WorkTransitionKind> {
-    remedies_for(LifecycleShape::from_state_and_held(state, reservation_held))
-}
-
 #[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum OutcomeValue {

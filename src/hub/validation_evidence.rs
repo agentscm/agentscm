@@ -38,8 +38,11 @@ pub struct DurableValidationBundle {
     pub(crate) digest: String,
     pub(crate) canonical_repository: String,
 }
+/// Object key domain of a durable validation bundle.
+pub const VALIDATION_DOMAIN: &str = "hub-validation";
+
 fn key(repository: &str, digest: &str) -> crate::Result<ObjectKey> {
-    ObjectKey::new("hub-validation", repository, SOURCE_PROFILE_V1, digest)
+    ObjectKey::new(VALIDATION_DOMAIN, repository, SOURCE_PROFILE_V1, digest)
 }
 pub fn persist_bundle(
     backend: &dyn ImmutableBackend,

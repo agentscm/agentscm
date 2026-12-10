@@ -642,10 +642,12 @@ pub(super) fn evaluate(
         Some(_) if merged => "held_owner_decision_required",
         Some(_) => "held",
     };
-    let remedies = super::work_lifecycle::remedies(item.state, basis.is_some())
-        .into_iter()
-        .map(|kind| kind.as_str().to_owned())
-        .collect();
+    let remedies = super::work_lifecycle::remedies_for(
+        super::work_lifecycle::LifecycleShape::from_state_and_held(item.state, basis.is_some()),
+    )
+    .into_iter()
+    .map(|kind| kind.as_str().to_owned())
+    .collect();
     let next = if !reassessments.is_empty() {
         "Reassess the preserved blocker; other prerequisites and Work completion remain separate."
     } else if conditions.iter().any(|c| c.obstructing) {
