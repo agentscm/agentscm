@@ -6175,8 +6175,13 @@ fn a_body_reused_before_upkeep_frees_it_is_kept() {
             }
         }
     });
+    // The freer can win any number of races in a row, so keep appending past 50 until one event
+    // lands; the bound only stops a broken spool from looping forever.
     let mut stored = 0;
-    for index in 0..50 {
+    for index in 0..10_000 {
+        if index >= 50 && stored > 0 {
+            break;
+        }
         let body = retain_shared(&spool, r#"{"prompt":"raced"}"#);
         // Another Work the Hub never answered for, so a stored event keeps the body.
         match spool.append(&shared_body_batch(
