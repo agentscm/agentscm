@@ -33,9 +33,11 @@ not require migrating your repository.
 npx agentscm demo
 ```
 
-Run it inside any Git repository with two or more tracked files. It starts a temporary local Hub,
-simulates three agents through its real hook endpoint and prints the results in your terminal. No account, Docker or forge is required; nothing is written to your
-repository. The agents and decisions are scripted. Its output looks like this, with your own file names:
+It starts a temporary local Hub, simulates three agents through its real hook endpoint, prints the
+results in your terminal and opens the Hub's [local page](docs/local-page.md) to show their tasks,
+shared files and decisions. Inside a Git repository it uses your file names; anywhere else, sample
+ones. No account, Docker or forge is required; nothing is written to your repository. The agents
+and decisions are scripted. Its output starts like this:
 
 ```text
 1. demo-alex (claude-code) starts "Refactor error handling in a.txt" and edits a.txt and b.txt.
@@ -46,7 +48,8 @@ repository. The agents and decisions are scripted. Its output looks like this, w
 Hook latency: 3.0 ms median (1.8-12.0 ms over 9 calls); hub counted 0 refused, 0 repeated, p95 10 ms
 ```
 
-Press Ctrl-C to stop. The [demo guide](docs/scripted-demo.md) covers prerequisites and limits.
+Press Ctrl-C to stop. `--no-open` prints the page's link without opening a browser. The
+[demo guide](docs/scripted-demo.md) covers prerequisites and limits.
 
 ### Connect your agents
 

@@ -13,9 +13,9 @@ use std::time::{Duration, Instant};
 use agentscm::backend::LocalBackend;
 use agentscm::hub::session::never_hold;
 use agentscm::hub::store::{
-    self, ForgeIdentity, Store, mint_bound_agent_token, validate_repository,
+    self, ForgeIdentity, Store, mint_bound_agent_token, mint_web_read_token, validate_repository,
 };
-use agentscm::hub::{HubState, router};
+use agentscm::hub::{HubState, local_page, router_with};
 use agentscm::team::auth::generate_secret;
 use agentscm::{Error, Result};
 use clap::Args;
@@ -24,7 +24,7 @@ use serde_json::{Value, json};
 use tokio::sync::oneshot;
 use tokio::task::JoinHandle;
 
-use crate::hub_cli::{clean, map_hub_error};
+use crate::hub_cli::{clean, map_hub_error, open_url};
 
 const NOT_A_REPOSITORY: &str = "not a Git repository";
 const NOT_ENOUGH_FILES: &str = "fewer than two tracked files the hub can hold";
@@ -37,6 +37,8 @@ const STOP_GRACE: Duration = Duration::from_secs(2);
 /// The forge repository id every demo token is bound to; the status page scopes by it.
 const REPOSITORY_ID: i64 = 1;
 const TOKEN_TTL_SECONDS: i64 = 7 * 24 * 3600;
+/// The local page link's read-only token lives no longer than `hub page`'s.
+const PAGE_TTL_SECONDS: i64 = 12 * 3600;
 const HEARTBEAT: Duration = Duration::from_secs(60);
 /// Heartbeats between session renewals: 25 minutes, inside the hub's 30-minute hold cap.
 const RENEW_EVERY: u32 = 25;
@@ -46,9 +48,8 @@ const NEXT_STEP: &str = "To set it up for real, run agentscm quickstart (or npx 
 
 #[derive(Debug, Args)]
 pub struct DemoArgs {
-    /// Accepted and ignored so scripts written for builds that opened a browser keep working.
-    #[arg(long, hide = true)]
-    #[allow(dead_code)]
+    /// Print the local page's link without opening a browser.
+    #[arg(long)]
     no_open: bool,
     /// Run the scripted steps, print, and exit.
     #[arg(long, hide = true)]
@@ -91,6 +92,8 @@ struct Agent {
     files: Vec<String>,
     /// The files its Work declares: its own, and any it will ask to have handed over.
     scope: Vec<String>,
+    /// Its Work, once declared.
+    work: Option<String>,
 }
 
 enum Event<'a> {
@@ -118,9 +121,11 @@ impl Server {
         let store = store::open(&format!("sqlite://{}", dir.join("hub.sqlite").display()))
             .map_err(map_hub_error)?;
         let objects = LocalBackend::open(dir.join("objects"))?;
-        let app = router(HubState::new(store.clone(), Arc::new(objects)).with_demo());
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
-        let base = format!("http://{}", listener.local_addr()?);
+        let bind = listener.local_addr()?;
+        let base = format!("http://{bind}");
+        let state = HubState::new(store.clone(), Arc::new(objects)).with_demo();
+        let app = router_with(state, local_page::routes_for(bind, false));
         let (shutdown, stopped) = oneshot::channel::<()>();
         let task = tokio::spawn(async move {
             agentscm::http_listener::serve(listener, app, async {
@@ -167,6 +172,29 @@ impl Server {
         Ok(token.map_err(map_hub_error)?.1.expose().to_owned())
     }
 
+    /// A read-only link to the local page, owned by the first demo user.
+    fn page_link(&self, repository: &str) -> Result<String> {
+        let identity = ForgeIdentity {
+            provider: "github".into(),
+            host: "github.com".into(),
+            user_id: 1,
+        };
+        let owner = self
+            .store
+            .upsert_user(&identity, "demo-alex")
+            .map_err(map_hub_error)?;
+        // Bound to the same repository id as the agents' tokens, so it reads their Work.
+        let (_, secret, _) = mint_web_read_token(
+            &*self.store,
+            &owner.id,
+            repository,
+            REPOSITORY_ID,
+            PAGE_TTL_SECONDS,
+        )
+        .map_err(map_hub_error)?;
+        Ok(format!("{}/local/#token={}", self.base, secret.expose()))
+    }
+
     /// Stops serving and waits (briefly) for the hub to let go of its database file.
     async fn stop(mut self) {
         let _ = self.shutdown.send(());
@@ -190,15 +218,52 @@ struct Driver {
 
 impl Driver {
     /// A session start, then its edits.
-    async fn begin(&mut self, agent: &Agent) -> Result<()> {
+    async fn begin(&mut self, agent: &mut Agent) -> Result<()> {
         self.hook(agent, Event::Start).await?;
-        // Declared Work gives the hub the task it quotes in a note.
-        let start = json!({"task": agent.task, "paths": agent.scope, "session": agent.session,
-            "issue_choice": {"kind": "not_provided"}});
-        self.tool(agent, "agentscm_start", start).await?;
+        self.declare(agent).await?;
         for file in &agent.files {
             self.hook(agent, Event::Edit(file)).await?;
         }
+        Ok(())
+    }
+
+    /// Declared Work gives the hub the task it quotes in a note, and the local page its lanes.
+    async fn declare(&mut self, agent: &mut Agent) -> Result<()> {
+        if agent.scope.is_empty() || agent.work.is_some() {
+            return Ok(());
+        }
+        let start = json!({"task": agent.task, "paths": agent.scope, "session": agent.session,
+            "issue_choice": {"kind": "not_provided"}});
+        let started = self.call(agent, "agentscm_start", start).await?;
+        agent.work = started
+            .pointer("/structuredContent/work/item/id")
+            .and_then(Value::as_str)
+            .map(str::to_owned);
+        Ok(())
+    }
+
+    /// Records a checkpoint of `kind` on the agent's Work, at its current sequence.
+    async fn checkpoint(&self, agent: &Agent, kind: &str, summary: &str) -> Result<()> {
+        let Some(work) = &agent.work else {
+            return Err(Error::Invalid(format!("{} declared no Work", agent.user)));
+        };
+        let intent = self
+            .call(
+                agent,
+                "agentscm_work_intent",
+                json!({"work_id": work, "session": agent.session}),
+            )
+            .await?;
+        let field = |name: &str| {
+            intent
+                .pointer(&format!("/structuredContent/{name}"))
+                .cloned()
+        };
+        let checkpoint = json!({"work_id": work, "session": agent.session, "kind": kind,
+            "summary": summary, "operation_id": format!("{}-{kind}", agent.session),
+            "generation": field("generation"), "expected_updated_seq": field("updated_seq")});
+        self.call(agent, "agentscm_work_checkpoint", checkpoint)
+            .await?;
         Ok(())
     }
 
@@ -243,6 +308,15 @@ impl Driver {
 
     /// One real MCP tool call; returns the result text, and fails when the tool reports an error.
     async fn tool(&self, agent: &Agent, name: &str, arguments: Value) -> Result<String> {
+        let result = self.call(agent, name, arguments).await?;
+        Ok(result["content"][0]["text"]
+            .as_str()
+            .unwrap_or_default()
+            .to_owned())
+    }
+
+    /// One real MCP tool call; returns its whole result, and fails when the tool reports an error.
+    async fn call(&self, agent: &Agent, name: &str, arguments: Value) -> Result<Value> {
         let body = json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call",
             "params": {"name": name, "arguments": arguments}});
         let reply = self
@@ -258,8 +332,8 @@ impl Driver {
         let reply: Value = serde_json::from_str(&reply.text().await.unwrap_or_default())?;
         let result = &reply["result"];
         match result.pointer("/content/0/text").and_then(Value::as_str) {
-            Some(text) if status.is_success() && result["isError"] != json!(true) => {
-                Ok(text.to_owned())
+            Some(_) if status.is_success() && result["isError"] != json!(true) => {
+                Ok(result.clone())
             }
             _ => Err(Error::Invalid(format!(
                 "the demo hub's {name} failed ({status}): {reply}"
@@ -303,18 +377,21 @@ pub async fn run(args: DemoArgs) -> Result<()> {
         .ok()
         .filter(|root| !root.is_empty());
     // Outside a Git repository, or in one with too few files, the agents use sample names.
-    let (root, files, repository) = match here.map(|root| (pick_files(&root), root)) {
+    let (root, files, repository, sampled) = match here.map(|root| (pick_files(&root), root)) {
         Some((Ok(files), root)) => {
             let repository = repository_name(&root);
-            (root, files, repository)
+            (root, files, repository, false)
         }
-        _ => sample(&dir.0)?,
+        _ => {
+            let (root, files) = sample(&dir.0)?;
+            (root, files, SAMPLE_REPOSITORY.to_owned(), true)
+        }
     };
     let server = Server::start(&dir.0).await?;
     let result = tokio::select! {
         biased;
         () = stop => Ok(()),
-        result = scenario(&args, &server, &root, &repository, &files) => result,
+        result = scenario(&args, &server, &root, &repository, &files, sampled) => result,
     };
     // The hub must release its database before the directory goes.
     server.stop().await;
@@ -353,6 +430,7 @@ async fn scenario(
     root: &str,
     repository: &str,
     files: &[String],
+    sampled: bool,
 ) -> Result<()> {
     let base = server.base.clone();
     let mint = |id, login, name, read_only| server.mint(id, login, name, repository, read_only);
@@ -361,7 +439,8 @@ async fn scenario(
     let last = files.len().min(3) - 1;
     let (alex_files, riley_file) = (&files[..last], &files[last]);
     let agent = |id, user, tool, hook, prefix, task: String, files: &[String]| -> Result<Agent> {
-        let secret = mint(id, user, tool, false)?;
+        // Named by its hook (claude, codex): the local page maps those to agent names and marks.
+        let secret = mint(id, user, hook, false)?;
         Ok(Agent {
             user,
             tool,
@@ -372,6 +451,7 @@ async fn scenario(
             task,
             files: files.to_vec(),
             scope: files.to_vec(),
+            work: None,
         })
     };
     let mut alex = agent(
@@ -419,8 +499,15 @@ async fn scenario(
         root: root.to_owned(),
         latencies: Some(Vec::new()),
     };
-    driver.begin(&alex).await?;
-    driver.begin(&riley).await?;
+    driver.begin(&mut alex).await?;
+    driver
+        .checkpoint(
+            &alex,
+            "decision",
+            "Keep one error type for the crate; handlers convert at the edge.",
+        )
+        .await?;
+    driver.begin(&mut riley).await?;
     driver.hook(&sam, Event::Start).await?;
     let first_edit = driver.hook(&sam, Event::Edit(&files[0])).await?;
     if is_denied(&first_edit) {
@@ -442,11 +529,24 @@ async fn scenario(
             "the demo hub refused a repeat: {repeat}"
         )));
     }
+    // Sam declares its docs task only now, so its first edit above carried the note, and finishes it.
+    sam.scope = vec![files[0].clone()];
+    driver.declare(&mut sam).await?;
+    let done = json!({"outcome": "complete", "session": sam.session,
+        "summary": format!("Docs for {} follow {}'s error handling.", name(&files[0]), alex.user)});
+    driver.tool(&sam, "agentscm_done", done).await?;
+    sam.scope.clear();
     if handoff {
         driver.handoff(&alex, &riley, &files[1]).await?;
         // Renewal replays the new holds: riley holds files[1] now, alex no longer.
         alex.files.retain(|file| *file != files[1]);
         riley.files.push(files[1].clone());
+        let decision = format!(
+            "Test {} with the parser, so took it over from {}.",
+            name(&files[1]),
+            alex.user
+        );
+        driver.checkpoint(&riley, "decision", &decision).await?;
     }
     let health = match driver
         .client
@@ -460,7 +560,7 @@ async fn scenario(
     let health: Value = serde_json::from_str(&health).unwrap_or(Value::Null);
     let mut latencies = driver.latencies.take().unwrap_or_default();
 
-    if repository == SAMPLE_REPOSITORY {
+    if sampled {
         println!(
             "Simulated agents, real hub, sample file names (run it inside a Git repository to use yours)."
         );
@@ -504,6 +604,12 @@ async fn scenario(
         println!("{NEXT_STEP}");
         return Ok(());
     }
+    let link = server.page_link(repository)?;
+    println!("Local page: {link}");
+    println!("It shows each agent's task, the files they share and what they decided.");
+    if !args.no_open && can_open_browser() {
+        open_url(&link);
+    }
     println!("Press Ctrl-C to stop; nothing was written to your repository.");
     println!("{NEXT_STEP}");
 
@@ -539,6 +645,14 @@ async fn scenario(
         }
     }
     Ok(())
+}
+
+/// Whether a browser can open here: always on macOS and Windows, with a display on Linux.
+fn can_open_browser() -> bool {
+    cfg!(any(target_os = "macos", windows))
+        || ["DISPLAY", "WAYLAND_DISPLAY"]
+            .iter()
+            .any(|name| std::env::var_os(name).is_some_and(|value| !value.is_empty()))
 }
 
 /// Whether the hub refused the edit, in Claude Code's hook output format.
@@ -619,18 +733,14 @@ fn pick_files(root: &str) -> Result<Vec<String>> {
 const SAMPLE_REPOSITORY: &str = "local/sample";
 
 /// Sample files in the demo's own temporary directory, for a run outside a usable repository.
-fn sample(dir: &Path) -> Result<(String, Vec<String>, String)> {
+fn sample(dir: &Path) -> Result<(String, Vec<String>)> {
     let root = dir.join("sample");
     std::fs::create_dir_all(root.join("src"))?;
     for file in SAMPLE_FILES {
         std::fs::write(root.join(file), "")?;
     }
     let files = SAMPLE_FILES.iter().map(|file| (*file).to_owned()).collect();
-    Ok((
-        root.display().to_string(),
-        files,
-        SAMPLE_REPOSITORY.to_owned(),
-    ))
+    Ok((root.display().to_string(), files))
 }
 
 /// `owner/name` from the origin remote when it validates, else `local/<directory>`.

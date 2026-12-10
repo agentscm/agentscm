@@ -140,3 +140,64 @@ fn demo_outside_a_git_repository_uses_sample_files() {
     let left: Vec<_> = std::fs::read_dir(tmp.path()).unwrap().collect();
     assert!(left.is_empty(), "temporary files left behind: {left:?}");
 }
+
+/// Without `--once` the demo keeps its Hub up and prints a link to the local page, whose read-only
+/// token reads the scripted agents' Work; a stop signal removes the temporary directory.
+#[cfg(unix)]
+#[tokio::test]
+async fn demo_serves_the_local_page_with_the_agents_work() {
+    use std::io::{BufRead, BufReader};
+    use std::process::Stdio;
+
+    let dir = tempfile::tempdir().unwrap();
+    let tmp = tempfile::tempdir().unwrap();
+    let mut child = Command::new(env!("CARGO_BIN_EXE_agentscm"))
+        .args(["demo", "--no-open"])
+        .current_dir(dir.path())
+        .env("TMPDIR", tmp.path())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    let mut lines = BufReader::new(child.stdout.take().unwrap()).lines();
+    let link = lines
+        .by_ref()
+        .map_while(std::result::Result::ok)
+        .find_map(|line| line.strip_prefix("Local page: ").map(str::to_owned))
+        .expect("no local page link");
+    let (page, token) = link.split_once("#token=").unwrap();
+    let client = reqwest::Client::new();
+    let html = client.get(page).send().await.unwrap();
+    assert!(html.status().is_success());
+    let base = page.trim_end_matches("/local/");
+    let work = client
+        .get(format!("{base}/v1/hub/standup/work?limit=50"))
+        .bearer_auth(token)
+        .send()
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    let work: serde_json::Value = serde_json::from_str(&work).unwrap();
+    let titles: Vec<&str> = work["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|item| item["title"].as_str())
+        .collect();
+    assert_eq!(titles.len(), 3, "{work}");
+    assert!(
+        titles.contains(&"Refactor error handling in errors.rs"),
+        "{work}"
+    );
+
+    let status = Command::new("kill")
+        .arg(child.id().to_string())
+        .status()
+        .unwrap();
+    assert!(status.success());
+    child.wait().unwrap();
+    let left: Vec<_> = std::fs::read_dir(tmp.path()).unwrap().collect();
+    assert!(left.is_empty(), "temporary files left behind: {left:?}");
+}
