@@ -332,9 +332,12 @@ What leaves the machine, and when:
   proprietary code or anything else a person would not want shared.
 - **Values the computer knows are redacted by value.** On its first redaction, each client process
   reads the values it can see: secret-named variables of its own environment (the names the
-  `assignment` rule uses), `.env` and `.env.*` files (not templates) in its working directory and
-  in the checkout root above it, and Prismor's secret store (`~/.prismor/secrets`) when present.
-  From a `.env` file it takes values under a secret-looking name and values that look generated
+  `assignment` rule uses), dotenv files (`.env`, `.env.*` and `*.env`, not templates) in the
+  agent's directory, in the checkout root above it and in the checkout's directories up to three
+  levels below the root (at most 256 directories and 32 files, skipping hidden directories,
+  `node_modules`, `target` and `vendor`), and Prismor's secret store (`~/.prismor/secrets`, under
+  `HOME` or else `USERPROFILE`) when present. The agent's directory is the one its hook payload
+  names, not where the hook process happens to run. From a dotenv file it takes values under a secret-looking name and values that look generated
   (16 characters or more drawn from at least three of lowercase, uppercase, digits and symbols),
   so `APP_NAME=my-app` is left alone; dates and `${OTHER}` references are skipped too. Generated-looking
   settings that are not secrets, such as a mixed-case model or bucket name, are redacted as well. Values shorter than 12 characters (8 from Prismor's store),
@@ -342,7 +345,7 @@ What leaves the machine, and when:
   skipped; at most 256 values are kept. Each value is then replaced with `[REDACTED:known]`
   wherever it appears, as is, in base64 or base64url (also inside a longer encoded text, such as
   a Basic credential, for values of 13 bytes or more; a 12-byte value only where it falls on a
-  3-byte boundary of the encoded data, and shorter values not in base64), in hex or percent-encoded. The values stay in that process's memory and
+  3-byte boundary of the encoded data, and shorter values not in base64), in hex or percent-encoded (upper or lower case). The values stay in that process's memory and
   are never written anywhere. `@@SECRET:name@@` placeholders are names, not values,
   and every rule leaves them as they are. The Hub does not re-check or verify redaction.
   `--password-file PATH` is not redacted, and neither is `mysql -p VALUE` (the value is a database
@@ -355,14 +358,18 @@ What leaves the machine, and when:
   `path`, `notebook_path`, a Grep `glob`), a word of its shell command (`cat .env`,
   `--env-file=.env`, `$(cat .env)`), an `apply_patch` file header or a Codex change. A result read
   from history carries only its call's id, so the client remembers, per session, up to 64 calls
-  that named secret files and withholds their results too. The names are `.env`, `.env.*`,
+  that named secret files and withholds their results too. The names are `.env`, `.env.*`, `*.env`,
   `.envrc`, `.npmrc`, `.pypirc`, `.netrc`, `.git-credentials`, `.pgpass`, `credentials`,
   `credentials.json`, `secrets.*` with a value-file extension (`.yml`, `.json`, `.toml`, `.env` and similar, not `.py` or `.md`), SSH private keys (`id_rsa*`, `id_ed25519*`, `id_ecdsa*`,
   `id_dsa*`, not `.pub`), and files ending in `.pem`, `.key`, `.p12`, `.pfx`, `.jks`, `.keystore`,
   `.tfvars`, `.tfvars.json`, `.tfstate` or `.tfstate.backup`. A name with an `example`, `sample`,
-  `template` or `dist` part (`.env.example`) is a template and is shared as usual; on a command
-  line, a bare `credentials` counts only with a directory (`~/.aws/credentials`), and a hidden name
-  ending in `.key` does not count (it reads as a jq filter such as `.data.key`). A glob counts when it
+  `template` or `dist` part after its first (`.env.example`, `secrets.sample.yml`) is a template
+  and is shared as usual, unless it is key material or state (`.pem`, `.key`, `.p12`, `.pfx`,
+  `.jks`, `.keystore`, `.tfstate`, `.tfstate.backup`); a first part names the file, so
+  `example.com.key` and `dist.tfvars` are withheld. On a command line, a bare `credentials` counts
+  only with a directory (`~/.aws/credentials`), a hidden name ending in `.key` does not count (it
+  reads as a jq filter such as `.data.key`), and a program's environment object such as
+  `process.env`, `import.meta.env` or `Bun.env` is not a file. A glob counts when it
   covers one of the suffixes (`*.tfvars`, `**/*.pem`). Matching is by
   name only: a secret file under another name, or one a script opens without naming it on the
   command line, is covered only by the shape redaction above.

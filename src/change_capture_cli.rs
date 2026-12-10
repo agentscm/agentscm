@@ -467,6 +467,9 @@ pub(crate) async fn watch_session(config: PathBuf, session: String) {
             return;
         };
         let harness = first.harness;
+        // shortcut: one process loads one checkout's known values; key them by checkout if an
+        // MCP process ever watches sessions in different checkouts.
+        agentscm::known_secrets::set_root(&first.checkout);
         let Some(root) = history_root(harness, &first.checkout) else {
             return;
         };
@@ -778,6 +781,7 @@ async fn capture_native(
     hub: Option<&change_capture_client::CaptureHub>,
     options: NativeCapture<'_>,
 ) -> Option<String> {
+    agentscm::known_secrets::set_root(&binding.root);
     // A hook without its own deadline keeps the host's (20 seconds for the capture hook).
     let deadline = options
         .deadline

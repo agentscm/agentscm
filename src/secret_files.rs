@@ -8,9 +8,34 @@
 
 use serde_json::Value;
 
-/// Name parts that mark a file as a template rather than a live secret: `.env.example`,
-/// `secrets.sample.yml`.
+/// Name parts after the first that mark a file as a template rather than a live secret:
+/// `.env.example`, `secrets.sample.yml`. A first part names the file (`example.com.key`).
 const TEMPLATE_PARTS: [&str; 4] = ["example", "sample", "template", "dist"];
+
+/// Suffixes of key material and state, which are never templates whatever their name.
+const NEVER_TEMPLATES: [&str; 8] = [
+    ".pem",
+    ".key",
+    ".p12",
+    ".pfx",
+    ".jks",
+    ".keystore",
+    ".tfstate",
+    ".tfstate.backup",
+];
+
+/// Command-line words that end in `.env` but name a program's environment, not a file, alone or
+/// after a dot (`globalThis.process.env`).
+const ENVIRONMENT_OBJECTS: [&str; 8] = [
+    "process.env",
+    "meta.env",
+    "bun.env",
+    "deno.env",
+    "this.env",
+    "ctx.env",
+    "c.env",
+    "cmd.env",
+];
 
 /// Exact (lowercase) file names that hold credentials.
 const EXACT_NAMES: [&str; 8] = [
@@ -74,7 +99,7 @@ const MAX_PATHS: usize = 16;
 /// Whether a path names a file whose contents are credentials by convention. `shell_word` is set
 /// for a word taken from a command line, where a bare `credentials` is too common a word to count
 /// unless it carries a directory (`~/.aws/credentials`), and a hidden `.key` name such as the
-/// jq filter `.data.key` is not taken for a key file.
+/// jq filter `.data.key` is not taken for a key file, nor `process.env` for an env file.
 pub fn is_secret_path(path: &str, shell_word: bool) -> bool {
     let trimmed = path.trim().trim_end_matches(['/', '\\']);
     let name = trimmed
@@ -85,7 +110,12 @@ pub fn is_secret_path(path: &str, shell_word: bool) -> bool {
     if name.is_empty() || name.len() > 255 {
         return false;
     }
-    if name.split('.').any(|part| TEMPLATE_PARTS.contains(&part)) {
+    if name
+        .split('.')
+        .skip(1)
+        .any(|part| TEMPLATE_PARTS.contains(&part))
+        && !NEVER_TEMPLATES.iter().any(|suffix| name.ends_with(suffix))
+    {
         return false;
     }
     if name == "credentials" {
@@ -93,6 +123,10 @@ pub fn is_secret_path(path: &str, shell_word: bool) -> bool {
     }
     EXACT_NAMES.contains(&name.as_str())
         || name.starts_with(".env.")
+        || (name.ends_with(".env")
+            && !(shell_word
+                && !trimmed.contains(['/', '\\'])
+                && names_an_environment_object(&name)))
         || (name.starts_with("secrets.")
             && name
                 .rsplit_once('.')
@@ -186,6 +220,15 @@ pub fn is_withheld(body: &Value) -> bool {
         .and_then(|withheld| withheld.get("reason"))
         .and_then(Value::as_str)
         == Some("secret_file")
+}
+
+/// Whether a lowercase command-line word is a program's environment object such as `process.env`.
+fn names_an_environment_object(name: &str) -> bool {
+    let name = name.trim_start_matches('!');
+    ENVIRONMENT_OBJECTS.iter().any(|object| {
+        name.strip_suffix(object)
+            .is_some_and(|before| before.is_empty() || before.ends_with('.'))
+    })
 }
 
 /// Words of a command line, split on whitespace, quotes and shell operators, so `$(cat .env)`,
@@ -288,6 +331,55 @@ mod tests {
             "src/secrets.ts",
             "docs/secrets.md",
             "",
+        ] {
+            assert!(!is_secret_path(path, false), "{path}");
+        }
+    }
+
+    #[test]
+    fn names_ending_in_env_are_secret() {
+        for path in ["prod.env", "deploy/hub.env", "saas-dev-backup.env", "X.ENV"] {
+            assert!(is_secret_path(path, false), "{path}");
+        }
+        assert!(!is_secret_path(".venv", false));
+        assert_eq!(
+            tool_input_paths(Some(&json!({"command": "set -a; . ./prod.env"}))),
+            ["./prod.env"]
+        );
+        assert!(
+            tool_input_paths(Some(
+                &json!({"command": "grep -rn 'process.env\\|import.meta.env\\|Bun.env' src"})
+            ))
+            .is_empty()
+        );
+        assert!(
+            tool_input_paths(Some(
+                &json!({"command": "rg '!globalThis.process.env' src"})
+            ))
+            .is_empty()
+        );
+        assert!(is_secret_path("deploy.env", true));
+        assert!(is_secret_path("deploy/cmd.env", true));
+    }
+
+    #[test]
+    fn template_words_exempt_only_a_later_name_part_and_never_key_material() {
+        for path in [
+            "example.com.key",
+            "certs/example.com.pem",
+            "sample.org.p12",
+            "dist.tfvars",
+            "example.tfstate",
+            "infra/state.example.tfstate",
+        ] {
+            assert!(is_secret_path(path, false), "{path}");
+        }
+        for path in [
+            ".env.example",
+            ".env.dist",
+            "secrets.sample.yml",
+            "prod.example.tfvars",
+            "deploy.template.env",
         ] {
             assert!(!is_secret_path(path, false), "{path}");
         }

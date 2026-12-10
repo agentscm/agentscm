@@ -1,13 +1,14 @@
 //! Redaction by value: secrets this computer can see, matched wherever they appear.
 //!
 //! Shape-based redaction (`crate::redact`) cannot recognize a secret with no distinctive shape.
-//! The client often knows the values themselves: they sit in the checkout's `.env` files, in the
+//! The client often knows the values themselves: they sit in the checkout's dotenv files, in the
 //! agent's secret-named environment variables, and in Prismor's local secret store when it is
 //! installed. Those values are read once per process, kept in memory only and never written
 //! anywhere; each is matched exactly and in its base64, base64url, hex and percent-encoded forms.
 //! Prismor's `@@SECRET:name@@` placeholders are names, not values, and pass through.
 
 use std::collections::{BTreeSet, HashMap};
+use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 
@@ -27,7 +28,14 @@ const MIN_ENCODED_BYTES: usize = 16;
 /// also look random (see [`looks_random`]).
 const MIN_RANDOM_BYTES: usize = 16;
 const MAX_VALUES: usize = 256;
-const MAX_ENV_FILES: usize = 16;
+const MAX_ENV_FILES: usize = 32;
+/// Directories read below the checkout root for dotenv files, and how many levels down.
+const MAX_ENV_DIRECTORIES: usize = 256;
+const MAX_ENV_DEPTH: usize = 3;
+/// Entries read from one directory while searching, so one huge directory stays cheap.
+const MAX_DIRECTORY_ENTRIES: usize = 4096;
+/// Directories never searched for dotenv files: dependencies and build output.
+const SKIPPED_DIRECTORIES: [&str; 3] = ["node_modules", "target", "vendor"];
 const MAX_ENV_FILE_BYTES: u64 = 64 * 1024;
 const MAX_REGISTERED_FILES: usize = 256;
 /// Directories searched upward from the working directory for the checkout root.
@@ -73,9 +81,11 @@ impl KnownSecrets {
             let hex: String = value.iter().map(|byte| format!("{byte:02x}")).collect();
             needles.insert(hex.to_ascii_uppercase().into_bytes());
             needles.insert(hex.into_bytes());
-            let percent = percent_encode(value);
-            if percent.as_bytes() != value {
-                needles.insert(percent.into_bytes());
+            for lowercase in [false, true] {
+                let percent = percent_encode(value, lowercase);
+                if percent.as_bytes() != value {
+                    needles.insert(percent.into_bytes());
+                }
             }
         }
         let mut index: HashMap<[u8; KEY_BYTES], Vec<Vec<u8>>> = HashMap::new();
@@ -90,8 +100,8 @@ impl KnownSecrets {
         Self { index }
     }
 
-    /// Values this computer holds: `.env` files in `cwd` and in the checkout root above it,
-    /// secret-named variables of `env`, and Prismor's store under `home`.
+    /// Values this computer holds: dotenv files in `cwd` and in and below the checkout root above
+    /// it (see [`env_files`]), secret-named variables of `env`, and Prismor's store under `home`.
     pub fn load(
         cwd: Option<&Path>,
         home: Option<&Path>,
@@ -159,15 +169,32 @@ impl KnownSecrets {
     }
 }
 
-/// The values this process can see, loaded on first use from its working directory, its
-/// environment and the home directory. Nothing is loaded until something is redacted.
+static ROOT: OnceLock<PathBuf> = OnceLock::new();
+
+/// The directory [`process`] loads dotenv files from in place of the working directory: the
+/// checkout the agent works in, which a hook's own working directory need not be. Only the first
+/// call counts, and only before the first redaction.
+pub fn set_root(root: &Path) {
+    let _ = ROOT.set(root.to_path_buf());
+}
+
+/// The values this process can see, loaded on first use from the directory [`set_root`] gave
+/// (else the working directory), its environment and the home directory. Nothing is loaded until
+/// something is redacted.
 pub fn process() -> &'static KnownSecrets {
     static KNOWN: OnceLock<KnownSecrets> = OnceLock::new();
     KNOWN.get_or_init(|| {
-        let cwd = std::env::current_dir().ok();
-        let home = std::env::var_os("HOME").map(PathBuf::from);
+        let cwd = ROOT.get().cloned().or_else(|| std::env::current_dir().ok());
+        let home = home_from(std::env::var_os("HOME"), std::env::var_os("USERPROFILE"));
         KnownSecrets::load(cwd.as_deref(), home.as_deref(), std::env::vars())
     })
+}
+
+/// `HOME`, else Windows' `USERPROFILE`.
+fn home_from(home: Option<OsString>, profile: Option<OsString>) -> Option<PathBuf> {
+    home.filter(|home| !home.is_empty())
+        .or(profile.filter(|profile| !profile.is_empty()))
+        .map(PathBuf::from)
 }
 
 fn key_of(bytes: &[u8]) -> Option<[u8; KEY_BYTES]> {
@@ -219,11 +246,13 @@ fn looks_random(value: &str) -> bool {
     value.len() >= MIN_RANDOM_BYTES && classes.iter().filter(|class| **class).count() >= 3
 }
 
-fn percent_encode(value: &[u8]) -> String {
+fn percent_encode(value: &[u8], lowercase: bool) -> String {
     let mut out = String::with_capacity(value.len() * 3);
     for &byte in value {
         if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'.' | b'_' | b'~') {
             out.push(char::from(byte));
+        } else if lowercase {
+            out.push_str(&format!("%{byte:02x}"));
         } else {
             out.push_str(&format!("%{byte:02X}"));
         }
@@ -231,38 +260,79 @@ fn percent_encode(value: &[u8]) -> String {
     out
 }
 
-/// `.env` files (not templates) directly in `cwd` and in the nearest directory above it that
-/// holds `.git`.
+/// Dotenv files (`.env`, `.env.*`, `*.env`; not templates) directly in `cwd`, then in the
+/// nearest directory above it that holds `.git` and in that checkout's directories up to
+/// [`MAX_ENV_DEPTH`] levels below, such as `apps/api/.env`. Hidden directories and
+/// [`SKIPPED_DIRECTORIES`] are not searched, and no more than [`MAX_ENV_DIRECTORIES`] are read.
 fn env_files(cwd: &Path) -> Vec<PathBuf> {
-    let mut directories = vec![cwd.to_path_buf()];
-    if let Some(root) = cwd
+    let root = cwd
         .ancestors()
         .take(MAX_ROOT_DEPTH)
-        .find(|directory| directory.join(".git").exists())
-        && root != cwd
-    {
-        directories.push(root.to_path_buf());
-    }
-    let mut files = Vec::new();
-    for directory in directories {
-        let Ok(entries) = std::fs::read_dir(&directory) else {
-            continue;
-        };
-        let mut names: Vec<PathBuf> = entries
-            .filter_map(|entry| entry.ok())
-            .filter(|entry| {
-                let name = entry.file_name();
-                let name = name.to_string_lossy();
-                name.starts_with(".env") && crate::secret_files::is_secret_path(&name, false)
-            })
-            .map(|entry| entry.path())
-            .filter(|path| path.is_file())
-            .collect();
-        names.sort();
-        files.extend(names);
+        .find(|directory| directory.join(".git").exists());
+    // The root's own files come first in the search below.
+    let mut files = match root {
+        Some(root) if root == cwd => Vec::new(),
+        _ => env_directory(cwd).0,
+    };
+    let Some(root) = root else {
+        files.truncate(MAX_ENV_FILES);
+        return files;
+    };
+    let mut level = vec![root.to_path_buf()];
+    let mut read = 0;
+    for depth in 0..=MAX_ENV_DEPTH {
+        let mut below = Vec::new();
+        for directory in level {
+            if read == MAX_ENV_DIRECTORIES || files.len() >= MAX_ENV_FILES {
+                break;
+            }
+            read += 1;
+            let (found, directories) = env_directory(&directory);
+            for file in found {
+                if !files.contains(&file) {
+                    files.push(file);
+                }
+            }
+            if depth < MAX_ENV_DEPTH {
+                below.extend(directories);
+            }
+        }
+        level = below;
     }
     files.truncate(MAX_ENV_FILES);
     files
+}
+
+/// The dotenv files of one directory and the subdirectories worth searching, each sorted, from
+/// its first [`MAX_DIRECTORY_ENTRIES`] entries. Symbolic links to directories are not followed.
+fn env_directory(directory: &Path) -> (Vec<PathBuf>, Vec<PathBuf>) {
+    let (mut files, mut directories) = (Vec::new(), Vec::new());
+    for entry in std::fs::read_dir(directory)
+        .into_iter()
+        .flatten()
+        .take(MAX_DIRECTORY_ENTRIES)
+        .flatten()
+    {
+        let name = entry.file_name();
+        let name = name.to_string_lossy();
+        if entry.file_type().is_ok_and(|kind| kind.is_dir()) {
+            if !name.starts_with('.') && !SKIPPED_DIRECTORIES.contains(&name.as_ref()) {
+                directories.push(entry.path());
+            }
+        } else if is_env_file(&name) && entry.path().is_file() {
+            files.push(entry.path());
+        }
+    }
+    files.sort();
+    directories.sort();
+    (files, directories)
+}
+
+/// Whether a file name is a dotenv file that holds live values.
+fn is_env_file(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    (lower.starts_with(".env") || lower.ends_with(".env"))
+        && crate::secret_files::is_secret_path(name, false)
 }
 
 /// `NAME=value` pairs of a dotenv file: `export ` prefixes, quotes and trailing comments of
@@ -429,6 +499,71 @@ mod tests {
             "/tmp/ssh-agent.sock",
             "2024-01-01T00:00:00Z",
             "${VAULT_API_KEY}",
+        ] {
+            assert!(known.redact(value).is_none(), "{value}");
+        }
+    }
+
+    #[test]
+    fn redacts_lowercase_percent_encoding() {
+        let known = KnownSecrets::from_values(["p@ss/word+value"]);
+        assert_eq!(
+            redact(&known, "pw=p%40ss%2fword%2bvalue&x=1").0,
+            "pw=[REDACTED:known]&x=1"
+        );
+    }
+
+    #[test]
+    fn home_falls_back_to_userprofile() {
+        let profile = || Some(OsString::from("C:\\Users\\a"));
+        assert_eq!(
+            home_from(None, profile()),
+            Some(PathBuf::from("C:\\Users\\a"))
+        );
+        assert_eq!(
+            home_from(Some(OsString::new()), profile()),
+            Some(PathBuf::from("C:\\Users\\a"))
+        );
+        assert_eq!(
+            home_from(Some("/home/a".into()), profile()),
+            Some(PathBuf::from("/home/a"))
+        );
+        assert_eq!(home_from(None, None), None);
+    }
+
+    #[test]
+    fn loads_dotenv_files_below_the_checkout_root() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = dir.path().join("repo");
+        let write = |path: &str, text: &str| {
+            let path = repo.join(path);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(path, text).unwrap();
+        };
+        fs::create_dir_all(repo.join(".git")).unwrap();
+        write(
+            "apps/control-plane/.env",
+            "DB_SECRET=ControlPlane-Value-01\n",
+        );
+        write("deploy/prod.env", "API_SECRET=ProdDotEnv-Value-02\n");
+        write("a/b/c/.env", "DEEP_SECRET=ThreeDown-Value-03\n");
+        write("a/b/c/d/.env", "DEEP_SECRET=FourDown-Value-04\n");
+        write("node_modules/pkg/.env", "PKG_SECRET=Dependency-Value-05\n");
+        write(".cache/.env", "CACHE_SECRET=HiddenDir-Value-06\n");
+        write("apps/api/.env.example", "API_SECRET=Template-Value-07\n");
+        let known = KnownSecrets::load(Some(&repo), None, []);
+        for value in [
+            "ControlPlane-Value-01",
+            "ProdDotEnv-Value-02",
+            "ThreeDown-Value-03",
+        ] {
+            assert_eq!(redact(&known, value).0, REPLACEMENT, "{value}");
+        }
+        for value in [
+            "FourDown-Value-04",
+            "Dependency-Value-05",
+            "HiddenDir-Value-06",
+            "Template-Value-07",
         ] {
             assert!(known.redact(value).is_none(), "{value}");
         }

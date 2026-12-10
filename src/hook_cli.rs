@@ -265,6 +265,8 @@ async fn hook(
     if let Some(table) = table(agent) {
         prepare_table_payload(table, &mut payload);
     }
+    // Known secret values load from the agent's checkout, not wherever the host started the hook.
+    agentscm::known_secrets::set_root(&cwd_of(&payload));
     let end_cleanup = if matches!(
         payload["hook_event_name"].as_str(),
         Some("SessionEnd" | "sessionEnd")
