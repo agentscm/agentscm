@@ -16,7 +16,7 @@ source and saved agent conversations to that view. Experimental native workflows
 revision-bound checks, review and explicit human approval; adopting coordination does
 not require migrating your repository.
 
-> Production security and scale are not qualified, and CLI, APIs and storage may change without
+> **Community Edition public beta.** Production security and scale are not qualified, and CLI, APIs and storage may change without
 > automatic migration. Git and your forge retain their merge authority; optional native landing
 > requirements do not protect raw Git pushes or forge merges.
 

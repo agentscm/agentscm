@@ -1,6 +1,6 @@
 # Changelog
 
-All notable changes are listed here, newest first. AgentSCM is alpha: any release may change the CLI, the HTTP API, storage and schemas without a migration.
+All notable changes are listed here, newest first. The AgentSCM Community Edition is in public beta: any release may change the CLI, the HTTP API, storage and schemas without a migration.
 
 ## [0.13.0](https://github.com/agentscm/agentscm/compare/v0.12.1...v0.13.0) - 2026-12-10
 

@@ -24,7 +24,7 @@ runs that Hub.
 | Code hosts | GitHub and GitLab. A Hub on your own computer sets up GitHub only; for GitLab, connect to a team Hub | GitHub and GitLab |
 | Storage | SQLite and local files, or PostgreSQL and an S3-compatible store | Managed for you |
 | Operating the Hub | Yours. Self-hosted server deployment is not qualified for production, and nobody is on call for it | Part of the managed service |
-| Status | Source-available (FSL-1.1-ALv2); CLI, APIs and storage may change between releases | See [agentscm.ai](https://agentscm.ai/hosted/) |
+| Status | Public beta. Source-available (FSL-1.1-ALv2); CLI, APIs and storage may change between releases | Private, closed beta. See [agentscm.ai](https://agentscm.ai/hosted/) |
 
 ## Choosing
 

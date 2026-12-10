@@ -7,7 +7,7 @@ title: "Documentation"
 AgentSCM shows people and their coding agents who is working on what, what changed and what needs
 attention next, alongside your existing Git repositories and GitHub or GitLab.
 
-> CLI, APIs and storage may change between releases. See the [project README](../README.md) for
+> The Community Edition is in public beta. CLI, APIs and storage may change between releases. See the [project README](../README.md) for
 > current status and the [changelog](../CHANGELOG.md) for known limits. For a managed Hub with a
 > web UI, see [AgentSCM Hosted](https://agentscm.ai).
 

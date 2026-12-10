@@ -61,11 +61,11 @@ pub struct QuickstartArgs {
     /// The local hub's administrator must then be given with --github-login.
     #[arg(long)]
     yes: bool,
-    /// Run everything on this machine (recommended for the alpha); same as --hub local.
+    /// Run everything on this machine (recommended for the beta); same as --hub local.
     #[arg(hide = true, long, conflicts_with_all = ["hub", "hosted"])]
     local: bool,
     /// Use a shared hub on a server: prints the agent-guided hosted guide (unsupported in
-    /// the alpha), then connects only when --hub-url is given.
+    /// the beta), then connects only when --hub-url is given.
     #[arg(hide = true, long, conflicts_with = "hub")]
     hosted: bool,
     /// How to get live warnings: local, existing or skip, or the hub's URL (the same as
@@ -185,7 +185,7 @@ const HUB_EXPLAINED: &str =
     "A hub is a small shared server that lets agents on different machines see each other's work.";
 
 const HOSTED_GUIDE: &str = "\
-Hosted (a shared hub on a server) is not supported in the alpha: it will likely break and is not \
+A shared Hub on your own server is not supported in the beta: it will likely break and is not \
 for production. Quickstart does not set up a server. Hand this guide to your coding agent and work \
 through it together:
   https://github.com/agentscm/agentscm/blob/main/docs/hosted.md
@@ -883,7 +883,7 @@ fn menu(cx: &Cx<'_>, with_local: bool) -> HubChoice {
         .as_ref()
         .is_none_or(|r| r.forge == Forge::Github);
     let mut options = vec![
-        "Hosted: a shared hub on a server for a team (unsupported in the alpha; your agent follows a guide)",
+        "Your own server: a shared hub for a team (unsupported in the beta; your agent follows a guide)",
         "Skip live warnings for now",
     ];
     let mut choices = vec![HubChoice::Hosted, HubChoice::Skip];
@@ -891,7 +891,7 @@ fn menu(cx: &Cx<'_>, with_local: bool) -> HubChoice {
     if with_local {
         options.insert(
             0,
-            "Run it on this machine (recommended for the alpha; GitHub only)",
+            "Run it on this machine (recommended for the beta; GitHub only)",
         );
         choices.insert(0, HubChoice::Local);
         default = if (native_hub_supported() || cx.found.docker) && github {

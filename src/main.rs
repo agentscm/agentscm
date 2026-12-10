@@ -18,7 +18,7 @@ mod server;
 #[command(
     name = "agentscm",
     version = env!("AGENTSCM_INSTALL_VERSION"),
-    about = "Coordination for many coding agents on one Git repository (alpha)"
+    about = "Coordination for many coding agents on one Git repository (Community Edition public beta)"
 )]
 struct Cli {
     /// Repository data directory.

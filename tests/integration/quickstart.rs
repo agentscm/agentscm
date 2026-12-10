@@ -417,7 +417,7 @@ fn hosted_prints_the_guide_and_sets_up_no_hub() {
         ],
     );
     let said = ok(&output);
-    assert!(said.contains("not supported in the alpha"), "{said}");
+    assert!(said.contains("not supported in the beta"), "{said}");
     assert!(said.contains("docs/hosted.md"), "{said}");
     assert!(last_line(&output).starts_with("Live warnings: off — no hub chosen"));
     assert!(!machine.config().join("quickstart.json").exists());

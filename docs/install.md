@@ -4,7 +4,7 @@ title: "Install"
 
 # Install
 
-> CLI, APIs and storage may change between releases. See the [changelog](../CHANGELOG.md) for known limits. For a managed Hub with a web UI, see [AgentSCM Hosted](https://agentscm.ai).
+> The Community Edition is in public beta. CLI, APIs and storage may change between releases. See the [changelog](../CHANGELOG.md) for known limits. For a managed Hub with a web UI, see [AgentSCM Hosted](https://agentscm.ai).
 
 One command sets up this computer, once, for all your projects. It runs a coordination Hub for you
 and your agents, signs you in, and connects every coding agent it finds: Claude Code, Codex,
