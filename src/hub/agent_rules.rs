@@ -48,7 +48,7 @@ pub fn mcp_instructions(read_only: bool, all_tools: bool) -> String {
 pub const MCP_INSTRUCTION_BUDGETS: [(&str, usize); 9] = [
     ("Claude Code", 5_000),
     ("Codex", 5_000),
-    ("Cursor", 5_000),
+    ("Grok Build (Cursor)", 5_000),
     ("GitHub Copilot", 5_000),
     ("Gemini CLI", 5_000),
     ("Factory Droid", 5_000),

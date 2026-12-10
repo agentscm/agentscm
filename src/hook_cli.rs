@@ -1354,9 +1354,11 @@ fn branch_advisory_at(
     checkout: &Path,
     deadline: Instant,
 ) -> Option<String> {
-    // Copilot CLI's preToolUse cannot carry advisory text. Its separate live
-    // contention refusal contract is unchanged.
-    if agent == "copilot" && payload.get("hook_event_name").is_none() {
+    // Copilot CLI's and Cursor's preToolUse cannot carry advisory text, so it waits for a
+    // later call. Their refusal contracts are unchanged.
+    if (agent == "copilot" && payload.get("hook_event_name").is_none())
+        || (agent == "cursor" && payload["hook_event_name"] == "preToolUse")
+    {
         return None;
     }
     let session = session_of(payload).filter(|session| session.len() <= 1024)?;
@@ -2475,6 +2477,13 @@ fn with_note(reply: Value, agent: &str, payload: &Value, note: &str) -> Value {
         return Value::Object(top);
     }
     if agent == "cursor" {
+        // Only these events take context; any other key fails a permission event's schema.
+        if !matches!(
+            payload["hook_event_name"].as_str(),
+            Some("sessionStart" | "postToolUse")
+        ) {
+            return Value::Object(top);
+        }
         let text = prefixed(top.get("additional_context"));
         top.insert("additional_context".into(), text);
         return Value::Object(top);
@@ -3244,8 +3253,9 @@ const PAIR: [&str; 2] = ["permissionDecision", "permissionDecisionReason"];
 type Object = serde_json::Map<String, Value>;
 
 /// The hub's reply cut down to an allowlist: context and message fields, Cursor's `permission`
-/// (forced to allow) and the one documented refusal, `permissionDecision` "deny" with a
-/// non-empty reason, kept only on a pre-tool event. The Hub decides which edits it refuses and
+/// (allow, or "deny" with a non-empty `agent_message`) and the documented refusal,
+/// `permissionDecision` "deny" with a non-empty reason, each refusal kept only on a pre-tool
+/// event. The Hub decides which edits it refuses and
 /// how often (once per hold for a contested file, up to its rate limit); the rest is dropped, so
 /// a wrong or hostile reply cannot approve or rewrite a call.
 fn defanged(reply: Value, payload: &Value) -> Value {
@@ -3260,11 +3270,24 @@ fn defanged(reply: Value, payload: &Value) -> Value {
                 "additional_context",
                 "systemMessage",
                 "permission",
+                "user_message",
+                "agent_message",
             ]
             .contains(&key.as_str())
     });
-    if top.contains_key("permission") {
-        top.insert("permission".into(), json!("allow"));
+    let cursor_deny = top.get("permission").and_then(Value::as_str) == Some("deny")
+        && top
+            .get("agent_message")
+            .and_then(Value::as_str)
+            .is_some_and(|reason| !reason.is_empty())
+        && top.get("user_message").is_none_or(Value::is_string)
+        && is_pre_tool(payload);
+    if !cursor_deny {
+        top.remove("user_message");
+        top.remove("agent_message");
+        if top.contains_key("permission") {
+            top.insert("permission".into(), json!("allow"));
+        }
     }
     if !top.get("hookSpecificOutput").is_none_or(Value::is_object) {
         top.remove("hookSpecificOutput");
@@ -3315,7 +3338,7 @@ fn is_pre_tool(payload: &Value) -> bool {
 }
 
 /// The marker key of a tool event that only renews the session's lease: every tool event except
-/// the one that checks an edit (preToolUse, or postToolUse in Cursor), an in-flight call's start or
+/// the ones that check an edit (preToolUse, and postToolUse in Cursor), an in-flight call's start or
 /// end, which the Hub counts so a long call stays live, and the end of a call that started a
 /// subagent, which says what the subagent is for. None without a session.
 fn activity_key(agent: &str, payload: &Value) -> Option<String> {
@@ -5543,9 +5566,20 @@ mod tests {
                 "additionalContext": "keep",
                 "hookSpecificOutput": {"hookEventName": "PreToolUse", "additionalContext": "keep"}})
         );
-        // Cursor's permission is forced to allow even with a deny and a reason.
-        let cursor = cut(json!({"permission": "deny", "agent_message": "r"}));
-        assert_eq!(cursor, json!({"permission": "allow"}));
+        // Cursor's deny stands only on a pre-tool event and with a reason for the model.
+        let deny = json!({"permission": "deny", "agent_message": "r", "user_message": "r"});
+        let cursor_pre = json!({"hook_event_name": "preToolUse", "tool_name": "Write"});
+        assert_eq!(defanged(deny.clone(), &cursor_pre), deny);
+        let cursor_post = json!({"hook_event_name": "postToolUse", "tool_name": "Write"});
+        assert_eq!(defanged(deny, &cursor_post), json!({"permission": "allow"}));
+        for reply in [
+            json!({"permission": "deny"}),
+            json!({"permission": "deny", "agent_message": ""}),
+            json!({"permission": "deny", "agent_message": "r", "user_message": 1}),
+            json!({"permission": "ask", "agent_message": "r"}),
+        ] {
+            assert_eq!(defanged(reply, &cursor_pre), json!({"permission": "allow"}));
+        }
         assert_eq!(cut(json!(["x"])), json!(["x"]));
         assert_eq!(cut(json!({"hookSpecificOutput": "x"})), json!({}));
     }
@@ -6853,5 +6887,32 @@ mod tests {
         let shortest_host_timeout = Duration::from_secs(3);
         assert!(LIMIT + Duration::from_millis(500) <= shortest_host_timeout);
         assert!(CAPTURE_BUDGET + Duration::from_millis(500) <= shortest_host_timeout);
+    }
+
+    #[test]
+    fn cursor_notes_skip_its_permission_answer() {
+        let event = |name: &str| json!({"hook_event_name": name, "conversation_id": "c"});
+        let allow = json!({"permission": "allow"});
+        // Any extra key fails Cursor's permission schema, which blocks the edit.
+        assert_eq!(
+            with_note(allow.clone(), "cursor", &event("preToolUse"), "n"),
+            allow
+        );
+        assert_eq!(
+            with_note(json!({}), "cursor", &event("postToolUse"), "n"),
+            json!({"additional_context": "n"})
+        );
+        let none = Path::new("/nonexistent");
+        let advisory = |name: &str| {
+            branch_advisory_at(
+                none,
+                "cursor",
+                &event(name),
+                &event(name),
+                none,
+                Instant::now(),
+            )
+        };
+        assert_eq!(advisory("preToolUse"), None);
     }
 }

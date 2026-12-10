@@ -53,7 +53,7 @@ How an edit to a file someone else holds is handled:
 - **No automatic handoff request is filed**, and no `agentscm_ask` or `agentscm_coordination_*`
   call is needed to proceed.
 
-AgentSCM wires Cursor's hook to run after the edit, so Cursor gets the note just after it.
+Cursor's check before the edit can only refuse, so Cursor gets the note just after the edit.
 Copilot CLI `preToolUse` has no non-blocking note field, so the edit passes through without text.
 An agent with only MCP gets advice. See [Agent
 sessions](hub.md#agent-sessions-mcp-and-hook-endpoints) for the routes and per-agent behaviour.

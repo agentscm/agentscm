@@ -4,7 +4,7 @@
 //! (bad token, wrong repository, bad or oversized body, busy store, timeout) never refuse: they
 //! say that coordination is unknown, once per session.
 use std::collections::hash_map::DefaultHasher;
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::hash::{Hash, Hasher};
 use std::sync::{Mutex, PoisonError};
 use std::time::Duration;
@@ -63,6 +63,11 @@ const MAX_NOTED: usize = 10_000;
 /// Coordination notes and partial releases a session was already told, as a digest; cleared when
 /// it grows past the bound.
 static PARTIAL_SHOWN: Mutex<BTreeSet<String>> = Mutex::new(BTreeSet::new());
+/// Advice a check before an edit computed but could not show (Cursor's allow carries no text),
+/// by token and session, for the check just after the edit. The touch that produced it already
+/// marked its paths added, so the later check would not find it again.
+// shortcut: kept in memory, so a Hub restart between the two calls drops it; persist it if that matters.
+static HELD_ADVICE: Mutex<BTreeMap<String, String>> = Mutex::new(BTreeMap::new());
 /// Tools that change a file; names are compared lowercase.
 const EDIT_TOOLS: [&str; 8] = [
     "edit",
@@ -894,9 +899,13 @@ async fn hook(
                         }
                     }
                 }
-                // Marked only now that the text is kept and rendered: a failed or denied delivery
-                // does not spend the note, so the next prompt or edit shows it again.
-                if outcome.status != "unknown" && outcome.deny.is_none() && !partial_keys.is_empty()
+                // Marked only now that the text is kept and rendered: a failed or denied delivery,
+                // or a reply that carries no text (Cursor's and Copilot CLI's preToolUse), does not
+                // spend the note, so the next prompt or edit shows it again.
+                if outcome.status != "unknown"
+                    && outcome.deny.is_none()
+                    && call.reports()
+                    && !partial_keys.is_empty()
                 {
                     let mut shown_set =
                         PARTIAL_SHOWN.lock().unwrap_or_else(PoisonError::into_inner);
@@ -920,16 +929,18 @@ async fn hook(
     }
     if outcome.status == "unknown" {
         count_fail_open();
-        // Said once per session; later failures are silent no-ops.
+        // Said once per session; later failures are silent no-ops. A reply that carries no
+        // text does not spend it, so the next call that can carry it says it.
         if call.kind != Kind::Start
             && let Some(session) = &call.session
-            && !first_note(format!(
-                "{who}\0{}\0{session}\0{}",
-                call.agent.name(),
-                failure
-                    .as_ref()
-                    .map_or("unavailable", |error| error.code.as_str())
-            ))
+            && (!call.reports()
+                || !first_note(format!(
+                    "{who}\0{}\0{session}\0{}",
+                    call.agent.name(),
+                    failure
+                        .as_ref()
+                        .map_or("unavailable", |error| error.code.as_str())
+                )))
         {
             outcome.text.clear();
         }
@@ -1065,6 +1076,23 @@ fn has_waiter_overlap(delivered: &Option<Delivered>, holdable: &[String]) -> boo
         }
     }
     false
+}
+
+/// With `keep`, adds advice for the session's next check; without, takes what is held.
+fn held_advice(key: &str, keep: Option<String>) -> Option<String> {
+    let mut held = HELD_ADVICE.lock().unwrap_or_else(PoisonError::into_inner);
+    let Some(text) = keep else {
+        return held.remove(key);
+    };
+    if held.len() > MAX_NOTED {
+        held.clear();
+    }
+    let entry = held.entry(key.to_owned()).or_default();
+    if !entry.is_empty() {
+        entry.push('\n');
+    }
+    entry.push_str(&text);
+    None
 }
 
 fn first_note(key: String) -> bool {
@@ -2021,7 +2049,12 @@ impl Call {
                     }
                     Err(error) => return Err(reason(error)),
                 };
-                let mut outcome = Outcome::advice(advice.text);
+                let held_key = format!("{}\0{resolved}", principal.token_id);
+                let mut outcome = Outcome::advice(match held_advice(&held_key, None) {
+                    Some(held) if !advice.text.is_empty() => format!("{held}\n{}", advice.text),
+                    Some(held) => held,
+                    None => advice.text,
+                });
                 // A session that declared no Work is invisible to its person and the team, and
                 // its waits never reach them. Its first edit of an unheld file that can be held is
                 // refused once with the start call, or noted beside the edit where the host cannot
@@ -2155,6 +2188,12 @@ impl Call {
                     )
                     .await
                     .map_err(reason)?;
+                }
+                if matches!(self.shape, Shape::Allow)
+                    && outcome.deny.is_none()
+                    && !outcome.text.is_empty()
+                {
+                    held_advice(&held_key, Some(std::mem::take(&mut outcome.text)));
                 }
                 Ok(outcome)
             }
@@ -2568,6 +2607,9 @@ impl Call {
                     return top;
                 }
                 (Shape::Pre, _) => return out,
+                (Shape::Allow, Agent::Cursor) => {
+                    return json!({"permission": "deny", "user_message": reason, "agent_message": reason});
+                }
                 _ => {}
             }
         }
@@ -3017,8 +3059,14 @@ fn cursor(v: &Value, scope: &Scope) -> Call {
     let tool = str_at(v, "tool_name").unwrap_or_default();
     match event {
         "sessionStart" => call(Kind::Start, Shape::Snake),
-        // No non-blocking context field before a tool runs: the check waits for postToolUse.
-        // Cursor reports no tool start, so its calls only renew.
+        // Before an edit only a refusal can be said: an allow carries no text, so the one-time
+        // notes wait for postToolUse. Cursor reports no tool start, so other calls only renew.
+        "preToolUse" if is_edit(tool) => {
+            let input = v.get("tool_input").unwrap_or(&Value::Null);
+            call(Kind::Check, Shape::Allow)
+                .deny()
+                .paths(edit_paths(tool, input), scope)
+        }
         _ if CURSOR_PERMISSION_EVENTS.contains(&event) => call(Kind::Activity, Shape::Allow),
         "postToolUse" if is_edit(tool) => {
             let input = v.get("tool_input").unwrap_or(&Value::Null);
@@ -4169,13 +4217,28 @@ mod tests {
             json!({"outcome": "changed", "paths": ["a.rs"]}),
         );
         assert_eq!((read.kind, read.observed), (Kind::Activity, None));
+        // Cursor's preToolUse may refuse an edit; it carries no text, so the notes wait.
         let cursor_pre = parse(
             Agent::Cursor,
-            &json!({"hook_event_name": "preToolUse", "tool_name": "Write"}),
+            &json!({"hook_event_name": "preToolUse", "tool_name": "Write", "cwd": "/r",
+                "tool_input": {"file_path": "/r/a.rs"}}),
         );
         assert_eq!(
-            (cursor_pre.kind, cursor_pre.shape),
-            (Kind::Activity, Shape::Allow)
+            (
+                cursor_pre.kind,
+                cursor_pre.shape,
+                cursor_pre.deny,
+                cursor_pre.paths.clone()
+            ),
+            (Kind::Check, Shape::Allow, true, vec!["a.rs".to_owned()])
+        );
+        let cursor_read = parse(
+            Agent::Cursor,
+            &json!({"hook_event_name": "preToolUse", "tool_name": "Read"}),
+        );
+        assert_eq!(
+            (cursor_read.kind, cursor_read.shape, cursor_read.deny),
+            (Kind::Activity, Shape::Allow, false)
         );
         let cursor_post = parse(
             Agent::Cursor,
@@ -4204,7 +4267,7 @@ mod tests {
             &json!({"sessionId": "s", "toolName": "bash"}),
         );
         assert_eq!(camel_bash.kind, Kind::Activity);
-        assert!(claude.deny && !cursor_pre.deny);
+        assert!(claude.deny && cursor_pre.deny);
         // Without a tool or reason, a Copilot event is a start only when it says how it began.
         let camel = |v| parse(Agent::Copilot, &v).kind;
         assert_eq!(
@@ -5539,7 +5602,11 @@ mod tests {
         );
         // Copilot CLI's preToolUse has no context field; nothing else ever decides.
         assert_eq!(pre.render(&stop), json!({}));
-        for shape in [Shape::Allow, Shape::Snake, Shape::Camel, Shape::Silent] {
+        assert_eq!(
+            call(Agent::Cursor, Shape::Allow).render(&refused),
+            json!({"permission": "deny", "user_message": "R", "agent_message": "R"})
+        );
+        for shape in [Shape::Snake, Shape::Camel, Shape::Silent] {
             assert!(
                 !call(Agent::Cursor, shape)
                     .render(&refused)

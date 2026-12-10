@@ -319,7 +319,7 @@ fn under_parent(reply: &Value, request: &str) -> bool {
 }
 
 /// An answer that cannot refuse: it carries no field any supported host reads as a refusal or a
-/// stop. Protects Cursor's row ("nothing in the answer can refuse") without pinning which other
+/// stop. Protects the rows whose notes never refuse an edit, without pinning which other
 /// fields, such as a note, the answer has.
 fn cannot_refuse(reply: &Value) {
     for field in ["/permission", "/decision", "/permissionDecision"] {
@@ -461,20 +461,25 @@ fn cursor_gets_what_its_row_says() {
         json!({"hook_event_name": name, "conversation_id": SESSION, "session_id": SESSION,
             "workspace_roots": [bench.root]})
     };
-    // The only edit event installed for Cursor comes after the write.
-    let edited = |bench: &Bench, file: &str| {
-        let mut edit = event(bench, "postToolUse");
+    // An edit is checked before the write, where only a refusal can be said, and again just
+    // after it, where the notes arrive.
+    let tool = |bench: &Bench, name: &str, file: &str| {
+        let mut edit = event(bench, name);
         edit["cwd"] = json!(bench.root);
         edit["tool_name"] = json!("Write");
         edit["tool_input"] = json!({"file_path": bench.file(file), "contents": "b"});
         edit
     };
+    let edited = |bench: &Bench, file: &str| tool(bench, "postToolUse", file);
     carries_rules(
         &bench.hook("cursor", &event(&bench, "sessionStart")),
         "/additional_context",
     );
-    // The check arrives just after the write, as a note: nothing in the answer can refuse.
+    // A live hold never refuses: before the write the answer is a bare allow, and the note is
+    // kept for just after it.
     bench.other_holds("src/held.rs");
+    let before = bench.hook("cursor", &tool(&bench, "preToolUse", "src/held.rs"));
+    assert_eq!(before, json!({"permission": "allow"}));
     let noted = bench.hook("cursor", &edited(&bench, "src/held.rs"));
     assert!(
         text(&noted, "/additional_context").contains("src/held.rs"),
@@ -498,12 +503,49 @@ fn cursor_gets_what_its_row_says() {
         text(&started, "/additional_context").contains(&request),
         "{started}"
     );
+    // The allow before the write carries no text, so it does not spend the request's note.
+    let before = bench.hook("cursor", &tool(&bench, "preToolUse", LED));
+    assert_eq!(before, json!({"permission": "allow"}));
     let noted = bench.hook("cursor", &edited(&bench, LED));
     assert!(
         text(&noted, "/additional_context").contains(&request),
         "{noted}"
     );
     cannot_refuse(&noted);
+    // An edit outside the session's Work is refused before the write, in exactly the fields
+    // Cursor's permission schema documents.
+    let refused = bench.hook("cursor", &tool(&bench, "preToolUse", "src/other.rs"));
+    assert_eq!(refused["permission"], "deny", "{refused}");
+    assert!(
+        text(&refused, "/agent_message").contains("EDIT_UNLINKED"),
+        "{refused}"
+    );
+    assert_eq!(refused["user_message"], refused["agent_message"]);
+    assert_eq!(refused.as_object().unwrap().len(), 3, "{refused}");
+    // The touch before the write records the file, so a note about a newly touched file (here,
+    // Work another session just finished on it) is kept for just after the write.
+    let bench = Bench::start();
+    for (name, arguments) in [
+        (
+            "agentscm_start",
+            json!({"task": "rework widgets", "paths": ["src/prior.rs"],
+            "session": "other-session"}),
+        ),
+        (
+            "agentscm_done",
+            json!({"outcome": "complete", "summary": "done",
+            "session": "other-session"}),
+        ),
+    ] {
+        bench.tool(&bench.other, name, arguments);
+    }
+    let before = bench.hook("cursor", &tool(&bench, "preToolUse", "src/prior.rs"));
+    assert_eq!(before, json!({"permission": "allow"}));
+    let noted = bench.hook("cursor", &edited(&bench, "src/prior.rs"));
+    assert!(
+        text(&noted, "/additional_context").contains("may have changed src/prior.rs"),
+        "{noted}"
+    );
     // Subagents are not told apart: a call that names one is handled as the session's own.
     // Use a fresh request so the per-version edit-note dedupe does not suppress it.
     let bench = Bench::start();

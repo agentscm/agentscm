@@ -2,7 +2,7 @@
 //! saved connection's agent names, onboarding, the hook client and the Hub's generic hook route
 //! all come from this list, or are checked against it by a test.
 //!
-//! Claude Code, Codex, Cursor, GitHub Copilot and Gemini CLI have their own setup and payload
+//! Claude Code, Codex, Grok Build (Cursor), GitHub Copilot and Gemini CLI have their own setup and payload
 //! code. The agents with [`CommandHooks`] are wired from their table entry alone: their hooks run
 //! a command with JSON on stdin, and the hook client turns that into the Hub's generic shape.
 use std::ffi::OsString;
@@ -157,7 +157,7 @@ const fn table(name: &'static str, label: &'static str, hooks: &'static CommandH
 pub const CLIENTS: [Client; 9] = [
     own("claude", "Claude Code", false),
     own("codex", "Codex", false),
-    own("cursor", "Cursor", false),
+    own("cursor", "Grok Build (Cursor)", false),
     own("copilot", "GitHub Copilot", false),
     own("gemini", "Gemini CLI", true),
     table("droid", "Factory Droid", &DROID),

@@ -1104,7 +1104,7 @@ async fn a_second_agent_on_the_same_file_is_noted_once_and_allowed() {
         json!({})
     );
 
-    // Cursor: preToolUse is "allow", and the live-hold note comes after the edit.
+    // Cursor: a held file does not refuse preToolUse, and the live-hold note comes after the edit.
     let pre = hub.hook("cursor", &c1, &fixture("cursor-preToolUse"));
     assert_eq!(pre, json!({"permission": "allow"}));
     let after = hub.hook("cursor", &c2, &fixture("cursor-afterFileEdit"));
@@ -1290,7 +1290,7 @@ async fn failures_are_200s_that_say_coordination_is_unknown() {
             }
         }
     }
-    // Cursor's preToolUse is a permission hook: always exactly "allow".
+    // Cursor's preToolUse is a permission hook: an unauthenticated or foreign-repo call answers exactly "allow".
     let pre = fixture("cursor-preToolUse").to_string();
     for token in [None, Some("agentscm_nope"), Some(secret.as_str())] {
         let (status, answer) =

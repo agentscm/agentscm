@@ -236,14 +236,15 @@ const REGISTER: &[Gate] = &[
         file: "src/hook_cli.rs",
         item: "activity_key",
         agents: "copilot cursor gemini",
-        reason: "host limit: each host's own tool event names; Cursor's edit check is \
+        reason: "host limit: each host's own tool event names; Cursor's edit notes come on \
                  postToolUse, just after the write (docs/agents.md, Edit check)",
     },
     Gate {
         file: "src/hook_cli.rs",
         item: "branch_advisory_at",
-        agents: "copilot",
-        reason: "host limit: Copilot CLI's preToolUse cannot carry advisory text (comment)",
+        agents: "copilot cursor",
+        reason: "host limit: Copilot CLI's and Cursor's preToolUse cannot carry advisory text \
+                 (comment)",
     },
     Gate {
         file: "src/hook_cli.rs",
@@ -384,9 +385,9 @@ const REGISTER: &[Gate] = &[
     Gate {
         file: "src/hub/hook.rs",
         item: "render",
-        agents: "claude copilot",
+        agents: "claude copilot cursor",
         reason: "host limit: Claude Code reads the rules in the MCP instructions; Copilot's \
-                 reply shape (comments)",
+                 reply shape; Cursor's permission refusal fields (comments)",
     },
     Gate {
         file: "src/hub/hook.rs",

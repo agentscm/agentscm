@@ -1141,15 +1141,15 @@ are dropped.
 | `claude` | `SessionStart` | `PreToolUse` of Edit, Write, MultiEdit, NotebookEdit (the first call of a new session also starts it) | `SessionEnd` | deny (only for `WORK_UNDECLARED`, `EDIT_UNLINKED` or a checkout conflict): `hookSpecificOutput.permissionDecision` `deny` with `permissionDecisionReason`; note: `hookSpecificOutput.additionalContext` |
 | `codex` | `SessionStart` | `PreToolUse`; `apply_patch` file headers are parsed | `SessionEnd` | as `claude` |
 | `claude`, `codex` shell calls | n/a | `PostToolUse` or `PostToolUseFailure` of a shell tool carrying an `observed` field from the hook client (`--client-connection` route only): the paths the call changed, or an unknown reason. Treated as an already-applied edit that refuses nothing; it does not verify the native edit hook. See [shell-call observation](agents.md#shell-call-observation) | n/a | `additionalContext` |
-| `cursor` | `sessionStart` | `postToolUse`; `preToolUse` makes no hub call and always answers `{"permission":"allow"}`, as does an unreadable body; `afterFileEdit` is ignored | `sessionEnd` | `additional_context` |
+| `cursor` | `sessionStart` | `preToolUse` of an edit (refusals only) and `postToolUse` (notes); `afterFileEdit` is ignored | `sessionEnd` | deny (only for `WORK_UNDECLARED`, `EDIT_UNLINKED` or a checkout conflict): `{"permission":"deny"}` with `user_message` and `agent_message`; any other `preToolUse` answer, an unreadable body included, is `{"permission":"allow"}`, and its advice waits for the next `postToolUse`; note: `additional_context` |
 | `copilot` | `SessionStart` / `sessionStart` | `PreToolUse` (VS Code, PascalCase events) or `preToolUse` (CLI, camelCase); camelCase `postToolUse` is ignored | `SessionEnd` / `sessionEnd` | PascalCase: as `claude`, with the reason also in `additionalContext` and the same pair at top level (Copilot CLI reads only that); camelCase deny: top-level `permissionDecision` / `permissionDecisionReason` (an allowed camelCase `preToolUse` has no field for a note) |
 | `generic` | `event: "start"` | `event: "check"` | `event: "done"` | `{"status": "clean"\|"fyi"\|"stop"\|"unknown", "text"}` |
 
 The `generic` body is `{agent?, session?, event, paths?, task?, cwd?}`, for
 clients without a hook format of their own; it never refuses. Other events
-and tools get the agent's no-op reply (`{}`). AgentSCM currently wires Cursor on `postToolUse`
-rather than `preToolUse` deny (Cursor `preToolUse` deny is not yet wired or live-tested), so it
-gets the note after the edit and is not refused. The "coordination unknown" note is given once per session and hub
+and tools get the agent's no-op reply (`{}`). Cursor's `preToolUse` allow carries no text, so a
+contested edit is refused before the write and every other note comes just after it, on
+`postToolUse`. The "coordination unknown" note is given once per session and hub
 process; later failures in that session get the agent's no-op reply.
 
 Sessions write `session_started`, `session_connected` (a new connection mode),
