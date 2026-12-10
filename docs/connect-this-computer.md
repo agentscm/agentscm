@@ -11,7 +11,7 @@ Use the existing setup command to connect to your team's Hub:
 npx agentscm --hub-url https://hub.example.com
 ```
 
-The Hub is the authority for shared Work, repository access and coordination. The self-hosted engine serves no bundled web interface (the web UI is part of [AgentSCM Hosted](https://agentscm.ai)); native source/workflow commands, local capture data
+The Hub is the authority for shared Work, repository access and coordination. The self-hosted engine serves one [read-only local page](local-page.md) on a loopback Hub and no other web interface (the full web UI is part of [AgentSCM Hosted](https://agentscm.ai)); native source/workflow commands, local capture data
 and an explicitly hosted Hub's API and database are unaffected by that.
 
 ## Sign in once per computer
@@ -149,4 +149,4 @@ unreachable instance is left unchanged with a recovery diagnostic. Existing priv
   inactivity. Keep the config directory private and revoke a lost computer.
 - Losing repository access is checked at token renewal; revoking the computer or disabling the
   account revokes its agent tokens immediately.
-- The self-hosted engine serves no bundled web interface (the web UI is part of [AgentSCM Hosted](https://agentscm.ai)); setup, controls and diagnostics use the CLI, MCP and HTTP APIs.
+- The self-hosted engine serves one [read-only local page](local-page.md) on a loopback Hub and no other web interface (the full web UI is part of [AgentSCM Hosted](https://agentscm.ai)); setup, controls and diagnostics use the CLI, MCP and HTTP APIs.

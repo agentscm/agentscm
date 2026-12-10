@@ -39,7 +39,7 @@ conversation bodies are uploaded with best-effort redaction, readable by anyone 
 repository, and kept for a bounded retention period; while it is off, they stay in the local spool.
 It does not complete the wider privacy and recovery lifecycle.
 
-The self-hosted engine serves no bundled web interface or detached presentation startup (the web UI is part of [AgentSCM Hosted](https://agentscm.ai)). The existing
+The self-hosted engine serves no web interface beyond its [read-only local page](local-page.md) at `/local/` on a loopback Hub, and no detached presentation startup (the full web UI is part of [AgentSCM Hosted](https://agentscm.ai)). The existing
 CLI provides [this computer's setup and controls](connect-this-computer.md). Explicit optional
 Hub hosting retains its API/authentication and data. The [repository explorer](repository-explorer.md) can still serve committed
 Git source, history and diffs alongside available local evidence through its separately configured

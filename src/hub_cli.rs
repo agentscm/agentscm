@@ -133,6 +133,21 @@ pub enum HubCommand {
         #[arg(long, default_value_t = 24, value_parser = clap::value_parser!(i64).range(1..=720))]
         hours: i64,
     },
+    /// Print the link to the read-only page this computer's Hub serves at /local/, which shows
+    /// what your agents are doing. The link holds a token that can only read, for 12 hours, and
+    /// works only on a Hub listening on this computer without --public. The database comes from
+    /// AGENTSCM_DATABASE_URL, as for `hub serve`.
+    Page {
+        /// Repository the page shows, as OWNER/NAME.
+        #[arg(long)]
+        repo: String,
+        /// The local person the page is for; the same login as `hub local-token` is the same person.
+        #[arg(long)]
+        login: String,
+        /// Address the Hub listens on (the `hub serve` default).
+        #[arg(long, default_value = "127.0.0.1:7332")]
+        bind: SocketAddr,
+    },
     /// Manage agent tokens with the saved session.
     Token {
         #[command(subcommand)]
@@ -289,9 +304,10 @@ pub enum SessionCommand {
 
 pub fn telemetry_action(command: &HubCommand) -> bool {
     match command {
-        HubCommand::Serve { .. } | HubCommand::Slack { .. } | HubCommand::LocalToken { .. } => {
-            false
-        }
+        HubCommand::Serve { .. }
+        | HubCommand::Slack { .. }
+        | HubCommand::LocalToken { .. }
+        | HubCommand::Page { .. } => false,
         HubCommand::Token {
             command: TokenCommand::List { .. },
         }
@@ -324,6 +340,7 @@ pub async fn run(command: HubCommand, data_dir: &std::path::Path) -> Result<()> 
         command,
         HubCommand::Serve { .. }
             | HubCommand::LocalToken { .. }
+            | HubCommand::Page { .. }
             | HubCommand::Slack { .. }
             | HubCommand::Login { .. }
             | HubCommand::AutoConnect { .. }
@@ -405,6 +422,10 @@ pub async fn run(command: HubCommand, data_dir: &std::path::Path) -> Result<()> 
             println!("{secret}");
             Ok(())
         }
+        HubCommand::Page { repo, login, bind } => {
+            println!("{}", page_link(&database_url()?, &repo, &login, bind)?);
+            Ok(())
+        }
         HubCommand::Token { command } => token(command).await,
         HubCommand::Github { command } => github(command).await,
         HubCommand::Connections { command } => connections(command).await,
@@ -444,7 +465,45 @@ fn local_token(
     name: &str,
     hours: i64,
 ) -> Result<String> {
-    use agentscm::hub::store::{self, ForgeIdentity, LOCAL_HOST, mint_agent_token};
+    let (store, user) = local_user(database_url, repo, login)?;
+    let (_, secret) =
+        agentscm::hub::store::mint_agent_token(&*store, &user.id, name, repo, hours * 3600)
+            .map_err(map_hub_error)?;
+    Ok(secret.expose().to_owned())
+}
+
+/// How long the link `hub page` prints keeps working.
+const PAGE_LINK_HOURS: i64 = 12;
+
+/// The link to the local page of the Hub at `bind`: a read-only token for `repo`, owned by the
+/// local person `login` as in [`local_token`], in the link's fragment so no server or log sees it.
+fn page_link(database_url: &str, repo: &str, login: &str, bind: SocketAddr) -> Result<String> {
+    if !bind.ip().is_loopback() {
+        return Err(Error::Invalid(
+            "the local page is served only on a loopback address".into(),
+        ));
+    }
+    let (store, user) = local_user(database_url, repo, login)?;
+    let (_, secret, _) = agentscm::hub::store::mint_local_web_read_token(
+        &*store,
+        &user.id,
+        repo,
+        PAGE_LINK_HOURS * 3600,
+    )
+    .map_err(map_hub_error)?;
+    Ok(format!("http://{bind}/local/#token={}", secret.expose()))
+}
+
+/// The existing Hub database at `database_url` and the local person `login` in it, made if new.
+fn local_user(
+    database_url: &str,
+    repo: &str,
+    login: &str,
+) -> Result<(
+    std::sync::Arc<dyn agentscm::hub::store::Store>,
+    agentscm::hub::store::User,
+)> {
+    use agentscm::hub::store::{self, ForgeIdentity, LOCAL_HOST};
     store::validate_repository(repo).map_err(map_hub_error)?;
     let login = login.to_ascii_lowercase();
     let store = store::open_existing(database_url).map_err(map_hub_error)?;
@@ -469,9 +528,7 @@ fn local_token(
     let user = store
         .upsert_user(&identity, &login)
         .map_err(map_hub_error)?;
-    let (_, secret) =
-        mint_agent_token(&*store, &user.id, name, repo, hours * 3600).map_err(map_hub_error)?;
-    Ok(secret.expose().to_owned())
+    Ok((store, user))
 }
 
 pub fn map_hub_error(error: HubError) -> Error {
@@ -2698,6 +2755,34 @@ mod tests {
         };
         store.upsert_user(&forge, "alice").unwrap();
         assert!(local_token(&url, "acme/widgets", "maya", "claude", 1).is_err());
+    }
+
+    #[test]
+    fn a_page_link_holds_a_read_only_token_and_is_refused_on_a_forge_hub() {
+        use agentscm::hub::store::{self, ForgeIdentity, web_read_token_digest};
+        let dir = tempfile::tempdir().unwrap();
+        let url = format!("sqlite://{}", dir.path().join("hub.sqlite").display());
+        let store = store::open(&url).unwrap();
+        let bind: SocketAddr = "127.0.0.1:7332".parse().unwrap();
+        let link = page_link(&url, "acme/widgets", "Maya", bind).unwrap();
+        let secret = link
+            .strip_prefix("http://127.0.0.1:7332/local/#token=")
+            .unwrap();
+        let who = store
+            .authenticate(&web_read_token_digest(secret).unwrap(), unix_now())
+            .unwrap()
+            .unwrap();
+        assert!(who.read_only && who.expires_at <= unix_now() + 12 * 3600);
+        assert_eq!(who.repository, "acme/widgets");
+        let elsewhere: SocketAddr = "192.0.2.1:7332".parse().unwrap();
+        assert!(page_link(&url, "acme/widgets", "maya", elsewhere).is_err());
+        let forge = ForgeIdentity {
+            provider: "github".into(),
+            host: "github.com".into(),
+            user_id: 9,
+        };
+        store.upsert_user(&forge, "alice").unwrap();
+        assert!(page_link(&url, "acme/widgets", "maya", bind).is_err());
     }
 
     #[test]

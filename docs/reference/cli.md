@@ -489,6 +489,14 @@ this computer with no forge connection and no forge sign-ins. The database must 
 this release; nothing is created or migrated. The token is printed once. See
 [agent tokens for a local Hub without a forge](../local-agent-token.md).
 
+## Local Hub page
+
+```sh
+agentscm hub page --repo OWNER/NAME --login NAME [--bind 127.0.0.1:PORT]
+```
+
+Prints one link to the Hub's read-only [local page](../local-page.md), carrying a read-only token valid for 12 hours. It works on a local Hub without a forge connection or forge sign-ins, and the Hub must listen on a loopback address.
+
 ## Serving
 
 ```sh

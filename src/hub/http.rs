@@ -224,6 +224,7 @@ pub async fn serve_with(
         state = state.with_slack(slack);
     }
     let (state, extra) = customize(state)?;
+    let extra = extra.merge(super::local_page::routes_for(config.bind, config.public));
     sync::start(&state).await?;
     if let Err(error) = sync::bootstrap(&state, signin, |name| std::env::var(name).ok()).await {
         crate::hub::error_envelope::log_internal(&error);

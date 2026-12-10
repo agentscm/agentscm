@@ -2292,6 +2292,25 @@ pub fn mint_web_read_token(
     )
 }
 
+/// [`mint_web_read_token`] for a local Hub, whose repository has no forge id.
+pub fn mint_local_web_read_token(
+    store: &dyn Store,
+    owner: &str,
+    repository: &str,
+    ttl_seconds: i64,
+) -> Result<(String, Secret, i64)> {
+    mint(
+        store,
+        owner,
+        "hub-web",
+        repository,
+        None,
+        ttl_seconds,
+        true,
+        web_read_token_digest,
+    )
+}
+
 #[allow(clippy::too_many_arguments)] // private helper with three named wrappers; a parameter struct would only rename them
 fn mint(
     store: &dyn Store,

@@ -38,6 +38,7 @@ pub mod intent;
 pub mod landing;
 mod lead_credential;
 pub mod local_ci_devices;
+pub mod local_page;
 pub mod login;
 pub mod mcp;
 pub mod memory;

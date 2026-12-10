@@ -65,7 +65,7 @@ trust prompts. See the [guided setup](setup-guide.md) for the full flow.
 
 When you run quickstart in a checkout whose GitHub origin belongs to an organization, quickstart asks GitHub to confirm the organization and suggests it as the App owner. A configured App owner takes precedence, and you can change the owner on the setup page. If GitHub cannot confirm the organization, the page uses its configured or personal default.
 
-The managed native Hub serves setup, sign-in and coordination APIs; the self-hosted engine serves no bundled web interface (for the hosted web UI, see [AgentSCM Hosted](https://agentscm.ai)).
+The managed native Hub serves setup, sign-in and coordination APIs; the self-hosted engine serves one [read-only local page](local-page.md) on a loopback Hub and no other web interface (for the full web UI, see [AgentSCM Hosted](https://agentscm.ai)).
 
 To join a Hub that already runs, give its URL. The command signs you in through your browser:
 

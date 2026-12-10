@@ -6,7 +6,7 @@ title: "Messages and continuation notices"
 
 AgentSCM delivers a bounded pointer to a session that already exists. Supported hooks and MCP calls can carry it on the session's next ordinary call. A qualified native background waiter can attempt idle delivery; installing a plugin or creating Work does not establish that the host can wake a chat. Delivery, a queued native turn, recipient acknowledgement and task completion are separate facts.
 
-The local engine does not start replacement conversations, run a model, resume an ordinary closed chat or take over its Work automatically. Closed Work remains available through the existing recovery commands. Human message controls are the Hub's browser-session HTTP routes (`/v1/hub/session/agent-messages`); the self-hosted engine serves no bundled web interface for them (the web UI is part of [AgentSCM Hosted](https://agentscm.ai)).
+The local engine does not start replacement conversations, run a model, resume an ordinary closed chat or take over its Work automatically. Closed Work remains available through the existing recovery commands. Human message controls are the Hub's browser-session HTTP routes (`/v1/hub/session/agent-messages`); the self-hosted engine's [read-only local page](local-page.md) has no message controls (the web UI is part of [AgentSCM Hosted](https://agentscm.ai)).
 
 ## Human messages and consent
 

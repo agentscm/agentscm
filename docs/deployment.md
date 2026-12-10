@@ -95,7 +95,7 @@ cargo build --release --locked
 ./target/release/agentscm --data-dir /srv/agentscm serve --bind 127.0.0.1:7331
 ```
 
-The `serve` command serves a read-only JSON API under `/v1/*` plus `/health`, and the self-hosted engine serves no bundled web interface (`agentscm hub serve` serves APIs only; the web UI is part of [AgentSCM Hosted](https://agentscm.ai)).
+The `serve` command serves a read-only JSON API under `/v1/*` plus `/health`, and the self-hosted engine serves one [read-only local page](local-page.md) at `/local/` only when the Hub binds a loopback address without `--public` (`agentscm hub serve` serves APIs and that page; the full web UI is part of [AgentSCM Hosted](https://agentscm.ai)).
 
 The loopback default keeps the unauthenticated API local. `serve` refuses a non-loopback `--bind` unless you also pass `--public`, as `hub serve` does. With `--public`, source reads are exposed to that network, so the service needs an operator-managed authenticated proxy and transport security. The CLI remains available while the service runs. SQLite serializes authority writes; run administrative CLI commands against local durable storage.
 

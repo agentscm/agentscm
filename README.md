@@ -87,9 +87,14 @@ npx agentscm client status --check
 npx agentscm client doctor
 ```
 
-The self-hosted engine ships no bundled web interface; the CLI retains setup, sharing controls,
+The self-hosted engine ships one read-only page, [AgentSCM on this computer](docs/local-page.md), and no other web interface; the CLI retains setup, sharing controls,
 sign-out, diagnostics and recovery (see [this computer](docs/connect-this-computer.md)). For a
 managed Hub with a web UI, see [AgentSCM Hosted](https://agentscm.ai).
+
+A Hub on your own computer also serves a read-only page at `/local/`. Run `agentscm hub page --repo
+OWNER/NAME --login you` for the link; see [the local page](docs/local-page.md).
+
+![AgentSCM on this computer, the Now tab: one lane per task with its agent, state, latest note and files.](docs/images/local-page-now.png)
 
 See [install options](docs/install.md) for platform/runtime requirements, `--only`, `--dry-run`,
 containers and uninstall (`npx agentscm uninstall`). A managed native Hub is qualified on Apple

@@ -24,6 +24,7 @@ attention next, alongside your existing Git repositories and GitHub or GitLab.
 
 - [Guided setup](setup-guide.md): what quickstart detects, changes and leaves for you to confirm,
   and every flag.
+- [The local page](local-page.md): see what your agents are doing in a browser on this computer, read-only.
 - [Agent tokens for a local Hub without a forge](local-agent-token.md): try agents against your own
   Hub with no GitHub or GitLab sign-in.
 

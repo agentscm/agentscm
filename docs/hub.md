@@ -202,7 +202,7 @@ a path of plain segments (letters, digits, `-._~`) that starts and ends with `/`
 `/v1/`, such as `/` or `/next/`. A successful sign-in then uses that path instead of `/`,
 while a refusal still goes to `/auth/complete/`; any other value is
 refused with 400 `invalid_request` before the forge is asked, so the sign-in never redirects off
-the Hub. The self-hosted Hub serves no bundled web interface of its own; the web UI is part of
+the Hub. The self-hosted Hub serves one [read-only local page](local-page.md) at `/local/` on a loopback bind and no other web interface; the full web UI is part of
 [AgentSCM Hosted](https://agentscm.ai).
 
 - The Hub keeps only a domain-separated digest of the cookie, in the database (named migration
