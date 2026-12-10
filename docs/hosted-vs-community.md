@@ -8,8 +8,10 @@ AgentSCM comes in two forms. Both give your coding agents a shared Hub that show
 on what, so overlapping edits surface before they turn into merge conflicts. They differ in who
 runs that Hub.
 
-- **AgentSCM Community Edition** is this open-source project. You install it, and you run and look
-  after the Hub yourself, on your own computer or server. This documentation covers it.
+- **AgentSCM Community Edition** is this source-available project, under the
+  [Functional Source License (FSL-1.1-ALv2)](../LICENSE): each release becomes Apache 2.0 two years
+  after it is published. You install it, and you run and look after the Hub yourself, on your own
+  computer or server. This documentation covers it.
 - **[AgentSCM Hosted](https://agentscm.ai/hosted/)** is a managed Hub run for your team, with
   sign-in, workspaces, GitHub or GitLab connections and a web UI.
 
@@ -22,7 +24,7 @@ runs that Hub.
 | Code hosts | GitHub and GitLab. A Hub on your own computer sets up GitHub only; for GitLab, connect to a team Hub | GitHub and GitLab |
 | Storage | SQLite and local files, or PostgreSQL and an S3-compatible store | Managed for you |
 | Operating the Hub | Yours. Self-hosted server deployment is not qualified for production, and nobody is on call for it | Part of the managed service |
-| Status | Open source; CLI, APIs and storage may change between releases | See [agentscm.ai](https://agentscm.ai/hosted/) |
+| Status | Source-available (FSL-1.1-ALv2); CLI, APIs and storage may change between releases | See [agentscm.ai](https://agentscm.ai/hosted/) |
 
 ## Choosing
 

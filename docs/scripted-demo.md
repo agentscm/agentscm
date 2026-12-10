@@ -19,8 +19,9 @@ The command starts a temporary Hub on this computer and prints each scripted ste
 your terminal.
 
 Three simulated agents start work on files from your repository. When one of them goes to edit a
-file another agent is already working on, AgentSCM refuses that edit once and says who holds the
-file. The agent's retry goes through. The terminal also shows the scripted handoff and request latency.
+file another agent is already working on, AgentSCM lets the edit through and sends it a one-time
+note saying who holds the file. Its next edit to that file goes through silently. The terminal
+also shows the scripted handoff and request latency.
 
 Press Ctrl-C to stop. The temporary Hub and its data are removed.
 

@@ -35,7 +35,18 @@ npx agentscm demo
 
 This starts a temporary local Hub, simulates three agents through its real hook endpoint and
 prints the results in your terminal. No account, Docker or forge is required; nothing is written to your
-repository. The agents and decisions are scripted. Press Ctrl-C to stop. The
+repository. The agents and decisions are scripted. Its output looks like this, with your own file names:
+
+```text
+1. demo-alex (claude-code) starts "Refactor error handling in a.txt" and edits a.txt and b.txt.
+2. demo-riley (codex) starts "Add tests for c.rs" and edits src/c.rs; no conflict.
+3. demo-sam (claude-code) starts "Update docs for a.txt" and edits a.txt. The hub lets it through with a one-time note.
+4. demo-sam edits the same file again. Already noted: silent, let through.
+5. demo-riley (codex) asks demo-alex's agent to hand over b.txt (experimental), and demo-alex hands it over; demo-riley's edit passes.
+Hook latency: 3.0 ms median (1.8-12.0 ms over 9 calls); hub counted 0 refused, 0 repeated, p95 10 ms
+```
+
+ Press Ctrl-C to stop. The
 [demo guide](docs/scripted-demo.md) covers prerequisites and limits.
 
 ### Connect your agents

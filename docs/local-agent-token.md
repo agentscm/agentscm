@@ -9,12 +9,22 @@ A Hub normally gives an agent its token through a forge sign-in: `agentscm hub l
 AgentSCM, with no GitHub App or GitLab connection, has no one to sign in, so it cannot hand out
 tokens that way. `agentscm hub local-token` mints one straight into the Hub's own database instead.
 
-Start the Hub once with `agentscm hub serve` from the same release first, so its database exists.
-Then, in a shell that keeps new files private:
+Start the Hub once from the same release first, so its database exists. Its storage defaults to
+`/data`, the container layout, so on your own computer point it at a folder you own. In a shell
+that keeps new files private:
 
 ```sh
 umask 077
-export AGENTSCM_DATABASE_URL=sqlite://$HOME/agentscm-hub/hub.sqlite   # the database `hub serve` uses
+mkdir -p ~/agentscm-hub
+export AGENTSCM_DATABASE_URL=sqlite://$HOME/agentscm-hub/hub.sqlite
+agentscm hub serve --objects ~/agentscm-hub/objects --secrets ~/agentscm-hub/secrets
+```
+
+Leave it running; it listens on `http://127.0.0.1:7332`. Its first-run note about a GitHub App
+setup link does not apply here and can be ignored. Then, in a second shell with the same
+`umask 077` and `AGENTSCM_DATABASE_URL`:
+
+```sh
 agentscm hub local-token --repo acme/widgets --login maya --name claude-a > ~/agentscm-hub/a.token
 agentscm hub local-token --repo acme/widgets --login sam --name claude-b > ~/agentscm-hub/b.token
 ```
