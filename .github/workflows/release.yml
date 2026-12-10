@@ -298,6 +298,8 @@ jobs:
     if: ${{ github.repository_id == '1423506417' && github.repository_owner_id == '326639785' && !github.event.repository.private }}
     runs-on: ubuntu-latest
     timeout-minutes: 10
+    # Holds RELEASE_SIGNING_KEY; the environment only deploys from `v*` tags.
+    environment: release-signing
     permissions:
       contents: read
       id-token: write
@@ -320,6 +322,11 @@ jobs:
       # release and npm jobs both take it from this artifact, never from the release assets.
       - name: Write SHA256SUMS
         run: (cd dist && sha256sum agentscm-* > SHA256SUMS)
+      - name: Sign SHA256SUMS
+        env:
+          VERSION: ${{ needs.image.outputs.version }}
+          RELEASE_SIGNING_KEY: ${{ secrets.RELEASE_SIGNING_KEY }}
+        run: node .github/sign-release-sums.js
       - uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
         with:
           subject-path: dist/*
@@ -367,11 +374,11 @@ jobs:
           if gh release view "$TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
             # A previous attempt created the release; attach only qualified artifacts.
             gh release upload "$TAG" --repo "$GITHUB_REPOSITORY" --clobber \
-              dist/agentscm-* dist/SHA256SUMS dist/install.sh LICENSE NOTICE THIRD_PARTY_NOTICES.md
+              dist/agentscm-* dist/SHA256SUMS dist/SHA256SUMS.sig dist/install.sh LICENSE NOTICE THIRD_PARTY_NOTICES.md
             gh release edit "$TAG" --repo "$GITHUB_REPOSITORY" --notes-file notes.md "${release_flags[@]}"
           else
             gh release create "$TAG" --repo "$GITHUB_REPOSITORY" --title "$TAG" --notes-file notes.md "${release_flags[@]}" --verify-tag \
-              dist/agentscm-* dist/SHA256SUMS dist/install.sh LICENSE NOTICE THIRD_PARTY_NOTICES.md
+              dist/agentscm-* dist/SHA256SUMS dist/SHA256SUMS.sig dist/install.sh LICENSE NOTICE THIRD_PARTY_NOTICES.md
           fi
 
   npm:

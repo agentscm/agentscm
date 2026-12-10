@@ -6648,3 +6648,128 @@ fn docker_slack_quiesce_removes_legacy_counterbranch_labeled_helper() {
     );
     assert!(machine.home.path().join("legacy-helper-removed").exists());
 }
+
+#[test]
+fn client_service_auto_update_cli_persists_opt_out_and_surfaces_in_status() {
+    let machine = Machine::new();
+    let repo = machine.repo();
+
+    let initial = machine.run(
+        repo.path(),
+        &["--no-telemetry", "client", "service", "status"],
+    );
+    assert!(initial.status.success(), "{initial:?}");
+    let initial_json: Value = serde_json::from_slice(&initial.stdout).unwrap();
+    assert_eq!(initial_json["auto_update"]["enabled"], json!(true));
+    assert_eq!(initial_json["auto_update"]["managed_versions"], json!([]));
+
+    let off = machine.run(
+        repo.path(),
+        &["--no-telemetry", "client", "service", "auto-update", "off"],
+    );
+    assert!(off.status.success(), "{off:?}");
+    let off_json: Value = serde_json::from_slice(&off.stdout).unwrap();
+    assert_eq!(off_json["enabled"], json!(false));
+    assert_eq!(off_json["last_result"], json!("disabled"));
+
+    let status = machine.run(
+        repo.path(),
+        &["--no-telemetry", "client", "service", "status"],
+    );
+    assert!(status.status.success(), "{status:?}");
+    let status_json: Value = serde_json::from_slice(&status.stdout).unwrap();
+    assert_eq!(status_json["auto_update"]["enabled"], json!(false));
+    assert_eq!(status_json["auto_update"]["last_result"], json!("disabled"));
+
+    let on = machine.run(
+        repo.path(),
+        &["--no-telemetry", "client", "service", "auto-update", "on"],
+    );
+    assert!(on.status.success(), "{on:?}");
+    let on_json: Value = serde_json::from_slice(&on.stdout).unwrap();
+    assert_eq!(on_json["enabled"], json!(true));
+    assert!(on_json["last_result"].is_null(), "{on_json}");
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn client_service_handoff_flag_preserves_stopped_preference_and_hands_off_running_resident() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let stopped = client_service_legacy_fixture(false, false, true);
+    let stopped_repo = stopped.machine.repo();
+    let stopped_handoff_label =
+        stopped
+            .current_label
+            .replacen("dev.agentscm.client.", "dev.agentscm.client-update.", 1);
+    let stopped_handoff_plist = stopped
+        .current_plist
+        .with_file_name(format!("{stopped_handoff_label}.plist"));
+    std::fs::write(&stopped_handoff_plist, b"<plist/>").unwrap();
+    std::fs::set_permissions(
+        &stopped_handoff_plist,
+        std::fs::Permissions::from_mode(0o600),
+    )
+    .unwrap();
+
+    let stopped_out = stopped.machine.run(
+        stopped_repo.path(),
+        &["--no-telemetry", "client", "service", "start", "--handoff"],
+    );
+    assert!(stopped_out.status.success(), "{stopped_out:?}");
+    let stopped_calls = std::fs::read_to_string(stopped.machine.home.path().join("launchctl.log"))
+        .unwrap_or_default();
+    assert!(
+        !stopped_calls.contains("bootstrap "),
+        "stopped resident must not start on handoff: {stopped_calls}"
+    );
+    let stopped_receipt: Value =
+        serde_json::from_slice(&std::fs::read(&stopped.receipt_path).unwrap()).unwrap();
+    assert_eq!(stopped_receipt["desired_running"], json!(false));
+    assert_eq!(stopped_receipt["label"], json!(stopped.legacy_label));
+    assert!(!stopped_handoff_plist.exists());
+
+    let running = client_service_legacy_fixture(true, true, true);
+    let running_repo = running.machine.repo();
+    let running_handoff_label =
+        running
+            .current_label
+            .replacen("dev.agentscm.client.", "dev.agentscm.client-update.", 1);
+    let running_handoff_plist = running
+        .current_plist
+        .with_file_name(format!("{running_handoff_label}.plist"));
+    std::fs::write(&running_handoff_plist, b"<plist/>").unwrap();
+    std::fs::set_permissions(
+        &running_handoff_plist,
+        std::fs::Permissions::from_mode(0o600),
+    )
+    .unwrap();
+
+    let running_out = running.machine.run(
+        running_repo.path(),
+        &["--no-telemetry", "client", "service", "start", "--handoff"],
+    );
+    assert!(running_out.status.success(), "{running_out:?}");
+    let running_calls =
+        std::fs::read_to_string(running.machine.home.path().join("launchctl.log")).unwrap();
+    assert!(
+        running_calls.contains("bootout gui/") && running_calls.contains(&running.legacy_label),
+        "{running_calls}"
+    );
+    assert!(
+        running_calls.contains("bootstrap ")
+            && running_calls.contains(&running.current_plist.display().to_string()),
+        "{running_calls}"
+    );
+    let running_receipt: Value =
+        serde_json::from_slice(&std::fs::read(&running.receipt_path).unwrap()).unwrap();
+    assert_eq!(running_receipt["label"], json!(running.current_label));
+    assert_eq!(running_receipt["desired_running"], json!(true));
+    assert!(!running_handoff_plist.exists());
+
+    let stop = running.machine.run(
+        running_repo.path(),
+        &["--no-telemetry", "client", "service", "stop"],
+    );
+    assert!(stop.status.success(), "{stop:?}");
+}

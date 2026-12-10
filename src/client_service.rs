@@ -1,5 +1,7 @@
 //! The existing native executable's optional per-user resident lifecycle; no listener or model.
 
+#[cfg(target_os = "macos")]
+use std::collections::BTreeSet;
 use std::fs::{File, OpenOptions, TryLockError};
 use std::io::Read;
 use std::path::{Path, PathBuf};
@@ -19,16 +21,34 @@ const RECORD_LIMIT: u64 = 32 * 1024;
 const START_WAIT: Duration = Duration::from_secs(10);
 const CONTROL_WAIT: Duration = Duration::from_secs(10);
 const LABEL_PREFIX: &str = "dev.agentscm.client.";
+const HANDOFF_LABEL_PREFIX: &str = "dev.agentscm.client-update.";
 const LEGACY_LABEL_PREFIX: &str = "com.counterbranch.agentscm.client.";
+
+#[derive(Debug, Subcommand)]
+pub enum AutoUpdateCommand {
+    /// Enable automatic release checks and updates for the macOS resident.
+    On,
+    /// Disable automatic release updates and persist the preference.
+    Off,
+}
 
 #[derive(Debug, Subcommand)]
 pub enum ServiceCommand {
     /// Enable and start this installed native engine's resident.
-    Start,
+    Start {
+        /// Hand off an active auto-updated resident without changing a stopped preference.
+        #[arg(long, hide = true)]
+        handoff: bool,
+    },
     /// Stop the resident and keep it stopped across setup, updates and login.
     Stop,
     /// Print resident lifecycle and version coverage as JSON.
     Status,
+    /// Enable or disable automatic resident release updates.
+    AutoUpdate {
+        #[command(subcommand)]
+        command: AutoUpdateCommand,
+    },
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
@@ -50,6 +70,7 @@ pub(crate) struct Status {
     pub(crate) update_pending: bool,
     pub(crate) recovery_pending: bool,
     pub(crate) stale_mcp_proxies: Option<Vec<StaleMcpProxy>>,
+    pub(crate) auto_update: Option<crate::client_update::State>,
 }
 
 #[derive(Debug, Serialize)]
@@ -99,6 +120,8 @@ struct Paths {
     dir: PathBuf,
     plist: PathBuf,
     label: String,
+    handoff_plist: PathBuf,
+    handoff_label: String,
     legacy_plist: PathBuf,
     legacy_label: String,
 }
@@ -116,15 +139,18 @@ impl Paths {
         }
         let suffix = &sha_hex(config.as_os_str().as_encoded_bytes())[..16];
         let label = format!("{LABEL_PREFIX}{suffix}");
+        let handoff_label = format!("{HANDOFF_LABEL_PREFIX}{suffix}");
         let legacy_label = format!("{LEGACY_LABEL_PREFIX}{suffix}");
         let launch_agents = home.join("Library/LaunchAgents");
         Ok(Self {
             dir: config.join("agentscm/client-service"),
             plist: launch_agents.join(format!("{label}.plist")),
+            handoff_plist: launch_agents.join(format!("{handoff_label}.plist")),
             legacy_plist: launch_agents.join(format!("{legacy_label}.plist")),
             config,
             home,
             label,
+            handoff_label,
             legacy_label,
         })
     }
@@ -243,7 +269,7 @@ fn private_file(path: &Path, create: bool) -> Result<Option<File>> {
     Ok(Some(file))
 }
 
-fn read<T: for<'de> Deserialize<'de>>(path: &Path) -> Result<Option<T>> {
+pub(crate) fn read<T: for<'de> Deserialize<'de>>(path: &Path) -> Result<Option<T>> {
     let Some(file) = private_file(path, false)? else {
         return Ok(None);
     };
@@ -301,7 +327,7 @@ fn hex(value: &str, len: usize) -> bool {
             .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
 }
 
-fn executable_hash(path: &Path) -> Result<String> {
+pub(crate) fn executable_hash(path: &Path) -> Result<String> {
     let mut options = OpenOptions::new();
     options.read(true);
     #[cfg(unix)]
@@ -372,6 +398,126 @@ fn plist(paths: &Paths, saved: &Receipt) -> String {
         xml(&paths.config.display().to_string()),
         xml(&paths.home.display().to_string())
     )
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn handoff_plist_xml(paths: &Paths, executable: &Path) -> String {
+    format!(
+        "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n<plist version=\"1.0\"><dict>\n<key>Label</key><string>{}</string>\n<key>ProgramArguments</key><array><string>{}</string><string>--no-telemetry</string><string>client</string><string>service</string><string>start</string><string>--handoff</string></array>\n<key>EnvironmentVariables</key><dict><key>XDG_CONFIG_HOME</key><string>{}</string><key>HOME</key><string>{}</string></dict>\n<key>RunAtLoad</key><true/>\n<key>KeepAlive</key><false/>\n<key>ProcessType</key><string>Background</string>\n<key>StandardOutPath</key><string>/dev/null</string>\n<key>StandardErrorPath</key><string>/dev/null</string>\n</dict></plist>\n",
+        xml(&paths.handoff_label),
+        xml(&executable.display().to_string()),
+        xml(&paths.config.display().to_string()),
+        xml(&paths.home.display().to_string())
+    )
+}
+
+fn remove_file_if_present(path: &Path) -> Result<()> {
+    match std::fs::remove_file(path) {
+        Ok(()) => Ok(()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(error.into()),
+    }
+}
+
+fn cleanup_handoff_agent(paths: &Paths) -> Result<()> {
+    if paths.handoff_plist.symlink_metadata().is_ok() {
+        let _ = private_file(&paths.handoff_plist, false)?
+            .ok_or_else(|| invalid("resident handoff plist is missing"))?;
+    }
+    let output = manager(&["print", &target(&paths.handoff_label)?])?;
+    if output.timed_out || output.truncated || output.incomplete || !output.stdout_valid_utf8 {
+        return Err(invalid(
+            "resident handoff service status is incomplete; no service was altered",
+        ));
+    }
+    let expected_path = paths.handoff_plist.to_string_lossy();
+    if output.success {
+        let loaded_path = output
+            .stdout
+            .lines()
+            .find_map(|line| line.trim().strip_prefix("path = "));
+        if loaded_path != Some(expected_path.as_ref()) {
+            return Err(invalid(
+                "loaded handoff service identity differs; refusing to unload",
+            ));
+        }
+        let _ = manager(&["bootout", &target(&paths.handoff_label)?])?;
+    } else if output.code != Some(113)
+        || !output.stderr.contains(&format!(
+            "Could not find service \"{}\"",
+            paths.handoff_label
+        ))
+    {
+        return Err(invalid(
+            "resident handoff service status is unknown; refusing to remove",
+        ));
+    }
+    if paths.handoff_plist.symlink_metadata().is_ok() {
+        let _ = private_file(&paths.handoff_plist, false)?
+            .ok_or_else(|| invalid("resident handoff plist is missing"))?;
+        remove_file_if_present(&paths.handoff_plist)?;
+    }
+    Ok(())
+}
+
+/// Schedule a detached one-shot LaunchAgent to run `<new_executable> client service start --handoff`.
+/// Only schedules when an installed, desired-running resident receipt is present and no handoff is pending.
+#[cfg(target_os = "macos")]
+pub(crate) fn schedule_self_handoff(new_executable: &Path, expected_sha256: &str) -> Result<bool> {
+    let _lease = acquire_lease()?;
+    let paths = Paths::new()?;
+    if paths.pending().try_exists()? {
+        return Err(invalid(
+            "resident handoff already pending; skipping update handoff",
+        ));
+    }
+    let Some(saved) = receipt(&paths)? else {
+        return Ok(false);
+    };
+    if !saved.installed || !saved.desired_running {
+        return Ok(false);
+    }
+    let candidate = new_executable.canonicalize()?;
+    if saved.executable == candidate {
+        return Ok(false);
+    }
+    if executable_hash(&candidate)? != expected_sha256 {
+        return Err(invalid(
+            "updated resident executable checksum changed before handoff",
+        ));
+    }
+    cleanup_handoff_agent(&paths)?;
+    directory(
+        paths
+            .handoff_plist
+            .parent()
+            .ok_or_else(|| invalid("LaunchAgents parent missing"))?,
+        false,
+    )?;
+    crate::hub_cli::write_private(&paths.handoff_plist, &handoff_plist_xml(&paths, &candidate))?;
+    start_loaded(&paths.handoff_label, &paths.handoff_plist)?;
+    Ok(true)
+}
+
+/// Canonical executables referenced by active/pending resident records, plus whether a handoff is pending.
+#[cfg(target_os = "macos")]
+pub(crate) fn resident_protection() -> Result<(BTreeSet<PathBuf>, bool)> {
+    let paths = Paths::new()?;
+    let mut protected = BTreeSet::new();
+    let pending_exists = paths.pending().try_exists()?;
+    if let Some(saved) = receipt(&paths)? {
+        protected.insert(saved.executable);
+    }
+    if let Some(run) = running(&paths)? {
+        protected.insert(run.executable);
+    }
+    if pending_exists && let Some(pending) = read::<Pending>(&paths.pending())? {
+        if let Some(prev) = pending.previous {
+            protected.insert(prev.executable);
+        }
+        protected.insert(pending.candidate.executable);
+    }
+    Ok((protected, pending_exists))
 }
 
 fn manager(args: &[&str]) -> Result<crate::quickstart::process::Output> {
@@ -644,7 +790,7 @@ pub(crate) async fn setup(program: &Path) -> Result<SetupOutcome> {
             running: false,
         });
     }
-    setup_inner(program, None).await
+    setup_inner(program, None, true).await
 }
 
 /// Existing stopped/recovery records also require an explicit installer handoff, never recreation.
@@ -732,10 +878,17 @@ async fn apply_handoff(
     Ok(())
 }
 
-async fn setup_inner(program: &Path, desired: Option<bool>) -> Result<SetupOutcome> {
+async fn setup_inner(
+    program: &Path,
+    desired: Option<bool>,
+    clean_handoff: bool,
+) -> Result<SetupOutcome> {
     let paths = Paths::new()?;
     paths.ensure()?;
     recover(&paths).await?;
+    if clean_handoff {
+        cleanup_handoff_agent(&paths)?;
+    }
     let previous = receipt(&paths)?;
     if let Some(saved) = previous.as_ref().filter(|saved| !saved.installed)
         && saved.plist.try_exists()?
@@ -886,13 +1039,24 @@ pub(crate) fn status() -> Result<Status> {
         running_version: running.map(|run| run.version),
         recovery_pending: paths.pending().try_exists()?,
         stale_mcp_proxies,
+        auto_update: crate::client_update::load_state(&paths.config).ok(),
     })
 }
 
 pub(crate) async fn run(command: ServiceCommand) -> Result<()> {
-    if matches!(command, ServiceCommand::Status) {
-        println!("{}", serde_json::to_string(&status()?)?);
-        return Ok(());
+    match command {
+        ServiceCommand::Status => {
+            println!("{}", serde_json::to_string(&status()?)?);
+            return Ok(());
+        }
+        ServiceCommand::AutoUpdate { command } => {
+            let paths = Paths::new()?;
+            let enabled = matches!(command, AutoUpdateCommand::On);
+            let view = crate::client_update::set_enabled(&paths.config, enabled)?;
+            println!("{}", serde_json::to_string(&view)?);
+            return Ok(());
+        }
+        _ => {}
     }
     if !cfg!(target_os = "macos") {
         return Err(invalid(
@@ -901,8 +1065,33 @@ pub(crate) async fn run(command: ServiceCommand) -> Result<()> {
     }
     let _installer = acquire_lease()?;
     match command {
-        ServiceCommand::Start => {
-            setup_inner(&std::env::current_exe()?, Some(true)).await?;
+        ServiceCommand::Start { handoff } => {
+            if handoff {
+                let paths = Paths::new()?;
+                let finish = async {
+                    recover(&paths).await?;
+                    let Some(saved) = receipt(&paths)? else {
+                        return Ok(());
+                    };
+                    if !saved.installed || !saved.desired_running {
+                        return Ok(());
+                    }
+                    setup_inner(&std::env::current_exe()?, None, false).await?;
+                    Ok::<(), Error>(())
+                }
+                .await;
+                if paths.handoff_plist.symlink_metadata().is_ok()
+                    && private_file(&paths.handoff_plist, false)
+                        .ok()
+                        .flatten()
+                        .is_some()
+                {
+                    let _ = remove_file_if_present(&paths.handoff_plist);
+                }
+                finish?;
+            } else {
+                setup_inner(&std::env::current_exe()?, Some(true), true).await?;
+            }
         }
         ServiceCommand::Stop => {
             let paths = Paths::new()?;
@@ -911,6 +1100,8 @@ pub(crate) async fn run(command: ServiceCommand) -> Result<()> {
                 if saved.installed {
                     check_files(&paths, &saved)?;
                 }
+                // Best effort: the handoff re-checks desired_running, so it must not block recording a stop.
+                let _ = cleanup_handoff_agent(&paths);
                 if saved.installed && paths.matches_legacy(&saved.label, &saved.plist) {
                     if paths.plist.try_exists()? {
                         return Err(invalid(
@@ -941,9 +1132,11 @@ pub(crate) async fn run(command: ServiceCommand) -> Result<()> {
                     write(&paths.receipt(), &saved)?;
                     stop_loaded(&saved.label, &saved.plist, &[&saved])?;
                 }
+            } else if paths.handoff_plist.symlink_metadata().is_ok() {
+                cleanup_handoff_agent(&paths)?;
             }
         }
-        ServiceCommand::Status => unreachable!(),
+        ServiceCommand::Status | ServiceCommand::AutoUpdate { .. } => unreachable!(),
     }
     println!("{}", serde_json::to_string(&status()?)?);
     Ok(())
@@ -957,6 +1150,9 @@ pub(crate) async fn uninstall() -> Result<()> {
     let paths = Paths::new()?;
     recover(&paths).await?;
     let Some(mut saved) = receipt(&paths)? else {
+        if paths.handoff_plist.symlink_metadata().is_ok() {
+            cleanup_handoff_agent(&paths)?;
+        }
         return Ok(());
     };
     if !saved.installed {
@@ -969,9 +1165,13 @@ pub(crate) async fn uninstall() -> Result<()> {
             }
             std::fs::remove_file(&saved.plist)?;
         }
+        if paths.handoff_plist.symlink_metadata().is_ok() {
+            cleanup_handoff_agent(&paths)?;
+        }
         return Ok(());
     }
     check_files(&paths, &saved)?;
+    let _ = cleanup_handoff_agent(&paths); // best effort, see Stop
     saved.desired_running = false;
     write(&paths.receipt(), &saved)?;
     stop_loaded(&saved.label, &saved.plist, &[&saved])?;
@@ -1110,6 +1310,8 @@ mod tests {
                 dir: config.join("agentscm/client-service"),
                 plist: launch_agents.join(format!("{label}.plist")),
                 label,
+                handoff_plist: launch_agents.join("dev.agentscm.client-update.fixture.plist"),
+                handoff_label: "dev.agentscm.client-update.fixture".to_owned(),
                 legacy_plist: launch_agents.join(format!("{legacy_label}.plist")),
                 legacy_label,
                 config,
@@ -1382,5 +1584,28 @@ mod tests {
             assert!(crate::quickstart::binary::install(&bin, &replacement, version).is_err());
             assert_eq!(std::fs::read(executable).unwrap(), b"previous resident");
         });
+    }
+
+    #[test]
+    fn handoff_plist_xml_uses_run_at_load_without_keep_alive() {
+        let fixture = Fixture::new(true);
+        let body = handoff_plist_xml(&fixture.paths, &fixture.executable);
+        assert!(body.contains(&format!(
+            "<key>Label</key><string>{}</string>",
+            xml(&fixture.paths.handoff_label)
+        )));
+        assert!(body.contains("<string>client</string><string>service</string><string>start</string><string>--handoff</string>"));
+        assert!(body.contains("<key>RunAtLoad</key><true/>"));
+        assert!(body.contains("<key>KeepAlive</key><false/>"));
+        assert!(!body.contains("<key>SuccessfulExit</key>"));
+        for forbidden in [
+            "--front-door",
+            "--resume",
+            "token",
+            "hub</string>",
+            "socket",
+        ] {
+            assert!(!body.contains(forbidden), "{forbidden}");
+        }
     }
 }

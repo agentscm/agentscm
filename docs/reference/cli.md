@@ -460,6 +460,7 @@ agentscm client doctor
 agentscm client service start
 agentscm client service stop
 agentscm client service status
+agentscm client service auto-update <on|off>
 agentscm client run
 ```
 
@@ -467,12 +468,15 @@ agentscm client run
 and setup/update; only an explicit `start` enables it again. `status` separates invoked, installed
 and running versions, lists running `client mcp` proxies older than the installed binary
 (`stale_mcp_proxies`, or `null` when no installed binary exists or process inspection is
-unavailable, such as on Windows), and reports retained handoff recovery. The ordinary client status adds bounded
-pending/stalled journal coverage. `run` is the explicit Unix foreground maintenance loop; it runs
-no model, starts no agent and exposes no listener. Linux managed startup is not implemented;
-Windows retains next-call hooks/MCP behavior. Native hook waiters remain the transport for notices,
-and receipt acknowledgement remains an operation of the actual recipient. See
-[computer controls](../connect-this-computer.md) for setup/update and cleanup limits.
+unavailable, such as on Windows), reports `auto_update` state, and reports retained handoff
+recovery. `auto-update <on|off>` persists opt-out in the client-service `auto-update.json` state
+file; on non-macOS hosts the preference is stored and reported, and background release updates stay
+inactive. The ordinary client
+status adds bounded pending/stalled journal coverage. `run` is the explicit Unix foreground
+maintenance loop; it runs no model, starts no agent and exposes no listener. Linux managed startup
+is not implemented; Windows retains next-call hooks/MCP behavior. Native hook waiters remain the
+transport for notices, and receipt acknowledgement remains an operation of the actual recipient.
+See [computer controls](../connect-this-computer.md) for setup/update, auto-update and cleanup limits.
 
 ```sh
 agentscm init-repo [--agents claude,codex,cursor,copilot,gemini] [--hub-url URL] [--yes]

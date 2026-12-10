@@ -31,6 +31,9 @@ src/client_mcp.rs let message = serde_json::from_slice(&line)?;
 src/client_mcp.rs let message = serde_json::from_slice::<Value>(&line).ok();
 src/client_mcp.rs let message: Value = match serde_json::from_slice(&line) {
 
+# src/client_update.rs: the local quickstart.json manifest
+src/client_update.rs let manifest = serde_json::from_slice::<Manifest>(&bytes)
+
 # src/continuity.rs: rows of the local continuity database
 src/continuity.rs .map(|s| serde_json::from_str(&s).map_err(Error::from))
 src/continuity.rs serde_json::from_str(&body.ok_or_else(|| Error::NotFound("continuity task".into()))?)?;

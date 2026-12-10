@@ -58,7 +58,11 @@ pub(crate) fn path() -> Result<PathBuf> {
 /// A process-wide quickstart/uninstall lease. The stable lock file is deliberately outside every
 /// recorded install target and survives uninstall, so concurrent processes always lock one inode.
 pub(crate) fn acquire_lease() -> Result<Lease> {
-    let lock = path()?.with_file_name("quickstart.lock");
+    acquire_lease_in(&config_dir()?)
+}
+
+pub(crate) fn acquire_lease_in(config: &Path) -> Result<Lease> {
+    let lock = config.join("agentscm").join("quickstart.lock");
     let directory = lock
         .parent()
         .ok_or_else(|| Error::Invalid("quickstart lock has no parent directory".into()))?;

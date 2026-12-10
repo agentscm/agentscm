@@ -844,9 +844,17 @@ pub(crate) async fn run() -> Result<()> {
         return Ok(());
     };
     let config = crate::hub_cli::config_dir()?;
+    crate::client_update::prune_on_startup();
     while guard.is_current()? {
+        crate::client_update::maybe_check_and_update().await;
+        if !guard.is_current()? {
+            break;
+        }
         if cycle(&config).await.is_err() {
             eprintln!("AgentSCM: local cooperation coverage is unknown; pending reports retained.");
+        }
+        if !guard.is_current()? {
+            break;
         }
         tokio::select! {_=tokio::time::sleep(Duration::from_secs(30))=>{},_=tokio::signal::ctrl_c()=>break,}
     }

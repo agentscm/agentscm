@@ -20,6 +20,7 @@ mod client_session;
 #[cfg(unix)]
 mod client_setup;
 mod client_status;
+mod client_update;
 #[cfg(unix)]
 mod continuity_cli;
 #[cfg(unix)]
