@@ -107,7 +107,9 @@ Merge order (1 branch needs a new head):
 - A branch whose tip already conflicts with the base needs a new head whatever the order.
 - Among the other branches, it finds the fewest that must get a new head so that every
   conflicting pair has one. If everything else merges first, each of them needs one new
-  head, made just before its own merge. Ties go to the branch whose name sorts later.
+  head, made just before its own merge. Ties follow the [landing order](#landing-order):
+  locally that is the branch whose oldest commit is older (author date, which a rebase keeps),
+  then the name that sorts first, keeps its head.
 - JSON adds `merge_order`: `complete`, `merge_first` (branch ids), and `new_head_first`
   (each with `conflicts_with` and `base_conflicted_paths`). Without `--merge-order` there is
   no `merge_order` key.
@@ -129,6 +131,37 @@ gh pr list --json headRefName,isCrossRepository \
   --jq '.[] | select(.isCrossRepository | not) | "origin/" + .headRefName' |
   xargs agentscm collisions --merge-order --refs
 ```
+
+## Landing order
+
+When two pieces of in-flight work really conflict, one should land first and the other should
+rebase or merge the base after it lands, rather than both repairing the same conflict. One rule
+decides which, everywhere AgentSCM gives an order:
+
+1. the work whose branch already has an open pull request (drafts count);
+2. otherwise, Work that is finished or handed over;
+3. otherwise, the work that started first;
+4. otherwise, the lower Work id or branch name.
+
+The local checks see only start times, and the line says so. In the edit hook's line and the Hub's
+reply, a fact the rule needs that is unknown (a start time Git could not read, a pull request
+stage the Hub could not settle) gives no order rather than a guess. `--merge-order`, which must
+pick a set, ranks an unknown start last. The order is advisory and never refuses an edit, a start or a stop.
+It is given only for a proven conflict (Git's `merge-tree`) and for Work one session started
+together (see [agents](agents.md)). Overlap without that proof gets no order: the `agentscm_start`
+reply says "same file, not a proven conflict", and the edit hook's same-file advice says same file
+is not proof of conflict.
+
+The edit hook's session-start branch advisory checks this checkout's `HEAD` against each peer
+branch that changes the same paths with `merge-tree`, when `HEAD` has commits beyond the base. It
+skips `HEAD`'s own branch on a remote, peers whose changes the base already has (squash merges)
+and peers that conflict with the base themselves, and gives no order at all while `HEAD`
+conflicts with the base: such a conflict says nothing about the pair. Branches are then scanned
+before dirty worktrees, with half the hook's time, so the check is not starved in a large
+repository. A conflict gets one line naming the other branch, which lands first and why, and the
+observation time, at most three lines and then a count; later pushes and other clones are
+unknown. As with the CLI, `merge-tree` runs the repository's configured merge drivers and adds
+unreferenced objects to it.
 
 ## Past overlaps from history
 

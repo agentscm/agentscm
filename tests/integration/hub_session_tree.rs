@@ -403,3 +403,77 @@ fn postgres_sessions_show_who_started_them_and_their_subagents() {
     let runtime = tokio::runtime::Runtime::new().unwrap();
     runtime.block_on(async { scenario(Hub::start(Some(pg.url.clone())).await).await });
 }
+
+/// The `agentscm_start` reply text for `session` claiming `path`.
+async fn start_on(hub: &Hub, secret: &str, session: &str, by: Option<&str>, path: &str) -> String {
+    let label = &session[..4];
+    let mut arguments = json!({"task": format!("shared {label}"),
+        "request_key": format!("shared-{label}"), "session": session, "paths": [path]});
+    if let Some(by) = by {
+        arguments["started_by"] = json!(by);
+    }
+    let body = json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call",
+        "params": {"name": "agentscm_start", "arguments": arguments}});
+    hub.call(Method::POST, "/mcp", secret, Some(body))
+        .await
+        .to_string()
+}
+
+/// #768: Work one session started together gets a landing order; other overlap gets none.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn work_started_together_is_told_which_lands_first() {
+    const SECOND: &str = "33333333-3333-4333-8333-333333333333";
+    let hub = Hub::start(None).await;
+    let alice = hub.secret(1, WIDGETS).await;
+    let bob = hub.secret(2, WIDGETS).await;
+    let begin = json!({"source": "startup"});
+    for session in [PARENT, CHILD, SECOND] {
+        hub.hook(&alice, session, "SessionStart", begin.clone())
+            .await;
+    }
+    hub.hook(&bob, BOBS, "SessionStart", begin).await;
+
+    let first = start_on(&hub, &alice, CHILD, Some(PARENT), "src/list.rs").await;
+    assert!(!first.contains("landing order"), "{first}");
+    let second = start_on(&hub, &alice, SECOND, Some(PARENT), "src/list.rs").await;
+    assert!(
+        second.contains("AgentSCM landing order: one session started this Work and")
+            && second.contains("shared 2222")
+            && second.contains("this lands after it (it started first). Merge main once it merges"),
+        "{second}"
+    );
+    // A pull request the Hub has not observed leaves that Work's stage unknown: no order for it.
+    let reply: Value = serde_json::from_str(&first).unwrap();
+    let item = &reply["result"]["structuredContent"]["work"]["item"];
+    let body = json!({"jsonrpc": "2.0", "id": 2, "method": "tools/call",
+        "params": {"name": "agentscm_work_pr_link_set", "arguments": {
+            "work_id": item["id"], "operation_id": "link-first", "generation": item["generation"],
+            "session": CHILD, "expected_updated_seq": item["updated_seq"],
+            "link": {"repository_id": WIDGETS.1, "number": 7, "head_sha": "a".repeat(40)}}}});
+    let linked = hub.call(Method::POST, "/mcp", &alice, Some(body)).await;
+    assert!(linked["result"]["isError"] != true, "{linked}");
+    const THIRD: &str = "55555555-5555-4555-8555-555555555555";
+    hub.hook(&alice, THIRD, "SessionStart", json!({"source": "startup"}))
+        .await;
+    let third = start_on(&hub, &alice, THIRD, Some(PARENT), "src/list.rs").await;
+    let reply: Value = serde_json::from_str(&third).unwrap();
+    let coordination = reply["result"]["structuredContent"]["coordination"]
+        .as_str()
+        .unwrap();
+    assert_eq!(
+        coordination.matches("AgentSCM landing order").count(),
+        1,
+        "{coordination}"
+    );
+    assert!(
+        third.contains("started this Work and \\\"shared 3333\\\""),
+        "{third}"
+    );
+
+    // Someone else's overlapping Work proves no conflict and gets no order.
+    let other = start_on(&hub, &bob, BOBS, None, "src/list.rs").await;
+    assert!(
+        other.contains("Same file, not a proven conflict") && !other.contains("landing order"),
+        "{other}"
+    );
+}

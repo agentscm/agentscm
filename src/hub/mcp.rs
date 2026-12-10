@@ -4605,6 +4605,85 @@ async fn started_by(
     ))
 }
 
+/// #768: the landing order between this Work and overlapping Work that the same session, or
+/// sessions one session started (`started_by`), began. Scope overlap alone proves no conflict,
+/// so other Work gets no order. A fact the Hub cannot read gives no order rather than a guess.
+async fn same_start_order(
+    state: &HubState,
+    principal: &Principal,
+    mine: &WorkItem,
+    overlaps: &[super::work::WorkScopeOverlap],
+) -> BTreeMap<String, super::advice::Landing> {
+    if overlaps.is_empty() {
+        return BTreeMap::new();
+    }
+    let (store, principal, mine) = (state.store.clone(), principal.clone(), mine.clone());
+    let others: Vec<WorkItem> = overlaps.iter().map(|o| o.item.clone()).collect();
+    blocking(state, move || {
+        let starts = store.session_starts(&principal.owner.id)?;
+        let parent = |session: &str| {
+            starts
+                .iter()
+                .find(|(child, _)| child == session)
+                .map(|(_, parent)| parent.as_str())
+        };
+        let together = |other: &WorkItem| {
+            other.owner == mine.owner
+                && (other.lead_session == mine.lead_session
+                    || parent(&other.lead_session)
+                        .is_some_and(|p| parent(&mine.lead_session) == Some(p)))
+        };
+        let family: Vec<&WorkItem> = others.iter().filter(|o| together(o)).collect();
+        if family.is_empty() {
+            return Ok(BTreeMap::new());
+        }
+        let items: Vec<(&WorkItem, super::work_lifecycle::OutcomeValue)> = std::iter::once(&mine)
+            .chain(family.iter().copied())
+            .map(|item| (item, super::work_lifecycle::OutcomeValue::None))
+            .collect();
+        let token = principal.token_id.clone();
+        let (stages, _) = super::work_reconcile::work_stages(
+            &*store,
+            &principal,
+            &WorkLifecycleReader::Token(&token),
+            &items,
+            unix_now(),
+        );
+        use super::work_reconcile::WorkStage;
+        // An unknown or already merged stage is a fact the rule cannot use: no order.
+        let readable = |item: &WorkItem| {
+            stages
+                .get(&item.id)
+                .is_some_and(|s| matches!(s.stage, WorkStage::Working | WorkStage::PullRequestOpen))
+        };
+        let facts = |item: &WorkItem| crate::git_collisions::LandingFacts {
+            open_pull_request: stages
+                .get(&item.id)
+                .is_some_and(|s| s.stage == WorkStage::PullRequestOpen),
+            finished: matches!(item.state, WorkState::Finished | WorkState::Handover),
+            // The Hub's creation sequence orders starts made in the same second.
+            started: Some(item.created_seq),
+            id: item.id.clone(),
+        };
+        if !readable(&mine) {
+            return Ok(BTreeMap::new());
+        }
+        let me = facts(&mine);
+        Ok(family
+            .iter()
+            .filter(|other| readable(other))
+            .map(|other| {
+                let them = facts(other);
+                let (first, _, why) = me.first(&them);
+                let mine_first = first.id == me.id;
+                (other.id.clone(), super::advice::Landing { mine_first, why })
+            })
+            .collect())
+    })
+    .await
+    .unwrap_or_default()
+}
+
 async fn start(
     state: &HubState,
     principal: &Principal,
@@ -4873,6 +4952,7 @@ async fn start(
     })
     .await?;
     let (mut work, unreserved, lead_live, resolved, paths) = work;
+    let landing = same_start_order(state, principal, &work.item, &work.overlaps).await;
     work.context = Some(context);
     // The reply's text reads ids and counts only, so it can be built from the redacted copy.
     let viewer = Viewer(&principal.owner.id);
@@ -4984,6 +5064,7 @@ async fn start(
             &work.overlaps,
             unix_now(),
         ));
+        parts.extend(super::advice::landing_order(&work.overlaps, &landing));
     }
     let covered = |id: &str| work.overlaps.iter().any(|item| item.item.id == id);
     let advice_adds_beyond_work_overlaps = work.overlaps.is_empty()

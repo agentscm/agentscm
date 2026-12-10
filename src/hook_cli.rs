@@ -1471,8 +1471,8 @@ fn branch_advisory_at(
         if !write_branch_cache(&cache, &snapshot) {
             return Some("AgentSCM branch advisory: local branch coverage unknown; observation could not be retained. Edits remain allowed.".into());
         }
-        return Some(format!(
-            "AgentSCM branch advisory: observed {} peer branches/dirty worktrees at Unix {} (HEAD {}, base {} {}). {} Historical local paths only; later changes and other clones are unknown; squash/rebase merges may appear. First edits receive same-file advice, never proof of conflict.",
+        let mut lines = vec![format!(
+            "AgentSCM branch advisory: observed {} peer branches/dirty worktrees at Unix {} (HEAD {}, base {} {}). {} Historical local paths only; later changes and other clones are unknown; squash/rebase merges may appear. First edits receive same-file advice; a conflict is named only where Git's merge check found one.",
             snapshot.peers.len(),
             snapshot.observed_at,
             snapshot.head,
@@ -1483,7 +1483,9 @@ fn branch_advisory_at(
             } else {
                 "Bounded scan completed."
             },
-        ));
+        )];
+        lines.extend(snapshot.landing_lines());
+        return Some(lines.join("\n"));
     }
     let paths = if generic_route(agent) {
         normalized["paths"]
@@ -1521,11 +1523,16 @@ fn branch_advisory_at(
             .iter()
             .map(|peer| {
                 format!(
-                    "{} [{} {}, fork {}]",
+                    "{} [{} {}, fork {}{}]",
                     agentscm::third_party::ThirdPartyText::name(&peer.name, 120),
                     peer.kind,
                     peer.commit,
                     peer.fork.as_deref().unwrap_or("uncommitted"),
+                    if peer.conflict {
+                        "; this branch has a Git merge conflict with HEAD"
+                    } else {
+                        ""
+                    },
                 )
             })
             .collect::<Vec<_>>()
@@ -5317,12 +5324,18 @@ mod tests {
                 .unwrap()
                 .as_secs(),
             incomplete: false,
+            head_started: None,
+            head_branch: None,
+            head_conflicts_with_base: false,
             peers: vec![AdvisoryPeer {
                 name: "peer".into(),
                 commit: "c".repeat(40),
                 fork: Some("a".repeat(40)),
                 kind: "ref".into(),
                 paths: std::collections::BTreeSet::from(["src/a.rs".into()]),
+                conflict: false,
+                started: None,
+                branch: None,
             }],
         }
     }
@@ -5531,6 +5544,59 @@ mod tests {
         assert_eq!(
             std::fs::read_dir(root).unwrap().count(),
             BRANCH_SESSIONS + 2
+        );
+    }
+
+    /// #768: a proven conflict at session start names which branch lands first, and the first
+    /// edit of a shared path marks that branch.
+    #[cfg(unix)]
+    #[test]
+    fn branch_advice_names_landing_order_for_a_proven_conflict() {
+        let parent = tempfile::tempdir().unwrap();
+        let config = tempfile::tempdir().unwrap();
+        let repo = parent.path().join("repo");
+        std::fs::create_dir(&repo).unwrap();
+        git(&repo, &["init", "-q", "-b", "main"]);
+        for (key, value) in [
+            ("user.name", "Fixture"),
+            ("user.email", "fixture@example.invalid"),
+            ("commit.gpgsign", "false"),
+            ("core.hooksPath", "/dev/null"),
+        ] {
+            git(&repo, &["config", key, value]);
+        }
+        std::fs::write(repo.join("shared.rs"), "base\n").unwrap();
+        git(&repo, &["add", "."]);
+        git(&repo, &["commit", "-qm", "base"]);
+        for (branch, date) in [("early", "@1700000000"), ("late", "@1700086400")] {
+            git(&repo, &["checkout", "-q", "-b", branch, "main"]);
+            std::fs::write(repo.join("shared.rs"), format!("{branch}\n")).unwrap();
+            git(&repo, &["commit", "-qam", branch, "--date", date]);
+        }
+        let checkout = repo.as_path();
+        let start = json!({"hook_event_name":"SessionStart", "session_id":"order", "cwd":repo});
+        let advise = |payload: &Value| {
+            branch_advisory_at(
+                config.path(),
+                "claude",
+                payload,
+                payload,
+                checkout,
+                Instant::now() + Duration::from_secs(5),
+            )
+        };
+        let summary = advise(&start).unwrap();
+        assert!(
+            summary.contains("AgentSCM landing order: Git reports a merge conflict")
+                && summary.contains("early should land first (it started first)"),
+            "{summary}"
+        );
+        let edit = json!({"hook_event_name":"PreToolUse", "session_id":"order",
+            "tool_name":"Write", "tool_input":{"path":"shared.rs"}});
+        let note = advise(&edit).unwrap();
+        assert!(
+            note.contains("this branch has a Git merge conflict with HEAD"),
+            "{note}"
         );
     }
 

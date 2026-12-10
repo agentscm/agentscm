@@ -553,6 +553,32 @@ fn merge_order_breaks_ties_by_name_and_refuses_a_partial_scan() {
 }
 
 #[test]
+fn merge_order_lets_the_branch_that_started_first_merge_first() {
+    let dir = TempDir::new().unwrap();
+    let repo = dir.path().join("repo");
+    fs::create_dir(&repo).unwrap();
+    git(&repo, &["init", "-q", "-b", "main"]);
+    fs::write(repo.join("h"), "1\n2\n3\n").unwrap();
+    git(&repo, &["add", "."]);
+    git(&repo, &["commit", "-qm", "base"]);
+    // `feat-z` sorts later but started a day before `feat-a`.
+    for (branch, text, date) in [
+        ("feat-a", "1\nA\n3\n", "@1700086400"),
+        ("feat-z", "1\nZ\n3\n", "@1700000000"),
+    ] {
+        git(&repo, &["checkout", "-q", "-b", branch, "main"]);
+        fs::write(repo.join("h"), text).unwrap();
+        git(&repo, &["commit", "-qam", branch, "--date", date]);
+    }
+    git(&repo, &["checkout", "-q", "main"]);
+    let mut req = request(repo, git_path());
+    req.merge_order = true;
+    let order = &collisions(&req)["merge_order"];
+    assert_eq!(order["merge_first"], serde_json::json!(["feat-z"]));
+    assert_eq!(order["new_head_first"][0]["id"], "feat-a");
+}
+
+#[test]
 fn active_days_skips_and_counts_stale_branches() {
     let dir = TempDir::new().unwrap();
     let repo = conflicting_repo(dir.path());
@@ -1563,4 +1589,169 @@ fn pickup_tells_a_missing_commit_from_an_unmerged_one() {
     // Not a repository, and not a commit id: Git cannot say.
     assert_eq!(check(tmp.path(), &revision), PickupState::Unavailable);
     assert_eq!(check(&waiter, "main"), PickupState::Unavailable);
+}
+
+fn peer_in<'a>(
+    snapshot: &'a agentscm::git_collisions::AdvisorySnapshot,
+    name: &str,
+) -> &'a agentscm::git_collisions::AdvisoryPeer {
+    snapshot
+        .peers
+        .iter()
+        .find(|peer| peer.name == name)
+        .unwrap_or_else(|| panic!("{name}: {:?}", snapshot.peers))
+}
+
+/// #768 replay: a real conflict gets a landing order, a same-file change without conflict gets
+/// none, and a checkout that sees neither branch gets no line at all.
+#[test]
+fn branch_advisory_orders_only_a_proven_conflict() {
+    let dir = TempDir::new().unwrap();
+    let repo = dir.path().join("repo");
+    fs::create_dir(&repo).unwrap();
+    git(&repo, &["init", "-q", "-b", "main"]);
+    let lines = |at: usize, text: &str| {
+        (1..=12)
+            .map(|n| {
+                if n == at {
+                    format!("{text}\n")
+                } else {
+                    format!("{n}\n")
+                }
+            })
+            .collect::<String>()
+    };
+    fs::write(repo.join("h"), lines(0, "")).unwrap();
+    git(&repo, &["add", "."]);
+    git(&repo, &["commit", "-qm", "base"]);
+    // Nothing beyond the base: no peers, no order.
+    let alone = advisory(&repo);
+    assert!(alone.peers.is_empty() && alone.landing_lines().is_empty());
+
+    git(
+        &repo,
+        &["remote", "add", "origin", "https://example.invalid/r.git"],
+    );
+    for (branch, at, text, date) in [
+        ("feat-early", 2, "EARLY", "@1700000000"),
+        ("feat-same", 11, "SAME", "@1700000100"),
+        ("mine", 2, "MINE", "@1700086400"),
+    ] {
+        git(&repo, &["checkout", "-q", "-b", branch, "main"]);
+        fs::write(repo.join("h"), lines(at, text)).unwrap();
+        git(&repo, &["commit", "-qam", branch, "--date", date]);
+        if branch == "feat-early" {
+            // Its pushed copy is one commit behind: the same branch, seen twice.
+            git(
+                &repo,
+                &["update-ref", "refs/remotes/origin/feat-early", "HEAD"],
+            );
+            fs::write(repo.join("h"), lines(at, "EARLY 2")).unwrap();
+            git(&repo, &["commit", "-qam", "more", "--date", date]);
+        }
+    }
+    // Another agent works on feat-early in a linked worktree with uncommitted edits.
+    let early = dir.path().join("early");
+    git(
+        &repo,
+        &[
+            "worktree",
+            "add",
+            "-q",
+            early.to_str().unwrap(),
+            "feat-early",
+        ],
+    );
+    fs::write(early.join("h"), lines(2, "EARLY DIRTY")).unwrap();
+    let snapshot = advisory(&repo);
+    let peer = |name: &str| peer_in(&snapshot, name);
+    // The dirty worktree stays first, and the proof stays with the branch, not the worktree.
+    assert_eq!(snapshot.peers[0].kind, "worktree", "{:?}", snapshot.peers);
+    assert!(!snapshot.peers[0].conflict);
+    // One conflict line per branch, though both copies conflict.
+    assert!(peer("feat-early").conflict != peer("origin/feat-early").conflict);
+    let peer = |name: &str| {
+        let local = peer_in(&snapshot, name);
+        if local.conflict {
+            local
+        } else {
+            peer_in(&snapshot, &format!("origin/{name}"))
+        }
+    };
+    assert!(peer("feat-early").conflict);
+    assert_eq!(peer("feat-early").started, Some(1_700_000_000));
+    assert!(
+        !peer_in(&snapshot, "feat-same").conflict,
+        "same file, clean merge"
+    );
+    assert_eq!(snapshot.head_started, Some(1_700_086_400));
+    let order = snapshot.landing_lines();
+    assert_eq!(order.len(), 1, "{order:?}");
+    assert!(
+        order[0].contains("Git reports a merge conflict between this checkout's HEAD")
+            && order[0].contains("feat-early should land first (it started first); rebase or merge the base after it lands")
+            && !order[0].contains("feat-same"),
+        "{}",
+        order[0]
+    );
+    // The snapshot round-trips through the hook's cache with its verdicts.
+    let cached: agentscm::git_collisions::AdvisorySnapshot =
+        serde_json::from_str(&serde_json::to_string(&snapshot).unwrap()).unwrap();
+    assert_eq!(cached.landing_lines(), order);
+
+    // This checkout's own pushed copy, rewritten locally, is the same work and not a peer.
+    git(
+        &repo,
+        &["update-ref", "refs/remotes/origin/mine", &snapshot.head],
+    );
+    fs::write(repo.join("h"), lines(2, "MINE AGAIN")).unwrap();
+    git(
+        &repo,
+        &[
+            "commit",
+            "-q",
+            "--amend",
+            "-am",
+            "mine",
+            "--date",
+            "@1700086400",
+        ],
+    );
+    let rewritten = advisory(&repo);
+    assert!(!peer_in(&rewritten, "origin/mine").conflict);
+    assert_eq!(rewritten.landing_lines().len(), 1);
+
+    // A peer that already landed by squash is not waiting to land: follow-up work on the new
+    // base conflicts with it, but not with the base.
+    git(&repo, &["checkout", "-q", "main"]);
+    git(&repo, &["merge", "-q", "--squash", "feat-early"]);
+    git(&repo, &["commit", "-qm", "squash feat-early"]);
+    git(&repo, &["checkout", "-q", "-b", "follow", "main"]);
+    fs::write(repo.join("h"), lines(2, "FOLLOW")).unwrap();
+    git(&repo, &["commit", "-qam", "follow"]);
+    let landed = advisory(&repo);
+    // `mine` conflicts with the new base itself, so the pair proves nothing either.
+    assert!(
+        landed.landing_lines().is_empty(),
+        "{:?}",
+        landed.landing_lines()
+    );
+
+    // A HEAD that conflicts with the base gets no order against a fresh peer.
+    git(&repo, &["checkout", "-q", "-b", "fresh", "main"]);
+    fs::write(repo.join("h"), lines(2, "FRESH")).unwrap();
+    git(&repo, &["commit", "-qam", "fresh"]);
+    git(&repo, &["checkout", "-q", "mine"]);
+    let stale = advisory(&repo);
+    let said = stale.landing_lines();
+    assert!(stale.head_conflicts_with_base && stale.peers.iter().all(|p| !p.conflict));
+    assert!(
+        said.len() == 1 && said[0].contains("conflicts with the base main"),
+        "{said:?}"
+    );
+
+    // Back on the base, this checkout has no commits of its own: nothing is proven.
+    git(&repo, &["checkout", "-q", "main"]);
+    let base = advisory(&repo);
+    assert!(base.peers.iter().all(|peer| !peer.conflict) && base.landing_lines().is_empty());
 }

@@ -428,6 +428,67 @@ fn merge_tree(git: &Git, a: &str, b: &str) -> Value {
     }
 }
 
+/// What decides which of two conflicting in-flight changes lands first. A fact the caller
+/// cannot see is `false` or `None`; it never guesses one.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct LandingFacts {
+    pub open_pull_request: bool,
+    /// Finished or handed over.
+    pub finished: bool,
+    /// Orders starts, earlier lower: the Hub's Work creation sequence, or locally the author
+    /// date of the branch's oldest commit.
+    pub started: Option<i64>,
+    /// Stable tie-break: Work id or branch name.
+    pub id: String,
+}
+
+impl LandingFacts {
+    /// The landing order rule (`docs/collisions.md#landing-order`): an open pull request lands
+    /// first, then finished or handed-over work, then the work that started first, then the
+    /// lower id. Lower keys land first.
+    fn key(&self) -> (bool, bool, i64, &str) {
+        (
+            !self.open_pull_request,
+            !self.finished,
+            self.started.unwrap_or(i64::MAX),
+            &self.id,
+        )
+    }
+
+    /// Of `self` and `other`: which lands first, which follows, and the rule step that decided.
+    pub fn first<'a>(&'a self, other: &'a Self) -> (&'a Self, &'a Self, &'static str) {
+        let (first, then) = if self.key() <= other.key() {
+            (self, other)
+        } else {
+            (other, self)
+        };
+        let why = if first.open_pull_request != then.open_pull_request {
+            "it has an open pull request"
+        } else if first.finished != then.finished {
+            "it is finished or handed over"
+        } else if first.started.is_some() && first.started != then.started {
+            "it started first"
+        } else {
+            "no known fact sets them apart, so the lower name goes first"
+        };
+        (first, then, why)
+    }
+}
+
+/// When the branch started: the author date of its oldest commit after `base`, which a rebase
+/// keeps. `None` when Git cannot say.
+fn branch_started(git: &Git, base: &str, commit: &str) -> Option<i64> {
+    let range = format!("{base}..{commit}");
+    let out = git
+        .run(
+            &["log", "--format=%at", "--end-of-options", &range],
+            None,
+            OUTPUT,
+        )
+        .ok()?;
+    lossy(&out).lines().last()?.trim().parse().ok()
+}
+
 /// Past this many mutually conflicting branches the exhaustive search is not attempted.
 const MAX_ORDER_BRANCHES: usize = 16;
 
@@ -470,12 +531,35 @@ fn merge_order(git: &Git, base: &str, items: &[Item], conflicts: &[(usize, usize
         return json!({"complete": false, "reason":
             format!("more than {MAX_ORDER_BRANCHES} branches conflict with each other")});
     }
+    // Ties follow the landing order rule: the branch that would land first keeps its head.
+    // Locally only start times are known; open pull requests and finished Work are not.
+    let facts: Vec<LandingFacts> = nodes
+        .iter()
+        .map(|&i| LandingFacts {
+            started: branch_started(git, base, &items[i].commit),
+            id: items[i].id.clone(),
+            ..LandingFacts::default()
+        })
+        .collect();
+    let mut ranked: Vec<usize> = (0..nodes.len()).collect();
+    ranked.sort_by(|&a, &b| facts[a].key().cmp(&facts[b].key()));
+    // A cover's weight sets the bit of an earlier-landing branch higher, so the smallest
+    // weight among the smallest covers spares the branches that land first.
+    let mut weight = vec![0u32; nodes.len()];
+    for (rank, &n) in ranked.iter().enumerate() {
+        weight[n] = 1 << (nodes.len() - 1 - rank);
+    }
     let bit = |item: usize| nodes.binary_search(&item).map_or(0, |n| 1u32 << n);
     let masks: Vec<u32> = edges.iter().map(|&&(a, b)| bit(a) | bit(b)).collect();
-    // Ties give the new head to the branch whose name sorts later.
+    let weigh = |set: u32| -> u32 {
+        (0..nodes.len())
+            .filter(|n| set >> n & 1 == 1)
+            .map(|n| weight[n])
+            .sum()
+    };
     let cover = (0..1u32 << nodes.len())
         .filter(|set| masks.iter().all(|edge| set & edge != 0))
-        .min_by_key(|set| (set.count_ones(), std::cmp::Reverse(*set)))
+        .min_by_key(|&set| (set.count_ones(), weigh(set)))
         .unwrap_or(0);
     let (mut first, mut later) = (Vec::new(), Vec::new());
     for i in refs {
@@ -916,8 +1000,9 @@ pub fn history(request: &HistoryRequest) -> Result<Value> {
     }))
 }
 
-/// A deliberately incomplete, path-only observation for command hooks. It never runs
-/// merge-tree, patch-id, or fetch. Exact commits describe the observation, not current refs.
+/// A deliberately incomplete observation for command hooks. It never fetches. When `HEAD` has
+/// commits beyond the base it runs `merge-tree` against peer branches that change the same
+/// paths (#768). Exact commits describe the observation, not current refs.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct AdvisorySnapshot {
@@ -927,6 +1012,15 @@ pub struct AdvisorySnapshot {
     pub observed_at: u64,
     pub peers: Vec<AdvisoryPeer>,
     pub incomplete: bool,
+    /// When `HEAD`'s own commits started, for the landing order; set only when it has some.
+    #[serde(default)]
+    pub head_started: Option<i64>,
+    /// `HEAD`'s branch name, the landing order's tie-break; `None` when detached.
+    #[serde(default)]
+    pub head_branch: Option<String>,
+    /// `HEAD`'s own commits conflict with the base, so no peer was checked for a conflict.
+    #[serde(default)]
+    pub head_conflicts_with_base: bool,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -938,6 +1032,16 @@ pub struct AdvisoryPeer {
     pub commit: String,
     pub kind: String,
     pub paths: BTreeSet<String>,
+    /// Git's `merge-tree` reported a conflict between this branch and `HEAD`.
+    #[serde(default)]
+    pub conflict: bool,
+    /// When this branch started, read only for a conflicting branch.
+    #[serde(default)]
+    pub started: Option<i64>,
+    /// Its branch name without a remote's prefix, read only for a conflicting branch, so two
+    /// checkouts break a tie alike.
+    #[serde(default)]
+    pub branch: Option<String>,
 }
 
 /// These limits also bound cache parsing and first-edit lookup.
@@ -979,6 +1083,73 @@ impl AdvisorySnapshot {
             })
     }
 
+    /// One line per peer branch Git reported as conflicting with `HEAD`, at most three, then a
+    /// count of the rest: which lands first by the landing order and what the other does. Local
+    /// facts are start times only, so the line says an open pull request or finished Work would
+    /// come first. An unknown start, or a tie with a detached `HEAD`, gives the conflict without
+    /// an order rather than a guess.
+    pub fn landing_lines(&self) -> Vec<String> {
+        if self.head_conflicts_with_base {
+            return vec![format!(
+                "AgentSCM landing order: this checkout's HEAD {} conflicts with the base {} {}, \
+                 so other branches were not checked for conflicts with it (observation at Unix \
+                 {}). Edits remain allowed.",
+                self.head, self.base_name, self.base_commit, self.observed_at
+            )];
+        }
+        let conflicts: Vec<&AdvisoryPeer> =
+            self.peers.iter().filter(|peer| peer.conflict).collect();
+        let mut lines: Vec<String> = conflicts
+            .iter()
+            .take(3)
+            .map(|peer| {
+                let name = crate::third_party::ThirdPartyText::name(&peer.name, 120);
+                let mine = LandingFacts {
+                    started: self.head_started,
+                    id: self.head_branch.clone().unwrap_or_default(),
+                    ..LandingFacts::default()
+                };
+                let theirs = LandingFacts {
+                    started: peer.started,
+                    id: peer.branch.clone().unwrap_or_else(|| peer.name.clone()),
+                    ..LandingFacts::default()
+                };
+                let (first, _, why) = mine.first(&theirs);
+                let tied = mine.started == theirs.started;
+                let order = if mine.started.is_none() || theirs.started.is_none() {
+                    "No landing order: a start time is unknown".to_owned()
+                } else if tied && self.head_branch.is_none() {
+                    "No landing order: the start times tie and HEAD is detached".to_owned()
+                } else if std::ptr::eq(first, &mine) {
+                    format!(
+                        "This branch should land first ({why}); {name} should rebase or merge \
+                         the base after it lands, rather than both repairing"
+                    )
+                } else {
+                    format!(
+                        "{name} should land first ({why}); rebase or merge the base after it \
+                         lands, rather than both repairing"
+                    )
+                };
+                format!(
+                    "AgentSCM landing order: Git reports a merge conflict between this \
+                     checkout's HEAD {} and {name} [ref {}] (observation at Unix {}). {order}. \
+                     Only start times are known here; an open pull request or finished Work on \
+                     either side lands first. Edits remain allowed.",
+                    self.head, peer.commit, self.observed_at,
+                )
+            })
+            .collect();
+        if conflicts.len() > 3 {
+            lines.push(format!(
+                "AgentSCM landing order: {} more branches conflict with HEAD; run `agentscm \
+                 collisions --merge-order` for all of them.",
+                conflicts.len() - 3
+            ));
+        }
+        lines
+    }
+
     pub fn touching(&self, path: &str) -> Vec<&AdvisoryPeer> {
         if !advisory_path(path) {
             return Vec::new();
@@ -992,9 +1163,38 @@ impl AdvisorySnapshot {
     }
 }
 
-/// Bounded session-start variant of the existing detector. Unlike the full
-/// collision report, it compares future edit paths with each peer's changed paths,
-/// so pairwise merge simulation would be both wasteful and misleading.
+/// Whether Git proves `HEAD` and the peer branch `item` conflict with each other, `None` when
+/// Git could not say. A peer that already conflicts with the base, or whose changes the base
+/// already has (say by squash), proves nothing about the pair.
+fn prove_conflict(
+    git: &Git,
+    base: &str,
+    head: &str,
+    item: &Item,
+    ids: &mut BasePatchIds,
+) -> Option<bool> {
+    match merge_tree(git, base, &item.commit)["result"].as_str() {
+        Some("clean") => {}
+        Some("conflict") => return Some(false),
+        _ => return None,
+    }
+    match merge_tree(git, head, &item.commit)["result"].as_str() {
+        Some("conflict") => {
+            let landed = already_in_base(git, base, &item.commit, &item.paths, ids);
+            // A squash check cut off by the deadline says nothing either way.
+            let cut_off = git
+                .deadline
+                .is_some_and(|deadline| Instant::now() >= deadline);
+            (landed || !cut_off).then_some(!landed)
+        }
+        Some("clean") => Some(false),
+        _ => None,
+    }
+}
+
+/// Bounded session-start variant of the existing detector. It compares future edit paths with
+/// each peer's changed paths, and runs `merge-tree` only between `HEAD`'s own commits and peer
+/// branches that change the same paths, to prove a conflict for the landing order.
 pub fn advisory_snapshot(
     git_path: &Path,
     repository: &Path,
@@ -1024,16 +1224,68 @@ pub fn advisory_snapshot(
     let repository = repository.canonicalize()?;
     let mut items = Vec::new();
     let mut skipped = Vec::new();
-    // Dirty linked worktrees are the strongest local signal. Scan and retain
-    // those before branches consume the shared deadline or peer budget.
-    let mut incomplete = worktree_items(
-        &git,
-        &mut items,
-        &mut skipped,
-        ADVISORY_BYTES as u64,
-        Some(&repository),
-    )
-    .is_err();
+    let mut incomplete = false;
+    // A proven conflict needs this checkout's own commits; uncommitted edits have none.
+    let own = head != base_commit && !is_ancestor(&git, &head, &base_commit);
+    let (mut head_started, mut head_branch, mut remotes) = (None, None, String::new());
+    let mut mine = BTreeSet::new();
+    // A HEAD that already conflicts with the base conflicts with fresher peers too: no order.
+    let (mut prove, mut head_conflicts_with_base) = (false, false);
+    if own {
+        head_started = branch_started(&git, &base_commit, &head);
+        head_branch = git
+            .text(&["symbolic-ref", "--quiet", "--short", "HEAD"])
+            .ok()
+            .filter(|name| !name.is_empty());
+        remotes = git.text(&["remote"]).unwrap_or_default();
+        let range = format!("{base_commit}...{head}");
+        let args = [
+            "diff",
+            "--name-only",
+            "-z",
+            "--no-renames",
+            "--end-of-options",
+            &range,
+        ];
+        match git.run(&args, None, ADVISORY_BYTES as u64) {
+            Ok(out) => mine = nul_fields(&out).collect(),
+            Err(_) => incomplete = true,
+        }
+        match merge_tree(&git, &base_commit, &head)["result"].as_str() {
+            Some("clean") => prove = !mine.is_empty(),
+            Some("conflict") => head_conflicts_with_base = true,
+            _ => incomplete = true,
+        }
+    }
+    // A remote ref names its branch after the remote's prefix.
+    let branch = |name: &str| {
+        remotes
+            .lines()
+            .find_map(|remote| name.strip_prefix(remote)?.strip_prefix('/'))
+            .unwrap_or(name)
+            .to_owned()
+    };
+    // Dirty linked worktrees are the strongest local signal, so they are scanned first and kept
+    // first. When a conflict can be proven, branches go first instead, with half the time.
+    let scan_worktrees = |items: &mut Vec<Item>, skipped: &mut Vec<Value>| {
+        worktree_items(
+            &git,
+            items,
+            skipped,
+            ADVISORY_BYTES as u64,
+            Some(&repository),
+        )
+        .is_err()
+    };
+    if !prove {
+        incomplete |= scan_worktrees(&mut items, &mut skipped);
+    }
+    let refs_deadline = if prove {
+        let now = Instant::now();
+        now + deadline.saturating_duration_since(now) / 2
+    } else {
+        deadline
+    };
     let listing = git.run(
         &[
             "for-each-ref",
@@ -1073,13 +1325,22 @@ pub fn advisory_snapshot(
     }
     let mut ids = BasePatchIds::default();
     let mut forks = BTreeMap::new();
+    // Proven conflicts by peer commit: when that branch started, and its branch name.
+    let mut proofs: HashMap<String, (Option<i64>, String)> = HashMap::new();
+    // Each Git call of the branch scan stops at its share of the time.
+    let refs_git = Git {
+        exe: git.exe,
+        repository: git.repository,
+        deadline: Some(refs_deadline),
+    };
     for (commit, refs) in named {
-        if items.len() >= ADVISORY_ITEMS {
+        if items.len() >= ADVISORY_ITEMS || Instant::now() >= refs_deadline {
             incomplete = true;
             break;
         }
+        let git = &refs_git;
         // A peer already contained in this checkout cannot introduce new work.
-        if is_ancestor(&git, &commit, &head) {
+        if is_ancestor(git, &commit, &head) {
             continue;
         }
         let fork = match git.text(&["merge-base", "--all", &base_commit, &commit]) {
@@ -1091,7 +1352,7 @@ pub fn advisory_snapshot(
         };
         forks.insert(commit.clone(), fork.clone());
         match ref_item(
-            &git,
+            git,
             &fork,
             &commit,
             refs,
@@ -1099,15 +1360,35 @@ pub fn advisory_snapshot(
             &mut ids,
             ADVISORY_BYTES as u64,
         ) {
-            Ok(Scanned::Item(item)) => items.push(item),
+            Ok(Scanned::Item(item)) => {
+                if prove && !overlap(&mine, &item.paths).is_empty() {
+                    let peer_branch = branch(&item.id);
+                    let seen = proofs.values().any(|(_, b)| *b == peer_branch);
+                    // This checkout's own pushed copy is the same work, not a peer, and one
+                    // branch seen as a local and a remote ref is checked once.
+                    if head_branch.as_deref() != Some(peer_branch.as_str()) && !seen {
+                        match prove_conflict(git, &base_commit, &head, &item, &mut ids) {
+                            Some(true) => {
+                                let started = branch_started(git, &base_commit, &item.commit);
+                                incomplete |= started.is_none();
+                                proofs.insert(item.commit.clone(), (started, peer_branch));
+                            }
+                            Some(false) => {}
+                            None => incomplete = true,
+                        }
+                    }
+                }
+                items.push(item);
+            }
             Ok(_) => {}
             Err(_) => incomplete = true,
         }
-        if Instant::now() >= deadline {
-            incomplete = true;
-            break;
-        }
     }
+    if prove {
+        incomplete |= scan_worktrees(&mut items, &mut skipped);
+    }
+    // Worktrees first, as they were scanned when nothing is proven.
+    items.sort_by_key(|item| item.kind != "worktree");
     incomplete |= !skipped.is_empty() || Instant::now() >= deadline;
     let mut peers = Vec::new();
     for item in items {
@@ -1118,6 +1399,10 @@ pub fn advisory_snapshot(
         if !item.paths.iter().all(|path| advisory_path(path)) {
             incomplete = true;
         }
+        // A dirty worktree on the same tip is not the branch: the proof stays with the ref.
+        let proof = (item.kind == "ref")
+            .then(|| proofs.remove(&item.commit))
+            .flatten();
         let peer = AdvisoryPeer {
             fork: (item.kind == "ref").then(|| forks[&item.commit].clone()),
             name: item.id,
@@ -1128,6 +1413,9 @@ pub fn advisory_snapshot(
                 .into_iter()
                 .filter(|path| advisory_path(path))
                 .collect(),
+            conflict: proof.is_some(),
+            started: proof.as_ref().and_then(|(started, _)| *started),
+            branch: proof.map(|(_, branch)| branch),
         };
         peers.push(peer);
         if serde_json::to_vec(&peers)?.len() > ADVISORY_BYTES / 2 {
@@ -1137,6 +1425,9 @@ pub fn advisory_snapshot(
         }
     }
     Ok(AdvisorySnapshot {
+        head_started,
+        head_branch,
+        head_conflicts_with_base,
         base_name,
         base_commit,
         head,
@@ -1589,6 +1880,99 @@ pub fn changed_during(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn landing_lines_order_alike_from_both_checkouts_and_never_guess() {
+        let peer = |name: &str, started: Option<i64>| AdvisoryPeer {
+            fork: Some("a".repeat(40)),
+            name: name.into(),
+            commit: "c".repeat(40),
+            kind: "ref".into(),
+            paths: BTreeSet::new(),
+            conflict: true,
+            started,
+            branch: Some(name.trim_start_matches("origin/").into()),
+        };
+        let snapshot = |head: Option<&str>, started: Option<i64>, peers| AdvisorySnapshot {
+            base_name: "main".into(),
+            base_commit: "a".repeat(40),
+            head: "b".repeat(40),
+            observed_at: 1,
+            peers,
+            incomplete: false,
+            head_started: started,
+            head_branch: head.map(Into::into),
+            head_conflicts_with_base: false,
+        };
+        // A tie goes to the lower branch name, whichever checkout looks.
+        let from_a = snapshot(Some("alpha"), Some(5), vec![peer("origin/beta", Some(5))]);
+        let from_b = snapshot(Some("beta"), Some(5), vec![peer("origin/alpha", Some(5))]);
+        assert!(from_a.landing_lines()[0].contains("This branch should land first"));
+        assert!(
+            from_b.landing_lines()[0]
+                .contains("origin/alpha should land first (no known fact sets them apart")
+        );
+        // An unknown start, or a tie with a detached HEAD, gives no order.
+        let unknown = snapshot(Some("alpha"), Some(5), vec![peer("beta", None)]);
+        assert!(unknown.landing_lines()[0].contains("No landing order: a start time is unknown"));
+        let detached = snapshot(None, Some(5), vec![peer("beta", Some(5))]);
+        assert!(detached.landing_lines()[0].contains("HEAD is detached"));
+        // Past three conflicts, the rest are counted.
+        let many = snapshot(
+            Some("alpha"),
+            Some(5),
+            ["b", "c", "d", "e"].map(|n| peer(n, Some(9))).to_vec(),
+        );
+        let lines = many.landing_lines();
+        assert_eq!(lines.len(), 4);
+        assert!(lines[3].contains("1 more branches conflict with HEAD"));
+    }
+
+    #[test]
+    fn landing_order_prefers_open_pull_request_then_finished_then_earliest_start() {
+        let work = |id: &str, pr: bool, finished: bool, started: Option<i64>| LandingFacts {
+            open_pull_request: pr,
+            finished,
+            started,
+            id: id.into(),
+        };
+        let lands = |a: &LandingFacts, b: &LandingFacts| {
+            let (first, _, why) = a.first(b);
+            (first.id.clone(), why)
+        };
+        // An open pull request wins over an earlier, finished start.
+        let pr = work("b", true, false, Some(200));
+        let done = work("a", false, true, Some(100));
+        assert_eq!(
+            lands(&pr, &done),
+            ("b".into(), "it has an open pull request")
+        );
+        assert_eq!(
+            lands(&done, &pr),
+            ("b".into(), "it has an open pull request")
+        );
+        // Finished or handed over wins over an earlier start.
+        let early = work("a", false, false, Some(100));
+        let finished = work("b", false, true, Some(200));
+        assert_eq!(lands(&early, &finished).1, "it is finished or handed over");
+        assert_eq!(lands(&early, &finished).0, "b");
+        // Then the earlier start; an unknown start counts as latest.
+        let late = work("c", false, false, Some(300));
+        assert_eq!(lands(&late, &early), ("a".into(), "it started first"));
+        assert_eq!(
+            lands(&late, &work("0", false, false, None)),
+            ("c".into(), "it started first")
+        );
+        assert_eq!(lands(&early, &work("z", false, false, Some(200))).0, "a");
+        // Equal facts: the lower id, whichever side asks.
+        let (x, y) = (
+            work("x", true, false, Some(5)),
+            work("y", true, false, Some(5)),
+        );
+        assert_eq!(lands(&y, &x).0, "x");
+        assert_eq!(lands(&x, &y).0, "x");
+        assert!(lands(&x, &y).1.contains("lower name"));
+    }
 
     #[test]
     fn parses_git_versions() {
