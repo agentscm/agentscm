@@ -1,5 +1,6 @@
 //! `agentscm demo`: three simulated agents, a throwaway in-process hub and the hub's real hook
-//! endpoint, using file names from the Git repository it runs in. The repository is only read,
+//! endpoint, using file names from the Git repository it runs in (sample names outside one, kept in
+//! its temporary directory). The repository is only read,
 //! with `git rev-parse`, `git remote get-url`, `git log` and `git ls-files`; everything the hub
 //! stores lives in a private temporary directory that is removed after the hub has stopped, on a
 //! normal exit, Ctrl-C, SIGTERM or SIGHUP (not on SIGKILL).
@@ -25,10 +26,10 @@ use tokio::task::JoinHandle;
 
 use crate::hub_cli::{clean, map_hub_error};
 
-const NOT_A_REPOSITORY: &str =
-    "run agentscm demo inside a Git repository with at least two tracked files";
-const NOT_ENOUGH_FILES: &str = "run agentscm demo inside a Git repository with at least two tracked files the hub can hold \
-     (not lock files, generated files, vendored directories or submodules)";
+const NOT_A_REPOSITORY: &str = "not a Git repository";
+const NOT_ENOUGH_FILES: &str = "fewer than two tracked files the hub can hold";
+/// File names the agents use when the demo runs outside a usable Git repository.
+const SAMPLE_FILES: [&str; 3] = ["src/errors.rs", "src/handlers.rs", "src/parser.rs"];
 /// The longest path the hub accepts as a file key.
 const MAX_PATH_BYTES: usize = 1024;
 /// How long the hub gets to stop before its task is aborted.
@@ -88,6 +89,8 @@ struct Agent {
     task: String,
     /// The files it edits; replayed when its session is renewed.
     files: Vec<String>,
+    /// The files its Work declares: its own, and any it will ask to have handed over.
+    scope: Vec<String>,
 }
 
 enum Event<'a> {
@@ -189,6 +192,10 @@ impl Driver {
     /// A session start, then its edits.
     async fn begin(&mut self, agent: &Agent) -> Result<()> {
         self.hook(agent, Event::Start).await?;
+        // Declared Work gives the hub the task it quotes in a note.
+        let start = json!({"task": agent.task, "paths": agent.scope, "session": agent.session,
+            "issue_choice": {"kind": "not_provided"}});
+        self.tool(agent, "agentscm_start", start).await?;
         for file in &agent.files {
             self.hook(agent, Event::Edit(file)).await?;
         }
@@ -290,15 +297,19 @@ impl Driver {
 pub async fn run(args: DemoArgs) -> Result<()> {
     // Registered first, so a signal during setup is held until the cleanup below.
     let stop = stop_signal()?;
-    let root = git(Path::new("."), &["rev-parse", "--show-toplevel"])
+    let dir = TempDir::create()?;
+    let here = git(Path::new("."), &["rev-parse", "--show-toplevel"])
         .map(|out| out.trim().to_owned())
         .ok()
-        .filter(|root| !root.is_empty())
-        .ok_or_else(|| Error::Invalid(NOT_A_REPOSITORY.into()))?;
-    let files = pick_files(&root)?;
-    let repository = repository_name(&root);
-
-    let dir = TempDir::create()?;
+        .filter(|root| !root.is_empty());
+    // Outside a Git repository, or in one with too few files, the agents use sample names.
+    let (root, files, repository) = match here.map(|root| (pick_files(&root), root)) {
+        Some((Ok(files), root)) => {
+            let repository = repository_name(&root);
+            (root, files, repository)
+        }
+        _ => sample(&dir.0)?,
+    };
     let server = Server::start(&dir.0).await?;
     let result = tokio::select! {
         biased;
@@ -360,6 +371,7 @@ async fn scenario(
             secret,
             task,
             files: files.to_vec(),
+            scope: files.to_vec(),
         })
     };
     let mut alex = agent(
@@ -390,6 +402,12 @@ async fn scenario(
         format!("Add tests for {}", name(riley_file)),
         std::slice::from_ref(riley_file),
     )?;
+
+    // Needs a file alex holds that riley does not: with two files, files[1] is riley's own.
+    let handoff = files.len() > 2;
+    if handoff {
+        riley.scope.push(files[1].clone());
+    }
 
     let mut driver = Driver {
         client: Client::builder()
@@ -424,8 +442,6 @@ async fn scenario(
             "the demo hub refused a repeat: {repeat}"
         )));
     }
-    // Needs a file alex holds that riley does not: with two files, files[1] is riley's own.
-    let handoff = files.len() > 2;
     if handoff {
         driver.handoff(&alex, &riley, &files[1]).await?;
         // Renewal replays the new holds: riley holds files[1] now, alex no longer.
@@ -444,8 +460,14 @@ async fn scenario(
     let health: Value = serde_json::from_str(&health).unwrap_or(Value::Null);
     let mut latencies = driver.latencies.take().unwrap_or_default();
 
-    println!("Simulated agents, real hub, your file names.");
-    println!("Repository: {}", clean(repository));
+    if repository == SAMPLE_REPOSITORY {
+        println!(
+            "Simulated agents, real hub, sample file names (run it inside a Git repository to use yours)."
+        );
+    } else {
+        println!("Simulated agents, real hub, your file names.");
+        println!("Repository: {}", clean(repository));
+    }
     println!("Hub: {base} (throwaway, this process only)");
     println!(
         "1. {} ({}) starts \"{}\" and edits {}.",
@@ -462,7 +484,10 @@ async fn scenario(
         "3. {} ({}) starts \"{}\" and edits {}. The hub lets it through with a one-time note:",
         sam.user, sam.tool, sam.task, files[0]
     );
-    println!("     \"{}\"", clean(note));
+    // The hub separates its lines with newlines; `clean` alone would run them together.
+    for line in note.lines().filter(|line| !line.trim().is_empty()) {
+        println!("     {}", clean(line));
+    }
     println!(
         "4. {} edits the same file again. Already noted: silent, let through.",
         sam.user
@@ -589,6 +614,23 @@ fn pick_files(root: &str) -> Result<Vec<String>> {
         return Err(Error::Invalid(NOT_ENOUGH_FILES.into()));
     }
     Ok(files.into_iter().take(3).map(str::to_owned).collect())
+}
+
+const SAMPLE_REPOSITORY: &str = "local/sample";
+
+/// Sample files in the demo's own temporary directory, for a run outside a usable repository.
+fn sample(dir: &Path) -> Result<(String, Vec<String>, String)> {
+    let root = dir.join("sample");
+    std::fs::create_dir_all(root.join("src"))?;
+    for file in SAMPLE_FILES {
+        std::fs::write(root.join(file), "")?;
+    }
+    let files = SAMPLE_FILES.iter().map(|file| (*file).to_owned()).collect();
+    Ok((
+        root.display().to_string(),
+        files,
+        SAMPLE_REPOSITORY.to_owned(),
+    ))
 }
 
 /// `owner/name` from the origin remote when it validates, else `local/<directory>`.

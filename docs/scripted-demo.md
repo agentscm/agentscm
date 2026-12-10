@@ -18,7 +18,9 @@ npx agentscm demo
 The command starts a temporary Hub on this computer and prints each scripted step and result in
 your terminal.
 
-Three simulated agents start work on files from your repository. When one of them goes to edit a
+Three simulated agents start work on files from your repository. From v0.13.1 the demo also runs
+outside a Git repository, or in one with fewer than two tracked files, and uses sample file names
+there. When one of them goes to edit a
 file another agent is already working on, AgentSCM lets the edit through and sends it a one-time
 note saying who holds the file. Its next edit to that file goes through silently. The terminal
 also shows the scripted handoff and request latency.

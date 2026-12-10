@@ -62,9 +62,15 @@ fn check_demo(busiest: &str) {
     );
     let note = stdout
         .lines()
-        .find(|line| line.starts_with("     \"AgentSCM: "))
+        .find(|line| line.starts_with("     AgentSCM: "))
         .unwrap_or_else(|| panic!("no live-hold note in {stdout}"));
     assert!(note.contains(busiest), "{note}");
+    assert!(
+        stdout.contains(&format!(
+            "holds {busiest} for \"Refactor error handling in {busiest}\""
+        )),
+        "{stdout}"
+    );
     assert!(stdout.contains("let through"), "{stdout}");
     assert!(!stdout.contains("Status page:"), "{stdout}");
     assert!(!stdout.contains("/ui/"), "{stdout}");
@@ -107,15 +113,30 @@ fn a_file_named_deny_does_not_confuse_the_hook_check() {
 }
 
 #[test]
-fn demo_outside_a_git_repository_explains_what_it_needs() {
+fn demo_outside_a_git_repository_uses_sample_files() {
     let dir = tempfile::tempdir().unwrap();
     let tmp = tempfile::tempdir().unwrap();
     let output = demo(dir.path(), tmp.path());
-    assert!(!output.status.success());
-    let stderr = String::from_utf8_lossy(&output.stderr);
+    let stdout = String::from_utf8_lossy(&output.stdout);
     assert!(
-        stderr
-            .contains("run agentscm demo inside a Git repository with at least two tracked files"),
-        "{stderr}"
+        output.status.success(),
+        "{stdout}{}",
+        String::from_utf8_lossy(&output.stderr)
     );
+    assert!(
+        stdout
+            .lines()
+            .next()
+            .is_some_and(|line| line.contains("sample file names")),
+        "{stdout}"
+    );
+    assert!(stdout.contains("     AgentSCM: "), "{stdout}");
+    assert!(
+        stdout
+            .contains("5. demo-riley (codex) asks demo-alex's agent to hand over src/handlers.rs"),
+        "{stdout}"
+    );
+    assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 0);
+    let left: Vec<_> = std::fs::read_dir(tmp.path()).unwrap().collect();
+    assert!(left.is_empty(), "temporary files left behind: {left:?}");
 }

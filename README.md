@@ -33,8 +33,8 @@ not require migrating your repository.
 npx agentscm demo
 ```
 
-This starts a temporary local Hub, simulates three agents through its real hook endpoint and
-prints the results in your terminal. No account, Docker or forge is required; nothing is written to your
+Run it inside any Git repository with two or more tracked files. It starts a temporary local Hub,
+simulates three agents through its real hook endpoint and prints the results in your terminal. No account, Docker or forge is required; nothing is written to your
 repository. The agents and decisions are scripted. Its output looks like this, with your own file names:
 
 ```text
