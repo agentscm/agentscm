@@ -4788,7 +4788,7 @@ fn without_a_terminal_it_refuses_and_writes_nothing() {
         "--hub local|existing|skip",
         "--hub-url",
         "--agent-token-file",
-        "--agent claude|codex|cursor|copilot|gemini|droid|qwen|junie|crush|grok",
+        "--agent claude|codex|cursor|copilot|gemini|droid|qwen|junie|crush|grok|antigravity",
         "--no-agents",
     ] {
         assert!(said.contains(flag), "{flag}: {said}");
@@ -5388,6 +5388,14 @@ fn table_agents_are_set_up_in_their_own_files_and_uninstall_restores_them() {
                 "hooks": {"PreToolUse": [{"command": "kept-command"}]}}),
             ".config/crush/skills",
         ),
+        (
+            "antigravity",
+            ".gemini/config/mcp_config.json",
+            "mcpServers",
+            ".gemini/config/hooks.json",
+            json!({"mine": {"Stop": [{"command": "kept-command"}]}}),
+            ".gemini/config/skills",
+        ),
     ] {
         let (hub, machine) = (Hub::start(), Machine::new());
         let repo = machine.repo();
@@ -5429,6 +5437,13 @@ fn table_agents_are_set_up_in_their_own_files_and_uninstall_restores_them() {
                 assert_eq!(server["type"], "stdio");
                 let pre = written["hooks"]["PreToolUse"].as_array().unwrap();
                 assert!(pre.iter().all(|hook| hook["command"].is_string()), "{text}");
+            }
+            // Its hooks are a hook set of their own beside the person's.
+            "antigravity" => {
+                let ours = &written["agentscm"];
+                assert_eq!(ours["PreToolUse"][0]["matcher"], "*", "{text}");
+                assert!(ours["SessionStart"][0]["command"].is_string(), "{text}");
+                assert!(written["mine"].is_object(), "{text}");
             }
             _ => assert_eq!(written["model"], "kept-model"),
         }

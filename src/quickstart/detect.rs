@@ -321,7 +321,8 @@ mod tests {
                 Agent::Droid,
                 Agent::Qwen,
                 Agent::Junie,
-                Agent::Crush
+                Agent::Crush,
+                Agent::Antigravity
             ]
         );
         // Grok Build's desktop app also makes `~/.grok`, so only the `grok` program counts.

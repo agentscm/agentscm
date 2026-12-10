@@ -3821,7 +3821,7 @@ mod tests {
                 .find(|((_, s), _)| s == session)
                 .map(|(_, client)| client.tier(3))
         };
-        // A client with only MCP (Codex without hooks, Antigravity, opencode) is offered messages
+        // A client with only MCP (Codex without hooks, opencode) is offered messages
         // in its tool results; the notice tells a subagent to leave them.
         note_mcp(token, None, "mcp-only", 1);
         assert_eq!(tier("mcp-only"), Some("mcp"));

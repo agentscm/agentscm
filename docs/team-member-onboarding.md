@@ -40,7 +40,7 @@ npx agentscm --hub-url 'https://hub.example.com'
 This installs AgentSCM, signs you in to the Hub and connects Claude Code (when the `claude` CLI is
 on `PATH`) in this clone. To choose agents, pass `--agent` once for each, such as
 `--agent claude --agent codex`; the names are `claude`, `codex`, `cursor`, `copilot`,
-`gemini`, `droid`, `qwen`, `junie`, `crush` and `grok`. It asks before installing the Claude Code plugin, which is installed for your whole user
+`gemini`, `droid`, `qwen`, `junie`, `crush`, `grok` and `antigravity`. It asks before installing the Claude Code plugin, which is installed for your whole user
 account. For a self-hosted forge (GitLab self-managed, GitHub Enterprise)
 add `--provider github` or `--provider gitlab`: it is inferred only for github.com and gitlab.com.
 
@@ -48,7 +48,7 @@ add `--provider github` or `--provider gitlab`: it is inferred only for github.c
 
 For each agent, the command above runs `agentscm client setup --agent <agent> --hub <url>`. An agent
 following the [pasted prompt](#or-paste-one-prompt-into-your-agent) runs that step itself, naming its own host:
-`claude` for Claude Code, `codex`, `cursor`, `copilot`, `gemini`, `droid`, `qwen`, `junie`, `crush` or `grok`. The member does not choose
+`claude` for Claude Code, `codex`, `cursor`, `copilot`, `gemini`, `droid`, `qwen`, `junie`, `crush`, `grok` or `antigravity`. The member does not choose
 between hooks, MCP or APIs.
 
 Setup verifies the Hub URL and the clone's `origin`, then checks the selected agent's existing
@@ -154,7 +154,7 @@ Rules for the whole task:
      later), then continue from step 4.
    - You are one of these agents; use the name in brackets as AGENT below: Claude Code (claude),
      Codex (codex), Cursor (cursor), GitHub Copilot (copilot), Gemini CLI (gemini), Factory Droid
-     (droid), Qwen Code (qwen), Junie CLI (junie), Crush (crush), Grok Build's terminal app (grok). If you are none of them, stop
+     (droid), Qwen Code (qwen), Junie CLI (junie), Crush (crush), Grok Build's terminal app (grok), Antigravity (antigravity). If you are none of them, stop
      and tell me: this setup installs no hooks for you.
 
 2. Run `agentscm client setup --agent AGENT --hub HUB_URL`.

@@ -21,7 +21,7 @@ Your choice is stored in the per-user telemetry configuration. `agentscm telemet
 
 ## What it does
 
-1. **Looks around** and prints what it found: the coding agents on this computer (Claude Code, Codex, Cursor, GitHub Copilot, Gemini CLI, Factory Droid, Qwen Code, Junie CLI, Crush, Grok Build's terminal app), and whether a Hub is already configured and answering. Nothing is changed.
+1. **Looks around** and prints what it found: the coding agents on this computer (Claude Code, Codex, Cursor, GitHub Copilot, Gemini CLI, Factory Droid, Qwen Code, Junie CLI, Crush, Grok Build's terminal app, Antigravity), and whether a Hub is already configured and answering. Nothing is changed.
 2. **Gets a Hub.**
    - **Run one here (no flag).** The community edition is the whole platform, so your computer runs its own Hub. On Apple Silicon macOS with `launchctl` it runs as a per-user LaunchAgent (plist in `~/Library/LaunchAgents`, data in `~/.agentscm/hub-native/<project>`), starts at login and restarts after a crash. Other hosts use Docker (`--hub-runtime docker`, a running Docker Engine with Compose) or join a Hub. It binds to `127.0.0.1:7332`. On first run it opens a one-time page so you create a GitHub App for your Hub: click **Create**, then **Install** and choose your repositories. It then asks for your GitHub login (offered from `gh` or `git config github.user`), makes that account the Hub's administrator and restarts the Hub with sign-in enabled. GitHub repositories only today.
    - **Join one (`--hub-url URL`).** Connects this computer to a Hub that already runs. Deploying a Hub for a team is your job: see [self-hosted team Hub setup](hosted.md) and ask your coding agent to work through it with you.
@@ -73,7 +73,7 @@ The flags `--hub-url`, `--yes`, `--only`, `--dry-run` and `--json` are the ones 
 | `--hub-port PORT`, `--hub-project NAME` | Isolated local instance; defaults to port 7332 and a home-specific name. Resume reuses the record. |
 | `--hub-url URL` | The hub for `--hub existing`; still accepted. |
 | `--agent-token-file PATH` | Use this agent token instead of signing in; it is checked against the hub and used where it is. Needed for agent setup without a terminal. |
-| `--agent claude\|codex\|cursor\|copilot\|gemini\|droid\|qwen\|junie\|crush\|grok` | Set up this coding agent (repeatable; alias of `--only`). Default: every detected agent on supported Unix hosts. |
+| `--agent claude\|codex\|cursor\|copilot\|gemini\|droid\|qwen\|junie\|crush\|grok\|antigravity` | Set up this coding agent (repeatable; alias of `--only`). Default: every detected agent on supported Unix hosts. |
 | `--no-agents` | Do not set up any coding agent. |
 | `--slack-config-file ABSOLUTE_PATH` | Install a prepared private Slack bundle into a managed local Hub. See [Slack setup](slack.md). Requires `--hub local`; `--yes` alone never enables it. |
 | `--provider github\|gitlab` | Forge to sign in with (inferred from `github.com` or `gitlab.com`; select explicitly for a self-managed forge, including nested GitLab groups). |

@@ -282,12 +282,18 @@ const REGISTER: &[Gate] = &[
     },
     Gate {
         file: "src/hook_cli.rs",
-        item: "hook",
+        item: "answer",
         agents: "claude codex copilot cursor",
         reason: "host limit: Cursor separates reply and turn end, and may inherit Claude hooks beside \
                  its native registration; Claude Code, Codex and Copilot use PostToolUseFailure \
-                 to close in-flight tool calls even when the event otherwise only captures; grok \
-                 runs Claude Code's and Cursor's hook files too, so those hooks leave it to grok's",
+                 to close in-flight tool calls even when the event otherwise only captures",
+    },
+    Gate {
+        file: "src/hook_cli.rs",
+        item: "hook",
+        agents: "claude cursor",
+        reason: "host limit: grok runs Claude Code's and Cursor's hook files too, so those hooks \
+                 leave it to grok's",
     },
     Gate {
         file: "src/hook_cli.rs",

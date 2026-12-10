@@ -109,7 +109,7 @@ pub enum ClientCommand {
     Uninstall(quickstart::UninstallArgs),
     /// Agent hook client: reads the hook JSON on stdin, asks the hub, prints the agent's reply.
     /// Always exits 0 and fails open. Usage: `agentscm hook
-    /// <claude|codex|cursor|copilot|gemini|droid|qwen|junie|crush|grok> --client-connection` (what `client setup` writes; hub, repository and token come from the
+    /// <claude|codex|cursor|copilot|gemini|droid|qwen|junie|crush|grok|antigravity> --client-connection` (what `client setup` writes; hub, repository and token come from the
     /// saved connection), or `agentscm hook <agent|generic> [--hub-url URL] [--repo OWNER/NAME]`
     /// with the token from AGENTSCM_HUB_TOKEN(_FILE) or hub.json.
     Hook(hook_cli::HookArgs),

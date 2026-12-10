@@ -45,7 +45,7 @@ pub fn mcp_instructions(read_only: bool, all_tools: bool) -> String {
 /// Product regression budgets, in UTF-16 units, for every supported setup target. These are
 /// conservative output targets, not measured or guaranteed limits of vendor host versions.
 /// All hosts receive the same text, allowing the smallest target to protect every route.
-pub const MCP_INSTRUCTION_BUDGETS: [(&str, usize); 10] = [
+pub const MCP_INSTRUCTION_BUDGETS: [(&str, usize); 11] = [
     ("Claude Code", 5_000),
     ("Codex", 5_000),
     ("Grok Build (Cursor)", 5_000),
@@ -56,6 +56,7 @@ pub const MCP_INSTRUCTION_BUDGETS: [(&str, usize); 10] = [
     ("Junie CLI", 5_000),
     ("Crush", 5_000),
     ("Grok Build (terminal)", 5_000),
+    ("Antigravity", 5_000),
 ];
 
 /// The rules as Markdown bullets, for instruction files and skills.

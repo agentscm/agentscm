@@ -546,7 +546,9 @@ fn hooked(client: Option<&str>) -> bool {
         let name = name.to_ascii_lowercase();
         // Whole words, so a short name such as `droid` does not match "Android Studio".
         let mut words = name.split(|c: char| !c.is_ascii_alphanumeric());
-        words.any(|word| agentscm::clients::find(word).is_some())
+        // shortcut: Antigravity's MCP client name is not documented, so its program name counts
+        // too; replace it with the real name once a live session shows it.
+        words.any(|word| agentscm::clients::find(word).is_some() || word == "agy")
             || name == "agentscm"
             || name.contains("visual studio code")
             || name.contains("vscode")
@@ -2535,6 +2537,7 @@ mod tests {
         assert!(!hooked(Some("plain-editor")) && !hooked(Some("agentscm-proxy")));
         assert!(hooked(Some("claude-code")) && hooked(Some("GitHub Copilot Chat")));
         assert!(!hooked(Some("Android Studio")) && !hooked(Some("crushed-ice")));
+        assert!(hooked(Some("Google Antigravity")) && hooked(Some("agy")));
     }
 
     #[test]

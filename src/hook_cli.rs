@@ -264,14 +264,56 @@ async fn hook(
         return unknown_output(agent, &Value::Null, "payload unreadable");
     };
     let mut payload: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
-    #[cfg(unix)]
     let capture_payload = std::sync::Arc::new(payload.clone());
     // Recover start-only session identities before fencing an end, without an intervening await.
-    if let Some(table) = table(agent) {
+    let table = table(agent);
+    if let Some(table) = table {
         prepare_table_payload(table, &mut payload);
     }
     // Known secret values load from the agent's checkout, not wherever the host started the hook.
     agentscm::known_secrets::set_root(&cwd_of(&payload));
+    let decided = table.is_some_and(|table| {
+        table.refusal == Refusal::DecisionRequired
+            && table_event(table, &payload) == Some(Event::PreTool)
+    });
+    let reply = answer(
+        agent,
+        (flag_url, repo),
+        client_connection,
+        destination_args,
+        hold_limit,
+        event_hint,
+        started,
+        (body, payload),
+        capture_payload,
+    )
+    .await;
+    if decided { with_decision(reply) } else { reply }
+}
+
+/// An agent whose tool hook must always decide gets `allow` where AgentSCM refused nothing:
+/// the call goes on to the agent's next hook or its own permission policy.
+fn with_decision(mut reply: Value) -> Value {
+    if let Some(top) = reply.as_object_mut() {
+        top.entry("decision").or_insert_with(|| json!("allow"));
+    }
+    reply
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn answer(
+    agent: &str,
+    (flag_url, repo): (Option<String>, Option<String>),
+    client_connection: bool,
+    destination_args: bool,
+    hold_limit: Option<Duration>,
+    event_hint: std::result::Result<Option<String>, ()>,
+    started: Instant,
+    (body, mut payload): (Vec<u8>, Value),
+    capture_payload: std::sync::Arc<Value>,
+) -> Value {
+    #[cfg(not(unix))]
+    let _ = capture_payload;
     let end_cleanup = if matches!(
         payload["hook_event_name"].as_str(),
         Some("SessionEnd" | "sessionEnd")
@@ -3075,6 +3117,9 @@ fn table_event(table: &CommandHooks, payload: &Value) -> Option<Event> {
 /// session the start hook recorded for the agent's process (none when that process has several
 /// open) and this hook's own folder, which the agent starts it in.
 fn prepare_table_payload(table: &CommandHooks, payload: &mut Value) {
+    if table.tool_call_payload {
+        from_tool_call(payload);
+    }
     if table.camel_case
         && let Some(object) = payload.as_object_mut()
     {
@@ -3117,6 +3162,33 @@ fn prepare_table_payload(table: &CommandHooks, payload: &mut Value) {
             .and_then(|cwd| cwd.to_str().map(str::to_owned))
     {
         payload["cwd"] = json!(cwd);
+    }
+}
+
+/// A camelCase payload with its tool call as `toolCall` (Antigravity's) in the names the rest of
+/// the hook client reads: the event, the conversation as the session, the tool and its input,
+/// with an edit's `Path` as `file_path`.
+fn from_tool_call(payload: &mut Value) {
+    let Some(top) = payload.as_object_mut() else {
+        return;
+    };
+    for (from, to) in [
+        ("hookEventName", "hook_event_name"),
+        ("conversationId", "session_id"),
+    ] {
+        if let Some(value) = top.get(from).cloned() {
+            top.insert(to.into(), value);
+        }
+    }
+    if let Some(call) = top.get("toolCall").cloned() {
+        top.insert("tool_name".into(), call["name"].clone());
+        let mut input = call["args"].clone();
+        if let Some(args) = input.as_object_mut()
+            && let Some(path) = args.get("Path").cloned()
+        {
+            args.insert("file_path".into(), path);
+        }
+        top.insert("tool_input".into(), input);
     }
 }
 
@@ -3207,7 +3279,9 @@ fn table_reply(table: &CommandHooks, reply: Value, payload: &Value) -> Value {
                 "permissionDecision": "deny",
                 "permissionDecisionReason": text,
             }}),
-            Refusal::Decision => json!({"decision": "deny", "reason": text}),
+            Refusal::Decision | Refusal::DecisionRequired => {
+                json!({"decision": "deny", "reason": text})
+            }
         },
         _ => with_table_note(json!({}), table, payload, text, true),
     }
@@ -3232,6 +3306,7 @@ fn with_table_note(
         Note::HookSpecific => "/hookSpecificOutput/additionalContext",
         Note::AdditionalContext => "/additionalContext",
         Note::Context => "/context",
+        Note::InjectSteps => "/injectSteps/0/systemMessage/systemMessage",
     };
     if !reply.is_object() {
         return reply;
@@ -3241,7 +3316,14 @@ fn with_table_note(
         Some(existing) if !existing.is_empty() => format!("{existing}\n\n{text}"),
         _ => text.to_owned(),
     };
-    if note == Note::HookSpecific {
+    if note == Note::InjectSteps {
+        // One step, as other agents get one note.
+        let step = json!({"systemMessage": {"systemMessage": combined}});
+        match reply["injectSteps"].as_array_mut() {
+            Some(steps) if !steps.is_empty() => steps[0] = step,
+            _ => reply["injectSteps"] = json!([step]),
+        }
+    } else if note == Note::HookSpecific {
         if !reply["hookSpecificOutput"].is_object() {
             reply["hookSpecificOutput"] = json!({});
         }
@@ -6797,7 +6879,7 @@ mod tests {
 
     #[test]
     fn table_agents_renew_on_tool_calls_that_check_nothing() {
-        for agent in ["droid", "qwen", "junie", "crush", "grok"] {
+        for agent in ["droid", "qwen", "junie", "crush", "grok", "antigravity"] {
             let table = table(agent).unwrap();
             let read = table_payload("PreToolUse", json!({"tool_name": "Read"}));
             assert!(activity_key(agent, &read).is_some(), "{agent}");
@@ -6867,12 +6949,86 @@ mod tests {
         assert_eq!(other, json!({"hook_event_name": "Elsewhere"}));
     }
 
+    /// Antigravity's camelCase payloads, as its hooks documentation shows them, reach the Hub in
+    /// the generic shape, and its replies come back in its own.
+    #[test]
+    fn antigravity_payloads_and_replies_take_its_own_shape() {
+        let table = table("antigravity").unwrap();
+        let sent = |event: &str, call: Value| {
+            let mut payload = json!({"hookEventName": event, "conversationId": "c", "cwd": "/r",
+                "workspacePaths": ["/r"], "modelName": "m", "lastUserInput": "private"});
+            if !call.is_null() {
+                payload["toolCall"] = call;
+                payload["stepIdx"] = json!(3);
+            }
+            prepare_table_payload(table, &mut payload);
+            (generic_for("antigravity", &payload), payload)
+        };
+        assert_eq!(
+            sent("SessionStart", Value::Null).0,
+            json!({"agent": "antigravity", "event": "start", "session": "c"})
+        );
+        for tool in table.edit_tools {
+            let edit = json!({"id": "1", "name": tool,
+                "args": {"Path": "/r/src/a.rs", "Content": "private", "Replacement": "private"}});
+            assert_eq!(
+                sent("PreToolUse", edit.clone()).0,
+                json!({"agent": "antigravity", "event": "check", "session": "c",
+                    "paths": ["/r/src/a.rs"]})
+            );
+            assert_eq!(sent("PostToolUse", edit).0["event"], "activity");
+        }
+        // An edit whose file cannot be read is an error, never a free file.
+        let mut nameless = json!({"hookEventName": "PreToolUse", "conversationId": "c",
+            "toolCall": {"name": "write_file", "args": {}}});
+        prepare_table_payload(table, &mut nameless);
+        assert!(edit_paths("antigravity", &nameless).is_err());
+        let shell = json!({"name": "run_command", "args": {"CommandLine": "make private"}});
+        assert_eq!(
+            sent("PreToolUse", shell).0,
+            json!({"agent": "antigravity", "event": "activity", "phase": "start", "session": "c"})
+        );
+        let read = json!({"name": "read_file", "args": {"Path": "/r/a.rs"}});
+        assert_eq!(sent("PreToolUse", read).0["event"], "activity");
+        assert_eq!(sent("Stop", Value::Null).0["reason"], "idle");
+        // A refusal is a deny decision; a note goes only to the session start, as a step.
+        let (_, pre) = sent(
+            "PreToolUse",
+            json!({"name": "write_file", "args": {"Path": "a"}}),
+        );
+        let (_, start) = sent("SessionStart", Value::Null);
+        let reply = |hub: Value, payload: &Value| table_reply(table, hub, payload);
+        assert_eq!(
+            reply(json!({"status": "stop", "text": "coordinate"}), &pre),
+            json!({"decision": "deny", "reason": "coordinate"})
+        );
+        let fyi = json!({"status": "fyi", "text": "overlap noted"});
+        assert_eq!(reply(fyi.clone(), &pre), json!({}));
+        // Its tool hook must always decide: what AgentSCM does not refuse goes on to its policy.
+        assert_eq!(with_decision(json!({})), json!({"decision": "allow"}));
+        let denied = json!({"decision": "deny", "reason": "r"});
+        assert_eq!(with_decision(denied.clone()), denied);
+        let step = |text: &str| json!({"systemMessage": {"systemMessage": text}});
+        assert_eq!(
+            reply(fyi.clone(), &start),
+            json!({"injectSteps": [step("overlap noted")]})
+        );
+        assert_eq!(
+            with_note(reply(fyi.clone(), &start), "antigravity", &start, "first"),
+            json!({"injectSteps": [step("first\n\noverlap noted")]})
+        );
+        assert_eq!(
+            with_local_note(reply(fyi, &start), "antigravity", &start, "local"),
+            json!({"injectSteps": [step("overlap noted\n\nlocal")]})
+        );
+    }
+
     #[test]
     fn table_agents_route_to_the_generic_endpoint() {
         let parent = tempfile::tempdir().unwrap();
         let root = git_repo(parent.path(), "repo");
         let connections = [connection(&root, "acme/widgets")];
-        for agent in ["droid", "qwen", "junie", "crush", "grok"] {
+        for agent in ["droid", "qwen", "junie", "crush", "grok", "antigravity"] {
             let tool = table(agent).unwrap().edit_tools[0];
             let payload = json!({"hook_event_name": "PreToolUse", "session_id": "s", "cwd": root,
                 "tool_name": tool, "tool_input": {"file_path": "src/a.rs", "content": "secret"}});

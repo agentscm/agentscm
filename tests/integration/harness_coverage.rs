@@ -874,3 +874,46 @@ fn hooks_of_other_agents_say_nothing_when_grok_runs_them() {
         "{reply}"
     );
 }
+
+/// Antigravity's camelCase payloads, written from its hooks documentation: rules arrive at the
+/// session start as an injected step, and before a tool call it takes no note. It has no session
+/// end event, so its holds lapse on their own.
+#[test]
+fn antigravity_gets_what_its_row_says() {
+    let payload = |bench: &Bench, event: &str| {
+        json!({"hookEventName": event, "conversationId": SESSION, "cwd": bench.root,
+            "workspacePaths": [bench.root], "lastUserInput": "private"})
+    };
+    let edit = |bench: &Bench, file: &str| {
+        let mut edit = payload(bench, "PreToolUse");
+        edit["toolCall"] = json!({"id": "1", "name": "write_file",
+            "args": {"Path": bench.file(file), "Content": "b"}});
+        edit
+    };
+    const STEP: &str = "/injectSteps/0/systemMessage/systemMessage";
+    let bench = Bench::start();
+    carries_rules(
+        &bench.hook_in("antigravity", &payload(&bench, "SessionStart"), &bench.root),
+        STEP,
+    );
+    bench.other_holds("src/held.rs");
+    // Its tool hook must always decide; `allow` hands the call to its own permission policy.
+    let reply = bench.hook_in("antigravity", &edit(&bench, "src/held.rs"), &bench.root);
+    assert_eq!(reply, json!({"decision": "allow"}));
+    says_nothing(&bench.hook_in("antigravity", &payload(&bench, "Stop"), &bench.root));
+    bench.hook_in("antigravity", &edit(&bench, "src/own.rs"), &bench.root);
+    assert!(
+        bench
+            .held_through("antigravity")
+            .contains(&"src/own.rs".to_owned())
+    );
+
+    // A Hub message arrives at the session start, and is not shown before an edit.
+    let bench = Bench::start();
+    let request = bench.request();
+    let started = bench.hook_in("antigravity", &payload(&bench, "SessionStart"), &bench.root);
+    assert!(text(&started, STEP).contains(&request), "{started}");
+    let noted = bench.hook_in("antigravity", &edit(&bench, LED), &bench.root);
+    assert_eq!(noted["decision"], "allow", "{noted}");
+    assert!(!noted.to_string().contains(&request), "{noted}");
+}

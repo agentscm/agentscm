@@ -2,7 +2,7 @@
 use std::io::Read;
 use std::path::{Path, PathBuf};
 
-use agentscm::clients::CommandHooks;
+use agentscm::clients::{CommandHooks, Event};
 use agentscm::{Error, Result};
 use clap::ValueEnum;
 use serde_json::{Map, Value, json};
@@ -270,6 +270,7 @@ pub(crate) enum Agent {
     Junie,
     Crush,
     Grok,
+    Antigravity,
 }
 
 /// Where `client setup` writes an agent's hooks, MCP entry and coordination skill. Claude Code
@@ -589,9 +590,14 @@ fn hook_groups(agent: Agent, program: &Path) -> Result<Vec<(&'static str, Vec<Va
         return Ok(table
             .events
             .iter()
-            .map(|(event, _, timeout)| {
-                let hook = if table.flat {
+            .map(|(event, kind, timeout)| {
+                let tool = matches!(kind, Event::PreTool | Event::PostTool);
+                let hook = if table.flat && !(table.tool_groups && tool) {
                     json!({"command":command, "timeout":timeout})
+                } else if table.tool_groups {
+                    let mut group = nested(*timeout, None);
+                    group["matcher"] = json!("*");
+                    group
                 } else {
                     nested(*timeout, None)
                 };
@@ -1240,17 +1246,17 @@ struct UserEdit {
     form: Form,
 }
 
-/// What setup writes into one JSON file: the keys its MCP entry may be under, and whether the
-/// file is an event map with no `hooks` key.
+/// What setup writes into one JSON file: the keys its MCP entry may be under, and the key its
+/// hooks are under, none when the file is an event map.
 #[derive(Clone, Copy)]
 struct Form {
     mcp_keys: &'static [&'static str],
-    event_map: bool,
+    hooks_key: Option<&'static str>,
 }
 
 const FORM: Form = Form {
     mcp_keys: &["mcpServers", "servers"],
-    event_map: false,
+    hooks_key: Some("hooks"),
 };
 
 /// The form of `agent`'s user file at `path`.
@@ -1258,10 +1264,66 @@ fn user_form(agent: Agent, path: &Path) -> Form {
     match agent.table() {
         Some(table) => Form {
             mcp_keys: std::slice::from_ref(&table.mcp_key),
-            event_map: table.event_map_file && path.ends_with(table.hooks_file),
+            hooks_key: if path.ends_with(table.hooks_file) {
+                table.hooks_key
+            } else {
+                Some("hooks")
+            },
         },
         None => FORM,
     }
+}
+
+/// `value` with AgentSCM's event map under `hooks`, and the rest of the file when that map is a
+/// hook set of AgentSCM's own. The set's settings that are not events (its `enabled`) stay in the
+/// rest, under the set's name.
+fn lift_hooks(key: Option<&str>, mut value: Value) -> (Value, Value) {
+    match key {
+        Some("hooks") => (value, Value::Null),
+        None => (json!({"hooks": value}), Value::Null),
+        Some(set) => {
+            let mut hooks = value
+                .as_object_mut()
+                .and_then(|top| top.remove(set))
+                .unwrap_or_else(|| json!({}));
+            if let (Some(top), Some(events)) = (value.as_object_mut(), hooks.as_object_mut()) {
+                let settings: Map<String, Value> = events
+                    .iter()
+                    .filter(|(_, entry)| !entry.is_array())
+                    .map(|(name, entry)| (name.clone(), entry.clone()))
+                    .collect();
+                events.retain(|_, entry| entry.is_array());
+                if !settings.is_empty() {
+                    top.insert(set.to_owned(), Value::Object(settings));
+                }
+            }
+            (json!({"hooks": hooks}), value)
+        }
+    }
+}
+
+/// The file again from what [`lift_hooks`] gave. A hook set left with no events goes, with its
+/// settings.
+fn lower_hooks(key: Option<&str>, mut lifted: Value, mut rest: Value) -> Result<Value> {
+    Ok(match key {
+        Some("hooks") => lifted,
+        None => lifted
+            .get_mut("hooks")
+            .map_or_else(|| json!({}), Value::take),
+        Some(set) => {
+            let top = rest
+                .as_object_mut()
+                .ok_or_else(|| invalid("native configuration must be an object"))?;
+            let settings = top.remove(set);
+            if let Some(Value::Object(mut hooks)) = lifted.get_mut("hooks").map(Value::take) {
+                if let Some(Value::Object(settings)) = settings {
+                    hooks.extend(settings);
+                }
+                top.insert(set.to_owned(), Value::Object(hooks));
+            }
+            rest
+        }
+    })
 }
 
 /// Adds a table agent's MCP entry and hooks to its user file at `path`, whichever it holds.
@@ -1283,13 +1345,14 @@ fn add_table_entries(
         }
     }
     if path.ends_with(table.hooks_file) {
-        if table.event_map_file {
-            let mut wrapped = json!({"hooks": std::mem::take(value)});
-            add_hooks(&mut wrapped, agent, program)?;
-            *value = wrapped["hooks"].take();
-        } else {
-            add_hooks(value, agent, program)?;
+        let (mut lifted, rest) = lift_hooks(table.hooks_key, std::mem::take(value));
+        if has_foreign_hooks(&rest, false) {
+            return Err(invalid(
+                "another hook set here runs AgentSCM hooks; remove its AgentSCM entries before setup",
+            ));
         }
+        add_hooks(&mut lifted, agent, program)?;
+        *value = lower_hooks(table.hooks_key, lifted, rest)?;
     }
     Ok(())
 }
@@ -1501,10 +1564,8 @@ fn own_part(name: &str, text: Option<&str>, form: Form) -> String {
     if name.ends_with("SKILL.md") {
         return text.to_owned();
     }
-    let mut value: Value = serde_json::from_str(text).unwrap_or_default();
-    if form.event_map {
-        value = json!({"hooks": value});
-    }
+    let value: Value = serde_json::from_str(text).unwrap_or_default();
+    let (value, _) = lift_hooks(form.hooks_key, value);
     let mut ours = json!({});
     for key in form.mcp_keys {
         if let Some(entry) = value[key].get("agentscm") {
@@ -1764,7 +1825,23 @@ fn install_locked(
             );
         }
     }
+    if announce
+        && agent == Agent::Gemini
+        && let Some(hint) = google_agent_hint(
+            crate::quickstart::detect::which("agy").is_some(),
+            crate::quickstart::detect::which("gemini").is_some(),
+        )
+    {
+        println!("{hint}");
+    }
     Ok(())
+}
+
+/// Gemini CLI now serves enterprise and API-key users; individuals moved to Antigravity.
+fn google_agent_hint(agy: bool, gemini: bool) -> Option<&'static str> {
+    (agy || !gemini).then_some(
+        "Antigravity is Google's current agent for individual users; set it up with `agentscm client setup --agent antigravity`.",
+    )
 }
 
 /// The checkout files `install` writes for `agent`.
@@ -1793,11 +1870,9 @@ fn written_files(agent: Agent) -> &'static [&'static str] {
 
 /// `text` without the `agentscm` MCP entries and hooks `install` writes; anything else stays.
 fn without_ours(text: &str, args: &Value, form: Form) -> Result<Value> {
-    let mut value: Value = serde_json::from_str(text)
+    let value: Value = serde_json::from_str(text)
         .map_err(|_| invalid("native configuration is not strict JSON"))?;
-    if form.event_map {
-        value = json!({"hooks": value});
-    }
+    let (mut value, rest) = lift_hooks(form.hooks_key, value);
     for key in form.mcp_keys {
         if let Some(servers) = value.get_mut(key).and_then(Value::as_object_mut) {
             if servers
@@ -1837,12 +1912,7 @@ fn without_ours(text: &str, args: &Value, form: Form) -> Result<Value> {
             }
         }
     }
-    if form.event_map {
-        value = value
-            .get_mut("hooks")
-            .map_or_else(|| json!({}), Value::take);
-    }
-    Ok(value)
+    lower_hooks(form.hooks_key, value, rest)
 }
 
 /// Takes out what `install` wrote for `agent` in the checkout at `root`, keeping everything
@@ -2812,11 +2882,14 @@ mod tests {
             files.retain(|path| path.extension().is_none_or(|ext| ext != "toml"));
             for path in files {
                 let form = user_form(agent, &path);
-                let theirs = if form.event_map {
-                    json!({"Stop": [{"hooks": [{"type": "command", "command": "mine"}]}]})
-                } else {
-                    json!({"theme": "dark", table.mcp_key: {"other": {"command": "x"}},
+                let theirs = match form.hooks_key {
+                    None => json!({"Stop": [{"hooks": [{"type": "command", "command": "mine"}]}]}),
+                    Some("hooks") => {
+                        json!({"theme": "dark", table.mcp_key: {"other": {"command": "x"}},
                         "hooks": {"Stop": [{"command": "mine"}]}})
+                    }
+                    // A hook set of someone else's stays beside AgentSCM's.
+                    Some(_) => json!({"mine": {"Stop": [{"command": "mine"}]}}),
                 };
                 let text = theirs.to_string();
                 let after = edited_json(Some(&text), |v| {
@@ -2832,14 +2905,16 @@ mod tests {
                     assert_eq!(value[table.mcp_key]["other"]["command"], "x");
                 }
                 if path.ends_with(table.hooks_file) {
-                    let hooks = if form.event_map {
-                        &value
-                    } else {
-                        &value["hooks"]
+                    let hooks = match form.hooks_key {
+                        None => &value,
+                        Some(key) => &value[key],
                     };
-                    for (event, _, timeout) in table.events {
+                    for (event, kind, timeout) in table.events {
                         let ours = hooks[event].as_array().unwrap().last().unwrap();
-                        let hook = if table.flat { ours } else { &ours["hooks"][0] };
+                        let tool = matches!(kind, Event::PreTool | Event::PostTool);
+                        let grouped = !table.flat || (table.tool_groups && tool);
+                        let hook = if grouped { &ours["hooks"][0] } else { ours };
+                        assert_eq!(ours["matcher"] == "*", table.tool_groups && tool);
                         assert!(
                             hook["command"]
                                 .as_str()
@@ -2848,11 +2923,12 @@ mod tests {
                             "{agent:?} {event}"
                         );
                         assert_eq!(hook["timeout"], *timeout);
-                        assert_eq!(hook.get("type").is_some(), !table.flat);
+                        assert_eq!(hook.get("type").is_some(), grouped);
                     }
                     assert_eq!(
                         hooks["Stop"].as_array().unwrap().len(),
-                        1 + usize::from(table.events.iter().any(|(e, ..)| *e == "Stop"))
+                        usize::from(form.hooks_key.is_none_or(|key| key == "hooks"))
+                            + usize::from(table.events.iter().any(|(e, ..)| *e == "Stop"))
                     );
                 }
                 // Setup again changes nothing, and removal leaves what was there.
@@ -2877,6 +2953,54 @@ mod tests {
                 );
             }
         }
+    }
+
+    /// The `enabled` switch Antigravity documents on a hook set is kept on a rerun, and goes with
+    /// the set on removal.
+    #[test]
+    fn a_hook_set_keeps_its_settings_and_removal_takes_them_too() {
+        let agent = Agent::Antigravity;
+        let table = agent.table().unwrap();
+        let path = Path::new("/home/me/.gemini/config/hooks.json");
+        let form = user_form(agent, path);
+        let text = json!({"agentscm": {"enabled": false}, "mine": {"Stop": []}}).to_string();
+        let add = |text: &str| {
+            edited_json(Some(text), |v| {
+                add_table_entries(v, agent, table, path, Path::new("/opt/agentscm"))
+            })
+            .unwrap()
+        };
+        let after = add(&text);
+        assert_eq!(add(&after), after);
+        let value: Value = serde_json::from_str(&after).unwrap();
+        assert_eq!(value["agentscm"]["enabled"], false);
+        assert!(value["agentscm"]["PreToolUse"].is_array());
+        let removed = without_ours(&after, &user_mcp_args(agent), form).unwrap();
+        assert_eq!(removed, json!({"mine": {"Stop": []}}));
+    }
+
+    #[test]
+    fn gemini_setup_names_antigravity_where_it_is_the_google_agent() {
+        assert!(
+            google_agent_hint(true, true)
+                .unwrap()
+                .contains("--agent antigravity")
+        );
+        assert!(google_agent_hint(false, false).is_some());
+        assert!(google_agent_hint(false, true).is_none());
+    }
+
+    /// Another hook set that runs AgentSCM would run it twice, so setup leaves the file alone.
+    #[test]
+    fn a_hook_set_beside_agentscm_that_runs_it_is_refused() {
+        let agent = Agent::Antigravity;
+        let table = agent.table().unwrap();
+        let path = Path::new("/home/me/.gemini/config/hooks.json");
+        let mut value = json!({"old": {"Stop": [{"command": "agentscm hook antigravity"}]}});
+        let error = add_table_entries(&mut value, agent, table, path, Path::new("/opt/agentscm"))
+            .err()
+            .unwrap();
+        assert!(error.to_string().contains("another hook set"), "{error}");
     }
 
     #[test]

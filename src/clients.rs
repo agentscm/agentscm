@@ -41,12 +41,15 @@ pub struct CommandHooks {
     pub mcp_type: Option<&'static str>,
     /// Whether its entry takes `trust: true` to run the server's tools without asking.
     pub mcp_trust: bool,
-    /// The user hooks file in that folder; the hooks are under its `hooks` key.
+    /// The user hooks file in that folder.
     pub hooks_file: &'static str,
-    /// The hooks file is the event map itself, with no `hooks` key.
-    pub event_map_file: bool,
+    /// The key AgentSCM's event map is under in the hooks file, or none when the file is the
+    /// event map itself. A key other than `hooks` names a hook set of AgentSCM's own.
+    pub hooks_key: Option<&'static str>,
     /// Hooks listed straight under each event (`[{command}]`), not in groups of `hooks`.
     pub flat: bool,
+    /// With `flat`, its tool events still take groups of `hooks`, each with a match-all matcher.
+    pub tool_groups: bool,
     /// A file in that folder whose `hooks` the agent ignores once the hooks file exists.
     pub shadows: Option<&'static str>,
     /// Its user skills folder in that folder, when it documents one.
@@ -70,6 +73,9 @@ pub struct CommandHooks {
     pub session_at_start_only: bool,
     /// Its payloads name their fields in camelCase (`hookEventName`, `sessionId`, `toolInput`).
     pub camel_case: bool,
+    /// Its payload names fields in camelCase, with the tool call as `toolCall` (`name`, `args`)
+    /// and an edit's file as `args.Path`; the hook client reads it in the generic shape.
+    pub tool_call_payload: bool,
 }
 
 /// What a native hook event is to the Hub.
@@ -94,6 +100,8 @@ pub enum Refusal {
     PermissionDecision,
     /// `{"decision":"deny","reason":...}`
     Decision,
+    /// The same, and a tool hook that refuses nothing still answers `{"decision":"allow"}`.
+    DecisionRequired,
 }
 
 /// Where an agent takes text for its model from a hook's reply.
@@ -107,6 +115,8 @@ pub enum Note {
     AdditionalContext,
     /// A top-level `context`.
     Context,
+    /// A `systemMessage` step in a top-level `injectSteps` list.
+    InjectSteps,
 }
 
 impl CommandHooks {
@@ -158,7 +168,7 @@ const fn table(name: &'static str, label: &'static str, hooks: &'static CommandH
 }
 
 /// Every natively wired agent, in setup order.
-pub const CLIENTS: [Client; 10] = [
+pub const CLIENTS: [Client; 11] = [
     own("claude", "Claude Code", false),
     own("codex", "Codex", false),
     own("cursor", "Grok Build (Cursor)", false),
@@ -169,6 +179,7 @@ pub const CLIENTS: [Client; 10] = [
     table("junie", "Junie CLI", &JUNIE),
     table("crush", "Crush", &CRUSH),
     table("grok", "Grok Build (terminal)", &GROK),
+    table("antigravity", "Antigravity", &ANTIGRAVITY),
 ];
 
 /// The agent called `name`.
@@ -213,8 +224,9 @@ static DROID: CommandHooks = CommandHooks {
     mcp_type: Some("stdio"),
     mcp_trust: false,
     hooks_file: "hooks.json",
-    event_map_file: true,
+    hooks_key: None,
     flat: false,
+    tool_groups: false,
     shadows: Some("settings.json"),
     skills: Some("skills"),
     events: &NESTED_EVENTS,
@@ -226,6 +238,7 @@ static DROID: CommandHooks = CommandHooks {
     start: Note::HookSpecific,
     session_at_start_only: false,
     camel_case: false,
+    tool_call_payload: false,
 };
 
 static QWEN: CommandHooks = CommandHooks {
@@ -238,8 +251,9 @@ static QWEN: CommandHooks = CommandHooks {
     mcp_type: None,
     mcp_trust: true,
     hooks_file: "settings.json",
-    event_map_file: false,
+    hooks_key: Some("hooks"),
     flat: false,
+    tool_groups: false,
     shadows: None,
     skills: Some("skills"),
     events: &NESTED_EVENTS,
@@ -251,6 +265,7 @@ static QWEN: CommandHooks = CommandHooks {
     start: Note::HookSpecific,
     session_at_start_only: false,
     camel_case: false,
+    tool_call_payload: false,
 };
 
 static JUNIE: CommandHooks = CommandHooks {
@@ -263,8 +278,9 @@ static JUNIE: CommandHooks = CommandHooks {
     mcp_type: None,
     mcp_trust: false,
     hooks_file: "config.json",
-    event_map_file: false,
+    hooks_key: Some("hooks"),
     flat: false,
+    tool_groups: false,
     shadows: None,
     skills: Some("skills"),
     // Its PermissionRequest hook approves the call when it answers nothing, so it is not used.
@@ -284,6 +300,7 @@ static JUNIE: CommandHooks = CommandHooks {
     start: Note::None,
     session_at_start_only: true,
     camel_case: false,
+    tool_call_payload: false,
 };
 
 static CRUSH: CommandHooks = CommandHooks {
@@ -296,8 +313,9 @@ static CRUSH: CommandHooks = CommandHooks {
     mcp_type: Some("stdio"),
     mcp_trust: false,
     hooks_file: "crush.json",
-    event_map_file: false,
+    hooks_key: Some("hooks"),
     flat: true,
+    tool_groups: false,
     shadows: None,
     skills: Some("skills"),
     events: &[
@@ -316,6 +334,7 @@ static CRUSH: CommandHooks = CommandHooks {
     start: Note::None,
     session_at_start_only: false,
     camel_case: false,
+    tool_call_payload: false,
 };
 
 static GROK: CommandHooks = CommandHooks {
@@ -330,8 +349,9 @@ static GROK: CommandHooks = CommandHooks {
     mcp_type: None,
     mcp_trust: false,
     hooks_file: "hooks/agentscm.json",
-    event_map_file: false,
+    hooks_key: Some("hooks"),
     flat: false,
+    tool_groups: false,
     shadows: None,
     skills: Some("skills"),
     // An explicit SessionEnd timeout: grok's default for it is 1.5 seconds.
@@ -346,6 +366,44 @@ static GROK: CommandHooks = CommandHooks {
     start: Note::None,
     session_at_start_only: false,
     camel_case: true,
+    tool_call_payload: false,
+};
+
+// Google's agent for individual users since June 2026; Gemini CLI stays for enterprise and API
+// keys. It reads no hooks from `~/.gemini/settings.json`.
+static ANTIGRAVITY: CommandHooks = CommandHooks {
+    programs: &["agy"],
+    found_by_folder: true,
+    home: ".gemini/config",
+    home_env: &[],
+    mcp_file: "mcp_config.json",
+    mcp_key: "mcpServers",
+    mcp_type: None,
+    mcp_trust: false,
+    hooks_file: "hooks.json",
+    hooks_key: Some("agentscm"),
+    flat: true,
+    tool_groups: true,
+    shadows: None,
+    skills: Some("skills"),
+    // It documents no session end event.
+    events: &[
+        ("SessionStart", Event::Start, 5),
+        ("PreToolUse", Event::PreTool, 5),
+        ("PostToolUse", Event::PostTool, 3),
+        ("Stop", Event::Stop, 3),
+    ],
+    shell_tools: &["run_command"],
+    edit_tools: &["write_file", "edit_file"],
+    patch_tools: &[],
+    // Its docs mark the tool hook's `decision` required.
+    refusal: Refusal::DecisionRequired,
+    // Its notes go only to a session start or a turn's start, not before a tool call.
+    note: Note::None,
+    start: Note::InjectSteps,
+    session_at_start_only: false,
+    tool_call_payload: true,
+    camel_case: false,
 };
 
 #[cfg(test)]
@@ -376,14 +434,12 @@ mod tests {
     fn every_table_agent_registers_each_kind_of_event_once_at_most() {
         for client in CLIENTS.iter().filter(|client| client.hooks.is_some()) {
             let hooks = client.hooks.unwrap();
-            for event in [Event::Start, Event::PreTool, Event::PostTool, Event::End] {
-                assert_eq!(
-                    hooks.events.iter().filter(|(_, e, _)| *e == event).count(),
-                    1,
-                    "{} {event:?}",
-                    client.name
-                );
+            let count = |event| hooks.events.iter().filter(|(_, e, _)| *e == event).count();
+            for event in [Event::Start, Event::PreTool, Event::PostTool] {
+                assert_eq!(count(event), 1, "{} {event:?}", client.name);
             }
+            // Antigravity has no session end event.
+            assert!(count(Event::End) <= 1, "{}", client.name);
             for (native, event, timeout) in hooks.events {
                 assert_eq!(hooks.event(native), Some((*native, *event)));
                 assert!((1..=10).contains(timeout));
