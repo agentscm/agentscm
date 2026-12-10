@@ -22,7 +22,7 @@ Feature events are deduplicated to one event for each feature category and UTC d
 
 The stable random installation identifier is pseudonymous. By default, events contain no source or source contents, repository or file paths, prompts, account data, workflow text, arbitrary command arguments or hashes. Version one observes meaningful CLI use only. It does not claim Hub participation, hook or MCP activity, completed handoffs, retained coordination, or server outcomes that the CLI did not observe.
 
-Configured batches are sent to the exact configured HTTPS URL, which must end in `/v1/telemetry/batches` and have no credentials, query or fragment. No production endpoint or processor account is configured today. The recommended future design is a first-party relay to PostHog Cloud EU. Its free plan currently retains raw events for one year and offers a data processing agreement; the account, project settings, contract, destination and current retention must be verified before activation. EU hosting and a DPA do not establish universal compliance. Requests about access, correction, deletion, export, restriction, objection or consent withdrawal use the contact published in the public privacy notice.
+Configured batches are sent to the exact configured HTTPS URL, which must end in `/v1/telemetry/batches` and have no credentials, query or fragment. No production endpoint or processor account is configured today. A future endpoint would be a first-party relay; its receiver, contract, data location and retention must be verified before activation. Requests about access, correction, deletion, export, restriction, objection or consent withdrawal use the contact published in the public privacy notice.
 
 ## When it can send
 

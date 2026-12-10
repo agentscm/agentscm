@@ -201,8 +201,6 @@ pub enum WorkCommand {
         #[arg(long, default_value = "-")]
         request: PathBuf,
     },
-    /// Show what you can recover: your owner's unfinished Work (active, needs you, can resume),
-    /// why each still exists, and every remedy typed as permitted or refused with its exact call.
     /// Apply up to 25 Work transitions in order, each on its own, with one outcome per item.
     /// Exits non-zero when any item was not applied; earlier items stay applied.
     Transitions {

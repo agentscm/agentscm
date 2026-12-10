@@ -8,7 +8,7 @@ title: "Install"
 
 One command sets up this computer, once, for all your projects. It runs a coordination Hub for you
 and your agents, signs you in, and connects every coding agent it finds: Claude Code, Codex,
-Cursor, GitHub Copilot and Gemini CLI. It writes nothing to your repositories.
+Cursor, GitHub Copilot, Gemini CLI, Factory Droid, Qwen Code, Junie CLI and Crush. It writes nothing to your repositories.
 
 ```sh
 npx agentscm
@@ -110,27 +110,6 @@ On a Hub where you accepted beta enrollment, local Claude Code, Codex, Cursor, G
 Feedback needs Python 3.10 or later on `PATH`; it silently skips unavailable connections, known helpers and ineligible reporters, without changing task completion. It reads no transcripts, makes no model call and keeps no retry queue. Reports are not anonymous; omit secrets, personal data and customer details. Helpers without host markers are instructed to skip; this is not a security boundary. An installed hook is not live host qualification: verify delivery and one genuine accepted report on the selected host/model before relying on collection. Migrate separately installed feedback hooks before using the bundled adapter, preserving their other context hooks and immutable files used by active sessions, then restart your agents.
 
 Before downgrading to a release without this adapter, remove only the startup-hook entries whose commands invoke `feedback start --client` from Cursor's `.cursor/hooks.json`, Gemini's `.gemini/settings.json` and Copilot's `hooks/agentscm-client.json` in its user configuration directory (`COPILOT_HOME`, or `.copilot` under your home directory). Check any checkout-scoped copies too. Keep every other hook. Restore the prior Claude Code and Codex plugin bundles through their normal setup, then restart affected sessions; retain immutable bundles while an active session uses them. An older binary cannot execute these feedback commands or recognize them for removal.
-
-### Share your local Hub over Tailscale
-
-*Untested: this section has not been run end to end.*
-
-A Hub on your computer listens on `127.0.0.1`, so teammates cannot reach it. To share it, give it
-an HTTPS address on your tailnet and tell teammates to join it:
-
-```sh
-tailscale serve --bg --https=443 http://127.0.0.1:7332
-```
-
-The Hub must be started with that address as its public URL (`https://<machine>.<tailnet>.ts.net`;
-`agentscm hub serve --public-url`, see [self-hosted team Hub setup](hosted.md)), because sign-in and the GitHub
-App use it. Teammates on the tailnet then run:
-
-```sh
-npx agentscm --hub-url https://<machine>.<tailnet>.ts.net
-```
-
-The Hub is only as available as your computer.
 
 ### Deploy a Hub for a team
 

@@ -21,10 +21,10 @@ Your choice is stored in the per-user telemetry configuration. `agentscm telemet
 
 ## What it does
 
-1. **Looks around** and prints what it found: the coding agents on this computer (Claude Code, Codex, Cursor, GitHub Copilot, Gemini CLI), and whether a Hub is already configured and answering. Nothing is changed.
+1. **Looks around** and prints what it found: the coding agents on this computer (Claude Code, Codex, Cursor, GitHub Copilot, Gemini CLI, Factory Droid, Qwen Code, Junie CLI, Crush), and whether a Hub is already configured and answering. Nothing is changed.
 2. **Gets a Hub.**
    - **Run one here (no flag).** The community edition is the whole platform, so your computer runs its own Hub. On Apple Silicon macOS with `launchctl` it runs as a per-user LaunchAgent (plist in `~/Library/LaunchAgents`, data in `~/.agentscm/hub-native/<project>`), starts at login and restarts after a crash. Other hosts use Docker (`--hub-runtime docker`, a running Docker Engine with Compose) or join a Hub. It binds to `127.0.0.1:7332`. On first run it opens a one-time page so you create a GitHub App for your Hub: click **Create**, then **Install** and choose your repositories. It then asks for your GitHub login (offered from `gh` or `git config github.user`), makes that account the Hub's administrator and restarts the Hub with sign-in enabled. GitHub repositories only today.
-   - **Join one (`--hub-url URL`).** Connects this computer to a Hub that already runs. Deploying a Hub for a team is your job: see [self-hosted team Hub setup](hosted.md) and ask your coding agent to work through it with you. To share a Hub from your own computer, see [Tailscale](install.md#share-your-local-hub-over-tailscale).
+   - **Join one (`--hub-url URL`).** Connects this computer to a Hub that already runs. Deploying a Hub for a team is your job: see [self-hosted team Hub setup](hosted.md) and ask your coding agent to work through it with you.
 3. **Signs you in** through your browser (device code if the Hub offers it). When an agent runs the command, it prints the sign-in link and waits for you to finish. With `--agent-token-file` it skips sign-in and uses that token.
 4. **Sets up every agent it found**, at user scope, for all your projects. For each agent it runs the same code as [`agentscm client setup`](team-member-onboarding.md): it installs the hooks, the MCP server and the coordination skill (see [coding agents in every project](install.md#coding-agents-in-every-project)), and for Claude Code allows the AgentSCM tools in `~/.claude/settings.json`. `--only AGENT` limits it to the agents you name. A checkout is connected to the Hub automatically when an agent first starts in it, so a fresh clone or a new worktree needs no setup. If one agent fails, the others still finish and the output says which failed, in one line each.
 5. **Summary**, and a record in `~/.config/agentscm/quickstart.json` (0600) of what it changed, which `uninstall` reads. Running quickstart again detects what exists and keeps it. A run that writes nothing says **No changes made.** It ends with what to do next: fully quit and reopen your agents, then ask one in a repository, "Get started with AgentSCM". Codex also needs you to run `/hooks` once and trust the AgentSCM hooks. It prints the undo command.
@@ -60,8 +60,7 @@ hooks but retains the checkout's private spool safety identity.
 Use `agentscm change-capture status --root /absolute/repository` and the read-only `inspect` or
 non-resumable `export` commands to diagnose retained evidence. Reconfiguring that checkout to a
 different spool identity is unavailable in this version. `agentscm uninstall` does
-not own this separate configuration. See [local change capture](change-capture.md) and the [implementation status](implementation/agentscm-build-status.md)
-for the tested local slice and remaining host, platform and release limits.
+not own this separate configuration. See [local change capture](change-capture.md).
 
 ## Other flags
 
@@ -74,7 +73,7 @@ The flags `--hub-url`, `--yes`, `--only`, `--dry-run` and `--json` are the ones 
 | `--hub-port PORT`, `--hub-project NAME` | Isolated local instance; defaults to port 7332 and a home-specific name. Resume reuses the record. |
 | `--hub-url URL` | The hub for `--hub existing`; still accepted. |
 | `--agent-token-file PATH` | Use this agent token instead of signing in; it is checked against the hub and used where it is. Needed for agent setup without a terminal. |
-| `--agent claude\|codex\|cursor\|copilot\|gemini` | Set up this coding agent (repeatable; alias of `--only`). Default: every detected agent on supported Unix hosts. |
+| `--agent claude\|codex\|cursor\|copilot\|gemini\|droid\|qwen\|junie\|crush` | Set up this coding agent (repeatable; alias of `--only`). Default: every detected agent on supported Unix hosts. |
 | `--no-agents` | Do not set up any coding agent. |
 | `--slack-config-file ABSOLUTE_PATH` | Install a prepared private Slack bundle into a managed local Hub. See [Slack setup](slack.md). Requires `--hub local`; `--yes` alone never enables it. |
 | `--provider github\|gitlab` | Forge to sign in with (inferred from `github.com` or `gitlab.com`; select explicitly for a self-managed forge, including nested GitLab groups). |

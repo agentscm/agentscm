@@ -54,7 +54,7 @@ Link an issue when one exists. Record a short decision checkpoint with a one-lin
 
 Every work item has a stable `wrk_…` identifier. New work can use a caller-supplied request key for durable retries, or link to an issue in the token's configured GitHub or GitLab repository. The forge remains authoritative for issue content and state; AgentSCM owns the claim and checkpoint history. It retains only bounded excerpts from existing issue observations, not full issue descriptions, and does not publish checkpoint text to the forge.
 
-Behavior dependencies need no shared path: use `depends_on` and the existing structured prerequisites. Preflight/start expose fresh condition state; `agentscm_work_dependency_notices` reports recorded and current versions to both current leads. A legacy unbound condition stays unknown even if its Work finished. The [design and runtime limits](design/work-overlaps.md#declare-behavior-dependencies) describe bounded notices, attempted-summary cursors and explicit reconciliation after provider synchronization.
+Behavior dependencies need no shared path: use `depends_on` and the existing structured prerequisites. Preflight/start expose fresh condition state; `agentscm_work_dependency_notices` reports recorded and current versions to both current leads. A legacy unbound condition stays unknown even if its Work finished.
 
 A work item has one lead by default. Other agents can join as helpers or reviewers. A claim records the human owner, agent, session, declared repository paths, branch, worktree label and next action. Dependencies and related work use explicit `wrk_…` identifiers; AgentSCM does not merge similar free-text tasks automatically.
 

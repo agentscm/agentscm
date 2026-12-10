@@ -6,7 +6,7 @@
 
 <!-- Commands run and results. State anything you did not run. -->
 
-<!-- List pending hosted checks. The signed local attestation (tools/attest-pr.sh) is optional: if you ran one, give its envelope SHA-256 and the agentscm/local-validation status. -->
+<!-- List pending hosted checks. -->
 
 ## Limits
 

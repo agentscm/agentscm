@@ -343,7 +343,7 @@ What leaves the machine, and when:
   wherever it appears, as is, in base64 or base64url (also inside a longer encoded text, such as
   a Basic credential, for values of 13 bytes or more; a 12-byte value only where it falls on a
   3-byte boundary of the encoded data, and shorter values not in base64), in hex or percent-encoded. The values stay in that process's memory and
-  are never written anywhere. Prismor's `@@SECRET:name@@` placeholders are names, not values,
+  are never written anywhere. `@@SECRET:name@@` placeholders are names, not values,
   and every rule leaves them as they are. The Hub does not re-check or verify redaction.
   `--password-file PATH` is not redacted, and neither is `mysql -p VALUE` (the value is a database
   name there). Treat `shared-conversation` as sharing the conversation with people who can read it, not as a
@@ -421,7 +421,8 @@ an object. Identical bodies from the same author in one Work are stored once, un
 declaration, so a later identical body shares that entry and its expiry.
 
 Turning sharing off does not recall anything: copies already uploaded stay until they expire or
-are deleted. AgentSCM never deletes the local spool copy. Backups, exports or copies a reader
+are deleted. The local spool copy is removed only by spool [upkeep](#privacy-boundary), once the
+Hub holds the body or no event names it. Backups, exports or copies a reader
 made before expiry are outside the Hub's control.
 
 ## Claude Code adapter
@@ -766,8 +767,7 @@ current work generation. Missing or different scopes fall back to Hub receipt or
 and order values from independent spools are not comparable and do not strengthen assurance.
 
 The schema and synthetic fixtures target Claude Code 2.1.300. Field compatibility alone does not
-qualify a live adapter. See the [implementation status](implementation/agentscm-build-status.md)
-for the tested host, runtime evidence and remaining limits. A later host version requires
+qualify a live adapter. A later host version requires
 qualification again.
 
 ## Source-bound observed commands

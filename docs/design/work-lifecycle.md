@@ -111,7 +111,7 @@ each removed session is released unless that session is eligible on other Work, 
 `work_transition` event names each removed participant by owner, agent and session, never by
 token. It is excluded from the operational projection's `remedies`, while recovery offers it as the `prune_participants` remedy and proposes it from the `participant_cap` finding. Its event is not a lifecycle or outcome change: outcome provenance and recent outcomes skip it.
 
-`release_paths` frees named paths while the Work keeps the rest, so a waiting start can take them
+`release_paths` frees named paths while the Work keeps the rest, so overlap notes to other sessions stop naming them
 without the whole Work being released. It is for the lead or the owner (an agent with a named
 session, or the owner as a person); an administrator and the repository policy may not request it.
 `paths` is required, deduplicated and sorted, and every entry must be an exact entry of the
@@ -123,8 +123,9 @@ lead change, and it requires the exact `expected_updated_seq` like
 of the participants' tokens' session-less intents. Each open coordination request that targets the
 Work and asks for a released path gets the existing `coordination_target_released` event with a
 `paths` field; the status is unchanged. A checkpoint that narrows the scope records the same event with the paths it dropped, so a requester sees them as released too. The `work_transition` event records `released_paths`.
-Admission of a waiting start is unchanged: it reruns `work_scope_overlaps` over live reservations,
-so a released path is free to the next `agentscm_start`, and no queue holds it. A release only
+A start is admitted whatever it overlaps ([section 8](#8-advisory-holds-and-participant-bounds));
+`work_scope_overlaps` over live reservations decides only which holders its advisory note names,
+so a released path is no longer named, and no queue holds it. A release only
 shrinks the caller's own scope, so it never moves a file another live Work holds. Like `prune_participants` it is excluded from the
 operational projection's `remedies`, and its event is not a lifecycle or outcome change.
 
@@ -233,7 +234,7 @@ request to resume first, so a re-reading lead cannot flip the state to active wi
 The `agentscm_done` and hook session end release any session intent in one transaction, on both
 stores. Explicit `agentscm_done` also pauses the active Work the session leads and releases its
 reservation in that transaction: a session that stopped holds nothing, open asks to it lapse,
-coordination requests aimed at it read released, and a waiting agent's start is admitted at once.
+coordination requests aimed at it read released, and later starts' advisory notes no longer name it.
 The paused Work keeps its record, scope and resume path (a resume is a start). If the pause fails,
 nothing is written: the intent stays held and the end can be repeated. Blocked Work stays blocked,
 and paused, handed-over and finished Work are not found, so a repeat of an end that committed
@@ -332,7 +333,7 @@ because of a hold, and `LEASE_LAPSED` and `retain` are retired.
 
 ## 9. Recovery: inspect, preview, apply (web session)
 
-`work_recovery.rs` turns the projection and the transition rules into answers for the Hub UI and
+`work_recovery.rs` turns the projection and the transition rules into answers for web sessions and
 for MCP start refusals: what is active, what needs the owner, what can resume, why each item still
 exists, what ending it would reach, and which remedies are permitted. It adds no authority. The
 store operations of section 3 stay the only writers. The agent recovery MCP tools
@@ -340,7 +341,8 @@ store operations of section 3 stay the only writers. The agent recovery MCP tool
 (`POST /v1/hub/standup/recovery{,/preview}`) and CLI recovery subcommands (`work recovery`,
 `work recovery-preview`, `work repair`) were retired; agents inspect Work with
 `agentscm_work_status` and act with `agentscm_work_transition`. The web-session routes
-(`POST /v1/hub/session/work/recovery{,/preview}`) remain for the Hub UI.
+(`POST /v1/hub/session/work/recovery{,/preview}`) remain for web sessions; the self-hosted Hub
+serves no web UI, and AgentSCM Hosted's web UI uses them.
 
 ### Inspection
 
@@ -407,11 +409,11 @@ default to each item's permitted calls, the live holds and the resumable ids.
 ### People
 
 The person routes take `repository`, pass the same allow-list and forge role check as a read-token
-mint, and call the same functions with a person caller. The Hub's task page offers the owner's and
+mint, and call the same functions with a person caller. In AgentSCM Hosted, a task's page offers the owner's and
 an administrator's permitted transitions after a preview, sends one-item batches with the preview's
-fences, and shows the outcome and its retry advice. #289's close of an orphaned request stays on
-the Inbox; when the target's lead token is gone too, the owner releases or ends the target Work, or
-has another agent resume it so the Inbox can close the request for that agent.
+fences, and shows the outcome and its retry advice. #289's close of an orphaned request stays a
+web-session route (`POST /v1/hub/session/coordination/withdraw`); when the target's lead token is gone too, the owner releases or ends the target Work, or
+has another agent resume it so that route can close the request for that agent.
 
 ## 10. Working and waiting sessions in shared status
 

@@ -106,7 +106,8 @@ pending/stalled journal coverage. Installing a package version changes the insta
 the next setup/quickstart run hands the resident over to that version.
 
 An observed exit that the Hub cannot qualify is parked locally without ending the Hub session or
-changing its Work. Pending reports remain eligible for recovery; lease expiry still applies.
+changing its Work. Pending reports remain eligible for recovery; the session's file hold still lapses on the
+Hub once the session has been idle for 20 minutes.
 Status separates pending and retained journal records and reports `journal_full` when the
 512-record limit is reached. Uncertain attempts are kept; new journal admissions and Codex queue
 dispatch stop at that limit. Claude and Copilot can still deliver hook context, but a full journal
@@ -116,7 +117,7 @@ for a full unresolved journal instead of deleting evidence that prevents duplica
 A source/manual quickstart does not newly enable managed startup. Use `client service start`
 explicitly on macOS, or `client run` in a Unix foreground session. Linux managed startup is not
 implemented; Windows retains next-call delivery. Without a running resident, ordinary hooks/MCP
-and lease expiry remain available, with no background dependency-refresh guarantee.
+and hold expiry on the Hub remain available, with no background dependency-refresh guarantee.
 
 Inspect conversation capture with `agentscm change-capture status` in the checkout. To stop sharing
 your own conversation bodies for that repository on every computer, use `agentscm change-capture

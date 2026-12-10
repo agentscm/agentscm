@@ -1,6 +1,6 @@
 # Contributing
 
-Start with the [documentation index](docs/README.md) for user and contributor guides. Small, focused pull requests are welcome; for anything large, open an issue first so we can agree on the shape. Maintainers merge.
+Start with the [documentation index](docs/README.md) for user and contributor guides. Small, focused pull requests are welcome; for anything large, open an issue first so we can agree on the shape.
 
 ## Set up
 
@@ -13,24 +13,18 @@ cargo nextest run --locked
 cargo test --locked --doc
 ```
 
-Install the pinned nextest version and read the focused-validation, coverage-audit and timing instructions in [contributor testing](docs/contributor-testing.md). Use synthetic fixtures only. Some tests also run against PostgreSQL (`AGENTSCM_TEST_DATABASE_URL`) or an S3-compatible server (`AGENTSCM_TEST_S3_*`); they are skipped locally when unset. The hosted `tests` job and `Merge batch gate` run them with both services, and the signed local policy requires both. Read [STYLE.md](STYLE.md), [docs/README.md](docs/README.md) and [docs/architecture.md](docs/architecture.md) before larger changes.
+Install the pinned nextest version and read the focused-validation, coverage-audit and timing instructions in [contributor testing](docs/contributor-testing.md). Use synthetic fixtures only. Some tests also run against PostgreSQL (`AGENTSCM_TEST_DATABASE_URL`) or an S3-compatible server (`AGENTSCM_TEST_S3_*`); they are skipped locally when unset. The hosted `tests` job runs them with both services. Read [STYLE.md](STYLE.md), [docs/README.md](docs/README.md) and [docs/architecture.md](docs/architecture.md) before larger changes.
 
 ## Pull requests
 
-This repository is published from AgentSCM's development repository: each merged engine change arrives here as one commit, and nothing else writes `main`, so a pull request here is not merged directly. A maintainer who accepts one carries the change into the development repository, and it arrives here from there.
+This repository is published from AgentSCM's development repository: each merged engine change arrives here as one commit, and nothing else writes `main`, so a pull request here is not merged directly. A maintainer who accepts one carries the change into the development repository; when it arrives here, the pull request is closed with a link to that commit.
 
 - Work on a branch and open a pull request against `main`. Do not request reviewers; maintainers will pick it up.
-- Say what changed, why, how you tested it, and what is not covered. State unsupported behavior instead of hiding it.
-- Do not edit `docs/roadmap.md` in a feature pull request; nearly every change touches it, so per-PR edits conflict and each conflict forces another full validation. Instead, add a `Roadmap:` line to the pull request body for each roadmap row the change affects, with the row and its new status, or `Roadmap: none`. The roadmap is updated from those lines in one pull request before each release ([releasing](docs/releasing.md)). Between releases it can understate merged work, but it must never describe proposed work as implemented.
-- Keep commit messages factual: the behavior, the reason and any limit. Do not include session links, transcripts, secrets or personal data anywhere in a commit or pull request.
-- Signing your commits is welcome but not required. Maintainers sign theirs, and squash merges are signed by GitHub.
-- Before pushing, run formatting, Clippy with warnings denied and the focused tests for what changed, as in [contributor testing](docs/contributor-testing.md#focused-iteration). You do not need the full local suite: the hosted checks run it. Worktrees on one machine may share one `CARGO_TARGET_DIR` to avoid compiling every dependency once per worktree; concurrent builds then wait on Cargo's lock on that directory, and `.agents/bound-target.sh` then cleans it for every worktree at once (see the [caveat](docs/contributor-testing.md#focused-iteration)).
-- What gates a merge: the hosted pull request checks and `Merge batch gate` in the merge queue. On every pull request to `main`, hosted workflows run the `CI` jobs `static` (formatting, release metadata, Clippy) and `tests` (nextest with PostgreSQL and S3, then doctests), `Dependency audit` (job `cargo-deny`), `Workflow lint` (job `zizmor`), `Documentation site` (job `build`, the documentation build), `Conventional PR title`, and `Installer` when its paths change. `Merge batch gate` is the only required check on `main`; the existing administrator bypass remains operator-owned. Queue admission reads only the title check and any signed local result, so read the hosted checks yourself and queue the pull request as soon as they are green and its one review is recorded; do not wait for anything else. `Merge batch gate` then reruns formatting, Clippy and the Rust tests on the combined source.
-- The signed [local validation attestation](docs/advanced/local-validation.md) (`tools/attest-pr.sh`) is optional evidence: only a signed failure refuses admission. Do not run it for every pull request. It is still worth running on a release candidate, or for a change to code that behaves differently on macOS, because hosted CI never runs the tests on macOS (its macOS release-target builds run nightly and on dispatch, build and Clippy only).
-- Do not merge `main` into a pull request branch unless GitHub reports a conflict: the merge queue tests each pull request against `main` and the entries ahead of it, and every merge of `main` reruns the hosted checks.
-- The routine lint, audit and test workflows do not run after a merge to `main`. Windows installer tests retain automatic path-selected coverage; `Container` runs on every push to `main` and live execution on matching pushes; Windows, musl and macOS release-target builds run nightly on `main` and by manual dispatch, which release automation does once on the release branch. Hub container end-to-end runs only in the Release workflow on the tagged commit, before publication (see [releasing](docs/releasing.md#hub-release-qualification)); PR success never implies that it ran. Documentation publishing, release automation, PR-title validation and local-evidence verification remain hosted. Contributors without a signing key need no attestation: read the hosted checks on your pull request (a first-time fork contributor's runs wait for maintainer approval). Never attest fork code on a signing host. Do not weaken CI, signing or branch protections in a change that is not about them.
-
-The optional [selected-test and merge-batch path](docs/advanced/local-validation.md#selected-tests-and-merge-batches-staged-unqualified) is staged and unqualified. It has not changed this repository's active recipe, which still runs the full Rust gate when an attestation is run.
+- Title it `<type>[optional scope][!]: <subject>`, at most 72 characters, for example `fix: Restore Hub reconnect` or `feat(cli): Add status output`. The carried commit uses your title as its subject, and release automation reads it: `fix:` and `perf:` request a patch, `feat:` a minor, and `!` or a `BREAKING CHANGE:` footer a breaking release. Keep version numbers and `Release-As` footers out of titles and bodies.
+- Fill in the template: what changed, why, how you tested it, what is not covered, and AI assistance. State unsupported behavior instead of hiding it. Do not edit `docs/roadmap.md`; add a `Roadmap:` line for each roadmap row the change affects, or `Roadmap: none`.
+- Keep commit messages factual: the behavior, the reason and any limit. Do not include session links, transcripts, secrets or personal data anywhere in a commit or pull request. Signing your commits is welcome but not required.
+- Before pushing, run formatting, Clippy with warnings denied and the focused tests for what changed, as in [contributor testing](docs/contributor-testing.md#focused-iteration). You do not need the full local suite: the hosted checks run it.
+- Hosted checks on your pull request: `CI` jobs `static` (formatting, release metadata, Clippy) and `tests` (nextest with PostgreSQL and S3, then doctests), `Dependency audit`, `Workflow lint`, `Documentation site`, `Conventional PR title` (again when the title is edited), and `Installer` when its paths change. A first-time contributor's runs wait for maintainer approval. Hosted CI does not run the tests on macOS. Do not weaken CI, signing or branch protections in a change that is not about them.
 
 ## AI and agent assistance
 
@@ -39,8 +33,7 @@ AgentSCM exists to coordinate coding agents, so agent-written pull requests are 
 - A named person is the author of record. They have read the whole diff, can explain it, and have run the checks. Unread bulk or autonomous sweeps are closed without review.
 - Disclose assistance in the pull request template: none, assisted, or agent-authored, which tool, and what you verified yourself.
 - You may add an `Assisted-by: <tool or model>` trailer to commits. Do not use `Co-authored-by` for tools; it is for people.
-- Agents merge only under the interim rule in [AGENTS.md](AGENTS.md#rules): their own owner's non-draft PR, when GitHub reports it clean, with no `--admin` or other bypass.
-- A 500 or a timeout on an agent's push or merge means the outcome is unknown: re-read the remote ref or the PR before retrying, and never force-push to recover.
+- A 500 or a timeout on an agent's push means the outcome is unknown: re-read the remote ref or the PR before retrying, and never force-push to recover.
 - Agents never edit CI, release, signing or agent-instruction files (`AGENTS.md`, `.agents/`) without a maintainer's sign-off.
 - Agent instructions for this repository are in [AGENTS.md](AGENTS.md).
 
@@ -58,10 +51,6 @@ require a separate contributor license agreement or a Signed-off-by line.
 
 Report vulnerabilities privately as described in [SECURITY.md](SECURITY.md). Everyone taking part follows the [Code of Conduct](CODE_OF_CONDUCT.md).
 
-## Release titles and publishing
+## Releases
 
-Use `<type>[optional scope][!]: <subject>` for PR titles (at most 72 characters), for example `fix: Restore Hub reconnect` or `feat(cli): Add status output`. The Conventional PR title check runs again when a title is edited. Squash-merge using the PR title as the commit subject: release automation reads the merged subjects.
-
-`fix:` and `perf:` request a patch; `feat:` requests a minor; `!` or a `BREAKING CHANGE:` footer requests a breaking release (a minor increment while the major version is zero, otherwise a major increment, following Cargo semantics). Other allowed types do not normally request a release. Version numbers belong in manifests, changelogs, tags and release notes, never in PR titles, bodies or comments. Release automation reads merged commit subjects and Cargo metadata; do not use `Release-As` footers in PR text.
-
-Release-plz runs in Git-only mode and never publishes to crates.io. Releases are prepared in AgentSCM's development repository, which publishes each merged engine change here as one commit and pushes the `v*` tag of a merged release; nothing else writes `main`. The Release workflow builds and qualifies artifacts and publishes npm behind its environment approval. Failed publishing needs investigation and a rerun; never move a published tag. See [releasing](docs/releasing.md).
+Releases are prepared in AgentSCM's development repository, which publishes each merged engine change here as one commit and pushes the `v*` tag of a merged release. See [releasing](docs/releasing.md).

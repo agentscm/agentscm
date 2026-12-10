@@ -147,10 +147,13 @@ from a flag. A half-configured provider stops startup.
 Team members join with one command from their clone: `npx agentscm --hub-url URL`. It signs in
 and connects their agents; see [team member onboarding](team-member-onboarding.md).
 
-`agentscm hub login --hub URL [--provider github|gitlab]` tries the forge's
-device flow first: it prints a code and a verification URL to stderr and polls
+`agentscm hub login --hub URL [--provider github|gitlab] [--device] [--no-auto-connect]`
+uses this computer's browser when one is available (not over SSH, and on Linux only with a
+display; `AGENTSCM_NO_BROWSER` turns it off). Otherwise, or with `--device`, it uses the forge's
+device flow: it prints a code and a verification URL to stderr and polls
 as the forge's `interval` and `slow_down` replies allow. If the forge or its
-app does not offer the device flow, it uses a browser flow through a loopback
+app does not offer the device flow, it falls back to the browser flow. The browser flow goes
+through a loopback
 port: it prints a hub URL to open, receives a one-time code on
 `127.0.0.1`, and trades it for the session using a PKCE verifier that never
 leaves the machine. The session (8 hours at most, and never longer than the
@@ -161,6 +164,8 @@ sign-in becomes the default hub. It is sent only to the hub that issued it.
 `agentscm hub sessions remove --hub URL` forgets one locally without contacting its hub.
 `--provider` may be left out when the hub has exactly one sign-in provider
 (`GET /v1/hub/login` lists them), and `--hub` when `AGENTSCM_HUB` is set or exactly one session is saved.
+After signing in it asks once, at a terminal, whether agents may connect themselves to this hub;
+`--no-auto-connect` turns that off without asking (`agentscm hub auto-connect on|off` changes it later).
 
 - `agentscm hub token create --name N --repo owner/name [--ttl 8h] [--read-only]` asks the
   forge, with the person's own token, whether they can read the repository, and
@@ -298,8 +303,8 @@ the Hub. The self-hosted Hub serves no bundled web interface of its own; the web
     `expected_updated_seq`, `transition`, `reason`, optional `superseded_by`, `participants` and `paths`; web sign-in and CSRF
     token, no agent token) is `POST /v1/hub/standup/work-transition` for a person. The owner may
     release, complete, abandon, supersede, prune participants or release named paths; a Hub administrator may
-    release, abandon, supersede or prune participants. Anyone else gets 403 `not_your_work`. A person cannot reopen. A task's page offers
-    these as **Release or end this task**, after a preview. See
+    release, abandon, supersede or prune participants. Anyone else gets 403 `not_your_work`. A person cannot reopen. In AgentSCM Hosted, a task's page
+    offers these as **Release or end this task**, after a preview. See
     [stand-up](standup.md#recover-stuck-work).
   - `POST /v1/hub/session/work/recovery`, `POST /v1/hub/session/work/recovery/preview` and
     `POST /v1/hub/session/work/transitions` are the person recovery routes for web sessions, with
@@ -375,7 +380,7 @@ status shown; clients show `message` as is.
   an older client can still send one. Stored labels stay, masked in hook and MCP text, `agentscm
   intent`, Slack and pull-request text, and, for other owners, in structured JSON such as `agent.name`
   and `lead_agent` (see [other owners' agents](standup.md#other-owners-agents)); the owner's own
-  replies and `agentscm hub tokens` show them as stored),
+  replies and `agentscm hub token list` show them as stored),
   and re-checks at every call: the owner is enabled (else 403 `user_disabled`), on
   `AGENTSCM_ALLOWED_USERS` when set (else 403 `not_allowed`; administrators pass), the repository
   is connected on the owner's host (else 403 `not_connected`), and the owner has the role
@@ -735,8 +740,9 @@ A hold is how the Hub knows who is working on a file ([who holds a file](intents
 session with Work holds the files its Work declares, through the Work's reservation. A session
 with no Work holds the files its edit hooks report, in a session intent. When a session adds a
 file another hold overlaps, the holder gets a notice, addressed to its intent or Work. Nothing
-is locked. The one refusal the hub makes is the warn-once refusal of an agent's own edit by a
-pre-edit hook, described under [Warn once](#warn-once).
+is locked, and a hold never refuses an edit: an edit to a file another session holds goes
+through with a one-time note, described under [Warn once](#warn-once). A pre-edit hook refuses
+an edit only for `WORK_UNDECLARED`, `EDIT_UNLINKED` or a checkout conflict.
 
 `{repo}` is the token's repository as one percent-encoded path segment
 (`acme%2Fwidgets`). Any other repository, or an invalid one, is a 404, so other
@@ -1132,7 +1138,7 @@ are dropped.
 
 | Agent | Start | Check (before or after an edit) | Done | Advice goes to |
 |---|---|---|---|---|
-| `claude` | `SessionStart` | `PreToolUse` of Edit, Write, MultiEdit, NotebookEdit (the first call of a new session also starts it) | `SessionEnd` | deny: `hookSpecificOutput.permissionDecision` `deny` with `permissionDecisionReason`; note: `hookSpecificOutput.additionalContext` |
+| `claude` | `SessionStart` | `PreToolUse` of Edit, Write, MultiEdit, NotebookEdit (the first call of a new session also starts it) | `SessionEnd` | deny (only for `WORK_UNDECLARED`, `EDIT_UNLINKED` or a checkout conflict): `hookSpecificOutput.permissionDecision` `deny` with `permissionDecisionReason`; note: `hookSpecificOutput.additionalContext` |
 | `codex` | `SessionStart` | `PreToolUse`; `apply_patch` file headers are parsed | `SessionEnd` | as `claude` |
 | `claude`, `codex` shell calls | n/a | `PostToolUse` or `PostToolUseFailure` of a shell tool carrying an `observed` field from the hook client (`--client-connection` route only): the paths the call changed, or an unknown reason. Treated as an already-applied edit that refuses nothing; it does not verify the native edit hook. See [shell-call observation](agents.md#shell-call-observation) | n/a | `additionalContext` |
 | `cursor` | `sessionStart` | `postToolUse`; `preToolUse` makes no hub call and always answers `{"permission":"allow"}`, as does an unreadable body; `afterFileEdit` is ignored | `sessionEnd` | `additional_context` |
@@ -1158,8 +1164,8 @@ events are no longer emitted); their intents write the usual intent events.
 counted by this hub process since it started (p95 over the last 1024 hook
 calls). Session rows untouched for 7 days are pruned.
 
-Each refusal and overlap notice is also kept in `hub_contested_edits` with the outcome the Hub
-later observes, and each session's hook calls, injected characters and the hook client's own
+Each overlap notice is also kept in `hub_contested_edits` (outcome `proceeded`; refusal rows,
+with the outcome the Hub later observed, come only from versions before 0.13.0), and each session's hook calls, injected characters and the hook client's own
 latency, timeout and fail-open counts (sent with its next call in `x-agentscm-hook-report`) in
 `hub_hook_overhead`. Both keep rows 30 days, at most 1,000 per token, and are read by
 [value metrics](work-insights.md#contested-edits-and-hook-overhead). Each client report carries
@@ -1427,7 +1433,7 @@ Connecting. An administrator runs `agentscm hub github setup --name N [--org O]`
 it while signed in to GitHub posts an app manifest to GitHub (permissions:
 actions, contents, issues, merge queues and metadata read; pull requests, commit statuses
 and deployments write; events:
-pull_request, push; not public). The names follow GitHub's documented manifest
+pull_request, push, merge_group, issue_comment; not public). The names follow GitHub's documented manifest
 flow but were not checked against live documentation. After GitHub redirects
 back, the hub exchanges the code, writes `<secrets>/<con_id>.json` (app id, slug,
 client id and secret, webhook secret, private key) and
@@ -1582,8 +1588,10 @@ recorded in each case; an id that is not `con_` and 32 hex is a 404 before any l
 a repeated delivery id 200 `{"duplicate":true}`, else 202 and a background re-read.
 At most 256 re-reads are queued or running; past that the delivery is recorded and
 left to the poller. A re-read is skipped while its connection is backing off.
-It never writes comments or statuses. `pull_request` re-reads that pull, `push` that
-branch, `installation` and `installation_repositories` refresh the repository
+It never writes the coordination comment. `pull_request` re-reads that pull, `push` that
+branch (both also reconcile the [workflow status](#workflow-status-for-candidate-pull-requests)),
+`issue_comment` on a pull request reconciles its validation summary, `merge_group` checks the
+group's commit, `installation` and `installation_repositories` refresh the repository
 list, `ping` and anything else do nothing. The payload is trusted for ids and
 names only; state is read from GitHub again. Delivery ids are kept a week.
 
@@ -2217,8 +2225,9 @@ The container test does not include a forge. Pull-request overlaps (webhook and 
   [its limits](memory.md#limits)).
 - After a repository is renamed, intents still match by the name they were made under:
   re-mint tokens after a rename.
-- Sessions and pending sign-ins live in hub memory, so a restart or a second
-  hub replica signs everyone out. Each table holds at most 1024 entries and,
+- Pending sign-ins and `hub login` sessions live in hub memory, so a restart or a second
+  hub replica drops them; signed-in computers (`hub_devices`) and web sign-ins
+  (`hub_browser_sessions`) are stored by digest and survive a restart. Each in-memory table holds at most 1024 entries and,
   when full, drops expired entries and then the earliest-expiring one; a person
   keeps at most 8 live sessions. Sessions are not rechecked per request: a user
   disabled by other means keeps an existing session until it expires and can
@@ -2338,8 +2347,9 @@ What the hub keeps, in its database and object store:
   does not capture prompts, responses or transcript contents for this feature. Session-cumulative
   observations are retained separately and excluded from insight totals.
 
-- People: forge provider and host, numeric forge user id, login name, whether
-  the account is disabled, and when it was created. No name, email address,
+- People: forge provider and host, numeric forge user id, login name, the forge profile
+  name (refreshed at each sign-in), whether
+  the account is disabled, and when it was created. No email address,
   avatar or IP address is stored.
 - Agent tokens: owner, token name, repository (its name and the forge's id),
   expiry, revocation status and whether the token is read-only (`read_only`). Only a one-way digest of each token is kept; the
@@ -2397,13 +2407,15 @@ What the hub keeps, in its database and object store:
   text.
 - An append-only event log of sign-ins, people (created, renamed, disabled
   and enabled), token changes, connections and connected repositories,
-  intents and notices, agent sessions (starts, connections, ends, refusals,
-  repeats and expired holds), handoff requests and answers, observations,
+  intents and notices, agent sessions (starts, connections, ends and expired
+  holds; refusal and repeat events only from earlier versions), handoff requests and answers, observations,
   outbound posts and publications. Events carry the same paths, notes and reasons as the rows
   above, and the session id the agent sent.
 - `GET /v1/hub/repos/{repo}/activity` reads this data and stores nothing of its own: it returns live sessions and recent events,
   leaves session ids out of its reply, and writes no row or event.
-- Sign-in sessions are kept in memory only and end when the hub restarts.
+- Pending sign-ins and `hub login` sessions are kept in memory only and end when the hub
+  restarts. Web sign-ins (`hub_browser_sessions`) and signed-in computers (`hub_devices`:
+  name, a one-way credential digest, when created and last used, revocation) are stored.
   GitHub App credentials are files in the secrets directory, not in the
   database.
 

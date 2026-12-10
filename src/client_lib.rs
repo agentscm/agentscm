@@ -100,7 +100,7 @@ pub enum ClientCommand {
     /// Try AgentSCM with no setup: simulate three agents against a throwaway local hub, using
     /// file names from this Git repository. Never writes to the repository.
     Demo(demo_cli::DemoArgs),
-    /// Guided setup: check for colliding branches, then optionally start or connect a hub and
+    /// Guided setup: optionally start or connect a hub and
     /// set up coding agents with `client setup`. Asks before every change; `agentscm uninstall`
     /// undoes it.
     Quickstart(quickstart::QuickstartArgs),

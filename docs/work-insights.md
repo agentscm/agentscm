@@ -36,14 +36,15 @@ explain the evidence available behind each number.
 False-trigger classifications, failed follow-ups and cancelled follow-ups currently have no
 observation producer. Their fields are `null` and the contribution surfaces say **Not captured**.
 This does not establish zero such outcomes. `issues.dismissed` counts only contested edits an
-agent pushed through after a refusal (below); it is `null` for a single-Work query and when no
+agent pushed through after a legacy refusal from a version before 0.13.0 (below); it is `null` for a single-Work query and when no
 hook session was seen in the window. Supported counts can still
 be observed zeros; other missing values, including context application and usage, stay unknown.
 
 ## Contested edits and hook overhead
 
-Each contested-edit refusal is recorded with the session, file and the hold (intent) that caused
-it. Later Hub calls settle it:
+Since 0.13.0 a hold never refuses an edit, so the Hub records only notices (below). Refusal rows
+come from earlier versions, which recorded each contested-edit refusal with the session, file
+and the hold (intent) that caused it; they are still read and settled until they age out:
 
 | Outcome | What the Hub observed |
 |---|---|
@@ -54,7 +55,7 @@ it. Later Hub calls settle it:
 | `went_elsewhere` | None of these, and the holder no longer keeps the file. |
 | `unknown` | None of these, and the hold's record is gone. |
 
-Each overlap the Hub reported without refusing (a notice, for example to an agent whose hook runs
+Each overlap the Hub reports (a notice, for example to an agent whose hook runs
 after the edit, or to an MCP claim) is recorded as `proceeded`: the call that drew it took the file.
 Its hook edit went ahead, or it claimed the file over MCP.
 
@@ -143,7 +144,7 @@ stopped is not counted.
 
 | Outcome | What the Hub observed |
 |---|---|
-| `proceeded` | Within 24 hours of the start, the asking person joined or led the holder's Work, created Work of their own linked to the issue, or one of their agents drew a contested-edit refusal or notice on a file a hold of the holder's token kept. |
+| `proceeded` | Within 24 hours of the start, the asking person joined or led the holder's Work, created Work of their own linked to the issue, or one of their agents drew a contested-edit notice (or, before 0.13.0, a refusal) on a file a hold of the holder's token kept. |
 | `pending` | None of these yet, and the 24 hours are not over. It stays pending for the whole 24 hours, even if the holder finishes sooner. |
 | `stood_down` | None of these within the 24 hours. |
 | `unknown` | The holder's Work record is gone. |

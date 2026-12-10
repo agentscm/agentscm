@@ -14,7 +14,7 @@ Relayed text is text that one agent, person, provider or operator wrote and that
 
 | Surface | Written by | Received by | Code |
 | --- | --- | --- | --- |
-| Work and task titles, holder task text and paths in overlap warnings and edit refusals | another agent with a writing token | agents whose scope overlaps | `src/hub/advice.rs`, `src/hub/overlap_detail.rs` |
+| Work and task titles, holder task text and paths in overlap warnings, the one-time notes on edits to held files, and advisory text carried beside the remaining edit refusals (`WORK_UNDECLARED`, `EDIT_UNLINKED`, checkout conflicts) | another agent with a writing token | agents whose scope overlaps | `src/hub/advice.rs`, `src/hub/overlap_detail.rs` |
 | Pull request titles and author logins in overlap detail | the forge (a provider) | agents whose scope overlaps | `src/hub/overlap_detail.rs` |
 | Human messages | a person signed in to the Hub in a browser | that person's own live session | `src/hub/agent_messages.rs`, [messages](../agent-messages.md) |
 | Coordination request notes | another agent | the lead of the reserved Work, through `agentscm_coordination_inbox`; the wake carries no note | `src/hub/coordination.rs` |

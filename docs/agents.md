@@ -259,8 +259,7 @@ conversation/tool bodies, captured source bytes and command output stay in the o
 local spool. See [sharing conversations with the Hub](change-capture.md#sharing-conversations-with-the-hub). Ordinary shell success is an execution outcome, not a passing
 verification. The local client reports pass/fail only for an exact configured verification recipe
 match; the Hub stores that as caller asserted and does not validate it against an independent recipe
-registry. See the [implementation status](implementation/agentscm-build-status.md) for
-qualification limits.
+registry.
 
 A Codex session is captured through the plugin's hook, with no `configure` step, as far as Codex's
 hooks expose it: prompts, tool starts and finishes, the last assistant message of each turn and

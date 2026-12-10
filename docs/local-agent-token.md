@@ -48,7 +48,7 @@ agentscm hub local-token --repo acme/widgets --login sam --name claude-b > ~/age
 - **One repository.** The token works only in `--repo`. It expires after `--hours` (default 24,
   at most 720).
 
-Give the token file to an agent's hooks with an absolute path, as in [work intents](intents.md):
+Give the token file to an agent's hooks with an absolute path, as in [who holds a file](intents.md):
 
 ```sh
 AGENTSCM_HUB_TOKEN_FILE=$HOME/agentscm-hub/a.token agentscm hook claude --hub-url http://127.0.0.1:7332 --repo acme/widgets

@@ -46,8 +46,7 @@ repository. The agents and decisions are scripted. Its output looks like this, w
 Hook latency: 3.0 ms median (1.8-12.0 ms over 9 calls); hub counted 0 refused, 0 repeated, p95 10 ms
 ```
 
- Press Ctrl-C to stop. The
-[demo guide](docs/scripted-demo.md) covers prerequisites and limits.
+Press Ctrl-C to stop. The [demo guide](docs/scripted-demo.md) covers prerequisites and limits.
 
 ### Connect your agents
 

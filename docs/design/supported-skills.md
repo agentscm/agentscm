@@ -605,7 +605,7 @@ native-subject compilation to target requirements.
 
 Validation for phase 2: `cargo fmt --check`, `cargo clippy --all-targets --locked -- -D warnings`,
 the affected nextest binaries, and the hosted UI checks (`npm run check` and the seeded contract
-test in agentscm/monorepo) for the new pages.
+test) for the new pages.
 
 ## 7. Decisions
 

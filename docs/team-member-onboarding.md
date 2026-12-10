@@ -39,16 +39,16 @@ npx agentscm --hub-url 'https://hub.example.com'
 
 This installs AgentSCM, signs you in to the Hub and connects Claude Code (when the `claude` CLI is
 on `PATH`) in this clone. To choose agents, pass `--agent` once for each, such as
-`--agent claude --agent codex`; the names are `claude`, `codex`, `cursor`, `copilot` and
-`gemini`. It asks before installing the Claude Code plugin, which is installed for your whole user
+`--agent claude --agent codex`; the names are `claude`, `codex`, `cursor`, `copilot`,
+`gemini`, `droid`, `qwen`, `junie` and `crush`. It asks before installing the Claude Code plugin, which is installed for your whole user
 account. For a self-hosted forge (GitLab self-managed, GitHub Enterprise)
 add `--provider github` or `--provider gitlab`: it is inferred only for github.com and gitlab.com.
 
 ### What it runs: `client setup`
 
 For each agent, the command above runs `agentscm client setup --agent <agent> --hub <url>`. An agent
-following the Hub's **Connect agents** instructions runs that step itself, naming its own host:
-`claude` for Claude Code, `codex`, `cursor`, `copilot` or `gemini`. The member does not choose
+following the [pasted prompt](#or-paste-one-prompt-into-your-agent) runs that step itself, naming its own host:
+`claude` for Claude Code, `codex`, `cursor`, `copilot`, `gemini`, `droid`, `qwen`, `junie` or `crush`. The member does not choose
 between hooks, MCP or APIs.
 
 Setup verifies the Hub URL and the clone's `origin`, then checks the selected agent's existing
@@ -153,8 +153,9 @@ Rules for the whole task:
      exists, stop and ask me to run `npx agentscm --hub-url HUB_URL` myself (it needs Node 18 or
      later), then continue from step 4.
    - You are one of these agents; use the name in brackets as AGENT below: Claude Code (claude),
-     Codex (codex), Cursor (cursor), GitHub Copilot (copilot), Gemini CLI (gemini). If you are
-     none of them, stop and tell me: this setup installs no hooks for you.
+     Codex (codex), Cursor (cursor), GitHub Copilot (copilot), Gemini CLI (gemini), Factory Droid
+     (droid), Qwen Code (qwen), Junie CLI (junie), Crush (crush). If you are none of them, stop
+     and tell me: this setup installs no hooks for you.
 
 2. Run `agentscm client setup --agent AGENT --hub HUB_URL`.
 
@@ -204,7 +205,7 @@ What the prompt relies on, checked against the help output of `agentscm client s
   even when this computer is signed in to several.
 - The edit in step 6 must use the agent's own file-edit tool: a shell write runs no edit hook.
   Cursor's hook reports the edit just after it is made.
-- A client with no hooks (anything but the five agents above) cannot pass step 6. Connect it
+- A client with no hooks (anything but the nine agents above) cannot pass step 6. Connect it
   with the [recipe](agents.md#recipes-for-other-agents) instead; it gets advice over MCP only.
 
 ## Stay signed in
@@ -246,8 +247,7 @@ disable new capture, and retain the existing spool safety lineage. Inspect it wi
 `agentscm change-capture status --root /path/to/clone`; a bounded `change-capture export` is local
 evidence and is not a resumable spool. Rebinding the same checkout to a different spool identity is
 unavailable in this version. Unconfigure changes only AgentSCM's marked capture hooks; unrelated
-hooks remain intact. The [implementation status](implementation/agentscm-build-status.md) records
-the tested local slice and remaining host, platform and release limits.
+hooks remain intact.
 
 ## Advanced: bind an existing token file
 
@@ -338,8 +338,8 @@ workspace membership or enable native source control.
 
 ## Verify trust and behavior
 
-The Hub's **Connect agents** page separates live activity from setup readiness. Copy its instructions
-to your agent; it guides setup and leaves account sign-in and trust decisions with you. Coding-agent
+Setup readiness is separate from live activity. The [pasted prompt](#or-paste-one-prompt-into-your-agent)
+guides setup and leaves account sign-in and trust decisions with you. Coding-agent
 login is separate from forge login. Installed configuration, cached login, MCP discovery and a
 session-start event alone do not mark an agent ready.
 
@@ -370,13 +370,10 @@ category, never raw diagnostics. Keep diagnostic files private and delete them a
 reads observations and prints one line per session, latest first (`--json` prints the Hub's reply);
 it does not simulate MCP or hook proof. Both require a current checkout binding.
 
-The Hub's Setup tab (and the G layout's Setup item) shows a badge with the number of your own
-agents that need a setup step. That covers a reported login, trust, quota, unsupported or unknown
+The Hub's actionable status lists your own agents that need a setup step. That covers a reported login, trust, quota, unsupported or unknown
 blocker, and an agent that verified MCP while no edit hook has reached the Hub. It also covers the
 case where none of your agent tokens for the repository works any more: the newest one expired or
-was revoked within the last day, for example because the computer stopped renewing it. When that
-agent leads unfinished Work, the same row appears in Needs you;
-otherwise it only badges Setup. A session that merely started and never ran setup verification is
+was revoked within the last day, for example because the computer stopped renewing it. A session that merely started and never ran setup verification is
 not a problem. Other people's setup problems are never shown to you. The reported problems come
 from the Hub's 15-minute observations, so a Hub restart clears them until the agent verifies again.
 There is no Slack message.

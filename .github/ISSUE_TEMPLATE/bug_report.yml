@@ -18,6 +18,8 @@ body:
     attributes:
       label: How are you running it?
       options:
+        - npx agentscm (release binary)
+        - Install script (install.sh)
         - Container image
         - Built from source
     validations:

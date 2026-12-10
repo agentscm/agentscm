@@ -54,7 +54,7 @@ Installation agents and setup surfaces can use the same `hub slack` commands and
 5. Install the prepared bundle into a managed local Hub:
 
    ```sh
-   agentscm quickstart --hub local --slack-config-file "$HOME/.agentscm/slack/config/config.json"
+   agentscm quickstart --slack-config-file "$HOME/.agentscm/slack/config/config.json"
    ```
 
    Quickstart copies credentials into private runtime-owned files, rewrites their paths, and supplies `AGENTSCM_SLACK_FILE`. Native and Docker runtimes retain the bundle across resume and retained-data reinstall. Receipts detect altered files; unsafe paths or ownership fail before replacement. Omitting the flag preserves an existing managed bundle. `--yes` alone never enables Slack. Existing remote Hubs require operator installation of the private config and a restart; quickstart does not modify them.
@@ -283,7 +283,7 @@ The journal holds the queued messages: recipient, message body, state, attempt c
 
 `chat.postMessage` retries Slack rate limits and server errors up to eight attempts; then a message becomes `failed` for operator inspection. A mismatched workspace or bot token fails a message without sending it. A message whose send was interrupted by a restart is sent again, so a person may get it twice. A Hub store failure while reading the status leaves the wait unqueued, and the next pass reads it again.
 
-## Dogfood checklist
+## Operator checklist
 
 Local checks use synthetic IDs, signed requests and a fake Slack API; they do not prove live Slack installation or network access. Verify at least:
 
@@ -291,8 +291,8 @@ Local checks use synthetic IDs, signed requests and a fake Slack API; they do no
 - The Hub starts with `AGENTSCM_SLACK_FILE`, exposes `POST /v1/hub/slack`, and rejects missing or invalid Slack signatures, app IDs, team IDs, and slash commands.
 - The manifest is valid JSON and has exactly the endpoint, scope, Messages tab setting, interactivity setting, and two event subscriptions shown in the example.
 - A session that waits for more than a minute messages its own person once, across passes; a second wait of the same session messages again; another person's wait sends nothing to this person.
-- A repeated contested edit, a declined handoff, similar work at start and a request to an idle agent send no direct message.
+- An overlapping edit, a declined handoff, similar work at start and a request to an idle agent send no direct message.
 - A rate-limited send stays queued; a mismatched bot, a revoked binding token, `tokens_revoked` and `app_uninstalled` stop delivery.
 - With the repository's digest switched on, a person with stale Work gets one weekly digest and a person with nothing to report gets none; **Mark complete** and **Release** change only the clicker's own Work, another person's click gets a private explanation and changes nothing, and **Stop these digests** ends that person's digests.
 
-Live dogfood remains unverified until the administrator installs the app, verifies the HTTPS request URL, supplies the real signing secret and bot token, leaves one agent session waiting on a permission prompt for over a minute, checks the direct message arrives once and reads as shown above, and confirms revoke/uninstall behavior in the actual workspace. Mention status, blocked-work and unresolved-blocker handover entry notices, reminder retry/deduplication, obsolete-action suppression, escalation, resolution and the weekly digest with its buttons have offline synthetic-request and fake Slack API tests; they are not live qualification. Live mention installation, delivery and desktop/mobile rendering remain operator qualification in issue #7. The local tests use a fake Slack API, so how Slack renders the header, the fields, the ephemeral message and a message sent after a failed update has not been seen.
+Live use remains unverified until the administrator installs the app, verifies the HTTPS request URL, supplies the real signing secret and bot token, leaves one agent session waiting on a permission prompt for over a minute, checks the direct message arrives once and reads as shown above, and confirms revoke/uninstall behavior in the actual workspace. Mention status, blocked-work and unresolved-blocker handover entry notices, reminder retry/deduplication, obsolete-action suppression, escalation, resolution and the weekly digest with its buttons have offline synthetic-request and fake Slack API tests; they are not live qualification. Live mention installation, delivery and desktop/mobile rendering remain operator qualification in issue #7. The local tests use a fake Slack API, so how Slack renders the header, the fields, the ephemeral message and a message sent after a failed update has not been seen.

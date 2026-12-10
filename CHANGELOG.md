@@ -43,6 +43,11 @@ All notable changes are listed here, newest first. AgentSCM is alpha: any releas
 - Recover live Hub sessions after token failure
 - Release a paused session's files
 
+### Removed
+
+- *(hub)* retire work reservation leases and agent recovery
+- *(hub)* retire overlap-consent handshake and update agent rules
+
 ### Other
 
 - Record known release pitfalls and gates
@@ -51,8 +56,6 @@ All notable changes are listed here, newest first. AgentSCM is alpha: any releas
 - *(deps)* Update dependencies
 - *(deps)* Update dependencies
 - *(deps)* Update dependencies
-- *(hub)* retire work reservation leases and agent recovery
-- *(hub)* retire overlap-consent handshake and update agent rules
 - Add Twilight theme and a Hosted vs Community Edition page
 - *(hub)* Model internal Work lifecycle as a tagged enum
 - Mark the reservation design notes as a superseded direction
@@ -66,7 +69,6 @@ All notable changes are listed here, newest first. AgentSCM is alpha: any releas
 - Add proptest stateful model of Work across Hub stores
 - migrate agent config to pure .agents/ layout
 - Migrate service and container labels to dev.agentscm.*
-- Describe intents as refused once, not advisory
 - *(hub)* share usage-summary row mapping across both stores
 - Update README, agent support, and technical docs
 
@@ -658,7 +660,7 @@ All notable changes are listed here, newest first. AgentSCM is alpha: any releas
   facts and opt-in, session-bound Claude history reads supply partial usage coverage through Work
   Insights. Request usage and session totals remain separate. Conversation/tool bodies, captured
   source bytes and command output stay local. See [local change capture](docs/change-capture.md)
-  and [qualification limits](docs/implementation/agentscm-build-status.md).
+  and qualification limits.
 
 - Fixed: an agent whose hook refuses contested edits (Claude Code, Codex, Copilot) was never refused when it had first named the file in `agentscm_start` or `agentscm_check`, because that MCP call already held the file and only new files were checked ([#83](https://github.com/counterbranch/agentscm/issues/83)). The hub now records which held files no refusing edit has checked yet and checks each on the session's first refusing edit, in either order of MCP call and first hook. Hub migration 20 adds that list to the session row. See [warn once](docs/hub.md#warn-once).
 
@@ -720,7 +722,7 @@ First alpha. **Not for production.** No scale, high-availability or security aud
 - **Warn once.** On Claude Code, Codex and Copilot pre-edit hooks the hub refuses the first edit in a session to a file another session holds; a repeat passes and nothing is locked. See [warn once](docs/hub.md#warn-once).
 - **MCP and hook endpoints.** `POST /mcp` (six tools) and `POST /v1/hub/hook/{claude,codex,cursor,copilot,generic}` give agents the same coordination with nothing installed; the hook endpoints always answer 200 and fail open. See [agent sessions](docs/hub.md#agent-sessions-mcp-and-hook-endpoints).
 - **Handoff (experimental).** A refusal asks the holder to hand the file over, and the holder answers with `agentscm_handoff`. See [handoff](docs/hub.md#handoff).
-- **Status page.** The hub serves a read-only page at `/ui/` (in the container image and release binaries) showing live agents, contested files, overlapping pull requests, recent activity and handoffs; it signs in only with a read-only token (`agentscm hub token create --read-only`). See [status page](docs/hub.md#status-page).
+- **Status page.** The hub serves a read-only page at `/ui/` (in the container image and release binaries) showing live agents, contested files, overlapping pull requests, recent activity and handoffs; it signs in only with a read-only token (`agentscm hub token create --read-only`). See [hub](docs/hub.md).
 - **Demo.** `agentscm demo` (or `npx agentscm demo`) runs a throwaway hub with three simulated agents in any Git repository and opens the status page; the agents and the handoff grant are scripted. See [the demo](docs/hub.md#try-it-locally-agentscm-demo).
 - **Forge sync.** The hub observes open pull and merge requests and recent branches on GitHub and GitLab, and can post an opt-in comment and commit status. Tested only against in-process fakes.
 - **Publish to GitHub.** `agentscm hub publish` turns a native revision in an exported mirror into a branch and pull request, resumably and without forcing.

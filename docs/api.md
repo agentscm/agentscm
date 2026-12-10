@@ -397,7 +397,7 @@ is `agentscm change-capture show`. Shared conversation bodies and their listing 
 the repository while it shares agent conversations and otherwise to the author and Hub admins (`GET .../change-records/{work_id}/conversation[/{sha256}]`, MCP
 `agentscm_shared_conversation`, `agentscm change-capture conversation`); see
 [shared conversation reads](hub.md#shared-conversation-reads). See
-[local change capture](change-capture.md) and its [qualification limits](implementation/agentscm-build-status.md).
+[local change capture](change-capture.md).
 
 ## Hub supported-skills routes (Experimental)
 
@@ -904,4 +904,4 @@ Dependency notice reads require `session`, `after` and `limit`, with optional `t
 
 `?intent=1` adds `holder_intents` to start/preflight, checkpoint coordination error, coordination list/inbox and transition/batch conflict responses. Omission or `0` preserves legacy HTTP shapes. First-party MCP/CLI callers request context automatically; hook advice carries a bounded quoted summary. Each encounter lists at most three holders, 8 KiB each and 32 KiB total, with explicit incomplete coverage and `atomic_snapshot: false`. Optional context failure does not revoke a committed operation. All text is third-party data and cannot authorize an overlap or disposition.
 
-Shared actionable status includes owner-scoped `waiting_on` actions derived from the same durable dependency notice versions and current structured condition evaluator. These pure reads neither duplicate notices nor advance the lead mailbox's attempted-delivery cursor. Removal or satisfaction clears the current action; finish/release alone does not. The latest-notice and target-read caps preserve explicit incomplete coverage. See [recorded intent](standup.md#read-a-works-recorded-intent) and [dependency delivery](design/work-overlaps.md#declare-behavior-dependencies) for retention and qualification limits.
+Shared actionable status includes owner-scoped `waiting_on` actions derived from the same durable dependency notice versions and current structured condition evaluator. These pure reads neither duplicate notices nor advance the lead mailbox's attempted-delivery cursor. Removal or satisfaction clears the current action; finish/release alone does not. The latest-notice and target-read caps preserve explicit incomplete coverage. See [recorded intent](standup.md#read-a-works-recorded-intent) for retention and qualification limits.
