@@ -51,8 +51,8 @@ jobs:
   client-macos:
     # Unsigned convenience build for maintainers' test computers, built as release.yml builds its
     # aarch64-apple-darwin binary; released binaries come only from release.yml, with provenance.
-    # No continue-on-error: a macOS build break should turn this main run red, not hide.
-    if: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}
+    # Manual runs only: the nightly release-targets job in ci.yml and release.yml at each tag build the same binary.
+    if: ${{ github.event_name == 'workflow_dispatch' }}
     runs-on: macos-15
     timeout-minutes: 45
     env:
