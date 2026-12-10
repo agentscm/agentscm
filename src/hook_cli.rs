@@ -503,6 +503,33 @@ async fn answer(
         let remaining = budget.saturating_duration_since(Instant::now());
         let _ = tokio::time::timeout(remaining, recording).await;
     }
+    #[cfg(unix)]
+    let reply = if client_connection
+        && session_start
+        && !destination_args
+        && Instant::now() < budget
+        && let Some(home) = std::env::var_os("HOME").map(PathBuf::from)
+        && let Some(installed) = crate::client_service::installed_version_in(&home)
+        && let Ok(config) = config_dir()
+    {
+        let installed_for_scan = installed.clone();
+        let scan = tokio::task::spawn_blocking(move || {
+            crate::client_session::stale_mcp_proxies(&home, &config, &installed_for_scan)
+        });
+        match tokio::time::timeout_at(budget.into(), scan).await {
+            Ok(Ok(Some(stale))) => {
+                match stale_mcp_context_note(&installed, &stale, session_of(&payload)) {
+                    Some(note) => {
+                        within_context_limit(with_local_note(reply, agent, &payload, &note))
+                    }
+                    None => reply,
+                }
+            }
+            _ => reply,
+        }
+    } else {
+        reply
+    };
     if let Some((config, fence, _)) = end_cleanup {
         let _ = crate::client_session::forget(&config, &fence);
     }
@@ -2518,6 +2545,64 @@ fn with_local_note(mut reply: Value, agent: &str, payload: &Value, note: &str) -
         }
     }
     with_note(reply, agent, payload, note)
+}
+
+#[cfg(unix)]
+fn valid_proxy_session(proxy: &crate::client_service::StaleMcpProxy) -> Option<&str> {
+    proxy
+        .session
+        .as_deref()
+        .filter(|s| !s.is_empty() && s.len() <= 128 && !s.chars().any(char::is_control))
+}
+
+#[cfg(unix)]
+pub(crate) fn stale_mcp_context_note(
+    installed: &str,
+    stale: &[crate::client_service::StaleMcpProxy],
+    current_session: Option<&str>,
+) -> Option<String> {
+    const MAX_SHOWN: usize = 5;
+    if stale.is_empty() {
+        return None;
+    }
+    let is_current = |proxy: &crate::client_service::StaleMcpProxy| {
+        current_session.is_some() && valid_proxy_session(proxy) == current_session
+    };
+    let ordered = stale
+        .iter()
+        .filter(|proxy| is_current(proxy))
+        .chain(stale.iter().filter(|proxy| !is_current(proxy)));
+    let mut parts = Vec::with_capacity(stale.len().min(MAX_SHOWN));
+    for proxy in ordered.take(MAX_SHOWN) {
+        let item = match valid_proxy_session(proxy) {
+            Some(s) => {
+                let quoted = serde_json::to_string(s).unwrap_or_default();
+                if current_session == Some(s) {
+                    format!(
+                        "this session {quoted} (pid {}, v{})",
+                        proxy.pid, proxy.running_version
+                    )
+                } else {
+                    format!(
+                        "session {quoted} (pid {}, v{})",
+                        proxy.pid, proxy.running_version
+                    )
+                }
+            }
+            None => format!(
+                "pid {} (v{}, session unknown)",
+                proxy.pid, proxy.running_version
+            ),
+        };
+        parts.push(item);
+    }
+    if stale.len() > MAX_SHOWN {
+        parts.push(format!("+{} more", stale.len() - MAX_SHOWN));
+    }
+    let shown = parts.join("; ");
+    Some(format!(
+        "AgentSCM: MCP proxy older than installed v{installed}: {shown}. Fully quit and reopen affected agents so MCP matches the installed binary (see `agentscm client service status`)."
+    ))
 }
 
 /// The hub's reply with `note` first in the agent's context.

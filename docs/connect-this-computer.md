@@ -101,7 +101,9 @@ agent session remains a resume/recovery action.
 
 `client service stop` keeps the resident stopped across login and later setup/updates; `start` is
 the explicit way to enable it again. `client service status` reports the invoked, installed and
-running versions separately and retains unknown recovery state. `client status` also reports
+running versions separately, lists running `client mcp` proxies older than the installed binary
+(`stale_mcp_proxies`, or `null` when unavailable), and retains unknown recovery state. `SessionStart` also notes those stale
+MCP proxies in startup context until affected agents are reopened. `client status` also reports
 pending/stalled journal coverage. Installing a package version changes the installed binary; only
 the next setup/quickstart run hands the resident over to that version.
 

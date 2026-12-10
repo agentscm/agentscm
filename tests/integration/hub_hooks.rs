@@ -4147,3 +4147,142 @@ mod live_holds {
         );
     }
 }
+
+#[cfg(unix)]
+#[test]
+fn session_start_lists_stale_mcp_proxies_and_correlates_recorded_session() {
+    use std::io::{BufRead, BufReader};
+    use std::os::unix::fs::{PermissionsExt, symlink};
+    use std::process::{Child, Command, Stdio};
+
+    struct ChildGuard(Option<Child>);
+    impl Drop for ChildGuard {
+        fn drop(&mut self) {
+            if let Some(mut child) = self.0.take() {
+                let _ = child.kill();
+                let _ = child.wait();
+            }
+        }
+    }
+
+    let dir = TempDir::new().unwrap();
+    let bin_dir = dir.path().join(".agentscm/bin");
+    fs::create_dir_all(&bin_dir).unwrap();
+    fs::set_permissions(&bin_dir, fs::Permissions::from_mode(0o700)).unwrap();
+
+    let exe = env!("CARGO_BIN_EXE_agentscm");
+    let old_bin = bin_dir.join("agentscm-0.0.1");
+    fs::copy(exe, &old_bin).unwrap();
+    fs::set_permissions(&old_bin, fs::Permissions::from_mode(0o755)).unwrap();
+
+    let link = bin_dir.join("agentscm");
+    symlink("agentscm-0.0.1", &link).unwrap();
+
+    let spawn_mcp = || -> (ChildGuard, std::process::ChildStdin) {
+        let mut child = Command::new(&link)
+            .args(["--no-telemetry", "client", "mcp"])
+            .current_dir(dir.path())
+            .env_clear()
+            .env("HOME", dir.path())
+            .env("XDG_CONFIG_HOME", dir.path())
+            .env("PATH", std::env::var_os("PATH").unwrap_or_default())
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        let mut stdin = child.stdin.take().unwrap();
+        let mut stdout = BufReader::new(child.stdout.take().unwrap());
+        let guard = ChildGuard(Some(child));
+        stdin
+            .write_all(b"{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"ping\"}\n")
+            .unwrap();
+        stdin.flush().unwrap();
+        let mut line = String::new();
+        stdout.read_line(&mut line).unwrap();
+        assert!(line.contains("\"id\":1"), "{line}");
+        (guard, stdin)
+    };
+
+    let (mut old_guard, old_stdin) = spawn_mcp();
+
+    let new_bin = bin_dir.join("agentscm-99.0.0");
+    fs::copy(exe, &new_bin).unwrap();
+    fs::set_permissions(&new_bin, fs::Permissions::from_mode(0o755)).unwrap();
+    let tmp_link = bin_dir.join("agentscm.next");
+    symlink("agentscm-99.0.0", &tmp_link).unwrap();
+    fs::rename(&tmp_link, &link).unwrap();
+
+    let run_hook = |event: &str| -> Value {
+        let mut child = Command::new(exe)
+            .args(["--no-telemetry", "hook", "claude", "--client-connection"])
+            .env_clear()
+            .env("HOME", dir.path())
+            .env("XDG_CONFIG_HOME", dir.path())
+            .env("CLAUDE_PROJECT_DIR", dir.path())
+            .env("PATH", std::env::var_os("PATH").unwrap_or_default())
+            .current_dir(dir.path())
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let payload = json!({
+            "hook_event_name": event,
+            "session_id": "stale-chat-1",
+            "cwd": dir.path(),
+        });
+        child
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(payload.to_string().as_bytes())
+            .unwrap();
+        let output = child.wait_with_output().unwrap();
+        assert!(output.status.success(), "{output:?}");
+        serde_json::from_slice(&output.stdout).unwrap()
+    };
+
+    let start_reply = run_hook("SessionStart");
+    let context = start_reply["hookSpecificOutput"]["additionalContext"]
+        .as_str()
+        .unwrap();
+    assert!(
+        context.contains("MCP proxy older than installed v99.0.0"),
+        "{start_reply}"
+    );
+    assert!(
+        context.contains("this session \"stale-chat-1\""),
+        "{start_reply}"
+    );
+    assert!(context.contains("v0.0.1"), "{start_reply}");
+
+    let prompt_reply = run_hook("UserPromptSubmit");
+    assert!(
+        !prompt_reply
+            .to_string()
+            .contains("MCP proxy older than installed"),
+        "{prompt_reply}"
+    );
+
+    drop(old_stdin);
+    if let Some(mut child) = old_guard.0.take() {
+        let _ = child.kill();
+        let _ = child.wait();
+    }
+
+    let (mut current_guard, current_stdin) = spawn_mcp();
+    let current_reply = run_hook("SessionStart");
+    assert!(
+        !current_reply
+            .to_string()
+            .contains("MCP proxy older than installed"),
+        "{current_reply}"
+    );
+
+    drop(current_stdin);
+    if let Some(mut child) = current_guard.0.take() {
+        let _ = child.kill();
+        let _ = child.wait();
+    }
+}

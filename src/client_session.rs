@@ -118,18 +118,29 @@ fn complete_table(text: &str) -> Option<Table> {
 }
 
 #[cfg(unix)]
-fn table() -> Option<Table> {
+fn ps_output(format: &str) -> Option<Vec<u8>> {
     let output = std::process::Command::new("ps")
-        .args(["-axo", "pid=,ppid=,lstart=,comm="])
+        .args(["-axww", "-o", format])
         .env("LC_ALL", "C")
+        .env_remove("COLUMNS")
         .stdin(std::process::Stdio::null())
         .stderr(std::process::Stdio::null())
         .output()
         .ok()?;
-    if !output.status.success() || output.stdout.len() > 4 * 1024 * 1024 {
-        return None;
-    }
-    complete_table(std::str::from_utf8(&output.stdout).ok()?)
+    (output.status.success() && output.stdout.len() <= 4 * 1024 * 1024).then_some(output.stdout)
+}
+
+#[cfg(unix)]
+fn table() -> Option<Table> {
+    let bytes = ps_output("pid=,ppid=,lstart=,comm=")?;
+    complete_table(std::str::from_utf8(&bytes).ok()?)
+}
+
+#[cfg(unix)]
+fn command_table() -> Option<Table> {
+    let bytes = ps_output("pid=,ppid=,lstart=,command=")?;
+    let parsed = parse(&String::from_utf8_lossy(&bytes));
+    (!parsed.is_empty()).then_some(parsed)
 }
 
 #[cfg(not(unix))]
@@ -1479,8 +1490,7 @@ pub(crate) enum Recorded {
     None,
 }
 
-pub(crate) fn recorded(config: &Path, ancestors: &[Process]) -> Recorded {
-    let records = records(&directory(config));
+fn recorded_in(records: &[Record], ancestors: &[Process]) -> Recorded {
     for process in ancestors {
         let mut sessions = records
             .iter()
@@ -1493,6 +1503,249 @@ pub(crate) fn recorded(config: &Path, ancestors: &[Process]) -> Recorded {
         }
     }
     Recorded::None
+}
+
+pub(crate) fn recorded(config: &Path, ancestors: &[Process]) -> Recorded {
+    let records = records(&directory(config));
+    recorded_in(&records, ancestors)
+}
+
+fn is_agentscm_binary_name(name: &str) -> bool {
+    name == "agentscm"
+        || name == "agentscm.exe"
+        || (name.starts_with("agentscm-") && !name.contains(char::is_whitespace))
+}
+
+fn strip_global_cli_flags(mut before: &str) -> Option<&str> {
+    loop {
+        before = before.trim_end();
+        if let Some(head) = before
+            .strip_suffix("--no-telemetry")
+            .filter(|head| head.ends_with(char::is_whitespace))
+        {
+            before = head;
+            continue;
+        }
+        let mut stripped_quoted = false;
+        for quote in ['\'', '"'] {
+            if let Some(inner) = before.strip_suffix(quote) {
+                let open = inner.rfind(quote)?;
+                let head = &inner[..open];
+                if let Some(prefix) = head
+                    .strip_suffix("--data-dir=")
+                    .filter(|prefix| prefix.ends_with(char::is_whitespace))
+                {
+                    before = prefix;
+                    stripped_quoted = true;
+                    break;
+                }
+                if head.ends_with(char::is_whitespace)
+                    && let Some(prefix) = head
+                        .trim_end()
+                        .strip_suffix("--data-dir")
+                        .filter(|prefix| prefix.ends_with(char::is_whitespace))
+                {
+                    before = prefix;
+                    stripped_quoted = true;
+                    break;
+                }
+            }
+        }
+        if stripped_quoted {
+            continue;
+        }
+        if let Some((head, last)) = before.rsplit_once(char::is_whitespace) {
+            if let Some(val) = last.strip_prefix("--data-dir=") {
+                if val.is_empty() {
+                    return None;
+                }
+                before = head;
+                continue;
+            }
+            if !last.starts_with('-')
+                && let Some(prefix) = head
+                    .trim_end()
+                    .strip_suffix("--data-dir")
+                    .filter(|prefix| prefix.ends_with(char::is_whitespace))
+            {
+                before = prefix;
+                continue;
+            }
+        }
+        return Some(before);
+    }
+}
+
+fn is_agentscm_exe(exe: &str) -> bool {
+    let exe = exe.trim();
+    if exe.is_empty() {
+        return false;
+    }
+    for quote in ['\'', '"'] {
+        if exe.starts_with(quote) || exe.ends_with(quote) {
+            let Some(inner) = exe.strip_prefix(quote).and_then(|s| s.strip_suffix(quote)) else {
+                return false;
+            };
+            if inner.contains(quote) {
+                return false;
+            }
+            return Path::new(inner)
+                .file_name()
+                .and_then(|name| name.to_str())
+                .is_some_and(is_agentscm_binary_name);
+        }
+    }
+    let bytes = exe.as_bytes();
+    let is_path_root = exe.starts_with('/')
+        || exe.starts_with("./")
+        || exe.starts_with("../")
+        || (bytes.len() >= 3
+            && bytes[0].is_ascii_alphabetic()
+            && bytes[1] == b':'
+            && matches!(bytes[2], b'/' | b'\\'));
+    if exe.contains(char::is_whitespace)
+        && (!is_path_root
+            || exe.contains(" -")
+            || exe.contains(" /")
+            || Path::new(exe)
+                .parent()
+                .into_iter()
+                .flat_map(Path::components)
+                .filter_map(|c| c.as_os_str().to_str())
+                .any(|comp| {
+                    comp.split_whitespace()
+                        .next()
+                        .is_some_and(is_agentscm_binary_name)
+                }))
+    {
+        return false;
+    }
+    Path::new(exe)
+        .file_name()
+        .and_then(|name| name.to_str())
+        .is_some_and(is_agentscm_binary_name)
+}
+
+/// Whether a command line invokes `agentscm ... client mcp` (ignoring global `--no-telemetry` and `--data-dir`).
+pub(crate) fn is_client_mcp_command(command: &str) -> bool {
+    let Some(before) = command
+        .split_once(" client mcp ")
+        .map(|(before, _)| before)
+        .or_else(|| command.strip_suffix(" client mcp"))
+    else {
+        return false;
+    };
+    strip_global_cli_flags(before).is_some_and(is_agentscm_exe)
+}
+
+/// Whether `running` parses as strictly older SemVer precedence than `installed`.
+pub(crate) fn is_older_version(running: &str, installed: &str) -> bool {
+    if running == installed {
+        return false;
+    }
+    let (Ok(running), Ok(installed)) = (
+        semver::Version::parse(running),
+        semver::Version::parse(installed),
+    ) else {
+        return false;
+    };
+    running.cmp_precedence(&installed).is_lt()
+}
+
+#[cfg(target_os = "macos")]
+fn process_executable(pid: u32) -> Option<PathBuf> {
+    use std::os::unix::ffi::OsStrExt;
+    let pid = i32::try_from(pid).ok()?;
+    let mut buf = [0_u8; 4096];
+    // SAFETY: `buf` provides 4096 writable bytes matching the passed buffer size.
+    let len = unsafe { libc::proc_pidpath(pid, buf.as_mut_ptr().cast(), buf.len() as u32) };
+    if len <= 0 || (len as usize) > buf.len() {
+        return None;
+    }
+    Some(PathBuf::from(std::ffi::OsStr::from_bytes(
+        &buf[..len as usize],
+    )))
+}
+
+#[cfg(all(unix, not(target_os = "macos")))]
+fn process_executable(pid: u32) -> Option<PathBuf> {
+    let path = std::fs::read_link(format!("/proc/{pid}/exe")).ok()?;
+    if path.exists() {
+        Some(path)
+    } else {
+        Some(
+            path.to_str()
+                .and_then(|text| text.strip_suffix(" (deleted)"))
+                .map_or(path.clone(), PathBuf::from),
+        )
+    }
+}
+
+/// Discover running `client mcp` processes from `<home>/.agentscm/bin` older than `installed_version`.
+/// Returns `None` when process inspection or installed metadata is unavailable.
+#[cfg(unix)]
+pub(crate) fn stale_mcp_proxies(
+    home: &Path,
+    config: &Path,
+    installed_version: &str,
+) -> Option<Vec<crate::client_service::StaleMcpProxy>> {
+    if semver::Version::parse(installed_version).is_err() {
+        return None;
+    }
+    let bin_dir = crate::quickstart::binary::bin_dir(home)
+        .canonicalize()
+        .ok()?;
+    let table = command_table()?;
+    let self_pid = std::process::id();
+    let mut stale = Vec::new();
+    for (&pid, (_, process)) in &table {
+        if pid == self_pid || !is_client_mcp_command(&process.name) {
+            continue;
+        }
+        let Some(exe) = process_executable(pid) else {
+            continue;
+        };
+        if exe.parent() != Some(bin_dir.as_path()) {
+            continue;
+        }
+        let Some(running_version) = crate::client_service::version_from_binary_name(&exe) else {
+            continue;
+        };
+        if is_older_version(&running_version, installed_version) {
+            stale.push((pid, running_version));
+        }
+    }
+    if stale.is_empty() {
+        return Some(Vec::new());
+    }
+    stale.sort_by_key(|(pid, _)| *pid);
+    let host_records = records(&directory(config));
+    Some(
+        stale
+            .into_iter()
+            .map(|(pid, running_version)| {
+                let session = match recorded_in(&host_records, &chain(&table, pid)) {
+                    Recorded::One(session) => Some(session),
+                    Recorded::Several | Recorded::None => None,
+                };
+                crate::client_service::StaleMcpProxy {
+                    pid,
+                    session,
+                    running_version,
+                }
+            })
+            .collect(),
+    )
+}
+
+/// Stale MCP proxy inspection is Unix-only; non-Unix platforms return `None`.
+#[cfg(not(unix))]
+pub(crate) fn stale_mcp_proxies(
+    _home: &Path,
+    _config: &Path,
+    _installed_version: &str,
+) -> Option<Vec<crate::client_service::StaleMcpProxy>> {
+    None
 }
 
 #[cfg(test)]
@@ -2398,3 +2651,7 @@ mod tests {
         }
     }
 }
+
+#[cfg(test)]
+#[path = "client_session_stale_test.rs"]
+mod stale_tests;

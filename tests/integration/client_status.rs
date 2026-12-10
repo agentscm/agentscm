@@ -657,3 +657,121 @@ fn eight_saved_connections_with_mixed_validity_each_report_their_own_health() {
         }
     }
 }
+
+#[test]
+fn service_status_reports_live_stale_mcp_proxies_hermetically() {
+    use std::io::{BufRead, BufReader, Write};
+    use std::os::unix::fs::symlink;
+    use std::process::{Child, Stdio};
+
+    struct ChildGuard(Option<Child>);
+    impl Drop for ChildGuard {
+        fn drop(&mut self) {
+            if let Some(mut child) = self.0.take() {
+                let _ = child.kill();
+                let _ = child.wait();
+            }
+        }
+    }
+
+    let temp = tempfile::tempdir().unwrap();
+    let exe = env!("CARGO_BIN_EXE_agentscm");
+    let service_status = || -> serde_json::Value {
+        let output = Command::new(exe)
+            .args(["client", "service", "status"])
+            .current_dir(temp.path())
+            .env_clear()
+            .env("XDG_CONFIG_HOME", temp.path())
+            .env("HOME", temp.path())
+            .env("PATH", std::env::var_os("PATH").unwrap_or_default())
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        serde_json::from_slice(&output.stdout).unwrap()
+    };
+
+    let uninstalled = service_status();
+    assert!(uninstalled["installed_version"].is_null(), "{uninstalled}");
+    assert!(uninstalled["stale_mcp_proxies"].is_null(), "{uninstalled}");
+
+    let bin_dir = temp.path().join(".agentscm/bin");
+    std::fs::create_dir_all(&bin_dir).unwrap();
+    std::fs::set_permissions(&bin_dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+
+    let old_bin = bin_dir.join("agentscm-0.0.1");
+    std::fs::copy(exe, &old_bin).unwrap();
+    std::fs::set_permissions(&old_bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    let link = bin_dir.join("agentscm");
+    symlink("agentscm-0.0.1", &link).unwrap();
+
+    let mut child = Command::new(&link)
+        .args(["--no-telemetry", "client", "mcp"])
+        .current_dir(temp.path())
+        .env_clear()
+        .env("XDG_CONFIG_HOME", temp.path())
+        .env("HOME", temp.path())
+        .env("PATH", std::env::var_os("PATH").unwrap_or_default())
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+
+    let child_pid = child.id();
+    let mut stdin = child.stdin.take().unwrap();
+    let mut stdout = BufReader::new(child.stdout.take().unwrap());
+    let mut guard = ChildGuard(Some(child));
+
+    // Confirm the MCP child has entered its request loop before checking ps/proc_pidpath.
+    stdin
+        .write_all(b"{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"ping\"}\n")
+        .unwrap();
+    stdin.flush().unwrap();
+    let mut reply = String::new();
+    stdout.read_line(&mut reply).unwrap();
+    assert!(reply.contains("\"id\":1"), "{reply}");
+
+    let current = service_status();
+    assert_eq!(current["installed_version"], "0.0.1");
+    assert_eq!(current["stale_mcp_proxies"], serde_json::json!([]));
+
+    let new_bin = bin_dir.join("agentscm-99.0.0");
+    std::fs::copy(exe, &new_bin).unwrap();
+    std::fs::set_permissions(&new_bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let tmp_link = bin_dir.join("agentscm.next");
+    symlink("agentscm-99.0.0", &tmp_link).unwrap();
+    std::fs::rename(&tmp_link, &link).unwrap();
+
+    let stale = service_status();
+    assert_eq!(stale["installed_version"], "99.0.0");
+    assert_eq!(
+        stale["stale_mcp_proxies"],
+        serde_json::json!([{
+            "pid": child_pid,
+            "session": null,
+            "running_version": "0.0.1",
+        }])
+    );
+
+    let full = run(temp.path(), None, false);
+    assert!(full.status.success());
+    let full_json: serde_json::Value = serde_json::from_slice(&full.stdout).unwrap();
+    assert_eq!(
+        full_json["resident"]["stale_mcp_proxies"],
+        stale["stale_mcp_proxies"]
+    );
+
+    drop(stdin);
+    if let Some(mut child) = guard.0.take() {
+        let _ = child.kill();
+        let _ = child.wait();
+    }
+
+    let cleared = service_status();
+    assert_eq!(cleared["stale_mcp_proxies"], serde_json::json!([]));
+}

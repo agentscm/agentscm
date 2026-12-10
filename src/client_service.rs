@@ -31,6 +31,13 @@ pub enum ServiceCommand {
     Status,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub(crate) struct StaleMcpProxy {
+    pub(crate) pid: u32,
+    pub(crate) session: Option<String>,
+    pub(crate) running_version: String,
+}
+
 #[derive(Debug, Serialize)]
 pub(crate) struct Status {
     pub(crate) managed_startup_supported: bool,
@@ -42,6 +49,7 @@ pub(crate) struct Status {
     pub(crate) running_version: Option<String>,
     pub(crate) update_pending: bool,
     pub(crate) recovery_pending: bool,
+    pub(crate) stale_mcp_proxies: Option<Vec<StaleMcpProxy>>,
 }
 
 #[derive(Debug, Serialize)]
@@ -834,24 +842,35 @@ async fn setup_inner(program: &Path, desired: Option<bool>) -> Result<SetupOutco
     })
 }
 
+/// Extract and validate the `<version>` suffix from an `agentscm-<version>` binary path.
+pub(crate) fn version_from_binary_name(path: &Path) -> Option<String> {
+    let name = path.file_name()?.to_str()?;
+    let version = name.strip_prefix("agentscm-")?;
+    let version = version
+        .strip_suffix(std::env::consts::EXE_SUFFIX)
+        .unwrap_or(version);
+    (!version.is_empty() && version.len() <= 128 && !version.chars().any(char::is_control))
+        .then(|| version.to_owned())
+}
+
+/// Read the currently linked release/dev version under `<home>/.agentscm/bin/agentscm`.
+pub(crate) fn installed_version_in(home: &Path) -> Option<String> {
+    std::fs::read_link(
+        crate::quickstart::binary::bin_dir(home).join(crate::quickstart::binary::LINK),
+    )
+    .ok()
+    .and_then(|target| version_from_binary_name(&target))
+}
+
 /// Read-only lifecycle status; an unknown/corrupt record is never silently replaced.
 pub(crate) fn status() -> Result<Status> {
     let paths = Paths::new()?;
     let saved = receipt(&paths)?;
     let running = running(&paths)?;
-    let installed_version = std::env::var_os("HOME")
-        .map(PathBuf::from)
-        .and_then(|home| std::fs::read_link(home.join(".agentscm/bin/agentscm")).ok())
-        .and_then(|target| {
-            target
-                .file_name()?
-                .to_str()?
-                .strip_prefix("agentscm-")
-                .map(str::to_owned)
-        })
-        .filter(|version| {
-            !version.is_empty() && version.len() <= 128 && !version.chars().any(char::is_control)
-        });
+    let installed_version = installed_version_in(&paths.home);
+    let stale_mcp_proxies = installed_version.as_deref().and_then(|installed| {
+        crate::client_session::stale_mcp_proxies(&paths.home, &paths.config, installed)
+    });
     Ok(Status {
         managed_startup_supported: cfg!(target_os = "macos"),
         configured: saved.as_ref().is_some_and(|saved| saved.installed),
@@ -866,6 +885,7 @@ pub(crate) fn status() -> Result<Status> {
         installed_version,
         running_version: running.map(|run| run.version),
         recovery_pending: paths.pending().try_exists()?,
+        stale_mcp_proxies,
     })
 }
 
