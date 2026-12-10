@@ -3014,8 +3014,10 @@ async fn call_inner(
             },
             after: page.after.clone(),
         };
-        // First page only, like the overlaps.
-        let find_unclaimed = query.after.is_none();
+        // First page only, like the overlaps: neither continuation reads them. Full detail
+        // ignores `recent_before`, so only a compact page treats it as a continuation.
+        let find_unclaimed =
+            query.after.is_none() && (detail == Detail::Full || page.recent_before.is_none());
         let open = match find_unclaimed {
             true => super::sync::open_pulls_of(state, principal).await,
             false => None,

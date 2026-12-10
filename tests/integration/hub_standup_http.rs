@@ -1899,6 +1899,28 @@ async fn overview_stages_are_opt_in_and_name_the_open_pull_request() {
     assert_eq!(numbers(compact), Some(vec![14, 13]), "{mcp}");
     assert_eq!(compact["unclaimed_pulls_listed"], 2);
     assert_eq!(compact["unclaimed_pulls_complete"], true);
+    let overview = |arguments: Value| {
+        let call = hub.call(
+            Method::POST,
+            "/mcp",
+            &reader,
+            Some(json!({"jsonrpc":"2.0","id":1,"method":"tools/call",
+                "params":{"name":"agentscm_work_overview","arguments":arguments}})),
+        );
+        async { call.await.1["result"]["structuredContent"].clone() }
+    };
+    // A page smaller than the current Work stages only part of it, so the list may miss a
+    // pull request an unlisted Work's stage links.
+    let cut = overview(json!({"limit": 1})).await;
+    assert_eq!(numbers(&cut), Some(vec![14, 13]), "{cut}");
+    assert_eq!(cut["unclaimed_pulls_complete"], false, "{cut}");
+    // A recent-outcomes continuation reads none, so it counts none.
+    let older = overview(json!({"recent_before": 4_000_000_000_i64})).await;
+    assert_eq!(numbers(&older), None, "{older}");
+    assert_eq!(older["unclaimed_pulls_listed"], 0, "{older}");
+    // Full detail ignores recent_before, so it is still a first page.
+    let full = overview(json!({"detail": "full", "recent_before": 4_000_000_000_i64})).await;
+    assert_eq!(numbers(&full), Some(vec![14, 13]), "{full}");
     // A continuation page carries none.
     let (_, rest) = hub
         .call(

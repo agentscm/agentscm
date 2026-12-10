@@ -1088,7 +1088,9 @@ pub(super) struct StagedOverview {
 impl StagedOverview {
     /// Fill `unclaimed` from the open pull requests: the claims are the branches of the
     /// overview's current Work and the pull requests its stages link. Work the overview did not
-    /// list or stage claims nothing here, so the list is then incomplete.
+    /// list or stage claims nothing here, so the list is then incomplete. Settled Work and
+    /// `declarations.links` claim nothing either, but they don't clear the flag: the list
+    /// then shows more, not less.
     pub(super) fn find_unclaimed(
         &mut self,
         open: Option<&[super::sync::OpenPull]>,
