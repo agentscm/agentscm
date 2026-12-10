@@ -1341,7 +1341,7 @@ async fn connect_checkout(
         .iter()
         .map(|agent| (*agent, crate::client_setup::Scope::User))
         .collect();
-    let result = crate::client_cli::setup(&scoped, args, root, program, Some(&wait)).await;
+    let result = crate::client_cli::setup(&scoped, args, root, program, Some(&wait), false).await;
     // Uninstall undoes only a connection this run made (also when a later step failed), not one
     // it found and kept, such as a manual `client setup`.
     if let Some(connection) = checkout_connection(&cx.found) {
@@ -1383,7 +1383,7 @@ fn init_stage(cx: &mut Cx<'_>) {
         println!("--init needs a Git repository, so I didn't add the agent instructions.");
         return;
     };
-    match crate::init_cli::run_in(&root, None, cx.ui) {
+    match crate::init_cli::run_in(&root, None, cx.ui, false) {
         Ok(outcome) => cx.init_written = outcome.written,
         Err(error) => println!("Couldn't add the agent instructions: {}.", short(&error)),
     }

@@ -4513,7 +4513,7 @@ fn client_connect_rejects_local_state_changed_during_hub_wait() {
         server.join().unwrap();
         assert!(!output.status.success(), "{changed}: {output:?}");
         assert!(
-            !out(&output).contains("Connection is already valid"),
+            !out(&output).contains("Signed in as"),
             "{changed}: {output:?}"
         );
     }
@@ -5282,8 +5282,9 @@ fn agents_are_set_up_for_all_projects_and_uninstall_restores_user_configuration(
             repo.path(),
             &quick(&hub.url, &token, &["--no-collisions", "--agent", agent]),
         ));
-        // The diff of the shared file is shown before it is written.
-        assert!(said.contains(&format!("+++ {}", path.display())), "{said}");
+        // The shared file gets one summary row, not a diff of the whole file.
+        assert!(said.contains(&format!("✓ ~/{file}")), "{said}");
+        assert!(!said.contains("+++ "), "{said}");
         let written = std::fs::read_to_string(&path).unwrap();
         assert!(written.contains("agentscm"), "{agent}: {written}");
         // The entry finds the checkout where it starts, so it names none.
@@ -6772,4 +6773,42 @@ fn client_service_handoff_flag_preserves_stopped_preference_and_hands_off_runnin
         &["--no-telemetry", "client", "service", "stop"],
     );
     assert!(stop.status.success(), "{stop:?}");
+}
+
+/// `client setup --diff` shows only AgentSCM's part of a shared settings file, so another MCP
+/// server's credentials in it never print.
+#[test]
+fn setup_diff_leaves_other_servers_secrets_out() {
+    let (hub, machine) = (Hub::start(), Machine::new());
+    let repo = machine.repo();
+    let token = hub.token_file(machine.home.path());
+    let settings = repo.path().join(".gemini/settings.json");
+    std::fs::create_dir_all(settings.parent().unwrap()).unwrap();
+    std::fs::write(
+        &settings,
+        r#"{"mcpServers":{"other":{"command":"other","env":{"API_KEY":"sk-not-for-printing"}}}}"#,
+    )
+    .unwrap();
+    let output = machine.run(
+        repo.path(),
+        &[
+            "--no-telemetry",
+            "client",
+            "setup",
+            "--agent",
+            "gemini",
+            "--checkout-only",
+            "--diff",
+            "--hub",
+            &hub.url,
+            "--token-file",
+            token.to_str().unwrap(),
+        ],
+    );
+    ok(&output);
+    let said = String::from_utf8_lossy(&output.stdout).into_owned();
+    assert!(said.contains("+++ ") && said.contains("agentscm"), "{said}");
+    assert!(!said.contains("sk-not-for-printing"), "{said}");
+    let written = std::fs::read_to_string(&settings).unwrap();
+    assert!(written.contains("sk-not-for-printing"), "{written}");
 }

@@ -74,6 +74,9 @@ fn yes_writes_from_a_subdirectory_and_a_second_run_writes_nothing() {
         "{text}"
     );
     assert!(!text.contains("AGENTSCM_HUB_TOKEN"), "{text}");
+    // One summary row per file; the diff only on request.
+    assert!(text.contains("  + CLAUDE.md "), "{text}");
+    assert!(!text.contains("+++ "), "{text}");
     let instructions = std::fs::read_to_string(repo.path().join("AGENTS.md")).unwrap();
     // The Hub is set per machine; committed files never name one.
     assert!(!instructions.contains("hub.example.test"), "{instructions}");
@@ -103,10 +106,7 @@ fn yes_writes_from_a_subdirectory_and_a_second_run_writes_nothing() {
     assert!(second.status.success());
     let text = stdout(&second);
     assert!(text.contains("Nothing to write"), "{text}");
-    assert!(
-        !text.contains("  create ") && !text.contains("  update "),
-        "{text}"
-    );
+    assert!(!text.contains("  + CLAUDE.md "), "{text}");
 }
 
 #[test]

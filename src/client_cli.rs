@@ -142,6 +142,9 @@ pub struct SetupArgs {
     /// user-scope plugin, and Codex hooks always come from one.
     #[arg(long)]
     checkout_only: bool,
+    /// Print each file's diff before it is written.
+    #[arg(long)]
+    diff: bool,
     #[command(flatten)]
     connect: ConnectArgs,
 }
@@ -257,7 +260,7 @@ pub(crate) async fn run(command: ClientCommand) -> Result<()> {
             let root = selected_root(args.root.as_deref())?;
             let ui = Ui { yes: false };
             connect(args, root.clone(), terminal_wait(&ui).as_ref()).await?;
-            offer_instructions(&root);
+            offer_instructions(&root, false);
             Ok(())
         }
         #[cfg(unix)]
@@ -285,11 +288,12 @@ pub(crate) async fn run(command: ClientCommand) -> Result<()> {
                 root.clone(),
                 &program,
                 terminal_wait(&ui).as_ref(),
+                args.diff,
             )
             .await?;
             let snippets = match args.agent {
                 SetupAgent::Mcp => Some(crate::client_setup::install_mcp_only(
-                    &root, &program, scope,
+                    &root, &program, scope, args.diff,
                 )?),
                 SetupAgent::Native(_) => None,
             };
@@ -303,7 +307,7 @@ pub(crate) async fn run(command: ClientCommand) -> Result<()> {
                 let _installer = crate::quickstart::manifest::acquire_lease()?;
                 crate::client_service::setup(&std::env::current_exe()?).await?;
             }
-            offer_instructions(&root);
+            offer_instructions(&root, args.diff);
             report_unwired(&root, &configured_agents(&root));
             Ok(())
         }
@@ -330,8 +334,8 @@ pub(crate) async fn run(command: ClientCommand) -> Result<()> {
 
 /// Onboarding's last step after `client setup` or `client connect`: the checkout's agent
 /// instructions, previewed and offered for the agents set up here.
-fn offer_instructions(root: &Path) {
-    crate::init_cli::offer_after_setup(root, &configured_agents(root));
+fn offer_instructions(root: &Path, diff: bool) {
+    crate::init_cli::offer_after_setup(root, &configured_agents(root), diff);
 }
 
 /// The agents set up in the checkout at `root`, as the connection it uses records them: its own,
@@ -517,12 +521,17 @@ pub(crate) async fn setup(
     root: PathBuf,
     program: &Path,
     wait: Option<&AppWait<'_>>,
+    diff: bool,
 ) -> Result<()> {
     connect_inner(
         args,
         root,
         wait,
-        Some(SetupInstallation { agents, program }),
+        Some(SetupInstallation {
+            agents,
+            program,
+            diff,
+        }),
     )
     .await
 }
@@ -531,6 +540,7 @@ pub(crate) async fn setup(
 struct SetupInstallation<'a> {
     agents: &'a [(crate::client_setup::Agent, crate::client_setup::Scope)],
     program: &'a Path,
+    diff: bool,
 }
 
 #[cfg(not(unix))]
@@ -557,7 +567,7 @@ fn install_setup(setup: &SetupInstallation<'_>, root: &Path, connection_root: &P
     // The agent is recorded on the connection in use, which a worktree may share with its main clone.
     for (agent, scope) in setup.agents {
         record_agent(connection_root, *agent)?;
-        crate::client_setup::install(*agent, root, setup.program, *scope)?;
+        crate::client_setup::install(*agent, root, setup.program, *scope, setup.diff)?;
     }
     Ok(())
 }
@@ -728,33 +738,82 @@ struct Verified {
 }
 
 impl Verified {
-    /// "as jhawlwut (GitHub); token expires Oct 28, 14:00 (in 1 day)", as `hub login` says it.
-    fn as_who(&self) -> String {
-        let who = match self.provider.as_str() {
+    /// "jhawlwut (GitHub)", as `hub login` names a sign-in.
+    fn who(&self) -> String {
+        match self.provider.as_str() {
             "github" => format!("{} (GitHub)", self.login),
             "gitlab" => format!("{} (GitLab)", self.login),
             _ => format!("{}:{}@{}", self.provider, self.login, self.host),
-        };
-        format!(
-            "as {who}; token expires {}",
-            crate::hub_cli::when(self.expires_at, unix_now())
-        )
+        }
     }
 }
 
 /// Only a token this client minted through this computer's credential renews. A token file given
 /// to `client setup`, or one minted with a bare sign-in session (a Hub without computers), never does.
-fn renewal_note(connection: &Connection) -> &'static str {
-    if connection.owned_token_id.is_some()
+fn renews(connection: &Connection) -> bool {
+    connection.owned_token_id.is_some()
         && crate::hub_cli::saved_device(&connection.hub)
             .ok()
             .flatten()
             .is_some()
-    {
-        " The token renews automatically before it ends; if renewal fails, run `agentscm client renew`."
+}
+
+/// The first lines of setup or connect: what is being set up, against which Hub, and who it
+/// signed in as.
+fn report_connection(
+    setup: Option<&SetupInstallation<'_>>,
+    connection: &Connection,
+    verified: &Verified,
+) {
+    // Host with any port, so two local Hubs stay apart.
+    let host = reqwest::Url::parse(&connection.hub)
+        .ok()
+        .and_then(|url| {
+            let host = url.host_str()?;
+            Some(
+                url.port()
+                    .map_or(host.to_owned(), |port| format!("{host}:{port}")),
+            )
+        })
+        .unwrap_or_else(|| connection.hub.clone());
+    let what = setup_labels(setup).map_or_else(
+        || "AgentSCM connect".to_owned(),
+        |labels| format!("AgentSCM setup · {labels}"),
+    );
+    println!("{}", crate::style::bold(&format!("{what} · {host}")));
+    let note = format!(
+        "for {} · {}",
+        connection.repo,
+        token_note(connection, verified)
+    );
+    let who = format!("Signed in as {}", verified.who());
+    println!("{}", crate::style::row('✓', &who, &note));
+}
+
+fn token_note(connection: &Connection, verified: &Verified) -> String {
+    let expires = crate::hub_cli::when(verified.expires_at, unix_now());
+    if renews(connection) {
+        format!(
+            "renews automatically (expires {expires}; if renewal fails, run `agentscm client renew`)"
+        )
     } else {
-        ""
+        format!("token expires {expires}")
     }
+}
+
+#[cfg(unix)]
+fn setup_labels(setup: Option<&SetupInstallation<'_>>) -> Option<String> {
+    let labels: Vec<&str> = setup?
+        .agents
+        .iter()
+        .map(|(agent, _)| agent.label())
+        .collect();
+    Some(labels.join(", "))
+}
+
+#[cfg(not(unix))]
+fn setup_labels(_: Option<&SetupInstallation<'_>>) -> Option<String> {
+    None
 }
 
 fn identity_hostname(host: &str) -> Option<String> {
@@ -1491,17 +1550,11 @@ async fn connect_inner(
                 shared.root.display()
             );
         }
+        if !quiet {
+            report_connection(setup.as_ref(), &shared, &verified);
+        }
         if let Some(setup) = setup.as_ref() {
             install_setup(setup, &root, &shared.root)?;
-        }
-        if !quiet {
-            println!(
-                "Connection is already valid for {} at {} {} and permits coordination.{}",
-                shared.repo,
-                shared.hub,
-                verified.as_who(),
-                renewal_note(&shared)
-            );
         }
         return Ok(());
     }
@@ -1527,17 +1580,11 @@ async fn connect_inner(
             &invocation_program,
         )?;
         if saved.repo == verified.repository {
+            if !quiet {
+                report_connection(setup.as_ref(), saved, &verified);
+            }
             if let Some(setup) = setup.as_ref() {
                 install_setup(setup, &root, &root)?;
-            }
-            if !quiet {
-                println!(
-                    "Connection is already valid for {} at {} {} and permits coordination.{}",
-                    saved.repo,
-                    saved.hub,
-                    verified.as_who(),
-                    renewal_note(saved)
-                );
             }
             return Ok(());
         }
@@ -1547,17 +1594,11 @@ async fn connect_inner(
             let mut corrected = saved.clone();
             corrected.repo = verified.repository.clone();
             update(&root, Some(saved), Some(corrected.clone()))?;
+            if !quiet {
+                report_connection(setup.as_ref(), &corrected, &verified);
+            }
             if let Some(setup) = setup.as_ref() {
                 install_setup(setup, &root, &root)?;
-            }
-            if !quiet {
-                println!(
-                    "Connection is already valid for {} at {} {} and permits coordination.{}",
-                    corrected.repo,
-                    corrected.hub,
-                    verified.as_who(),
-                    renewal_note(&corrected)
-                );
             }
             return Ok(());
         }
@@ -1704,6 +1745,9 @@ async fn connect_inner(
         }
         return Err(error);
     }
+    if !quiet {
+        report_connection(setup.as_ref(), &connection, &verified);
+    }
     let install_result = setup
         .as_ref()
         .map_or(Ok(()), |setup| install_setup(setup, &root, &root));
@@ -1714,19 +1758,7 @@ async fn connect_inner(
     if let Some(saved) = retired {
         retire_owned(saved, quiet).await;
     }
-    install_result?;
-    if quiet {
-        return Ok(());
-    }
-    println!(
-        "Connected {} to {} for {} {} and permits coordination.{}",
-        connection.root.display(),
-        connection.hub,
-        connection.repo,
-        verified.as_who(),
-        renewal_note(&connection)
-    );
-    Ok(())
+    install_result
 }
 
 fn reporting(command: ReportingCommand) -> Result<()> {
@@ -1926,11 +1958,11 @@ async fn check(args: RootArgs) -> Result<()> {
     }
     let verified = verify(&connection).await?;
     println!(
-        "Connection is valid for {} at {} {} and permits coordination.{}",
+        "Connection is valid for {} at {} as {} and permits coordination; {}.",
         connection.repo,
         connection.hub,
-        verified.as_who(),
-        renewal_note(&connection)
+        verified.who(),
+        token_note(&connection, &verified)
     );
     println!(
         "This checks only the Hub binding. Use client doctor and agentscm_setup_status in your native MCP client to verify hooks and MCP."
@@ -2171,12 +2203,12 @@ mod tests {
             owned_token_expires_at: None,
             agents: Vec::new(),
         };
-        assert_eq!(renewal_note(&connection), "");
+        assert!(!renews(&connection));
         // A managed token still needs this computer's credential for its Hub; the synthetic
         // Hub has none saved. `connecting_with_a_first_sign_in_mints_through_the_computer`
         // covers a computer-minted token.
         connection.owned_token_id = Some("synthetic-id".into());
-        assert_eq!(renewal_note(&connection), "");
+        assert!(!renews(&connection));
     }
 
     #[test]

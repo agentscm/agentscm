@@ -51,6 +51,7 @@ mod prompt;
 pub mod publish_cli;
 mod quickstart;
 mod slack_cli;
+mod style;
 mod team_cli;
 pub mod telemetry;
 mod telemetry_cli;

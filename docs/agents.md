@@ -187,7 +187,7 @@ One person on the team runs, from the repository:
 agentscm init-repo --hub-url https://hub.example.com
 ```
 
-(`agentscm init` is the unrelated command that creates the native source store in a data directory; `init-repo` is the one that writes agent instructions.) It shows the files it will create or change, with a diff, and asks once. `--agents claude,codex,cursor,copilot,gemini` limits it, `--yes` skips the question. It is safe to run again: files that are already right are reported unchanged and nothing is written. It writes no MCP config, hooks or token. Commit the result in one pull request. The instruction files name no hub, since each developer's Hub is set on their machine: they say to run `agentscm quickstart` once. `--hub-url` is optional (default: `AGENTSCM_HUB_URL`, then `hub.json`); it only fills in the `agentscm quickstart --hub URL` command printed at the end.
+(`agentscm init` is the unrelated command that creates the native source store in a data directory; `init-repo` is the one that writes agent instructions.) It lists the files it will create or change, one line each, and asks once; answer `d` to see the diff first, or pass `--diff` to print it before the question. `--agents claude,codex,cursor,copilot,gemini` limits it, `--yes` skips the question. It is safe to run again: when every file is already right it says so and writes nothing. It writes no MCP config, hooks or token. Commit the result in one pull request. The instruction files name no hub, since each developer's Hub is set on their machine: they say to run `agentscm quickstart` once. `--hub-url` is optional (default: `AGENTSCM_HUB_URL`, then `hub.json`); it only fills in the `agentscm quickstart --hub URL` command printed at the end.
 
 | Agent | Files |
 | --- | --- |
@@ -202,7 +202,7 @@ It then prints `agentscm quickstart --hub <hub>`. Each developer runs that once 
 
 `init-repo` replaces only its marked block in existing files and leaves the rest alone.
 
-`client setup` and `client connect` check the same files for the agents set up in the checkout (`AGENTS.md` alone when none is named). When the marked block is missing or outdated, they list what is not current and, in a terminal, show the same diff and ask before writing, using the `init-repo` merge; only an explicit yes writes. Without a terminal, after a no, or when the checkout cannot be written, nothing changes, they say how to add the files later (`agentscm init-repo`), and setup still succeeds. `client doctor` reports the same state, and `quickstart` reports it unless `--init` writes the files. Writing is never silent and never happens from a hook, because it changes committed files.
+`client setup` and `client connect` check the same files for the agents set up in the checkout (`AGENTS.md` alone when none is named). When the marked block is missing or outdated, they list what is not current and, in a terminal, ask before writing (`d` shows the diff; `client setup --diff` prints it first), using the `init-repo` merge; only an explicit yes writes. Without a terminal, after a no, or when the checkout cannot be written, nothing changes, they say how to add the files later (`agentscm init-repo`), and setup still succeeds. `client doctor` reports the same state, and `quickstart` reports it unless `--init` writes the files. Writing is never silent and never happens from a hook, because it changes committed files.
 
 ### Required rules and the session ID
 

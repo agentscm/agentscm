@@ -540,7 +540,8 @@ fn check_installed_plugins() -> Result<()> {
     Ok(())
 }
 
-fn install(path: &Path, announce: bool) -> Result<()> {
+/// `announce` shows the Codex CLI's errors; `cli_output` its progress too, for a standalone run.
+fn install(path: &Path, announce: bool, cli_output: bool) -> Result<()> {
     check_installed_plugins()?;
     for args in [
         vec![
@@ -554,10 +555,12 @@ fn install(path: &Path, announce: bool) -> Result<()> {
     ] {
         let mut command = std::process::Command::new("codex");
         command.args(args).stdin(std::process::Stdio::null());
+        // In setup AgentSCM says what was installed; the CLI's own output is only worth its errors.
+        if !cli_output {
+            command.stdout(std::process::Stdio::null());
+        }
         if !announce {
-            command
-                .stdout(std::process::Stdio::null())
-                .stderr(std::process::Stdio::null());
+            command.stderr(std::process::Stdio::null());
         }
         let status = command.status().map_err(|_| {
             invalid("could not run codex; install Codex CLI and rerun client setup")
@@ -1024,16 +1027,13 @@ fn install_claude(root: &Path, path: &Path, files: &[(&'static str, Vec<u8>)]) -
     verify_claude_install(plugin, files)
 }
 
+/// The Codex plugin for setup, which prints its own one-line summary: `announce` only lets the
+/// Codex CLI's errors through.
 pub(crate) fn install_for_root(root: &Path, program: &Path, announce: bool) -> Result<()> {
-    run_for_root(
-        PluginArgs {
-            output: None,
-            install: true,
-        },
-        root,
-        program,
-        announce,
-    )
+    check_existing_hooks(root)?;
+    let output = default_output(Engine::Codex)?;
+    prepare(&output, program)?;
+    install(&std::fs::canonicalize(&output)?, announce, false)
 }
 
 pub(crate) fn preflight_for_root(root: &Path) -> Result<()> {
@@ -1180,7 +1180,7 @@ fn run_for_root(args: PluginArgs, root: &Path, program: &Path, announce: bool) -
         println!("Prepared local Codex marketplace at {}", path.display());
     }
     if args.install {
-        install(&path, announce)?;
+        install(&path, announce, announce)?;
     }
     if announce {
         println!(

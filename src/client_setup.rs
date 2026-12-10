@@ -7,6 +7,8 @@ use agentscm::{Error, Result};
 use clap::ValueEnum;
 use serde_json::{Map, Value, json};
 
+use crate::style::{self, Show};
+
 const CONFIG_BYTES: u64 = 256 * 1024;
 const BEGIN: &str = "# agentscm:client-begin";
 const END: &str = "# agentscm:client-end";
@@ -1526,7 +1528,46 @@ fn prune_empty_parents(path: &Path, root: &Path) {
     }
 }
 
-fn write_plan(root: &Path, edits: Vec<Edit>, announce: bool) -> Result<()> {
+/// The note on a file's summary row: what AgentSCM added in it, else how many lines changed.
+fn change_note(name: &str, before: Option<&str>, after: &str) -> String {
+    let old = before.unwrap_or_default();
+    if name.ends_with(".json") {
+        let parse = |text: &str| serde_json::from_str::<Value>(text).unwrap_or_default();
+        let (old_value, new_value) = (parse(old), parse(after));
+        let hooks = |value: &Value| -> usize {
+            value["hooks"]
+                .as_object()
+                .into_iter()
+                .flatten()
+                .filter_map(|(_, groups)| groups.as_array())
+                .map(Vec::len)
+                .sum()
+        };
+        let mcp = |value: &Value| {
+            value
+                .as_object()
+                .is_some_and(|top| top.values().any(|v| v.get("agentscm").is_some()))
+        };
+        let mut parts = Vec::new();
+        if mcp(&new_value) && !mcp(&old_value) {
+            parts.push("MCP server added".to_owned());
+        }
+        let added = hooks(&new_value).saturating_sub(hooks(&old_value));
+        if added > 0 {
+            parts.push(format!("{} added", style::plural(added, "hook")));
+        }
+        if !parts.is_empty() {
+            return parts.join(", ");
+        }
+    }
+    if before.is_none() {
+        return format!("new, {}", style::plural(after.lines().count(), "line"));
+    }
+    let lines = style::plural(style::changed_lines(old, after), "line");
+    format!("updated ({lines})")
+}
+
+fn write_plan(root: &Path, edits: Vec<Edit>, show: Show) -> Result<()> {
     for edit in edits {
         let path = local_path(root, edit.relative)?;
         if read(&path)? != edit.before {
@@ -1540,9 +1581,22 @@ fn write_plan(root: &Path, edits: Vec<Edit>, announce: bool) -> Result<()> {
         if edit.before.is_none() {
             ignore_new_file(root, edit.relative)?;
         }
+        if show == Show::Diff {
+            // A shared settings file can hold other servers' credentials: diff only our part.
+            let ours = |text: Option<&str>| {
+                if edit.relative.ends_with(".json") || edit.relative.ends_with(".toml") {
+                    own_part(edit.relative, text, FORM)
+                } else {
+                    text.unwrap_or_default().to_owned()
+                }
+            };
+            let (before, after) = (ours(edit.before.as_deref()), ours(Some(&edit.after)));
+            print!("{}", style::diff(edit.relative, &before, &after));
+        }
         crate::hub_cli::write_private(&path, &edit.after)?;
-        if announce {
-            println!("Configured {}", edit.relative);
+        if show != Show::Quiet {
+            let note = change_note(edit.relative, edit.before.as_deref(), &edit.after);
+            println!("{}", style::row('✓', edit.relative, &note));
         }
     }
     Ok(())
@@ -1594,7 +1648,7 @@ fn own_part(name: &str, text: Option<&str>, form: Form) -> String {
 /// Writes the user configuration a user-scope setup planned, showing the diff of AgentSCM's own
 /// entries first. A file that is a link (into a dotfiles repository, say) is written through,
 /// not replaced.
-fn write_user_plan(edits: Vec<UserEdit>, announce: bool) -> Result<()> {
+fn write_user_plan(edits: Vec<UserEdit>, show: Show) -> Result<()> {
     for edit in edits {
         if read(&edit.path)? != edit.before {
             return Err(invalid(
@@ -1604,24 +1658,20 @@ fn write_user_plan(edits: Vec<UserEdit>, announce: bool) -> Result<()> {
         if edit.before.as_deref() == Some(edit.after.as_str()) {
             continue;
         }
-        let shown = edit.path.display().to_string();
-        if announce {
-            let mut options = diffy::DiffOptions::new();
-            options
-                .set_original_filename(shown.clone())
-                .set_modified_filename(shown.clone());
-            println!(
-                "{}",
-                options.create_patch(
-                    &own_part(&shown, edit.before.as_deref(), edit.form),
-                    &own_part(&shown, Some(&edit.after), edit.form)
-                )
-            );
+        let shown = style::home_relative(&edit.path);
+        let before = own_part(&shown, edit.before.as_deref(), edit.form);
+        let after = own_part(&shown, Some(&edit.after), edit.form);
+        if show == Show::Diff {
+            print!("{}", style::diff(&shown, &before, &after));
         }
         let path = std::fs::canonicalize(&edit.path).unwrap_or(edit.path);
         crate::hub_cli::write_private(&path, &edit.after)?;
-        if announce {
-            println!("Configured {shown}");
+        if show != Show::Quiet {
+            let before = edit.before.is_some().then_some(before.as_str());
+            println!(
+                "{}",
+                style::row('✓', &shown, &change_note(&shown, before, &after))
+            );
         }
     }
     Ok(())
@@ -1650,14 +1700,22 @@ fn migrate_checkouts(agent: Agent, root: Option<&Path>) -> Result<()> {
     Ok(())
 }
 
-pub(crate) fn install(agent: Agent, root: &Path, program: &Path, scope: Scope) -> Result<()> {
+/// With `diff`, each file's diff is printed before it is written.
+pub(crate) fn install(
+    agent: Agent,
+    root: &Path,
+    program: &Path,
+    scope: Scope,
+    diff: bool,
+) -> Result<()> {
     let _lock = installation_lock()?;
-    install_locked(agent, root, program, scope, true)
+    let show = if diff { Show::Diff } else { Show::Summary };
+    install_locked(agent, root, program, scope, show)
 }
 
 pub(crate) fn install_quiet(agent: Agent, root: &Path, program: &Path, scope: Scope) -> Result<()> {
     let _lock = installation_lock()?;
-    install_locked(agent, root, program, scope, false)
+    install_locked(agent, root, program, scope, Show::Quiet)
 }
 
 /// A user-scope setup with no checkout, for quickstart outside a repository: checkouts that
@@ -1673,7 +1731,7 @@ pub(crate) fn install_user(agent: Agent, program: &Path) -> Result<()> {
     if agent == Agent::Claude {
         crate::client_plugin::install_claude_for_root(&home, program)?;
     }
-    write_user_plan(user_plan(agent, program)?, false)?;
+    write_user_plan(user_plan(agent, program)?, Show::Quiet)?;
     migrate_checkouts(agent, None)
 }
 
@@ -1706,7 +1764,13 @@ pub(crate) fn check_mcp_only(root: &Path, scope: Scope) -> Result<()> {
 /// Sets up any agent that has MCP but no hooks AgentSCM wires: writes the coordination skill to
 /// the shared skills folder and returns the stdio MCP entry for the person to paste. Each agent's
 /// own configuration file is left alone.
-pub(crate) fn install_mcp_only(root: &Path, program: &Path, scope: Scope) -> Result<String> {
+pub(crate) fn install_mcp_only(
+    root: &Path,
+    program: &Path,
+    scope: Scope,
+    diff: bool,
+) -> Result<String> {
+    let show = if diff { Show::Diff } else { Show::Summary };
     let _lock = installation_lock()?;
     let path = mcp_only_skill(root, scope)?;
     let before = read(&path)?;
@@ -1718,7 +1782,6 @@ pub(crate) fn install_mcp_only(root: &Path, program: &Path, scope: Scope) -> Res
     };
     let snippets = mcp_snippets(&args, program)?;
     let after = SKILL.clone();
-    let shown = path.display().to_string();
     match scope {
         Scope::User => {
             let form = FORM;
@@ -1729,7 +1792,7 @@ pub(crate) fn install_mcp_only(root: &Path, program: &Path, scope: Scope) -> Res
                     after,
                     form,
                 }],
-                false,
+                show,
             )?;
         }
         Scope::Checkout => {
@@ -1741,11 +1804,10 @@ pub(crate) fn install_mcp_only(root: &Path, program: &Path, scope: Scope) -> Res
                     before,
                     after,
                 }],
-                false,
+                show,
             )?;
         }
     }
-    println!("Coordination skill: {shown}");
     Ok(snippets)
 }
 
@@ -1780,7 +1842,7 @@ fn install_locked(
     root: &Path,
     program: &Path,
     scope: Scope,
-    announce: bool,
+    show: Show,
 ) -> Result<()> {
     check_other_hooks(agent, root, scope)?;
     let user = user_scope(agent, scope);
@@ -1790,12 +1852,18 @@ fn install_locked(
         (plan(agent, root, program)?, Vec::new())
     };
     if agent == Agent::Codex {
-        crate::client_plugin::install_for_root(root, program, announce)?;
+        crate::client_plugin::install_for_root(root, program, show != Show::Quiet)?;
     }
     if agent == Agent::Claude {
         crate::client_plugin::install_claude_for_root(root, program)?;
     }
-    write_plan(root, edits, announce)?;
+    if matches!(agent, Agent::Codex | Agent::Claude) && show != Show::Quiet {
+        println!(
+            "{}",
+            style::row('✓', &format!("{} plugin", agent.label()), "installed")
+        );
+    }
+    write_plan(root, edits, show)?;
     if user {
         // `codex plugin add` has just edited config.toml, so plan the user files again.
         let user_edits = if agent == Agent::Codex {
@@ -1803,36 +1871,36 @@ fn install_locked(
         } else {
             user_edits
         };
-        write_user_plan(user_edits, announce)?;
+        write_user_plan(user_edits, show)?;
         migrate_checkouts(agent, Some(root))?;
     }
-    if announce {
-        println!(
-            "Native {} hooks, coordination skill and MCP are configured {}.",
-            agent.name(),
-            if user {
-                "for all your projects"
-            } else {
-                "for this checkout"
-            }
-        );
-        println!(
-            "Review the client's own project, hook and MCP approvals, then start a fresh session and verify it reaches the expected repository. Setup does not grant trust."
-        );
+    if show != Show::Quiet {
+        let label = agent.label();
+        let reach = if user {
+            "all your projects"
+        } else {
+            "this checkout"
+        };
+        let approve = if agent == Agent::Codex {
+            "in Settings > Hooks select Reload hooks, then trust AgentSCM"
+        } else {
+            "approve AgentSCM's hooks and MCP server"
+        };
+        println!("  Set up for {reach}. Start a fresh {label} session and {approve}.");
         if !user {
             println!(
-                "New local settings are Git-excluded. Review changes to any settings your repository already tracks; do not commit machine-specific configuration."
+                "  New local settings are Git-excluded: keep machine-specific settings out of commits."
             );
         }
     }
-    if announce
+    if show != Show::Quiet
         && agent == Agent::Gemini
         && let Some(hint) = google_agent_hint(
             crate::quickstart::detect::which("agy").is_some(),
             crate::quickstart::detect::which("gemini").is_some(),
         )
     {
-        println!("{hint}");
+        println!("  {hint}");
     }
     Ok(())
 }
@@ -2064,7 +2132,7 @@ mod tests {
             let path = root.join(kept.0);
             std::fs::create_dir_all(path.parent().unwrap()).unwrap();
             std::fs::write(&path, kept.1).unwrap();
-            write_plan(&root, plan(agent, &root, program).unwrap(), true).unwrap();
+            write_plan(&root, plan(agent, &root, program).unwrap(), Show::Summary).unwrap();
             remove_files(agent, &root).unwrap();
             for relative in written_files(agent) {
                 if *relative != kept.0 {
@@ -2152,7 +2220,7 @@ mod tests {
                 .any(|line| line == format!("/{SHARED_SKILL}"))
         };
         check_mcp_only(&root, Scope::Checkout).unwrap();
-        let snippets = install_mcp_only(&root, program, Scope::Checkout).unwrap();
+        let snippets = install_mcp_only(&root, program, Scope::Checkout, false).unwrap();
         assert_eq!(std::fs::read_to_string(&path).unwrap(), *SKILL);
         assert!(excluded());
         let expected = mcp(&mcp_args(&root).unwrap(), program).unwrap();
@@ -2186,11 +2254,11 @@ mod tests {
         // An earlier generated skill is upgraded; one the person edited stops setup and stays.
         std::fs::create_dir_all(path.parent().unwrap()).unwrap();
         std::fs::write(&path, PREVIOUS_RECOVERY_SKILL.as_str()).unwrap();
-        install_mcp_only(&root, program, Scope::Checkout).unwrap();
+        install_mcp_only(&root, program, Scope::Checkout, false).unwrap();
         assert_eq!(std::fs::read_to_string(&path).unwrap(), *SKILL);
         std::fs::write(&path, "my own skill\n").unwrap();
         assert!(check_mcp_only(&root, Scope::Checkout).is_err());
-        assert!(install_mcp_only(&root, program, Scope::Checkout).is_err());
+        assert!(install_mcp_only(&root, program, Scope::Checkout, false).is_err());
         remove_mcp_only(&root).unwrap();
         assert_eq!(std::fs::read_to_string(&path).unwrap(), "my own skill\n");
     }
@@ -2400,8 +2468,18 @@ mod tests {
     fn new_native_files_are_local_and_retries_do_not_duplicate_hooks() {
         let (_dir, root) = repo();
         let program = Path::new("/opt/agentscm");
-        write_plan(&root, plan(Agent::Gemini, &root, program).unwrap(), true).unwrap();
-        write_plan(&root, plan(Agent::Gemini, &root, program).unwrap(), true).unwrap();
+        write_plan(
+            &root,
+            plan(Agent::Gemini, &root, program).unwrap(),
+            Show::Summary,
+        )
+        .unwrap();
+        write_plan(
+            &root,
+            plan(Agent::Gemini, &root, program).unwrap(),
+            Show::Summary,
+        )
+        .unwrap();
         let text = std::fs::read_to_string(root.join(".gemini/settings.json")).unwrap();
         let value: Value = serde_json::from_str(&text).unwrap();
         assert_eq!(value["hooks"]["BeforeTool"].as_array().unwrap().len(), 1);
@@ -2423,7 +2501,7 @@ mod tests {
         std::fs::write(&exclude, "/mine\n/.gemini/settings.json\n").unwrap();
         for agent in [Agent::Gemini, Agent::Cursor] {
             let edits = plan(agent, &root, Path::new("/opt/agentscm")).unwrap();
-            write_plan(&root, edits, true).unwrap();
+            write_plan(&root, edits, Show::Summary).unwrap();
         }
         let text = std::fs::read_to_string(&exclude).unwrap();
         assert!(text.contains("/.cursor/mcp.json"), "{text}");
@@ -2564,7 +2642,7 @@ mod tests {
     #[test]
     fn init_repo_output_never_conflicts_with_client_setup() {
         let (_dir, root) = repo();
-        let written = crate::init_cli::run_in(&root, None, &crate::prompt::Ui { yes: true })
+        let written = crate::init_cli::run_in(&root, None, &crate::prompt::Ui { yes: true }, false)
             .unwrap()
             .written;
         assert!(!written.is_empty());
@@ -2695,7 +2773,7 @@ mod tests {
                 after: after.clone(),
                 form: FORM,
             }],
-            true,
+            Show::Summary,
         )
         .unwrap();
         assert!(link.symlink_metadata().unwrap().file_type().is_symlink());

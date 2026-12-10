@@ -75,6 +75,36 @@ impl Ui {
         ask(|| self.read(&format!("{question} {hint} ")), default_yes)
     }
 
+    /// `confirm` with a third answer, `d`, that runs `show` (to print a diff) and asks again.
+    pub(crate) fn confirm_or_show(
+        &self,
+        question: &str,
+        default_yes: bool,
+        show: impl Fn(),
+    ) -> bool {
+        if self.yes {
+            return true;
+        }
+        let hint = if default_yes {
+            "[Y/n/d = show diff]"
+        } else {
+            "[y/N/d = show diff]"
+        };
+        let prompt = format!("{question} {hint} ");
+        // The diff shows at most MAX_TRIES times, so piped input of d's cannot loop forever.
+        let read = || {
+            for _ in 0..MAX_TRIES {
+                let answer = self.read(&prompt)?;
+                if !answer.eq_ignore_ascii_case("d") {
+                    return Some(answer);
+                }
+                show();
+            }
+            None
+        };
+        ask(read, default_yes).unwrap_or(false)
+    }
+
     /// The 0-based index of the chosen option: `default` on Enter, and `fallback` (the
     /// caller's non-writing option) at end of input or after three unusable answers.
     pub(crate) fn choose(

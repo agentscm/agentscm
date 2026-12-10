@@ -12,6 +12,7 @@ use agentscm::{Error, Result};
 use crate::hub_cli::{config_dir, map_hub_error};
 use crate::intent_cli::parse_hub_file;
 use crate::prompt::Ui;
+use crate::style;
 
 mod merge;
 mod targets;
@@ -48,6 +49,9 @@ pub struct InitArgs {
     /// Write without asking.
     #[arg(long)]
     yes: bool,
+    /// Print each file's diff before asking.
+    #[arg(long)]
+    diff: bool,
 }
 
 /// What `run_in` did, as paths relative to the repository root.
@@ -71,7 +75,7 @@ pub fn run(args: InitArgs) -> Result<()> {
     let hub = hub_base(args.hub_url.as_deref())?;
     let ui = Ui { yes: args.yes };
     let agents = args.agents.as_deref();
-    let outcome = run_in(&root, agents, &ui)?;
+    let outcome = run_in(&root, agents, &ui, args.diff)?;
     print_next_steps(hub.as_deref(), &outcome.written);
     Ok(())
 }
@@ -270,16 +274,42 @@ fn write_file(root: &Path, relative: &str, text: &str) -> Result<()> {
 }
 
 fn show_diff(item: &Planned) {
-    let mut options = diffy::DiffOptions::new();
-    options
-        .set_original_filename(format!("a/{}", item.path))
-        .set_modified_filename(format!("b/{}", item.path));
-    println!("{}", options.create_patch(&item.old, &item.new));
+    print!("{}", style::diff(item.path, &item.old, &item.new));
 }
 
-/// Writes the instruction files at `root`; `agents` of `None` means all of them.
-pub(crate) fn run_in(root: &Path, agents: Option<&[Agent]>, ui: &Ui) -> Result<Outcome> {
-    run_asking(root, agents, ui, true)
+/// The mark and note for one file's row.
+fn describe(item: &Planned) -> (char, String) {
+    let lines = |count| style::plural(count, "line");
+    match &item.status {
+        Status::Create => ('+', format!("new, {}", lines(item.new.lines().count()))),
+        Status::Update if item.import => ('~', "AGENTS.md import added".to_owned()),
+        Status::Update => {
+            let count = lines(style::changed_lines(&item.old, &item.new));
+            // A file AgentSCM wholly owns has no block markers in it.
+            let note = match (
+                item.old.contains(merge::BEGIN_PREFIX),
+                item.new.contains(merge::BEGIN_PREFIX),
+            ) {
+                (_, false) => format!("updated ({count})"),
+                (true, true) => format!("AgentSCM block updated, {count}"),
+                (false, true) => format!("AgentSCM block added, {count}"),
+            };
+            ('~', note)
+        }
+        Status::Unchanged => ('✓', "current".to_owned()),
+        Status::Skip(why) => ('!', format!("left alone: {why}")),
+    }
+}
+
+/// Writes the instruction files at `root`; `agents` of `None` means all of them. With `diff`
+/// each file's diff is printed before the question; otherwise only on a `d` answer.
+pub(crate) fn run_in(
+    root: &Path,
+    agents: Option<&[Agent]>,
+    ui: &Ui,
+    diff: bool,
+) -> Result<Outcome> {
+    run_asking(root, agents, ui, true, diff)
 }
 
 /// `run_in`, with what an empty answer to its question means.
@@ -288,6 +318,7 @@ fn run_asking(
     agents: Option<&[Agent]>,
     ui: &Ui,
     default_yes: bool,
+    diff: bool,
 ) -> Result<Outcome> {
     let agents = agents.unwrap_or(&ALL);
     if agents.is_empty() {
@@ -296,13 +327,10 @@ fn run_asking(
     let planned = plan(root, agents);
     let mut outcome = Outcome::default();
     for item in &planned {
-        let (label, note) = match &item.status {
-            Status::Create => ("create   ", String::new()),
-            Status::Update => ("update   ", String::new()),
-            Status::Unchanged => ("unchanged", String::new()),
-            Status::Skip(why) => ("skipped  ", format!(" (left alone: {why})")),
-        };
-        println!("  {label} {}{note}", item.path);
+        if !matches!(item.status, Status::Unchanged) {
+            let (mark, note) = describe(item);
+            println!("{}", style::row(mark, item.path, &note));
+        }
     }
     let changed: Vec<&Planned> = planned
         .iter()
@@ -317,27 +345,23 @@ fn run_asking(
         }
     }
     if changed.is_empty() {
-        println!("Nothing to write.");
+        println!("Nothing to write: the instruction files are current.");
         return Ok(outcome);
     }
-    println!();
-    for item in &changed {
-        show_diff(item);
+    let show = || changed.iter().for_each(|item| show_diff(item));
+    if diff {
+        show();
     }
-    let question = format!(
-        "Write {} file{}?",
-        changed.len(),
-        if changed.len() == 1 { "" } else { "s" }
-    );
-    if !ui.confirm(&question, default_yes) {
+    let question = format!("Write {}?", style::plural(changed.len(), "file"));
+    if !ui.confirm_or_show(&question, default_yes, show) {
         println!("Nothing written.");
         return Ok(outcome);
     }
-    for item in changed {
+    for item in &changed {
         write_file(root, item.path, &item.new)?;
         outcome.written.push(PathBuf::from(item.path));
     }
-    println!("Wrote {} file(s).", outcome.written.len());
+    println!("Wrote {}.", style::plural(outcome.written.len(), "file"));
     Ok(outcome)
 }
 
@@ -383,35 +407,46 @@ pub(crate) fn instructions_state(root: &Path, names: &[String]) -> Vec<String> {
 
 /// After `client setup` or `client connect`: the agent instructions are part of onboarding, but
 /// they change committed files, so they are previewed and written only on a yes in a terminal.
-pub(crate) fn offer_after_setup(root: &Path, names: &[String]) {
+pub(crate) fn offer_after_setup(root: &Path, names: &[String], diff: bool) {
     let ui = Ui { yes: false };
-    offer(root, names, std::io::stdin().is_terminal().then_some(&ui));
+    offer(
+        root,
+        names,
+        std::io::stdin().is_terminal().then_some(&ui),
+        diff,
+    );
 }
 
 /// `offer_after_setup` with the terminal to ask in, if any. Without one, after a no, or when
 /// writing fails, setup still succeeds and this says so; it returns what was written.
-fn offer(root: &Path, names: &[String], ui: Option<&Ui>) -> Vec<PathBuf> {
+fn offer(root: &Path, names: &[String], ui: Option<&Ui>, diff: bool) -> Vec<PathBuf> {
     let state = instructions_state(root, names);
     if state.is_empty() {
         return Vec::new();
     }
     println!();
-    println!("This checkout's agent instructions are not current:");
-    for line in &state {
-        println!("  {line}");
-    }
-    let later = "Run `agentscm init-repo` here to preview and write them.";
+    println!(
+        "{}",
+        style::bold("Repository instructions are out of date (committed files):")
+    );
+    let later = "Run `agentscm init-repo` here to review and write them.";
     let Some(ui) = ui else {
-        println!("There is no terminal to ask in, so nothing was changed. {later}");
+        for line in &state {
+            println!("  {line}");
+        }
+        println!("No terminal to ask in, so nothing was changed. {later}");
         return Vec::new();
     };
-    println!("They tell every agent how to coordinate. Review the change; it is a committed file:");
     // Asked in the middle of another command, so only an explicit yes writes.
-    match run_asking(root, Some(&instruction_agents(names)), ui, false) {
+    match run_asking(root, Some(&instruction_agents(names)), ui, false, diff) {
         Ok(outcome) if !outcome.written.is_empty() => {
             println!(
-                "Commit the instruction file{} written above.",
-                if outcome.written.len() == 1 { "" } else { "s" }
+                "Commit {}.",
+                if outcome.written.len() == 1 {
+                    "it"
+                } else {
+                    "them"
+                }
             );
             outcome.written
         }
@@ -456,7 +491,7 @@ mod tests {
     }
 
     fn run_all(root: &Path, agents: Option<&[Agent]>) -> Outcome {
-        run_in(root, agents, &Ui { yes: true }).unwrap()
+        run_in(root, agents, &Ui { yes: true }, false).unwrap()
     }
 
     fn read(root: &Path, path: &str) -> String {
@@ -576,11 +611,11 @@ mod tests {
             ]
         );
         // No terminal and a declined prompt both change nothing.
-        assert!(offer(root, &claude, None).is_empty());
-        assert!(offer(root, &claude, Some(&Ui { yes: false })).is_empty());
+        assert!(offer(root, &claude, None, false).is_empty());
+        assert!(offer(root, &claude, Some(&Ui { yes: false }), false).is_empty());
         assert_eq!(read(root, "AGENTS.md"), "# Team\n\nOur rules.\n");
         assert!(!root.join("CLAUDE.md").exists());
-        let written = offer(root, &claude, Some(&Ui { yes: true }));
+        let written = offer(root, &claude, Some(&Ui { yes: true }), false);
         assert_eq!(written.len(), 2, "{written:?}");
         let agents = read(root, "AGENTS.md");
         assert!(agents.starts_with("# Team\n\nOur rules.\n\n<!-- agentscm:begin -->\n"));
@@ -588,7 +623,7 @@ mod tests {
         assert_eq!(read(root, "CLAUDE.md"), "@AGENTS.md\n");
         // A repeat finds everything current and writes nothing.
         assert!(instructions_state(root, &claude).is_empty());
-        assert!(offer(root, &claude, Some(&Ui { yes: true })).is_empty());
+        assert!(offer(root, &claude, Some(&Ui { yes: true }), false).is_empty());
         assert_eq!(read(root, "AGENTS.md"), agents);
     }
 
@@ -606,7 +641,7 @@ mod tests {
             instructions_state(root, &[]),
             ["AGENTS.md has an outdated AgentSCM block"]
         );
-        offer(root, &[], Some(&Ui { yes: true }));
+        offer(root, &[], Some(&Ui { yes: true }), false);
         let text = read(root, "AGENTS.md");
         assert!(
             text.starts_with("# Mine\n\n<!-- agentscm:begin -->\n"),
@@ -628,7 +663,7 @@ mod tests {
             instructions_state(root, &claude),
             ["AGENTS.md has no current AgentSCM block"]
         );
-        offer(root, &claude, Some(&Ui { yes: true }));
+        offer(root, &claude, Some(&Ui { yes: true }), false);
         assert!(instructions_state(root, &claude).is_empty());
     }
 
@@ -643,7 +678,7 @@ mod tests {
         if std::fs::write(root.join("probe"), "").is_ok() {
             return;
         }
-        let written = offer(root, &[], Some(&Ui { yes: true }));
+        let written = offer(root, &[], Some(&Ui { yes: true }), false);
         std::fs::set_permissions(root, std::fs::Permissions::from_mode(0o755)).unwrap();
         assert!(written.is_empty());
         assert!(!root.join("AGENTS.md").exists());
