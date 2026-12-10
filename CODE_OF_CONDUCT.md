@@ -6,6 +6,6 @@ In short: be respectful, welcoming and constructive in issues, pull requests and
 
 ## Reporting
 
-To raise a conduct concern, email support@counterbranch.com, or contact a maintainer privately. Please do not put sensitive details in a public issue. Reports are handled confidentially.
+To raise a conduct concern, email support@agentscm.ai, or contact a maintainer privately. Please do not put sensitive details in a public issue. Reports are handled confidentially.
 
 Security vulnerabilities are not conduct issues: use the private route in [SECURITY.md](SECURITY.md).

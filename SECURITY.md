@@ -4,7 +4,7 @@ AgentSCM is under active development and has had no independent security audit. 
 
 ## Reporting a vulnerability
 
-Report privately through [GitHub private vulnerability reporting](https://github.com/agentscm/agentscm/security/advisories/new). If you cannot use GitHub, email support@counterbranch.com with the subject "AgentSCM security". Please do not open a public issue or pull request for a suspected vulnerability.
+Report privately through [GitHub private vulnerability reporting](https://github.com/agentscm/agentscm/security/advisories/new). If you cannot use GitHub, email support@agentscm.ai with the subject "AgentSCM security". Please do not open a public issue or pull request for a suspected vulnerability.
 
 Include the version or commit, how to reproduce it, and the impact you expect. We aim to acknowledge a report within 7 days and to agree a fix and disclosure date with you. We follow a 90-day coordinated disclosure window, shorter if a fix ships sooner and longer only by agreement. This is a small team; these are goals, not a service-level commitment.
 

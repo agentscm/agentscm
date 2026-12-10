@@ -101,7 +101,7 @@ package versions. To list them, run:
 
 On request, for three years after we publish an image, we will provide the
 corresponding source for its GPL-licensed components. Email
-support@counterbranch.com and name the image tag and digest.
+support@agentscm.ai and name the image tag and digest.
 
 AgentSCM's own license, NOTICE and Rust dependency notices are in the image at
 /usr/share/doc/agentscm/.

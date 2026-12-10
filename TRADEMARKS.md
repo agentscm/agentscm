@@ -22,4 +22,4 @@ Please do not, without written permission:
 If you distribute a modified version, give it a different name and state that
 it is based on AgentSCM.
 
-Questions: support@counterbranch.com
+Questions: support@agentscm.ai

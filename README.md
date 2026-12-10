@@ -204,7 +204,7 @@ pinned Rust/Git requirements are in [CONTRIBUTING](CONTRIBUTING.md).
 
 Contributions are welcome. Maintainers review and merge; see [CONTRIBUTING](CONTRIBUTING.md),
 [SECURITY](SECURITY.md) and the [Code of Conduct](CODE_OF_CONDUCT.md).
-For setup help or hosted Hub interest: support@counterbranch.com.
+For setup help or hosted Hub interest: support@agentscm.ai.
 
 AgentSCM is **source-available under FSL-1.1-ALv2**; see [LICENSE](LICENSE).
 AgentSCM and Counterbranch are trademarks of DUVATL, Inc.; see [TRADEMARKS](TRADEMARKS.md).
