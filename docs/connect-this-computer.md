@@ -106,8 +106,8 @@ pending/stalled journal coverage. Installing a package version changes the insta
 the next setup/quickstart run hands the resident over to that version.
 
 An observed exit that the Hub cannot qualify is parked locally without ending the Hub session or
-changing its Work. Pending reports remain eligible for recovery; the session's file hold still lapses on the
-Hub once the session has been idle for 20 minutes.
+changing its Work. Pending reports remain eligible for recovery; the session's holds still end on the
+Hub as [Who holds a file](intents.md) describes.
 Status separates pending and retained journal records and reports `journal_full` when the
 512-record limit is reached. Uncertain attempts are kept; new journal admissions and Codex queue
 dispatch stop at that limit. Claude and Copilot can still deliver hook context, but a full journal
