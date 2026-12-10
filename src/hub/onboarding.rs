@@ -38,11 +38,12 @@ pub enum Agent {
     Qwen,
     Junie,
     Crush,
+    Grok,
 }
 
 impl Agent {
     /// Every agent, in the order of [`crate::clients::CLIENTS`].
-    pub const ALL: [Self; 9] = [
+    pub const ALL: [Self; 10] = [
         Self::Claude,
         Self::Codex,
         Self::Cursor,
@@ -52,6 +53,7 @@ impl Agent {
         Self::Qwen,
         Self::Junie,
         Self::Crush,
+        Self::Grok,
     ];
 
     /// The name `from_name` reads, which is also its wire name.
@@ -66,6 +68,7 @@ impl Agent {
             Self::Qwen => "qwen",
             Self::Junie => "junie",
             Self::Crush => "crush",
+            Self::Grok => "grok",
         }
     }
 

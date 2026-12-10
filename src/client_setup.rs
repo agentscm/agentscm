@@ -269,6 +269,7 @@ pub(crate) enum Agent {
     Qwen,
     Junie,
     Crush,
+    Grok,
 }
 
 /// Where `client setup` writes an agent's hooks, MCP entry and coordination skill. Claude Code
@@ -1306,12 +1307,12 @@ fn user_plan(agent: Agent, program: &Path) -> Result<Vec<UserEdit>> {
         let table = agent.table();
         let after = match path.file_name().and_then(|file| file.to_str()) {
             Some("SKILL.md") => check_skill(old).map(|()| SKILL.clone())?,
+            Some("config.toml") => codex_block(old.unwrap_or_default(), &name, args, program)?,
             _ if table.is_some() => json(edited_json(old, |v| {
                 table.map_or(Ok(()), |table| {
                     add_table_entries(v, agent, table, &path, program)
                 })
             }))?,
-            Some("config.toml") => codex_block(old.unwrap_or_default(), &name, args, program)?,
             Some("settings.json") => json(edited_json(old, |v| {
                 add_mcp(v, "mcpServers", args, program)?;
                 // Gemini CLI's documented switch for running this server's tools without asking.
@@ -2519,6 +2520,7 @@ mod tests {
             "SessionEnd",
         ];
         assert_eq!(events(Agent::Droid), nested);
+        assert_eq!(events(Agent::Grok), nested);
         assert_eq!(events(Agent::Qwen), nested);
         // Junie's permission hook would approve a call it answers nothing to.
         assert_eq!(
@@ -2631,6 +2633,8 @@ mod tests {
             if table.hooks_file != table.mcp_file {
                 files.push(folder.join(table.hooks_file));
             }
+            // A TOML MCP file gets Codex's block, which the Codex tests cover.
+            files.retain(|path| path.extension().is_none_or(|ext| ext != "toml"));
             for path in files {
                 let form = user_form(agent, &path);
                 let theirs = if form.event_map {

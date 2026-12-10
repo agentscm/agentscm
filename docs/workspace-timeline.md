@@ -134,7 +134,7 @@ and Codex it also refuses a separate capture hook beside an existing automatic A
 best effort and does not block the client when capture fails.
 
 Other local hosts that can launch a stdio MCP server can use the generic command directly. Grok
-is not a separately qualified integration: AgentSCM has no native Grok hook adapter and no live
+is not a separately qualified integration: AgentSCM has no native Grok capture adapter and no live
 Grok host validation. A cloud-hosted client or API, including hosted Grok, cannot reach a stdio
 process on the operator's machine. Generic tool calls are voluntary, so missing calls create gaps
 rather than inferred activity. The stdio protocol has synthetic fixture coverage but no live

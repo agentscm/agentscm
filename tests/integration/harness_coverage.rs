@@ -130,6 +130,11 @@ impl Bench {
 
     /// [`Self::hook`], with the hook started in `dir`, as a host starts it in its folder.
     fn hook_in(&self, agent: &str, payload: &Value, dir: &Path) -> Value {
+        self.hook_env(agent, payload, dir, &[])
+    }
+
+    /// [`Self::hook_in`], with variables the host sets for its hooks.
+    fn hook_env(&self, agent: &str, payload: &Value, dir: &Path, vars: &[(&str, &str)]) -> Value {
         let mut child = Command::new(env!("CARGO_BIN_EXE_agentscm"))
             .current_dir(dir)
             .args(["--no-telemetry", "hook", agent, "--client-connection"])
@@ -137,6 +142,7 @@ impl Bench {
             .env("XDG_CONFIG_HOME", self.home.path().join("config"))
             .env("HOME", self.home.path())
             .env("PATH", std::env::var_os("PATH").unwrap_or_default())
+            .envs(vars.iter().copied())
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
@@ -727,6 +733,31 @@ fn table_agent_gets_what_its_row_says(agent: &str, note: Option<&str>, start: Op
             .unwrap()
     };
     use agentscm::clients::Event;
+    // grok names its fields in camelCase; only `hook_event_name` is checked in its snake form.
+    let sent = |payload: Value| {
+        if !table.camel_case {
+            return payload;
+        }
+        let camel = |key: &str| {
+            let mut parts = key.split('_');
+            let first = parts.next().unwrap_or_default().to_owned();
+            parts.fold(first, |mut out, part| {
+                out.push_str(&part[..1].to_ascii_uppercase());
+                out.push_str(&part[1..]);
+                out
+            })
+        };
+        let object = payload.as_object().unwrap();
+        Value::Object(
+            object
+                .iter()
+                .map(|(key, value)| match key.as_str() {
+                    "hook_event_name" => (key.clone(), value.clone()),
+                    _ => (camel(key), value.clone()),
+                })
+                .collect(),
+        )
+    };
     // Junie names the session and folder only at its start.
     let payload = |bench: &Bench, kind| {
         let mut payload = pascal(&bench.root, named(kind));
@@ -741,8 +772,9 @@ fn table_agent_gets_what_its_row_says(agent: &str, note: Option<&str>, start: Op
         let mut edit = payload(bench, Event::PreTool);
         edit["tool_name"] = json!(table.edit_tools[0]);
         edit["tool_input"] = json!({"file_path": bench.file(file), "content": "b"});
-        edit
+        sent(edit)
     };
+    let payload = |bench: &Bench, kind| sent(payload(bench, kind));
     let bench = Bench::start();
     let started = bench.hook_in(agent, &payload(&bench, Event::Start), &bench.root);
     match start {
@@ -760,7 +792,11 @@ fn table_agent_gets_what_its_row_says(agent: &str, note: Option<&str>, start: Op
     }
     // Waiting is reported for the end of a turn and never answered.
     let mut stop = payload(&bench, Event::Stop);
-    stop["last_assistant_message"] = json!("Done. Shall I push it?");
+    stop[if table.camel_case {
+        "lastAssistantMessage"
+    } else {
+        "last_assistant_message"
+    }] = json!("Done. Shall I push it?");
     says_nothing(&bench.hook_in(agent, &stop, &bench.root));
     bench.hook_in(agent, &edit(&bench, "src/own.rs"), &bench.root);
     // The end of the session releases what it held.
@@ -803,4 +839,38 @@ fn junie_cli_gets_what_its_row_says() {
 #[test]
 fn crush_gets_what_its_row_says() {
     table_agent_gets_what_its_row_says("crush", Some("/context"), None);
+}
+
+#[test]
+fn grok_build_gets_what_its_row_says() {
+    table_agent_gets_what_its_row_says("grok", Some(HOOK_CONTEXT), None);
+}
+
+/// grok also runs Claude Code's and Cursor's hook files; those hooks leave the session to grok's.
+#[test]
+fn hooks_of_other_agents_say_nothing_when_grok_runs_them() {
+    let bench = Bench::start();
+    bench.other_holds("src/held.rs");
+    let file = bench.file("src/held.rs");
+    let mut claude = pascal(&bench.root, "PreToolUse");
+    claude["tool_name"] = json!("Edit");
+    claude["tool_input"] = json!({"file_path": file, "old_string": "a"});
+    // Cursor's check after the write.
+    let cursor = json!({"hook_event_name": "postToolUse", "conversation_id": SESSION,
+        "session_id": SESSION, "workspace_roots": [bench.root], "cwd": bench.root,
+        "tool_name": "Write", "tool_input": {"file_path": file, "contents": "b"}});
+    let env = [("GROK_HOOK_EVENT", "pre_tool_use")];
+    says_nothing(&bench.hook_env("claude", &claude, &bench.root, &env));
+    says_nothing(&bench.hook_env("cursor", &cursor, &bench.root, &env));
+    assert!(bench.held_through("claude").is_empty());
+    assert!(bench.held_through("cursor").is_empty());
+    // grok's own hook, run as grok runs it, still answers.
+    let own = json!({"hookEventName": "pre_tool_use", "hook_event_name": "PreToolUse",
+        "sessionId": SESSION, "session_id": SESSION, "cwd": bench.root,
+        "toolName": "write", "toolInput": {"file_path": file, "content": "b"}});
+    let reply = bench.hook_env("grok", &own, &bench.root, &env);
+    assert!(
+        text(&reply, HOOK_CONTEXT).contains("src/held.rs"),
+        "{reply}"
+    );
 }

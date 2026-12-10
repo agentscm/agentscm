@@ -891,7 +891,7 @@ with neither reads `task unknown`.
 ### Warn once
 
 On a hook that runs before an edit (Claude Code, Codex, Copilot, Gemini CLI,
-Factory Droid, Qwen Code, Junie CLI and Crush), an edit to a file covered by
+Factory Droid, Qwen Code, Junie CLI, Crush and Grok Build (terminal)), an edit to a file covered by
 another session's hold is **never refused**—whether the hold is a live Work
 reservation, a live session intent, an exact file or a folder (`src/**`), and
 whether it belongs to another owner or the same owner. The edit is applied, no

@@ -8,7 +8,7 @@ title: "Coding agents: what is supported"
 
 AgentSCM warns an agent when another agent already holds a file it is about to edit. How well that works depends on how the agent connects to the [hub](hub.md). There are two ways, and most agents can use both:
 
-- **Hooked.** The agent runs a hook before each edit and the hub's answer is put in front of the model without the agent having to choose to ask. This is the more reliable path (see [Support tiers](#support-tiers)). An edit to a file another agent holds is applied with a one-time advisory note naming the holder, task, branch, latest checkpoint and merge-conflict guidance (once per session per holder and held path or folder); the holder hears about the overlap once on its next reporting hook or MCP reply as a plain factual notice. No automatic handoff request is filed, though an agent can still ask a holder explicitly with `agentscm_ask` and the holder answers with `agentscm_handoff` ([handoff](hub.md#handoff), experimental). Where the hook can refuse a tool call (Claude Code, Codex, Grok Build (Cursor), Copilot, Gemini CLI, Factory Droid, Qwen Code, Junie CLI, Crush), refusals apply to `WORK_UNDECLARED`, `EDIT_UNLINKED` and checkout conflicts.
+- **Hooked.** The agent runs a hook before each edit and the hub's answer is put in front of the model without the agent having to choose to ask. This is the more reliable path (see [Support tiers](#support-tiers)). An edit to a file another agent holds is applied with a one-time advisory note naming the holder, task, branch, latest checkpoint and merge-conflict guidance (once per session per holder and held path or folder); the holder hears about the overlap once on its next reporting hook or MCP reply as a plain factual notice. No automatic handoff request is filed, though an agent can still ask a holder explicitly with `agentscm_ask` and the holder answers with `agentscm_handoff` ([handoff](hub.md#handoff), experimental). Where the hook can refuse a tool call (Claude Code, Codex, Grok Build (Cursor), Copilot, Gemini CLI, Factory Droid, Qwen Code, Junie CLI, Crush, Grok Build (terminal)), refusals apply to `WORK_UNDECLARED`, `EDIT_UNLINKED` and checkout conflicts.
 - **Advisory (MCP).** The hub serves coordination [MCP](https://modelcontextprotocol.io) tools at `POST /mcp`: `agentscm_start`, `agentscm_check`, `agentscm_status` and `agentscm_done` for advice, and `agentscm_ask` and `agentscm_handoff` for the experimental handoff. The agent calls them because its instructions (`AGENTS.md`) tell it to. A model can forget or skip them, so treat this as a best effort. A session lists only the core coordination tools by default; rarely needed ones (promises, receipts, declarations, pull-request link setters, reconciliation, transition history) stay callable by name and appear in the list only with the full set, turned on by `AGENTSCM_MCP_TOOLS=all` in the `agentscm client mcp` server's environment or `?tools=all` on a direct Hub URL (see [the Hub's MCP tools](hub.md)).
 
 The read-only `agentscm_workflow_status` MCP tool inspects a retained native skill workflow when the operator has configured a repository mapping. It preserves recorded outcomes, current source applicability and unavailable capabilities as separate facts. See [skill workflows in the hub](advanced/skill-workflow-hub.md).
@@ -28,7 +28,7 @@ An edit that resolves a Git conflict is not checked. When a merge, rebase, cherr
 ## What each agent gets
 
 What one session of each agent gets once `agentscm client setup` has wired it, the host has
-loaded the hooks and the Hub answers. The first nine rows are the agents `client setup` wires;
+loaded the hooks and the Hub answers. The first ten rows are the agents `client setup` wires;
 the last is any client that has only the Hub's MCP server.
 
 | Agent | Rules at session start | Edit check | An edit can be refused | Session end reported | Waiting for you reported | Subagents under the parent's session | Messages from the Hub |
@@ -42,6 +42,7 @@ the last is any client that has only the Hub's MCP server.
 | Qwen Code | Yes, with the session ID | Before the write (`write_file`, `edit`) | Yes | Yes | Permission prompt, end of turn | No | At session start, and before an edit as a note, which does not hold the edit |
 | Junie CLI | No: Junie shows a session start hook's text to the person only | Before the write (`Edit`, `Write`, `apply_patch`) | Yes | Yes | End of turn | No | Before an edit as `additionalContext`, which does not hold the edit |
 | Crush | No: its session start hook only observes | Before the write (`edit`, `write`, `multiedit`) | Yes | Yes | End of turn (`TurnEnd`) | No | Before an edit as `context`, which does not hold the edit |
+| Grok Build (terminal, `grok`) | No: grok ignores a session start hook's output | Before the write (`search_replace`, `hashline_edit`, `write`, `edit`, `apply_patch`) | Yes | Yes | Permission prompt, end of turn | No | Before an edit as `additionalContext`, which grok gives the model after the call |
 | A client with no hooks (MCP only) | In the MCP server's instructions, when the client shows them; no session ID | Only when the agent calls `agentscm_check` | No | Only when the agent calls `agentscm_done` | No | No | Only in the replies to its own AgentSCM tool calls |
 
 The optional [idle-message path](agent-messages.md#native-capability-limits) is separate from
@@ -97,11 +98,13 @@ what AgentSCM does with what each host is documented to send (see [Support tiers
 A recorded wait is shown only after 60 seconds, so the tests check that a wait is accepted and
 never answered; what the Hub records for it is covered by the Hub's own hook tests.
 
-Factory Droid, Qwen Code, Junie CLI and Crush are wired from one table in `src/clients.rs`. Their
+Factory Droid, Qwen Code, Junie CLI, Crush and Grok Build's terminal app `grok` are wired from one table in `src/clients.rs`. Their
 hooks run `agentscm hook AGENT --client-connection`, which turns each payload into the
 [generic hook](#recipes-for-other-agents) shape and the Hub's answer into the agent's own output.
 Their payloads were written from each vendor's hook documentation (Qwen Code and Crush also from
-their source), read in November 2026; none was run against a live session. What each documents
+their source), read in November 2026; the Grok Build terminal app's from its documentation and source
+([xai-org/grok-build](https://github.com/xai-org/grok-build)), read in December 2026. None was run
+against a live session. What each documents
 less than fully:
 
 - **Factory Droid.** Its docs show `tool_input.file_path` only for `Create`; `Edit` is read the
@@ -120,6 +123,16 @@ less than fully:
   setup keeps writing `crush.json` and never creates a `crushrc` beside a user's existing one. Its session start hook only observes, so the rules and session ID reach the model
   through the MCP server. A permission prompt is not reported: setup does not install its
   `PermissionRequest` hook, since what that hook does with an empty answer is not documented.
+- **Grok Build terminal app (`grok`).** Setup writes the hooks to `~/.grok/hooks/agentscm.json`, the MCP
+  server as a marked `[mcp_servers.agentscm]` block in `~/.grok/config.toml` (the same block as
+  Codex's) and the skill to `~/.grok/skills`; `GROK_HOME` moves that folder. Its payloads name
+  their fields in camelCase, which the hook client reads in snake_case. Its session start hook's
+  output is ignored, so the rules and session ID reach the model through the MCP server. Its
+  `PreToolUse` context reaches the model after the call runs. grok cuts a tool input over 128 KiB
+  to a string, so such an edit is reported as coordination unknown, not checked. `SessionEnd` gets a 3 second
+  timeout: grok's default for it is 1.5 seconds. grok also runs the hooks in Claude Code's and
+  Cursor's hook files; AgentSCM's Claude Code and Cursor hooks do nothing when grok runs them
+  (grok sets `GROK_HOOK_EVENT`), so a session is reported once, through grok's own hooks.
 - **Qwen Code.** Its MCP client names itself after the server entry, `agentscm`, which the MCP
   server reads as a hooked agent. Its `PermissionRequest` hook is not installed, since what it does
   with an empty answer is not documented; its `Notification` hook already reports the prompt.
@@ -130,7 +143,7 @@ less than fully:
 | --- | --- | --- |
 | **Instructions by `agentscm init-repo`** | Claude Code, Codex CLI, Cursor, GitHub Copilot in VS Code, Gemini CLI | Shared instruction files committed to the repository. No MCP config or hooks; those come from `client setup`. |
 | **Wired by `agentscm client setup --agent claude\|codex\|cursor\|copilot\|gemini`** | Claude Code, Codex CLI, Cursor, GitHub Copilot in VS Code, Gemini CLI | Binds one checkout to an existing hub and installs that agent's native hooks and MCP config locally, without committing files. Candidate behavior: not yet qualified end to end across all five clients or against a hosted hub ([onboarding](team-member-onboarding.md)). |
-| **Wired by `agentscm client setup --agent droid\|qwen\|junie\|crush`, not qualified** | Factory Droid, Qwen Code, Junie CLI, Crush | The same setup, for all your projects only. Payloads and replies are written from vendor documentation and source; no live session was run ([what each documents less than fully](#what-each-agent-gets)). |
+| **Wired by `agentscm client setup --agent droid\|qwen\|junie\|crush\|grok`, not qualified** | Factory Droid, Qwen Code, Junie CLI, Crush, Grok Build (terminal) | The same setup, for all your projects only. Payloads and replies are written from vendor documentation and source; no live session was run ([what each documents less than fully](#what-each-agent-gets)). |
 | **Recipe** (hand configuration; not tested here) | Copilot coding agent and Copilot CLI, Gemini CLI and Antigravity, Windsurf, Devin, Amp, OpenCode, Cline | Point the agent's MCP client at the hub and give it the `AGENTS.md` snippet. |
 | **Advisory MCP only** | Roo | No hook; relies on the model following the instructions. |
 | **Not supported** | Aider | No hook or MCP client to attach to. |
@@ -296,7 +309,7 @@ Work reservations have no leases and never lapse on their own: overlapping start
 | Copilot | `preToolUse` and `postToolUse` for all tools; shell calls while they run | non-shell long tool calls |
 | Grok Build (Cursor) | `preToolUse` and `postToolUse` for all tools (an edit's `preToolUse` may refuse it; its notes come on `postToolUse`) | time inside a tool call: `preToolUse` starts no in-flight window |
 | Gemini CLI | `BeforeTool` and `AfterTool` for all tools; `run_shell_command` while it runs | non-shell long tool calls |
-| Factory Droid, Qwen Code, Junie CLI, Crush | `PreToolUse` and `PostToolUse` for all tools; their shell tool (`Execute`, `run_shell_command`, `Bash`, `bash`) while it runs | non-shell long tool calls |
+| Factory Droid, Qwen Code, Junie CLI, Crush, Grok Build (terminal) | `PreToolUse` and `PostToolUse` for all tools; their shell tool (`Execute`, `run_shell_command`, `Bash`, `bash`, `run_terminal_command`) while it runs | non-shell long tool calls |
 | An agent with MCP only | named MCP session calls and checkpoints | everything between them |
 
 Recognized delegated and blocking wait tool names are `Agent`, `Task`, `wait`, `functions.wait`, `wait_agent` and `collaboration.wait_agent` (case insensitive). These are exact supplied tool-event spellings, covered by synthetic decoder tests; the Codex wait spellings have not been qualified through live native hooks. Unknown tool names remain ordinary activity ticks. Instant spawn calls and background launches do not establish the child's lifetime: in-flight tracking lasts only for the observed call. For Grok Build (Cursor), an edit's `preToolUse` can only refuse it and its notes arrive on `postToolUse`; another tool's `preToolUse` is an activity tick without an in-flight call start.
@@ -345,9 +358,10 @@ When an agent stops to wait for its person, it makes no tool calls, which otherw
 | Gemini CLI | `Notification` `ToolPermission` | none | `AfterAgent` | The command, the file (its path inside the session's folder, else its name) or the MCP tool of the prompt, from the notification's `details`, else its `message`; the end of `prompt_response`, judged | a question asked through `ask_user`: its details name only the tool |
 | Factory Droid, Qwen Code | `Notification` `permission_prompt` | `Notification` `elicitation_dialog` (Droid) | `Stop`, `Notification` `idle_prompt` | The notification's own `message`; the end of `last_assistant_message`, judged, where the payload has one | a turn's end where `Stop` names no last message |
 | Junie CLI, Crush | none (setup does not install their permission hooks) | none | `Stop`; `TurnEnd` for Crush | The end of `last_assistant_message`, judged | permission waits |
+| Grok Build (terminal) | `Notification` `permission_prompt` | none | `Stop` | The notification's own `message`; the end of `lastAssistantMessage`, judged | grok documents `idle_prompt`, `permission_prompt` and `task_complete`; none was seen in a live run |
 | Others | `agentscm hook generic` with `{"event": "waiting", "reason": "permission"\|"question"\|"idle", "agent", "session", "asks"?, "asked_nothing"?}` | | | `asks`, as the caller cut it; `asked_nothing: true` with `idle` says the turn asked nothing | |
 
-The Cursor, Copilot CLI, Gemini CLI, Factory Droid, Qwen Code, Junie CLI and Crush rows follow the fields their vendors document (read November 2026); none was run against a live session of that tool. Cursor's command-line agent was reported not to run `afterAgentResponse`, so there the end of a turn is shown without an excerpt.
+The Cursor, Copilot CLI, Gemini CLI, Factory Droid, Qwen Code, Junie CLI and Crush rows follow the fields their vendors document (read November 2026), the Grok Build (terminal) row its documentation and source (December 2026); none was run against a live session of that tool. Cursor's command-line agent was reported not to run `afterAgentResponse`, so there the end of a turn is shown without an excerpt.
 
 While a session waits for its person, the Work it leads reads as waiting for that person in [shared status](standup.md#shared-actionable-status), not as stale. Everyone who can read the repository sees that it waits and on whom; only that person sees what it asks. A Claude Code session that stops while its own background tasks run waits for nobody, and the Hub notes that stop too, so its Work stays active for up to 60 minutes instead of going quiet. Holds have no liveness lease and stay advisory until the Work is released, completed, abandoned or superseded, its pull request merges, or 7 quiet days pass. So that the task also says what it waits on, an agent records a pause or blocker checkpoint whose `next_action` names it before it stops.
 
@@ -444,7 +458,7 @@ An agent token belongs to one repository, and every other coordination read is a
 ## Limits
 
 - A warning appears before an edit only for edits the agent makes through its file-edit tools. A shell command's file changes are never announced or refused beforehand; for Claude Code and Codex they are [observed afterwards](#shell-call-observation), and for the other wired agents they are not observed at all.
-- Claude Code, Codex and Copilot answer before the edit, in the same hook run: overlapping live or stale holds deliver a one-time advisory note without refusing the edit, while `WORK_UNDECLARED`, `EDIT_UNLINKED` and checkout conflicts can refuse the edit. Gemini CLI's `BeforeTool` hook refuses those same conditions (`decision: deny`), and any advisory note before an edit goes to its `systemMessage`. Factory Droid and Qwen Code refuse with `permissionDecision: deny`, Junie CLI and Crush with `decision: deny`; a note goes to Qwen Code's `additionalContext`, Junie's `additionalContext` and Crush's `context`, and Droid gets none. The Copilot CLI's `preToolUse` has no field for a non-blocking note, so holds pass through without text (while `WORK_UNDECLARED`, `EDIT_UNLINKED` and checkout conflicts still return `deny`). Grok Build (Cursor) refuses those same conditions on `preToolUse` with `"permission": "deny"`, `agent_message` and `user_message`. Its `preToolUse` has no documented way to carry text to the model while allowing a call, so an allowed edit gets a bare allow, and the one-time notes are kept for its `postToolUse` check just after the write. Where its `preToolUse` input names no file the Hub can read, only the `postToolUse` check runs. Cursor also loads `.claude/settings.json` hooks by default; the inherited Claude hook yields to the native registration. Neither path was live-tested.
+- Claude Code, Codex and Copilot answer before the edit, in the same hook run: overlapping live or stale holds deliver a one-time advisory note without refusing the edit, while `WORK_UNDECLARED`, `EDIT_UNLINKED` and checkout conflicts can refuse the edit. Gemini CLI's `BeforeTool` hook refuses those same conditions (`decision: deny`), and any advisory note before an edit goes to its `systemMessage`. Factory Droid and Qwen Code refuse with `permissionDecision: deny`, Junie CLI, Crush and Grok Build (terminal) with `decision: deny`; a note goes to Qwen Code's `additionalContext`, Junie's `additionalContext`, Crush's `context` and Grok Build (terminal)'s `hookSpecificOutput.additionalContext`, and Droid gets none. The Copilot CLI's `preToolUse` has no field for a non-blocking note, so holds pass through without text (while `WORK_UNDECLARED`, `EDIT_UNLINKED` and checkout conflicts still return `deny`). Grok Build (Cursor) refuses those same conditions on `preToolUse` with `"permission": "deny"`, `agent_message` and `user_message`. Its `preToolUse` has no documented way to carry text to the model while allowing a call, so an allowed edit gets a bare allow, and the one-time notes are kept for its `postToolUse` check just after the write. Where its `preToolUse` input names no file the Hub can read, only the `postToolUse` check runs. Cursor also loads `.claude/settings.json` hooks by default; the inherited Claude hook yields to the native registration. Neither path was live-tested.
 - Claude Code's HTTP hook cannot tell the hub where the repository root is (the project directory is not available to HTTP-hook headers), so the hub makes paths relative to the directory the agent was started in. Start Claude Code at the repository root; from a subdirectory its edits are announced under shorter paths and may not match other agents' paths. The command hooks (`agentscm hook`) send the Git root and do not have this limit.
 - Codex hooks run only when the project is trusted, and Codex asks the developer to review new or changed hooks in `/hooks` once; changed hooks ask again.
 - Claude Code asks each developer to approve the project's MCP server and trust the folder before project hooks run.
@@ -470,7 +484,6 @@ start-up check does not auto-connect a checkout. What each documents, as of Octo
 
 | Agent | User-level MCP | Start-up hook | Hook input |
 | --- | --- | --- | --- |
-| Grok CLI (`grok`, xAI; distinct from Cursor, which was renamed Grok Build in November 2026) | `~/.grok/config.toml` `[mcp_servers.NAME]` | `SessionStart` in `~/.grok/hooks/*.json` | `hookEventName`, `sessionId`, `cwd`, `toolName`, `toolInput` |
 | Kiro (IDE and `kiro-cli` v3) | `~/.kiro/settings/mcp.json` | `SessionStart` in `~/.kiro/hooks/*.json` | `hook_event_name`, `session_id`, `cwd`, `tool_name`, `tool_input` |
 | Cline | `~/.cline/data/settings/cline_mcp_settings.json` (CLI) | `TaskStart` in `~/.cline/hooks/` | `hookName`, `taskId`, `workspaceRoots`; no `cwd` |
 | Amp | `~/.config/amp/settings.json` `amp.mcpServers` | `session.start` in a TypeScript plugin, `~/.config/amp/plugins/` | plugin API: `thread.id`, `system.workspaceRoot` |
@@ -496,12 +509,10 @@ None of these sends `agentscm hook generic` input directly. To wire one by hand:
    `{"event": "start"|"check"|"waiting"|"done", "agent": "NAME", "session": ID, "paths": [...], "cwd": DIR}` (a `waiting` event also carries `"reason"`),
    pipes it to `agentscm hook generic` with `AGENTSCM_HUB_URL` and `AGENTSCM_HUB_TOKEN` set, and
    maps the `{"status", "text"}` answer back to the agent's own output (for example Kiro adds a
-   hook's standard output to the context, and Grok Build reads `hookSpecificOutput.additionalContext`).
+   hook's standard output to the context, and Grok Build's terminal app reads `hookSpecificOutput.additionalContext`).
    The generic hook does not use a checkout's saved connection.
 
-Grok has no native AgentSCM setup, hook or workflow adapter in this repository. A Grok host with an
-MCP client can use the generic remote Hub recipe above, or an operator can separately configure the
-local reusable-workflow stdio server. Neither route is a live-tested Grok integration.
+Grok Build's terminal app (`grok`) is set up natively; see [what each agent gets](#what-each-agent-gets).
 
 ### Report usage to work insights
 
@@ -509,8 +520,7 @@ All supported clients can use the provider-neutral `agentscm_work_usage` tool on
 including through the local client proxy. The native workspace task MCP is a separate surface and
 does not expose Hub work tools. The equivalent universal CLI path is
 `agentscm work usage --request FILE|-`. Claude Code, Codex CLI, Gemini CLI, Cursor and Copilot use
-the same record. Grok has no native AgentSCM adapter; when configured as a Hub MCP client, it can
-use the same MCP tool.
+the same record. Grok Build's terminal app uses the same MCP tool.
 
 These tools accept structured caller reports. Change capture submits a captured session's request
 usage automatically: for Claude Code from the session's own history file, in Claude Code's projects
@@ -565,4 +575,4 @@ A Stop trigger only prompts the agent to run the check. Omitting, misconfiguring
 
 ## Verified against
 
-The file formats were checked against the vendors' public documentation in October 2026: [Claude Code hooks](https://code.claude.com/docs/en/hooks) and [MCP](https://code.claude.com/docs/en/mcp), the Codex documentation for hooks and MCP servers, [Cursor hooks](https://cursor.com/docs/hooks) and [MCP](https://cursor.com/docs/mcp), and the GitHub Copilot and VS Code documentation for hooks and `mcp.json`. In November 2026: [Factory Droid hooks](https://docs.factory.com/reference/hooks-reference), [its hooks guide](https://docs.factory.com/cli/configuration/hooks-guide), [MCP](https://docs.factory.com/cli/configuration/mcp) and [skills](https://docs.factory.com/cli/configuration/skills); Qwen Code's hooks and settings documentation and source ([QwenLM/qwen-code](https://github.com/QwenLM/qwen-code)); [Junie CLI hooks](https://junie.jetbrains.com/docs/junie-cli-hooks.html), [MCP](https://junie.jetbrains.com/docs/junie-cli-mcp-configuration.html) and [skills](https://junie.jetbrains.com/docs/agent-skills.html); Crush's hooks documentation and source ([charmbracelet/crush](https://github.com/charmbracelet/crush)). Matrix version 2 adds live CLI runs of Claude Code 2.1.304 and Codex CLI 0.163.0 (2026-10-20) and the vendor pages checked the same day: [Cursor agent hooks](https://cursor.com/docs/agent/hooks), [Copilot hooks configuration](https://docs.github.com/en/copilot/reference/hooks-configuration) and [VS Code agent hooks](https://code.visualstudio.com/docs/copilot/customization/hooks). On 2026-12-10: [Grok Build (Cursor) hooks](https://docs.grok.com/build/agents-window/hooks) (cursor.com now redirects there; `~/.cursor/hooks.json`, `preCompact` and `postToolUseFailure` are still listed), [Codex hooks](https://learn.chatgpt.com/docs/hooks) (no `PostToolUseFailure` or `Notification`, which setup does not install), [Copilot hooks configuration](https://docs.github.com/en/copilot/reference/hooks-configuration), [Factory Droid hooks](https://docs.factory.com/reference/hooks-reference), [Qwen Code hooks](https://qwenlm.github.io/qwen-code-docs/en/users/features/hooks/), [Junie CLI hooks](https://junie.jetbrains.com/docs/junie-cli-hooks.html) and [Crush configuration](https://crush.charm.land/configuration/index). Vendors change these formats; if a generated file stops working, please open an issue.
+The file formats were checked against the vendors' public documentation in October 2026: [Claude Code hooks](https://code.claude.com/docs/en/hooks) and [MCP](https://code.claude.com/docs/en/mcp), the Codex documentation for hooks and MCP servers, [Cursor hooks](https://cursor.com/docs/hooks) and [MCP](https://cursor.com/docs/mcp), and the GitHub Copilot and VS Code documentation for hooks and `mcp.json`. In November 2026: [Factory Droid hooks](https://docs.factory.com/reference/hooks-reference), [its hooks guide](https://docs.factory.com/cli/configuration/hooks-guide), [MCP](https://docs.factory.com/cli/configuration/mcp) and [skills](https://docs.factory.com/cli/configuration/skills); Qwen Code's hooks and settings documentation and source ([QwenLM/qwen-code](https://github.com/QwenLM/qwen-code)); [Junie CLI hooks](https://junie.jetbrains.com/docs/junie-cli-hooks.html), [MCP](https://junie.jetbrains.com/docs/junie-cli-mcp-configuration.html) and [skills](https://junie.jetbrains.com/docs/agent-skills.html); Crush's hooks documentation and source ([charmbracelet/crush](https://github.com/charmbracelet/crush)). Matrix version 2 adds live CLI runs of Claude Code 2.1.304 and Codex CLI 0.163.0 (2026-10-20) and the vendor pages checked the same day: [Cursor agent hooks](https://cursor.com/docs/agent/hooks), [Copilot hooks configuration](https://docs.github.com/en/copilot/reference/hooks-configuration) and [VS Code agent hooks](https://code.visualstudio.com/docs/copilot/customization/hooks). In December 2026: the Grok Build terminal app's hooks, MCP servers and skills documentation and source ([xai-org/grok-build](https://github.com/xai-org/grok-build)). On 2026-12-10: [Grok Build (Cursor) hooks](https://docs.grok.com/build/agents-window/hooks) (cursor.com now redirects there; `~/.cursor/hooks.json`, `preCompact` and `postToolUseFailure` are still listed), [Codex hooks](https://learn.chatgpt.com/docs/hooks) (no `PostToolUseFailure` or `Notification`, which setup does not install), [Copilot hooks configuration](https://docs.github.com/en/copilot/reference/hooks-configuration), [Factory Droid hooks](https://docs.factory.com/reference/hooks-reference), [Qwen Code hooks](https://qwenlm.github.io/qwen-code-docs/en/users/features/hooks/), [Junie CLI hooks](https://junie.jetbrains.com/docs/junie-cli-hooks.html) and [Crush configuration](https://crush.charm.land/configuration/index). Vendors change these formats; if a generated file stops working, please open an issue.

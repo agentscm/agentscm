@@ -251,7 +251,7 @@ fn installed_agents(
         let table = agent.table()?;
         let folder = home.as_ref().map(|home| table.folder(home, var));
         let found = table.programs.iter().any(|program| on_path(program))
-            || folder.is_some_and(|folder| exists(&folder));
+            || table.found_by_folder && folder.is_some_and(|folder| exists(&folder));
         Some((*agent, found))
     }))
     .filter_map(|(agent, found)| found.then_some(agent))
@@ -324,6 +324,7 @@ mod tests {
                 Agent::Crush
             ]
         );
+        // Grok Build's desktop app also makes `~/.grok`, so only the `grok` program counts.
         let programs = installed_agents(
             &|name| matches!(name, "claude" | "codex"),
             &|_| false,
@@ -336,6 +337,7 @@ mod tests {
             ("qwen", Agent::Qwen),
             ("junie", Agent::Junie),
             ("crush", Agent::Crush),
+            ("grok", Agent::Grok),
         ] {
             assert_eq!(
                 installed_agents(&|name| name == program, &|_| false, &home),

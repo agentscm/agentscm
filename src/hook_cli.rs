@@ -253,6 +253,11 @@ async fn hook(
     hold_limit: Option<Duration>,
     event_hint: std::result::Result<Option<String>, ()>,
 ) -> Value {
+    // grok also runs Claude Code's and Cursor's hook files, and sets this for every hook it runs;
+    // its own hooks report the session.
+    if matches!(agent, "claude" | "cursor") && std::env::var_os("GROK_HOOK_EVENT").is_some() {
+        return json!({});
+    }
     let started = Instant::now();
     let read = tokio::time::timeout(LIMIT, tokio::task::spawn_blocking(read_stdin)).await;
     let Ok(Ok(Some(body))) = read else {
@@ -2003,8 +2008,10 @@ fn table_edit_paths(table: &CommandHooks, payload: &Value) -> Result<Vec<EditPat
     {
         return Ok(Vec::new());
     }
+    // grok's `edit` tool names its file `filePath`.
     let path = input["file_path"]
         .as_str()
+        .or_else(|| input["filePath"].as_str())
         .filter(|path| valid_path_text(path))
         .ok_or("edit path not understood")?;
     Ok(vec![EditPath {
@@ -3068,6 +3075,24 @@ fn table_event(table: &CommandHooks, payload: &Value) -> Option<Event> {
 /// session the start hook recorded for the agent's process (none when that process has several
 /// open) and this hook's own folder, which the agent starts it in.
 fn prepare_table_payload(table: &CommandHooks, payload: &mut Value) {
+    if table.camel_case
+        && let Some(object) = payload.as_object_mut()
+    {
+        let keys: Vec<String> = object.keys().cloned().collect();
+        for key in keys {
+            let snake = key.chars().fold(String::new(), |mut snake, c| {
+                if c.is_ascii_uppercase() {
+                    snake.push('_');
+                }
+                snake.push(c.to_ascii_lowercase());
+                snake
+            });
+            if snake != key && !object.contains_key(&snake) {
+                let value = object.remove(&key).unwrap_or_default();
+                object.insert(snake, value);
+            }
+        }
+    }
     let Some((native, event)) = payload["hook_event_name"]
         .as_str()
         .and_then(|name| table.event(name))
@@ -6536,7 +6561,7 @@ mod tests {
 
     #[test]
     fn table_agents_send_the_generic_shape_for_each_event() {
-        for agent in ["droid", "qwen", "junie", "crush"] {
+        for agent in ["droid", "qwen", "junie", "crush", "grok"] {
             let table = table(agent).unwrap();
             let native = |kind: Event| {
                 table
@@ -6772,7 +6797,7 @@ mod tests {
 
     #[test]
     fn table_agents_renew_on_tool_calls_that_check_nothing() {
-        for agent in ["droid", "qwen", "junie", "crush"] {
+        for agent in ["droid", "qwen", "junie", "crush", "grok"] {
             let table = table(agent).unwrap();
             let read = table_payload("PreToolUse", json!({"tool_name": "Read"}));
             assert!(activity_key(agent, &read).is_some(), "{agent}");
@@ -6806,6 +6831,36 @@ mod tests {
             junie["cwd"].as_str().map(PathBuf::from),
             std::env::current_dir().ok()
         );
+        // grok's camelCase fields gain the snake_case names the checks read; one it already
+        // names (its PascalCase `hook_event_name`) keeps its value.
+        let mut grok = json!({"hookEventName": "stop", "hook_event_name": "Stop",
+            "sessionId": "s", "session_id": "s", "lastAssistantMessage": "Done?"});
+        prepare_table_payload(table("grok").unwrap(), &mut grok);
+        assert_eq!(grok["hook_event_name"], "Stop");
+        assert_eq!(grok["last_assistant_message"], "Done?");
+        assert!(grok.get("lastAssistantMessage").is_none());
+        // Each of its edit tools is checked, `edit` by its `filePath`.
+        for (tool, key) in [
+            ("search_replace", "file_path"),
+            ("hashline_edit", "file_path"),
+            ("write", "file_path"),
+            ("edit", "filePath"),
+        ] {
+            let payload = json!({"tool_name": tool, "tool_input": {key: "a.rs"}});
+            let paths = table_edit_paths(table("grok").unwrap(), &payload).unwrap();
+            assert_eq!(
+                paths.iter().map(|p| p.path.as_str()).collect::<Vec<_>>(),
+                ["a.rs"],
+                "{tool}"
+            );
+        }
+        let patch = json!({"tool_name": "apply_patch",
+            "tool_input": {"patch": "*** Begin Patch\n*** Update File: b.rs\n*** End Patch\n"}});
+        let paths = table_edit_paths(table("grok").unwrap(), &patch).unwrap();
+        assert_eq!(
+            paths.iter().map(|p| p.path.as_str()).collect::<Vec<_>>(),
+            ["b.rs"]
+        );
         // An event setup did not register is left as it came.
         let mut other = json!({"hook_event_name": "Elsewhere"});
         prepare_table_payload(table("junie").unwrap(), &mut other);
@@ -6817,7 +6872,7 @@ mod tests {
         let parent = tempfile::tempdir().unwrap();
         let root = git_repo(parent.path(), "repo");
         let connections = [connection(&root, "acme/widgets")];
-        for agent in ["droid", "qwen", "junie", "crush"] {
+        for agent in ["droid", "qwen", "junie", "crush", "grok"] {
             let tool = table(agent).unwrap().edit_tools[0];
             let payload = json!({"hook_event_name": "PreToolUse", "session_id": "s", "cwd": root,
                 "tool_name": tool, "tool_input": {"file_path": "src/a.rs", "content": "secret"}});

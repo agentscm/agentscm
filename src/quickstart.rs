@@ -179,7 +179,7 @@ To run it without one, pass --yes and choose with flags: --local (recommended) o
 --hub local|existing|skip|URL, --hub-url URL, \
 --agent-token-file PATH, --provider github|gitlab, --github-login LOGIN, \
 --hub-runtime native|docker, --hub-port PORT, --hub-project NAME, \
---slack-config-file ABSOLUTE_PATH, --agent claude|codex|cursor|copilot|gemini|droid|qwen|junie|crush (repeatable) or --no-agents, --init";
+--slack-config-file ABSOLUTE_PATH, --agent claude|codex|cursor|copilot|gemini|droid|qwen|junie|crush|grok (repeatable) or --no-agents, --init";
 
 const HUB_EXPLAINED: &str =
     "A hub is a small shared server that lets agents on different machines see each other's work.";
@@ -2005,7 +2005,7 @@ mod tests {
         live.hub_up = true;
         assert!(
             live.line("agentscm")
-                .contains("no coding agent was set up (run `agentscm quickstart --agent claude|codex|cursor|copilot|gemini|droid|qwen|junie|crush`)")
+                .contains("no coding agent was set up (run `agentscm quickstart --agent claude|codex|cursor|copilot|gemini|droid|qwen|junie|crush|grok`)")
         );
         live.wanted_agents = true;
         assert!(

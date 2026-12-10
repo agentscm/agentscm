@@ -4788,7 +4788,7 @@ fn without_a_terminal_it_refuses_and_writes_nothing() {
         "--hub local|existing|skip",
         "--hub-url",
         "--agent-token-file",
-        "--agent claude|codex|cursor|copilot|gemini|droid|qwen|junie|crush",
+        "--agent claude|codex|cursor|copilot|gemini|droid|qwen|junie|crush|grok",
         "--no-agents",
     ] {
         assert!(said.contains(flag), "{flag}: {said}");
@@ -5443,6 +5443,50 @@ fn table_agents_are_set_up_in_their_own_files_and_uninstall_restores_them() {
         }
         assert!(!skill.exists(), "{agent}");
     }
+}
+
+/// Grok Build's MCP server goes in its TOML config as a marked block, its hooks in a file of their
+/// own, and uninstall leaves the config as it was.
+#[test]
+fn grok_gets_a_toml_mcp_block_and_its_own_hooks_file() {
+    let (hub, machine) = (Hub::start(), Machine::new());
+    let repo = machine.repo();
+    let token = hub.token_file(machine.home.path());
+    let grok = machine.home.path().join(".grok");
+    std::fs::create_dir_all(&grok).unwrap();
+    let original = "model = \"kept-model\"\n\n[mcp_servers.kept]\ncommand = \"kept-command\"\n";
+    std::fs::write(grok.join("config.toml"), original).unwrap();
+    ok(&machine.run(
+        repo.path(),
+        &quick(&hub.url, &token, &["--no-collisions", "--agent", "grok"]),
+    ));
+    let config = std::fs::read_to_string(grok.join("config.toml")).unwrap();
+    assert!(config.starts_with(original.trim_end()), "{config}");
+    assert!(
+        config.contains("[mcp_servers.agentscm]\n")
+            && config.contains("args = [\"--no-telemetry\",\"client\",\"mcp\"]\n"),
+        "{config}"
+    );
+    let hooks = json_file(&grok.join("hooks/agentscm.json"));
+    let end = &hooks["hooks"]["SessionEnd"][0]["hooks"][0];
+    assert!(
+        end["command"]
+            .as_str()
+            .unwrap()
+            .ends_with("hook grok --client-connection")
+    );
+    // Its own default for a session end hook is 1.5 seconds.
+    assert_eq!(end["timeout"], 3);
+    assert!(grok.join("skills/coordinate-edits/SKILL.md").exists());
+    assert_eq!(machine.connections()[0]["agents"], json!(["grok"]));
+
+    ok(&machine.run(repo.path(), &["uninstall", "--yes"]));
+    assert_eq!(
+        std::fs::read_to_string(grok.join("config.toml")).unwrap(),
+        original
+    );
+    assert!(!grok.join("hooks/agentscm.json").exists());
+    assert!(!grok.join("skills/coordinate-edits").exists());
 }
 
 /// A table agent is set up for all projects only.

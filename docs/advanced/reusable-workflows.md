@@ -191,7 +191,7 @@ account does not add isolation or multi-writer semantics.
 This stdio surface is client-neutral. Claude Code, Codex, Cursor, Copilot, Gemini, Grok or another
 MCP client can call it when the operator configures that client to launch the command. That is MCP
 protocol compatibility, not a native AgentSCM adapter or live qualification for every client;
-AgentSCM has no native Grok setup. It is also separate from the remote Coordination Hub MCP, whose
+AgentSCM has no native Grok workflow adapter. It is also separate from the remote Coordination Hub MCP, whose
 workflow tool remains read-only retained-run status.
 
 The orchestrating client does not select or become the workflow reviewer. A manifest containing

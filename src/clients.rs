@@ -26,6 +26,8 @@ pub struct Client {
 pub struct CommandHooks {
     /// Programs on `PATH` that show it is installed.
     pub programs: &'static [&'static str],
+    /// Whether its user folder alone shows it is installed.
+    pub found_by_folder: bool,
     /// Its user configuration folder under `HOME`.
     pub home: &'static str,
     /// Variables that move that folder, in the order the agent reads them, each with the part
@@ -66,6 +68,8 @@ pub struct CommandHooks {
     /// Its hooks name the session and folder only at a session start; later hooks take the
     /// session the start hook recorded for the agent's process, and the hook's own folder.
     pub session_at_start_only: bool,
+    /// Its payloads name their fields in camelCase (`hookEventName`, `sessionId`, `toolInput`).
+    pub camel_case: bool,
 }
 
 /// What a native hook event is to the Hub.
@@ -154,7 +158,7 @@ const fn table(name: &'static str, label: &'static str, hooks: &'static CommandH
 }
 
 /// Every natively wired agent, in setup order.
-pub const CLIENTS: [Client; 9] = [
+pub const CLIENTS: [Client; 10] = [
     own("claude", "Claude Code", false),
     own("codex", "Codex", false),
     own("cursor", "Grok Build (Cursor)", false),
@@ -164,6 +168,7 @@ pub const CLIENTS: [Client; 9] = [
     table("qwen", "Qwen Code", &QWEN),
     table("junie", "Junie CLI", &JUNIE),
     table("crush", "Crush", &CRUSH),
+    table("grok", "Grok Build (terminal)", &GROK),
 ];
 
 /// The agent called `name`.
@@ -200,6 +205,7 @@ const NESTED_EVENTS: [(&str, Event, u32); 6] = [
 
 static DROID: CommandHooks = CommandHooks {
     programs: &["droid"],
+    found_by_folder: true,
     home: ".factory",
     home_env: &[],
     mcp_file: "mcp.json",
@@ -219,10 +225,12 @@ static DROID: CommandHooks = CommandHooks {
     note: Note::None,
     start: Note::HookSpecific,
     session_at_start_only: false,
+    camel_case: false,
 };
 
 static QWEN: CommandHooks = CommandHooks {
     programs: &["qwen"],
+    found_by_folder: true,
     home: ".qwen",
     home_env: &[("QWEN_HOME", "")],
     mcp_file: "settings.json",
@@ -242,10 +250,12 @@ static QWEN: CommandHooks = CommandHooks {
     note: Note::HookSpecific,
     start: Note::HookSpecific,
     session_at_start_only: false,
+    camel_case: false,
 };
 
 static JUNIE: CommandHooks = CommandHooks {
     programs: &["junie"],
+    found_by_folder: true,
     home: ".junie",
     home_env: &[],
     mcp_file: "mcp/mcp.json",
@@ -273,10 +283,12 @@ static JUNIE: CommandHooks = CommandHooks {
     // Its session start shows a hook's message to the person only.
     start: Note::None,
     session_at_start_only: true,
+    camel_case: false,
 };
 
 static CRUSH: CommandHooks = CommandHooks {
     programs: &["crush"],
+    found_by_folder: true,
     home: ".config/crush",
     home_env: &[("CRUSH_GLOBAL_CONFIG", ""), ("XDG_CONFIG_HOME", "crush")],
     mcp_file: "crush.json",
@@ -303,6 +315,37 @@ static CRUSH: CommandHooks = CommandHooks {
     // Its session start hook only observes.
     start: Note::None,
     session_at_start_only: false,
+    camel_case: false,
+};
+
+static GROK: CommandHooks = CommandHooks {
+    programs: &["grok"],
+    // Grok Build's desktop app makes this folder too.
+    found_by_folder: false,
+    home: ".grok",
+    home_env: &[("GROK_HOME", "")],
+    // TOML: setup writes it as Codex's marked `[mcp_servers.agentscm]` block.
+    mcp_file: "config.toml",
+    mcp_key: "mcp_servers",
+    mcp_type: None,
+    mcp_trust: false,
+    hooks_file: "hooks/agentscm.json",
+    event_map_file: false,
+    flat: false,
+    shadows: None,
+    skills: Some("skills"),
+    // An explicit SessionEnd timeout: grok's default for it is 1.5 seconds.
+    events: &NESTED_EVENTS,
+    shell_tools: &["run_terminal_command"],
+    edit_tools: &["search_replace", "hashline_edit", "write", "edit"],
+    patch_tools: &[("apply_patch", "patch")],
+    refusal: Refusal::Decision,
+    // Its PreToolUse context reaches the model after the call runs, so a note does not hold it.
+    note: Note::HookSpecific,
+    // Its session start hook runs in the background and its output is ignored.
+    start: Note::None,
+    session_at_start_only: false,
+    camel_case: true,
 };
 
 #[cfg(test)]

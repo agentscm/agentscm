@@ -8,7 +8,7 @@ title: "Install"
 
 One command sets up this computer, once, for all your projects. It runs a coordination Hub for you
 and your agents, signs you in, and connects every coding agent it finds: Claude Code, Codex,
-Cursor, GitHub Copilot, Gemini CLI, Factory Droid, Qwen Code, Junie CLI and Crush. It writes nothing to your repositories.
+Cursor, GitHub Copilot, Gemini CLI, Factory Droid, Qwen Code, Junie CLI, Crush and Grok Build's terminal app. It writes nothing to your repositories.
 
 ```sh
 npx agentscm
@@ -74,7 +74,7 @@ npx agentscm --hub-url https://hub.example.com
 ```
 
 Either way it finds Claude Code, Codex, Cursor, GitHub Copilot, Gemini CLI, Factory Droid, Qwen
-Code, Junie CLI and Crush and sets each one
+Code, Junie CLI, Crush and Grok Build's terminal app and sets each one
 up for all your projects, so a fresh clone works with no further setup. Nothing is written to
 your repositories. It asks no question while it sets up the agents.
 
@@ -93,7 +93,7 @@ These options are shown in `agentscm quickstart --help`:
 | --- | --- |
 | `--hub-url URL` | Join the Hub at URL instead of running one here. |
 | `--yes` | Take the recommended answers; never ask. |
-| `--only AGENT` | Set up only this agent: `claude`, `codex`, `cursor`, `copilot`, `gemini`, `droid`, `qwen`, `junie` or `crush` (repeatable). |
+| `--only AGENT` | Set up only this agent: `claude`, `codex`, `cursor`, `copilot`, `gemini`, `droid`, `qwen`, `junie`, `crush` or `grok` (repeatable). |
 | `--dry-run` | Print what it would do and write nothing. |
 | `--json` | Print one JSON result on stdout and progress on stderr (not on Windows). |
 
@@ -123,7 +123,7 @@ command list instead; `install.sh --help` shows these flags):
 |---|---|
 | `--hub-url URL` | Connect to the hub that already runs at URL. |
 | `--yes` | Answer every question with the recommended choice (needed without a terminal). |
-| `--only AGENT` | Set up this coding agent (`claude`, `codex`, `cursor`, `copilot`, `gemini`, `droid`, `qwen`, `junie` or `crush`); repeat for more. Default: every detected agent on supported Unix hosts. |
+| `--only AGENT` | Set up this coding agent (`claude`, `codex`, `cursor`, `copilot`, `gemini`, `droid`, `qwen`, `junie`, `crush` or `grok`); repeat for more. Default: every detected agent on supported Unix hosts. |
 | `--dry-run` | Print what would be written and stop without writing. |
 | `--json` | Print one JSON object on stdout when done (`agents.installed`, `agents.skipped`, `agents.needs_user`, `hub`, `hub_up`, `signed_in`); the progress text goes to stderr. Not on Windows. |
 
@@ -153,7 +153,7 @@ Replacing the AgentSCM executable alone leaves installed plugins and agent confi
 
 - Claude Code (`claude`), Codex (`codex`), Cursor (`cursor`)
 - GitHub Copilot (`copilot`), Gemini CLI (`gemini`), Factory Droid (`droid`)
-- Qwen Code (`qwen`), Junie CLI (`junie`), Crush (`crush`)
+- Qwen Code (`qwen`), Junie CLI (`junie`), Crush (`crush`), Grok Build's terminal app (`grok`)
 
 Fully quit and reopen the agent after setup and follow any host trust prompts. On macOS and Linux, the Claude Code startup hook can detect an older user-scope AgentSCM plugin in Claude Code's local registry and display the setup command as a warning.
 
@@ -288,12 +288,15 @@ does not stop to ask before each call.
 | Qwen Code | `$QWEN_HOME/settings.json` (`~/.qwen`) | `$QWEN_HOME/settings.json` | `$QWEN_HOME/skills/coordinate-edits/` |
 | Junie CLI | `~/.junie/config.json` | `~/.junie/mcp/mcp.json` | `~/.junie/skills/coordinate-edits/` |
 | Crush | `crush.json` in `$CRUSH_GLOBAL_CONFIG`, else `$XDG_CONFIG_HOME/crush` (`~/.config/crush`) | the same `crush.json`, under `mcp` | `skills/coordinate-edits/` in that folder |
+| Grok Build (terminal) | `$GROK_HOME/hooks/agentscm.json` (`~/.grok`) | `$GROK_HOME/config.toml`, in a marked block | `$GROK_HOME/skills/coordinate-edits/` |
 
-Factory Droid, Qwen Code, Junie CLI and Crush are set up for all your projects only:
+Factory Droid, Qwen Code, Junie CLI, Crush and Grok Build's terminal app `grok` are set up for all your projects only:
 `client setup --checkout-only` refuses them. Droid stops reading the hooks in
 `~/.factory/settings.json` once `~/.factory/hooks.json` exists, so setup refuses to create that
 file while `settings.json` has hooks; move them into `hooks.json` first. Junie CLI runs hooks
-only in its Early Access build. Crush also reads a `crushrc` file; setup writes only `crush.json`.
+only in its Early Access build. Crush also reads a `crushrc` file; setup writes only `crush.json`. `grok` also runs the hooks in
+Claude Code's and Cursor's hook files; AgentSCM's own Claude Code and Cursor hooks do nothing when
+`grok` runs them, so its sessions are reported once.
 
 In a shared file, setup changes only AgentSCM's own entries: the `agentscm` MCP server, hooks
 that run `agentscm hook AGENT --client-connection`, and the block between
@@ -324,8 +327,8 @@ install afterwards has no AgentSCM hooks until you set it up. Two things find it
   ```
 
 An agent counts as installed when its program is on `PATH` (`claude`, `codex`, `cursor` or
-`cursor-agent`, `copilot`, `gemini`, `droid`, `qwen`, `junie`, `crush`) or, for every agent but
-Claude Code and Codex, when its configuration directory exists (`~/.cursor`, `$COPILOT_HOME` or
+`cursor-agent`, `copilot`, `gemini`, `droid`, `qwen`, `junie`, `crush`, `grok`) or, for every agent but
+Claude Code, Codex and `grok` (Grok Build's desktop app makes `~/.grok` too), when its configuration directory exists (`~/.cursor`, `$COPILOT_HOME` or
 `~/.copilot`, `~/.gemini`, `~/.factory`, `$QWEN_HOME` or `~/.qwen`, `~/.junie`, the Crush folder
 above). No
 hook reports it at session start, so nothing tells you until you run one of those commands.
@@ -346,7 +349,7 @@ VS Code.
 connected checkout uses that agent. The `--checkout-only` flag, which writes the entries into a
 checkout instead, is for special cases; see [member onboarding](team-member-onboarding.md).
 
-Other agents (Grok Build, Windsurf, Cline, Amp, opencode, Kiro, Aider) have no native AgentSCM
+Other agents (Windsurf, Cline, Amp, opencode, Kiro, Aider) have no native AgentSCM
 setup; [other agents](agents.md#other-agents) says what each supports and how to wire it by hand.
 
 ## Platforms
