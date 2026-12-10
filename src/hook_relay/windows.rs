@@ -86,7 +86,7 @@ fn current_user() -> io::Result<String> {
 
 fn name(address: &Address, user: &str) -> String {
     let key = Sha256::digest(format!("{}\0{user}", address.key));
-    format!(r"\\.\pipe\agentscm-hook-{key:x}")
+    format!(r"\\.\pipe\agentscm-hook-{}", crate::store::hex_encode(&key))
 }
 
 pub(super) async fn connect(address: &Address) -> io::Result<NamedPipeClient> {
