@@ -133,9 +133,10 @@ impl std::fmt::Debug for Preminted {
 #[cfg(unix)]
 #[derive(Debug, Args)]
 pub struct SetupArgs {
-    /// Coding agent whose native hooks should be installed.
+    /// Coding agent whose native hooks should be installed, or `mcp` for any other agent with
+    /// an MCP client.
     #[arg(long, value_enum)]
-    agent: crate::client_setup::Agent,
+    agent: SetupAgent,
     /// Write the agent's hooks, MCP entry and skill into this checkout only, not your user
     /// configuration, so they run only here. Claude Code is always set up through its
     /// user-scope plugin, and Codex hooks always come from one.
@@ -143,6 +144,36 @@ pub struct SetupArgs {
     checkout_only: bool,
     #[command(flatten)]
     connect: ConnectArgs,
+}
+
+/// What `client setup --agent` takes: a natively wired agent, or `mcp` for an agent AgentSCM has
+/// no hooks for, which gets the skill and an MCP entry to paste.
+#[cfg(unix)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SetupAgent {
+    Native(crate::client_setup::Agent),
+    Mcp,
+}
+
+#[cfg(unix)]
+impl clap::ValueEnum for SetupAgent {
+    fn value_variants<'a>() -> &'a [Self] {
+        static VARIANTS: std::sync::LazyLock<Vec<SetupAgent>> = std::sync::LazyLock::new(|| {
+            <crate::client_setup::Agent as clap::ValueEnum>::value_variants()
+                .iter()
+                .map(|agent| SetupAgent::Native(*agent))
+                .chain([SetupAgent::Mcp])
+                .collect()
+        });
+        &VARIANTS
+    }
+
+    fn to_possible_value(&self) -> Option<clap::builder::PossibleValue> {
+        match self {
+            Self::Native(agent) => clap::ValueEnum::to_possible_value(agent),
+            Self::Mcp => Some(clap::builder::PossibleValue::new("mcp")),
+        }
+    }
 }
 
 #[derive(Debug, Args)]
@@ -240,14 +271,34 @@ pub(crate) async fn run(command: ClientCommand) -> Result<()> {
             } else {
                 crate::client_setup::Scope::User
             };
+            // Checked before connecting, written after, so a failed connect leaves nothing.
+            let agents = match args.agent {
+                SetupAgent::Native(agent) => vec![(agent, scope)],
+                SetupAgent::Mcp => {
+                    crate::client_setup::check_mcp_only(&root, scope)?;
+                    Vec::new()
+                }
+            };
             setup(
-                &[(args.agent, scope)],
+                &agents,
                 args.connect,
                 root.clone(),
                 &program,
                 terminal_wait(&ui).as_ref(),
             )
             .await?;
+            let snippets = match args.agent {
+                SetupAgent::Mcp => Some(crate::client_setup::install_mcp_only(
+                    &root, &program, scope,
+                )?),
+                SetupAgent::Native(_) => None,
+            };
+            if let Some(snippets) = snippets {
+                println!("Add this MCP server to your agent's configuration:\n\n{snippets}");
+                println!(
+                    "This agent gets advice only: without hooks, AgentSCM cannot refuse its edits."
+                );
+            }
             if crate::client_service::auto_setup_requested()? {
                 let _installer = crate::quickstart::manifest::acquire_lease()?;
                 crate::client_service::setup(&std::env::current_exe()?).await?;
@@ -1803,6 +1854,15 @@ pub(crate) async fn remove_checkout(root: &Path) -> Result<()> {
             )));
         }
     }
+    // `--agent mcp` is not recorded among the agents; its checkout skill goes after the token is
+    // revoked, and failing to remove it only warns, so it never keeps a connection or token alive.
+    #[cfg(unix)]
+    if let Err(error) = crate::client_setup::remove_mcp_only(root) {
+        eprintln!(
+            "warning: the coordination skill under {} was left in place ({error})",
+            root.display()
+        );
+    }
     update(root, Some(&connection), None)?;
     println!("Removed the client connection for {}.", root.display());
     if let (Some(id), Some(expiry)) = (
@@ -2058,6 +2118,24 @@ mod tests {
     use std::io::{Read, Write};
     use std::net::TcpListener;
     use std::sync::mpsc;
+
+    #[cfg(unix)]
+    #[test]
+    fn setup_takes_every_native_agent_and_mcp() {
+        use clap::ValueEnum;
+        let names: Vec<String> = SetupAgent::value_variants()
+            .iter()
+            .map(|agent| agent.to_possible_value().unwrap().get_name().to_owned())
+            .collect();
+        let mut expected: Vec<String> = agentscm::clients::names().map(String::from).collect();
+        expected.push("mcp".into());
+        assert_eq!(names, expected);
+        assert_eq!(SetupAgent::from_str("mcp", false), Ok(SetupAgent::Mcp));
+        assert_eq!(
+            SetupAgent::from_str("cursor", false),
+            Ok(SetupAgent::Native(crate::client_setup::Agent::Cursor))
+        );
+    }
     use std::time::Duration;
 
     #[test]

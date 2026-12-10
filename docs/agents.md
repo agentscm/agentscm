@@ -144,8 +144,8 @@ less than fully:
 | **Instructions by `agentscm init-repo`** | Claude Code, Codex CLI, Cursor, GitHub Copilot in VS Code, Gemini CLI | Shared instruction files committed to the repository. No MCP config or hooks; those come from `client setup`. |
 | **Wired by `agentscm client setup --agent claude\|codex\|cursor\|copilot\|gemini`** | Claude Code, Codex CLI, Cursor, GitHub Copilot in VS Code, Gemini CLI | Binds one checkout to an existing hub and installs that agent's native hooks and MCP config locally, without committing files. Candidate behavior: not yet qualified end to end across all five clients or against a hosted hub ([onboarding](team-member-onboarding.md)). |
 | **Wired by `agentscm client setup --agent droid\|qwen\|junie\|crush\|grok`, not qualified** | Factory Droid, Qwen Code, Junie CLI, Crush, Grok Build (terminal) | The same setup, for all your projects only. Payloads and replies are written from vendor documentation and source; no live session was run ([what each documents less than fully](#what-each-agent-gets)). |
-| **Recipe** (hand configuration; not tested here) | Copilot coding agent and Copilot CLI, Gemini CLI and Antigravity, Windsurf, Devin, Amp, OpenCode, Cline | Point the agent's MCP client at the hub and give it the `AGENTS.md` snippet. |
-| **Advisory MCP only** | Roo | No hook; relies on the model following the instructions. |
+| **Set up by `agentscm client setup --agent mcp`, advice only** | Any agent with an MCP client and no native setup here | Connects the checkout, installs the coordination skill and prints the MCP entry to paste ([Any MCP agent](#any-mcp-agent)). |
+| **Recipe** (hand configuration; not tested here) | Copilot coding agent and Copilot CLI, Gemini CLI and Antigravity, Windsurf, Devin, Amp, OpenCode, Cline | Point the agent's MCP client at the hub and give it the `AGENTS.md` snippet, or use `client setup --agent mcp` for the local MCP server. |
 | **Not supported** | Aider | No hook or MCP client to attach to. |
 | **Untested** | Jules | Unknown. |
 
@@ -477,10 +477,37 @@ These are not generated and not tested here. The shape is always the same:
 2. Make sure the agent reads `AGENTS.md` (or paste the snippet from it into the agent's own instructions file).
 3. If the agent can run a command before edits and wants a JSON answer, `agentscm hook generic` accepts `{"agent", "session", "event", "tool", "paths", "task"}` on standard input. `{"event": "waiting", "reason": "permission"|"question"|"idle"}` reports that the session waits for its person (see [Waiting for you in its session](#waiting-for-you-in-its-session)).
 
+### Any MCP agent
+
+For an agent with an MCP client but no native setup here (OpenCode, Kilo Code, Cline, Roo Code,
+Continue, Goose, Warp, Zed, Hermes, your own agent loop or a framework agent), run:
+
+```bash
+agentscm client setup --agent mcp
+```
+
+It connects the checkout like any other setup, writes the coordination skill to
+`~/.agents/skills/coordinate-edits/SKILL.md` (with `--checkout-only`, to
+`.agents/skills/coordinate-edits/SKILL.md` in the checkout, Git-excluded), and prints the stdio
+MCP entry twice: as JSON under `mcpServers` and as TOML under
+`[mcp_servers.agentscm]`. Paste the form your agent reads into its own MCP configuration; setup
+does not write any agent's configuration file. A skill it generated earlier is upgraded, and one
+you edited stops setup before it connects.
+
+The printed entry has no `--root`, so the server serves the checkout the agent starts in. If your
+agent starts its MCP servers in another folder, use `--checkout-only`, whose entry names this
+checkout with `--root`. `client remove` takes out the checkout's skill; the one
+under `~/.agents/skills` stays, since other agents may read it, and is upgraded when you run
+`--agent mcp` again.
+
+Such an agent gets advice only: it has no hook, so AgentSCM cannot refuse an edit or see one until
+the agent calls `agentscm_check` or another AgentSCM tool.
+
 ### Other agents
 
-These agents have no native AgentSCM setup, so `client setup` does not configure them and their
-start-up check does not auto-connect a checkout. What each documents, as of October 2026:
+These agents have no native AgentSCM setup: `client setup` installs no hooks for them, and their
+start-up check does not auto-connect a checkout. `client setup --agent mcp` ([Any MCP
+agent](#any-mcp-agent)) covers step 1 below. What each documents, as of October 2026:
 
 | Agent | User-level MCP | Start-up hook | Hook input |
 | --- | --- | --- | --- |

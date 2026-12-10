@@ -1622,6 +1622,98 @@ pub(crate) fn remove_user(agent: Agent) -> Result<()> {
     remove_locked(agent, Path::new(""), true)
 }
 
+/// Where agents without a native setup commonly read skills, under `HOME` or a checkout.
+const SHARED_SKILL: &str = ".agents/skills/coordinate-edits/SKILL.md";
+
+/// Where `--agent mcp` writes the coordination skill for `scope`.
+fn mcp_only_skill(root: &Path, scope: Scope) -> Result<PathBuf> {
+    match scope {
+        Scope::User => Ok(home()?.join(SHARED_SKILL)),
+        Scope::Checkout => local_path(root, SHARED_SKILL),
+    }
+}
+
+/// Refuses `--agent mcp` before it connects when the skill there is not one setup generated.
+pub(crate) fn check_mcp_only(root: &Path, scope: Scope) -> Result<()> {
+    // A checkout entry names the root, so a root it cannot name fails here, before connecting.
+    if scope == Scope::Checkout {
+        mcp_args(root)?;
+    }
+    check_skill(read(&mcp_only_skill(root, scope)?)?.as_deref())
+}
+
+/// Sets up any agent that has MCP but no hooks AgentSCM wires: writes the coordination skill to
+/// the shared skills folder and returns the stdio MCP entry for the person to paste. Each agent's
+/// own configuration file is left alone.
+pub(crate) fn install_mcp_only(root: &Path, program: &Path, scope: Scope) -> Result<String> {
+    let _lock = installation_lock()?;
+    let path = mcp_only_skill(root, scope)?;
+    let before = read(&path)?;
+    check_skill(before.as_deref())?;
+    // Like every user-scope entry, the user one finds the checkout from the agent's folder.
+    let args = match scope {
+        Scope::User => json!(["--no-telemetry", "client", "mcp"]),
+        Scope::Checkout => mcp_args(root)?,
+    };
+    let snippets = mcp_snippets(&args, program)?;
+    let after = SKILL.clone();
+    let shown = path.display().to_string();
+    match scope {
+        Scope::User => {
+            let form = FORM;
+            write_user_plan(
+                vec![UserEdit {
+                    path,
+                    before,
+                    after,
+                    form,
+                }],
+                false,
+            )?;
+        }
+        Scope::Checkout => {
+            let relative = SHARED_SKILL;
+            write_plan(
+                root,
+                vec![Edit {
+                    relative,
+                    before,
+                    after,
+                }],
+                false,
+            )?;
+        }
+    }
+    println!("Coordination skill: {shown}");
+    Ok(snippets)
+}
+
+/// Takes out the checkout's shared skill if `--agent mcp --checkout-only` wrote it; one the
+/// person edited stays.
+pub(crate) fn remove_mcp_only(root: &Path) -> Result<()> {
+    // A gone checkout, or a path setup could not have written there (a linked `.agents`), holds
+    // nothing of ours, and must not stop the connection and token being removed.
+    if local_path(root, SHARED_SKILL).is_err() {
+        return Ok(());
+    }
+    let _lock = installation_lock()?;
+    // A skill file carries no MCP entry, so no arguments are needed (or checked) to remove it.
+    remove_written(root, &[SHARED_SKILL], &Value::Null)
+}
+
+/// The stdio MCP entry with `args`, as JSON (`mcpServers`) and TOML (`mcp_servers`).
+fn mcp_snippets(args: &Value, program: &Path) -> Result<String> {
+    let entry = mcp(args, program)?;
+    let json = serde_json::to_string_pretty(&json!({"mcpServers": {"agentscm": &entry}}))
+        .map_err(|_| invalid("cannot render the MCP entry"))?;
+    // JSON strings and arrays of these safe literals are valid TOML too.
+    let toml = format!(
+        "[mcp_servers.agentscm]\ncommand = {}\nargs = {}\nenv = {{ XDG_CONFIG_HOME = {} }}",
+        entry["command"], entry["args"], entry["env"]["XDG_CONFIG_HOME"]
+    );
+    Ok(format!("JSON:\n{json}\n\nTOML:\n{toml}\n"))
+}
+
 fn install_locked(
     agent: Agent,
     root: &Path,
@@ -1809,13 +1901,17 @@ fn without_setup(name: &str, text: &str, args: &Value, form: Form) -> Result<Opt
 }
 
 fn remove_files(agent: Agent, root: &Path) -> Result<()> {
-    let args = mcp_args(root)?;
-    for relative in written_files(agent) {
+    remove_written(root, written_files(agent), &mcp_args(root)?)
+}
+
+/// Takes AgentSCM's part out of each checkout file in `files`, and the file when nothing is left.
+fn remove_written(root: &Path, files: &[&str], args: &Value) -> Result<()> {
+    for relative in files {
         let path = local_path(root, relative)?;
         let Some(text) = read(&path)? else {
             continue;
         };
-        let Some(after) = without_setup(relative, &text, &args, FORM)? else {
+        let Some(after) = without_setup(relative, &text, args, FORM)? else {
             continue;
         };
         if after.trim().is_empty() {
@@ -1971,6 +2067,85 @@ mod tests {
                 assert!(plan(agent, &root, Path::new("/opt/agentscm")).is_err());
             }
         }
+    }
+
+    #[test]
+    fn mcp_only_setup_writes_the_shared_skill_and_prints_both_entry_forms() {
+        let (_dir, root) = repo();
+        let program = Path::new("/opt/agentscm");
+        let path = root.join(SHARED_SKILL);
+        let exclude = exclude_path(&root).unwrap();
+        let excluded = || {
+            std::fs::read_to_string(&exclude)
+                .unwrap_or_default()
+                .lines()
+                .any(|line| line == format!("/{SHARED_SKILL}"))
+        };
+        check_mcp_only(&root, Scope::Checkout).unwrap();
+        let snippets = install_mcp_only(&root, program, Scope::Checkout).unwrap();
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), *SKILL);
+        assert!(excluded());
+        let expected = mcp(&mcp_args(&root).unwrap(), program).unwrap();
+        let (json, toml) = snippets
+            .strip_prefix("JSON:\n")
+            .and_then(|rest| rest.split_once("\n\nTOML:\n"))
+            .unwrap();
+        let json: Value = serde_json::from_str(json).unwrap();
+        assert_eq!(json["mcpServers"]["agentscm"], expected);
+        let toml: toml_edit::DocumentMut = toml.parse().unwrap();
+        let server = &toml["mcp_servers"]["agentscm"];
+        assert_eq!(server["command"].as_str(), expected["command"].as_str());
+        let args: Vec<&str> = server["args"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|arg| arg.as_str().unwrap())
+            .collect();
+        assert_eq!(json!(args), expected["args"]);
+        assert_eq!(
+            server["env"]["XDG_CONFIG_HOME"].as_str(),
+            expected["env"]["XDG_CONFIG_HOME"].as_str()
+        );
+
+        // Removing the checkout takes out the skill and its exclude line.
+        remove_mcp_only(&root.join("gone")).unwrap();
+        remove_mcp_only(&root).unwrap();
+        assert!(!path.exists());
+        assert!(!excluded());
+
+        // An earlier generated skill is upgraded; one the person edited stops setup and stays.
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, PREVIOUS_RECOVERY_SKILL.as_str()).unwrap();
+        install_mcp_only(&root, program, Scope::Checkout).unwrap();
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), *SKILL);
+        std::fs::write(&path, "my own skill\n").unwrap();
+        assert!(check_mcp_only(&root, Scope::Checkout).is_err());
+        assert!(install_mcp_only(&root, program, Scope::Checkout).is_err());
+        remove_mcp_only(&root).unwrap();
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "my own skill\n");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn mcp_only_removal_ignores_a_linked_agents_folder() {
+        let (_dir, root) = repo();
+        let elsewhere = tempfile::tempdir().unwrap();
+        std::os::unix::fs::symlink(elsewhere.path(), root.join(".agents")).unwrap();
+        remove_mcp_only(&root).unwrap();
+    }
+
+    #[test]
+    fn mcp_only_skill_goes_from_a_checkout_its_entry_cannot_name() {
+        let (_dir, parent) = repo();
+        let root = parent.join("a$b");
+        std::fs::create_dir(&root).unwrap();
+        assert!(mcp_args(&root).is_err());
+        assert!(check_mcp_only(&root, Scope::Checkout).is_err());
+        let skill = root.join(SHARED_SKILL);
+        std::fs::create_dir_all(skill.parent().unwrap()).unwrap();
+        std::fs::write(&skill, &*SKILL).unwrap();
+        remove_mcp_only(&root).unwrap();
+        assert!(!skill.exists());
     }
 
     #[test]
