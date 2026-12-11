@@ -2,6 +2,44 @@
 
 All notable changes are listed here, newest first. The AgentSCM Community Edition is in public beta: any release may change the CLI, the HTTP API, storage and schemas without a migration.
 
+## [0.14.0](https://github.com/agentscm/agentscm/compare/v0.13.0...v0.14.0) - 2026-12-11
+
+### Added
+
+- Tell an open branch when a merge makes it conflict
+- *(client)* print setup and init-repo as a short summary
+- Tell agents which conflicting branch lands first
+- *(client)* auto-update macOS resident from signed releases
+- *(hub)* list open pull requests no Work claims in the overview
+- *(client)* report MCP proxies older than the installed binary
+- *(demo)* open the local Hub page
+- *(client)* set up Antigravity with client setup --agent antigravity
+- *(client)* set up any MCP-only agent with client setup --agent mcp
+- *(hub)* show recorded decisions when an agent first touches a file
+- *(client)* set up Grok Build's terminal app with --agent grok
+- *(hub)* serve a read-only local page on a loopback Hub
+- *(hooks)* refuse a contested Cursor edit before the write
+- *(hub)* request read-only Actions access in the GitHub App manifest
+
+### Fixed
+
+- build the Hub and hook tests on Windows again
+- Keep nested agent sessions from adopting the outer native identity
+- *(hub)* Count unclaimed pull requests on the first overview page only
+- make the WORK_UNDECLARED reply's work start command work
+- *(demo)* run outside a Git repository and quote the holder's task
+- Withhold *.env files and load known values from the checkout
+
+### Other
+
+- describe the Community Edition as a public beta
+- use support@agentscm.ai as the contact address
+- correct roadmap and hold wording after the v0.13.0 pass
+- bring docs and help text in line with v0.13.0
+- match the demo, local Hub steps and license wording to v0.13.0
+- require TLS 1.2 in the git smart-HTTP test server
+- Build the unsigned macOS client only on manual runs
+
 ## [0.13.0](https://github.com/agentscm/agentscm/compare/v0.12.1...v0.13.0) - 2026-12-10
 
 ### Added
