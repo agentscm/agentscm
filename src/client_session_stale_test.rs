@@ -78,11 +78,14 @@ fn correlates_proxy_ancestors_to_single_recorded_session() {
     .unwrap();
 
     assert_eq!(
-        recorded_in(&all, &chain(&table, 101)),
+        recorded_in(&all, &chain(&table, 101), None),
         Recorded::One("session-one".into())
     );
-    assert_eq!(recorded_in(&all, &chain(&table, 201)), Recorded::Several);
-    assert_eq!(recorded_in(&all, &chain(&table, 301)), Recorded::None);
+    assert_eq!(
+        recorded_in(&all, &chain(&table, 201), None),
+        Recorded::Several
+    );
+    assert_eq!(recorded_in(&all, &chain(&table, 301), None), Recorded::None);
 }
 
 #[test]

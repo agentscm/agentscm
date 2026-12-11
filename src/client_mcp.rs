@@ -585,6 +585,9 @@ struct Sent<'a> {
     token: Option<&'a str>,
 }
 
+/// How long the first session-bearing call waits for its host's start hook to record.
+const START_RECORD_WAIT: std::time::Duration = std::time::Duration::from_secs(3);
+
 /// What the server knows about the agent it serves, apart from its default connection.
 type NativeKey = (String, String, PathBuf);
 
@@ -629,8 +632,10 @@ fn pin_recorded_native(
     match recorded {
         Recorded::One(session) => pin_native(bindings, key, || observed(session)),
         Recorded::Several => pin_native(bindings, key, || None),
-        Recorded::None if established_legacy => pin_native(bindings, key, || None),
-        Recorded::None => None,
+        Recorded::Pending | Recorded::None if established_legacy => {
+            pin_native(bindings, key, || None)
+        }
+        Recorded::Pending | Recorded::None => None,
     }
 }
 
@@ -649,6 +654,8 @@ struct Client {
     /// The actual forwarded credential, including while discovery awaits SessionStart.
     native_credentials: HashMap<NativeKey, String>,
     account_generations: HashMap<String, Option<String>>,
+    /// Whether the first session-bearing call already waited for the host's start record.
+    awaited_start: bool,
     /// The tools that take `session`, from the last `tools/list`.
     session_tools: HashSet<String>,
     /// The server answered `initialize` or `tools/list` itself because the Hub did not; the
@@ -669,6 +676,7 @@ impl Client {
             own_session: None,
             native_bindings: HashMap::new(),
             native_credentials: HashMap::new(),
+            awaited_start: false,
             account_generations: HashMap::new(),
             // Opt-in tools are unlisted by default but still callable by name, so they get a session too.
             session_tools: session_tools(&agentscm::hub::mcp::session_agent_tools()),
@@ -688,8 +696,8 @@ impl Client {
         match client_session::recorded(&config, ancestors) {
             Recorded::One(session) => Some(session),
             Recorded::Several => None,
-            Recorded::None if hooked(self.name.as_deref()) => None,
-            Recorded::None => {
+            Recorded::Pending | Recorded::None if hooked(self.name.as_deref()) => None,
+            Recorded::Pending | Recorded::None => {
                 let name = self.name.as_deref().unwrap_or_default();
                 Some(
                     self.own_session
@@ -895,6 +903,18 @@ impl Client {
                 Ok(policy) => checkout_policy = Some(policy),
                 Err(message) => return refuse(id.as_ref(), &message, writer),
             }
+        }
+        if method == "tools/call"
+            && message["params"]["name"]
+                .as_str()
+                .is_some_and(|name| self.session_tools.contains(name))
+            && hooked(self.name.as_deref())
+            && !std::mem::replace(&mut self.awaited_start, true)
+            && let Ok(config) = crate::hub_cli::config_dir()
+        {
+            // ponytail: one bounded wait per process; a host slower than this pins legacy.
+            let ancestors = self.ancestors.get_or_insert_with(client_session::ancestors);
+            client_session::await_recorded(&config, ancestors, START_RECORD_WAIT).await;
         }
         if method == "tools/call" {
             match self.prepare(&mut message, default.map(|sent| sent.connection)) {
@@ -2589,6 +2609,29 @@ mod tests {
             }
             assert!(listener.accept().is_err());
         }
+    }
+
+    #[test]
+    fn a_nested_host_that_has_not_recorded_pins_legacy_never_the_outer_session() {
+        let connection = saved("http://127.0.0.1".into(), "/checkout", "acme/widgets");
+        let key = native_key(&connection);
+        let mut bindings = HashMap::new();
+        // The walk stops at the nested host, so the outer host's session never reaches here.
+        assert!(
+            pin_recorded_native(&mut bindings, key.clone(), Recorded::Pending, false, |_| {
+                panic!("a pending host has no native identity")
+            })
+            .is_none()
+        );
+        assert!(!bindings.contains_key(&key));
+        // Still pending at the first session-bearing call: legacy, with no native headers.
+        assert!(
+            pin_recorded_native(&mut bindings, key.clone(), Recorded::Pending, true, |_| {
+                panic!("a pending host has no native identity")
+            })
+            .is_none()
+        );
+        assert!(matches!(bindings.get(&key), Some(None)));
     }
 
     #[test]

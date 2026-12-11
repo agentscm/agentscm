@@ -188,6 +188,13 @@ const REGISTER: &[Gate] = &[
     },
     Gate {
         file: "src/client_session.rs",
+        item: "agent_host",
+        agents: "claude codex copilot cursor",
+        reason: "host limit: only these hosts' process names are known, so only they stop an MCP \
+                 server's walk to an outer agent's recorded session; other hosts keep the walk",
+    },
+    Gate {
+        file: "src/client_session.rs",
         item: "hook_agent",
         agents: "claude",
         reason: "host limit: other hosts inherit Claude settings, so configured Claude hooks require \

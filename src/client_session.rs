@@ -8,6 +8,7 @@
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 use agentscm::hub::session_lifecycle::Qualification;
 use serde::{Deserialize, Serialize};
@@ -192,12 +193,25 @@ pub(crate) async fn hook_agent<'a>(configured: &'a str, payload: &Value) -> Opti
     .ok()
     .and_then(Result::ok)
     .unwrap_or_default();
-    let versions = std::env::var_os("HOME")
-        .map(|home| PathBuf::from(home).join(".local/share/claude/versions"))
-        .and_then(|path| path.canonicalize().ok());
+    let versions = claude_versions();
     let process =
         host(&ancestors).and_then(|process| hook_process_name(&process.name, versions.as_deref()));
     inherited_hook_agent(payload, process, foreign_environment)
+}
+
+/// Where the native Claude installer keeps its binaries, each named after its version.
+fn claude_versions() -> Option<PathBuf> {
+    std::env::var_os("HOME")
+        .map(|home| PathBuf::from(home).join(".local/share/claude/versions"))
+        .and_then(|path| path.canonicalize().ok())
+}
+
+/// Whether a process is an agent host, by its name.
+fn agent_host(process: &Process, versions: Option<&Path>) -> bool {
+    matches!(
+        hook_process_name(&process.name, versions),
+        Some("claude" | "codex" | "cursor" | "cursor-agent" | "copilot" | "devin")
+    )
 }
 
 fn hook_process_name<'a>(process: &'a str, versions: Option<&Path>) -> Option<&'a str> {
@@ -1486,11 +1500,14 @@ pub(crate) enum Recorded {
     One(String),
     /// The host has several conversations open, so the caller's cannot be told from the others.
     Several,
+    /// The nearest agent host has not recorded yet; its start hook may still be running. A
+    /// nested agent never takes the session of a host further up.
+    Pending,
     /// No ancestor is a recorded host: no start hook ran under this process tree.
     None,
 }
 
-fn recorded_in(records: &[Record], ancestors: &[Process]) -> Recorded {
+fn recorded_in(records: &[Record], ancestors: &[Process], versions: Option<&Path>) -> Recorded {
     for process in ancestors {
         let mut sessions = records
             .iter()
@@ -1499,6 +1516,7 @@ fn recorded_in(records: &[Record], ancestors: &[Process]) -> Recorded {
         match (sessions.next(), sessions.next()) {
             (Some(session), None) => return Recorded::One(session.clone()),
             (Some(_), Some(_)) => return Recorded::Several,
+            _ if agent_host(process, versions) => return Recorded::Pending,
             _ => {}
         }
     }
@@ -1507,7 +1525,24 @@ fn recorded_in(records: &[Record], ancestors: &[Process]) -> Recorded {
 
 pub(crate) fn recorded(config: &Path, ancestors: &[Process]) -> Recorded {
     let records = records(&directory(config));
-    recorded_in(&records, ancestors)
+    recorded_in(&records, ancestors, claude_versions().as_deref())
+}
+
+/// A host's start hook runs alongside it, so its MCP server's first call can come before the
+/// record. Waits up to `wait` for a pending host to record.
+pub(crate) async fn await_recorded(
+    config: &Path,
+    ancestors: &[Process],
+    wait: Duration,
+) -> Recorded {
+    let deadline = std::time::Instant::now() + wait;
+    loop {
+        let found = recorded(config, ancestors);
+        if found != Recorded::Pending || std::time::Instant::now() >= deadline {
+            return found;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
 }
 
 fn is_agentscm_binary_name(name: &str) -> bool {
@@ -1720,14 +1755,16 @@ pub(crate) fn stale_mcp_proxies(
     }
     stale.sort_by_key(|(pid, _)| *pid);
     let host_records = records(&directory(config));
+    let versions = claude_versions();
     Some(
         stale
             .into_iter()
             .map(|(pid, running_version)| {
-                let session = match recorded_in(&host_records, &chain(&table, pid)) {
-                    Recorded::One(session) => Some(session),
-                    Recorded::Several | Recorded::None => None,
-                };
+                let session =
+                    match recorded_in(&host_records, &chain(&table, pid), versions.as_deref()) {
+                        Recorded::One(session) => Some(session),
+                        Recorded::Several | Recorded::Pending | Recorded::None => None,
+                    };
                 crate::client_service::StaleMcpProxy {
                     pid,
                     session,
@@ -2156,6 +2193,60 @@ mod tests {
             }),
             HostObservation::Unknown
         );
+    }
+
+    // A reviewer started from the author's shell: outer claude, shell, nested claude, launcher,
+    // MCP server.
+    const NESTED: &str = "    1     0 Thu Dec 10 09:00:00 2026     /sbin/launchd
+  100     1 Thu Dec 10 09:00:01 2026     /usr/local/bin/claude
+  110   100 Thu Dec 10 09:00:02 2026     -zsh
+  120   110 Thu Dec 10 09:00:03 2026     claude
+  130   120 Thu Dec 10 09:00:04 2026     node
+  131   130 Thu Dec 10 09:00:05 2026     agentscm
+  140   110 Thu Dec 10 09:00:06 2026     agentscm
+";
+
+    #[test]
+    fn a_nested_host_never_takes_the_outer_hosts_session() {
+        let table = parse(NESTED);
+        let config = tempfile::tempdir().unwrap();
+        let directory = directory(config.path());
+        record_under(&directory, &table[&100].1, "outer").unwrap();
+        let nested = chain(&table, 131);
+        assert_eq!(recorded(config.path(), &nested), Recorded::Pending);
+        // A server the outer host's shell started directly is still the outer host's.
+        assert_eq!(
+            recorded(config.path(), &chain(&table, 140)),
+            Recorded::One("outer".into())
+        );
+        record_under(&directory, &table[&120].1, "nested").unwrap();
+        assert_eq!(
+            recorded(config.path(), &nested),
+            Recorded::One("nested".into())
+        );
+    }
+
+    #[tokio::test]
+    async fn the_first_call_waits_for_a_pending_host_to_record() {
+        let table = parse(NESTED);
+        let config = tempfile::tempdir().unwrap();
+        let nested = chain(&table, 131);
+        let wait = Duration::from_millis(100);
+        assert_eq!(
+            await_recorded(config.path(), &nested, wait).await,
+            Recorded::Pending
+        );
+        let host = table[&120].1.clone();
+        let records = directory(config.path());
+        let late = tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            record_under(&records, &host, "nested").unwrap();
+        });
+        assert_eq!(
+            await_recorded(config.path(), &nested, Duration::from_secs(5)).await,
+            Recorded::One("nested".into())
+        );
+        late.await.unwrap();
     }
 
     #[test]
