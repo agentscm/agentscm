@@ -3684,6 +3684,91 @@ async fn a_merge_tells_overlapping_intents_to_sync_but_not_the_merged_branch() {
     );
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_merge_records_which_open_branches_now_conflict_with_main() {
+    let env = Env::start().await;
+    let connection = env.connect_app().await;
+    env.install_widgets();
+    env.refresh(&connection).await;
+    let a = env.agent(1, "alice", "a");
+    let b = env.agent(2, "bob", "b");
+    let c = env.agent(3, "carol", "c");
+    env.announce(&a, 6, &["src/a.rs"], Some("feat/6")).await;
+    env.announce(&b, 7, &["src/b.rs"], Some("feat/7")).await;
+    env.announce(&c, 8, &["src/c.rs"], Some("feat/8")).await;
+    for n in 5..=8 {
+        add_pull(&env, n, &[&format!("src/f{n}.rs")]);
+    }
+    // A fork's conflicting branch named like Dan's, who has no pull request: it is not his. Its
+    // number sorts before 8, so it is read before the last branch the test waits for.
+    let d = env.agent(4, "dan", "d");
+    env.announce(&d, 10, &["src/d.rs"], Some("feat/10")).await;
+    env.fake.with(|s| {
+        let fork = Pull {
+            head_repo: Some(Some(999)),
+            mergeable: Some(false),
+            ..Pull::new(70, "feat/10", &["src/f70.rs"])
+        };
+        s.repos.get_mut(&REPO_ID).unwrap().pulls.insert(70, fork);
+    });
+    env.poll().await;
+    // Carol's session never calls again: nothing reaches her, and her Work shows the conflict.
+    env.pull(6, |p| {
+        p.mergeable = Some(false);
+        // GitHub computes it lazily: the first read after the merge answers null.
+        p.mergeable_nulls = 1;
+    });
+    env.pull(8, |p| p.mergeable = Some(false));
+    env.pull(5, |p| {
+        p.state = "closed".into();
+        p.merged = true;
+        p.merge_commit_sha = Some("c".repeat(40));
+    });
+    env.poll().await;
+    let repo = env.repo();
+    let conflict =
+        |branch: &str| agentscm::hub::merged_holds::branch_conflict(&*env.store, &repo.id, branch);
+    // Reads run one after another in key order ("6", "7", "70", "8"): wait for the last.
+    let deadline = Instant::now() + Duration::from_secs(15);
+    while (conflict("feat/6").is_none() || conflict("feat/8").is_none())
+        && Instant::now() < deadline
+    {
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    let six = conflict("feat/6").expect("the null merge state was read again");
+    assert_eq!((six.pull, six.since_pull), (6, 5), "{six:?}");
+    assert_eq!(six.merge_commit_sha, "c".repeat(40));
+    assert!(conflict("feat/8").is_some());
+    let row = |branch: &str| {
+        env.store
+            .observation(
+                &repo.id,
+                agentscm::hub::merged_holds::MERGE_STATE_KIND,
+                branch,
+            )
+            .unwrap()
+    };
+    assert!(
+        row("feat/7")
+            .unwrap()
+            .data
+            .contains(r#""conflicting":false"#)
+    );
+    assert!(
+        conflict("feat/7").is_none(),
+        "a clean branch is not a conflict"
+    );
+    assert!(row("feat/10").is_none(), "a fork's branch is not read");
+    assert!(conflict("feat/5").is_none(), "nor the merged one");
+    let (status, reply) = env.get("/v1/hub/standup/status", Some(&c)).await;
+    assert_eq!(status, 200, "{reply}");
+    let rows = reply["work"].as_array().unwrap();
+    assert!(
+        rows.iter().any(|w| w["conflicts_with_main_since"] == 5),
+        "{reply}"
+    );
+}
+
 // ---- supported skills adoption ----
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

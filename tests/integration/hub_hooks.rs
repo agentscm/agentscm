@@ -3425,6 +3425,138 @@ mod merged_prompts {
         w.session_end(OTHER);
         assert_eq!(w.outcome(&id).0, WorkState::Active);
     }
+
+    impl World {
+        /// Work led by `LEAD` on `feature/c`, whose open pull request 42 the merge of #41 left
+        /// conflicting with main.
+        fn conflicted_work(&mut self, head: &str) -> String {
+            let store = &self.hub.store;
+            let item = store
+                .work_start(
+                    &self.token,
+                    &serde_json::from_value::<WorkStart>(json!({
+                        "request_key": "conflicted", "title": "Conflicted Work",
+                        "session": LEAD, "scope": ["src/c.rs"], "branch": "feature/c"
+                    }))
+                    .unwrap(),
+                    unix_now(),
+                )
+                .unwrap()
+                .item;
+            self.clock += 1;
+            let pull = json!({"number": 42, "state": "open", "head_ref": "feature/c",
+                "head_sha": head, "base_ref": "main"});
+            store
+                .observe(
+                    &self.repo.id,
+                    "pull_request",
+                    "42",
+                    &pull.to_string(),
+                    self.clock,
+                )
+                .unwrap();
+            let conflict = json!({"pull": 42, "head_sha": "c".repeat(40), "conflicting": true,
+                "since_pull": 41, "merge_commit_sha": "d".repeat(40), "base": "main"});
+            store
+                .observe(
+                    &self.repo.id,
+                    agentscm::hub::merged_holds::MERGE_STATE_KIND,
+                    "feature/c",
+                    &conflict.to_string(),
+                    self.clock,
+                )
+                .unwrap();
+            item.id
+        }
+
+        fn tool_use(&self, session: &str) -> String {
+            let payload = json!({"hook_event_name": "PostToolUse", "session_id": session,
+                "cwd": "/work/acme-widgets", "tool_name": "Read", "tool_input": {}});
+            let answer = self.hub.hook("claude", &self.secret, &payload);
+            answer
+                .pointer(CLAUDE_CONTEXT)
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_owned()
+        }
+    }
+
+    const CONFLICT: &str = "main moved: #41 merged and your branch now conflicts with main.";
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_conflicting_branch_hears_it_once_on_its_next_hook() {
+        let mut w = world().await;
+        w.conflicted_work(&"c".repeat(40));
+        // Another session of the same agent is not the lead: it hears nothing.
+        assert_eq!(lines(&w.prompt(OTHER), CONFLICT), 0);
+        let first = w.prompt(LEAD);
+        assert_eq!(lines(&first, CONFLICT), 1, "{first}");
+        assert!(
+            first.contains("git fetch origin main && git merge origin/main"),
+            "{first}"
+        );
+        assert_eq!(lines(&w.prompt(LEAD), CONFLICT), 0, "told once");
+        assert_eq!(lines(&w.tool_use(LEAD), CONFLICT), 0);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_tool_call_carries_the_conflict_note() {
+        let mut w = world().await;
+        w.conflicted_work(&"c".repeat(40));
+        let text = w.tool_use(LEAD);
+        assert_eq!(lines(&text, CONFLICT), 1, "{text}");
+        assert_eq!(lines(&w.prompt(LEAD), CONFLICT), 0);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_finished_turn_is_sent_back_once_to_merge_main() {
+        let mut w = world().await;
+        w.conflicted_work(&"c".repeat(40));
+        let stop = w.turn_end(LEAD, json!({"asked_nothing": true}));
+        assert_eq!(stop["decision"], "block", "{stop}");
+        assert_eq!(
+            lines(stop["reason"].as_str().unwrap(), CONFLICT),
+            1,
+            "{stop}"
+        );
+        assert_eq!(w.turn_end(LEAD, json!({"asked_nothing": true})), json!({}));
+        // A turn that asked its person something is never sent back.
+        let mut w = world().await;
+        w.conflicted_work(&"c".repeat(40));
+        let asked = w.turn_end(LEAD, json!({"asked_nothing": false, "asks": "Ship it?"}));
+        assert_eq!(asked, json!({}), "{asked}");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_later_merge_that_still_conflicts_tells_it_again() {
+        let mut w = world().await;
+        w.conflicted_work(&"c".repeat(40));
+        assert_eq!(lines(&w.prompt(LEAD), CONFLICT), 1);
+        w.clock += 1;
+        let later = json!({"pull": 42, "head_sha": "c".repeat(40), "conflicting": true,
+            "since_pull": 43, "merge_commit_sha": "f".repeat(40), "base": "main"});
+        w.hub
+            .store
+            .observe(
+                &w.repo.id,
+                agentscm::hub::merged_holds::MERGE_STATE_KIND,
+                "feature/c",
+                &later.to_string(),
+                w.clock,
+            )
+            .unwrap();
+        let text = w.prompt(LEAD);
+        assert_eq!(lines(&text, "main moved: #43 merged"), 1, "{text}");
+        assert_eq!(lines(&w.prompt(LEAD), "main moved"), 0);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_pushed_head_is_not_told_about_an_older_conflict() {
+        let mut w = world().await;
+        w.conflicted_work(&"e".repeat(40));
+        assert_eq!(lines(&w.prompt(LEAD), CONFLICT), 0);
+        assert_eq!(lines(&w.tool_use(LEAD), CONFLICT), 0);
+    }
 }
 
 /// Issue #714: stale Work holds let edits through with a one-time note while fresh holds still

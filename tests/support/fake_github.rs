@@ -226,6 +226,10 @@ pub struct Pull {
     pub base_repo_id: Option<i64>,
     /// Label names, reported as `labels: [{"name": …}]`.
     pub labels: Vec<String>,
+    /// `mergeable` on a single pull read: `Some(false)` conflicts with its base.
+    pub mergeable: Option<bool>,
+    /// How many single reads answer `mergeable: null` first, as GitHub does while it computes.
+    pub mergeable_nulls: u32,
 }
 
 impl Pull {
@@ -250,6 +254,8 @@ impl Pull {
             head_repo: None,
             base_repo_id: None,
             labels: Vec::new(),
+            mergeable: Some(true),
+            mergeable_nulls: 0,
         }
     }
 }
@@ -1422,10 +1428,25 @@ fn handle(ctx: &Ctx, method: &Method, uri: &Uri, headers: &HeaderMap, body: &[u8
                     }
                 }
                 (&Method::GET, ["pulls", num]) => {
+                    let computing = num
+                        .parse::<u64>()
+                        .ok()
+                        .and_then(|n| state.repos.get_mut(&id).unwrap().pulls.get_mut(&n))
+                        .is_some_and(|p| {
+                            let computing = p.mergeable_nulls > 0;
+                            p.mergeable_nulls = p.mergeable_nulls.saturating_sub(1);
+                            computing
+                        });
                     let repo = &state.repos[&id];
                     match num.parse::<u64>().ok().and_then(|n| repo.pulls.get(&n)) {
                         Some(p) => {
                             let mut pull = pull_json(ctx, repo, p);
+                            // Only a single read carries it; a listing never does.
+                            pull["mergeable"] = match p.mergeable {
+                                _ if computing || p.state != "open" => Value::Null,
+                                Some(m) => json!(m),
+                                None => Value::Null,
+                            };
                             if state.omit_pull_repos {
                                 pull["head"].as_object_mut().unwrap().remove("repo");
                                 pull["base"].as_object_mut().unwrap().remove("repo");

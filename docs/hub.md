@@ -1632,6 +1632,24 @@ before you continue." A pull request closed without merging tells nobody. The fi
 the last observation, so a merge that lands between polls with files the hub never saw is
 noticed only for the files it did see.
 
+Conflict with the base. After that merge, the Hub reads the merge state of each other open pull
+request on the same base whose head branch has a live intent (Work that holds files, whether or
+not its session is live; paused Work is not read): GitHub's `mergeable`, or GitLab's
+`has_conflicts`, with `detailed_merge_status` saying whether GitLab is still checking. The forge computes this
+lazily, so a null answer is read again up to four times, a second apart. The reads run in the
+background after the merge is recorded, and each one is kept as a `merge_state` observation keyed
+by the head branch. The lead session of Work on a conflicting branch hears it once per Work and
+merge commit, on its next prompt, tool call (the hook client forwards tool calls at most once a
+minute) or finished turn (Claude Code and Codex send a finished turn back with the note): "main moved: #5 merged and your branch now conflicts with
+main. Run `git fetch origin main && git merge origin/main`, resolve, re-run the checks, then
+push. Run `agentscm collisions` for the files." The note is claimed only by that lead session's
+own hook, so no person is shown it. Until the pull request's head moves, the Work's status line
+also says "conflicts with main since #5", for the next session to read. Limits: the status words
+say "main" whatever the base is called (the note names the base); a fork's branch of the same
+name is not read; only the first 1,000 observed open pull requests are considered; a merge state
+still unknown after the retries records nothing; and a hook client older than this change drops the finished-turn reply, so update clients before the Hub or
+the note is spent on a finished turn the agent never sees.
+
 Outbound, opt-in per connection and off by default
 (`agentscm hub connections outbound <id> on|off`). When on, each pull request that
 overlaps at least one live intent gets one comment (found again by its

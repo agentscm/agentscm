@@ -385,9 +385,10 @@ const REGISTER: &[Gate] = &[
     Gate {
         file: "src/hub/hook.rs",
         item: "pascal",
-        agents: "codex",
+        agents: "claude codex",
         reason: "not wired yet: durable structured question snapshots and native request_user_input \
-                 detection are implemented for Codex only",
+                 detection are implemented for Codex only; a finished turn is sent back with a \
+                 conflict note only on Claude Code and Codex, whose Stop hooks take a block reply",
     },
     Gate {
         file: "src/hub/hook.rs",

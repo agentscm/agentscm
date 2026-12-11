@@ -120,6 +120,10 @@ pub struct StatusWork {
     /// Working, pull request open or merged, or complete, with the pull request number.
     #[serde(default)]
     pub stage: Option<WorkStageV1>,
+    /// The pull request whose merge left this Work's open pull request conflicting with its base,
+    /// while its head is still the one that was read.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub conflicts_with_main_since: Option<i64>,
     pub limits: Vec<String>,
 }
 
@@ -606,6 +610,7 @@ fn project_work_staged(
             stale_reasons: r.stale_reasons,
         }),
         stage,
+        conflicts_with_main_since: None,
         limits: limits.into_iter().collect(),
     }
 }
@@ -813,6 +818,12 @@ fn read_scoped(
     let staged_refs: Vec<_> = staged.iter().map(|(i, o)| (i, *o)).collect();
     let (mut stages, stage_limits) =
         crate::hub::work_reconcile::work_stages(store, principal, reader, &staged_refs, now);
+    let repo = crate::hub::sync::find_repository(
+        store,
+        &principal.owner.identity.host,
+        &principal.repository,
+        principal.repository_id,
+    );
     limits.extend(stage_limits);
     for (id, item, op, reconciliation, wait, shown) in gathered {
         let mut row = project_work_staged(
@@ -823,6 +834,12 @@ fn read_scoped(
             &principal.owner.id,
             stages.remove(&id),
         );
+        if let Ok(Some(repo)) = &repo {
+            row.conflicts_with_main_since = item.branch_list().into_iter().find_map(|branch| {
+                crate::hub::merged_holds::branch_conflict(store, &repo.id, branch)
+                    .map(|state| state.since_pull)
+            });
+        }
         // Fence the row with the final Work version. This does not claim an atomic snapshot.
         if store
             .work_get_scoped(reader, &id, now)?
@@ -1415,6 +1432,10 @@ pub fn render_start_text(status: &ActionableStatus) -> String {
             Some((WorkStage::PullRequestOpen, Some(n))) => format!("; pull request #{n} open"),
             _ => String::new(),
         };
+        let stage = match row.conflicts_with_main_since {
+            Some(n) => format!("{stage}; conflicts with main since #{n}"),
+            None => stage,
+        };
         lines.push(format!(
             "- {} [{state}; {}{claim}{stage}]: {}",
             ThirdPartyText::new(&row.title, 80),
@@ -1483,7 +1504,10 @@ pub fn render_text(status: &ActionableStatus) -> String {
                 (WorkStage::PullRequestOpen, Some(n)) => format!("pull request #{n} open"),
                 (stage, _) => format!("{stage:?}"),
             };
-            format!(" Stage: {words}.")
+            match row.conflicts_with_main_since {
+                Some(n) => format!(" Stage: {words}; conflicts with main since #{n}."),
+                None => format!(" Stage: {words}."),
+            }
         });
         lines.push(format!(
             "  Claim {:?}; outcome {:?} ({:?}). {}{}",

@@ -2110,9 +2110,132 @@ async fn reread_pull(
             && pull["merged"] == true
         {
             notify_merged(state, conn, repo, pull, old).await?;
+            read_conflicts(state, conn, repo, token, pull, old).await?;
         }
     }
     Ok(forgotten)
+}
+
+/// Reads of a pull request's merge state while the forge still computes it (null).
+const MERGE_STATE_READS: u32 = 4;
+const MERGE_STATE_RETRY: std::time::Duration = std::time::Duration::from_secs(1);
+
+/// After `pull` merged, reads whether each other open pull request on its base whose branch a
+/// live intent names (Work holding files, whether or not its session is live) now conflicts, and records it as a [`super::merged_holds::MERGE_STATE_KIND`]
+/// observation. The reads run after this call, outside the repository lock, because the forge
+/// may need a few retries to compute the answer.
+async fn read_conflicts(
+    state: &HubState,
+    conn: &Connection,
+    repo: &ConnectedRepository,
+    token: &str,
+    pull: &Value,
+    observed: &Value,
+) -> Gh<()> {
+    let (Some(base), Some(sha), Some(since)) = (
+        observed["base_ref"].as_str().map(str::to_owned),
+        pull["merge_commit_sha"].as_str().map(str::to_owned),
+        observed["number"].as_i64(),
+    ) else {
+        return Ok(());
+    };
+    let branches: BTreeSet<String> = repo_intents(state, conn, repo)
+        .await?
+        .into_iter()
+        // ponytail: paused Work holds nothing and is not read; its next session runs `collisions`.
+        .filter_map(|intent| intent.branch)
+        .collect();
+    let (id, wanted, own) = (repo.id.clone(), base.clone(), repo.repository_id);
+    let candidates: Vec<(i64, String)> = db(state, move |store| {
+        Ok(store
+            .observations(&id, "pull_request")?
+            .into_iter()
+            .filter_map(|o| {
+                let data: Value = serde_json::from_str(&o.data).ok()?;
+                let number = data["number"].as_i64().filter(|n| *n != since)?;
+                let head = data["head_ref"]
+                    .as_str()
+                    .filter(|h| branches.contains(*h))?;
+                // A fork's branch of the same name is not the Work's branch.
+                (data["base_ref"] == wanted.as_str()
+                    && data["head_repository_id"].as_i64() == Some(own))
+                .then(|| (number, head.to_owned()))
+            })
+            .collect())
+    })
+    .await?;
+    if candidates.is_empty() {
+        return Ok(());
+    }
+    let (state, conn, repo, token) = (state.clone(), conn.clone(), repo.clone(), token.to_owned());
+    tokio::spawn(async move {
+        for (number, head) in candidates {
+            if let Err(error) = read_conflict(
+                &state, &conn, &repo, &token, number, &head, since, &sha, &base,
+            )
+            .await
+            {
+                eprintln!(
+                    "hub: merge state of #{number} in {}: {error:?}",
+                    repo.full_name
+                );
+            }
+        }
+    });
+    Ok(())
+}
+
+/// One pull request's merge state, read again while the forge answers null.
+#[allow(clippy::too_many_arguments)]
+async fn read_conflict(
+    state: &HubState,
+    conn: &Connection,
+    repo: &ConnectedRepository,
+    token: &str,
+    number: i64,
+    head: &str,
+    since: i64,
+    sha: &str,
+    base: &str,
+) -> Gh<()> {
+    for attempt in 0..MERGE_STATE_READS {
+        if attempt > 0 {
+            tokio::time::sleep(MERGE_STATE_RETRY).await;
+        }
+        let started = observation_stamp(state, &repo.id).await?;
+        let Some(pull) = state.sync.forge(conn)?.pull(token, repo, number).await? else {
+            return Ok(());
+        };
+        if pull["state"] != "open" {
+            return Ok(());
+        }
+        let Some(mergeable) = pull["mergeable"].as_bool() else {
+            continue;
+        };
+        let read = super::merged_holds::MergeState {
+            pull: number,
+            head_sha: pull["head"]["sha"].as_str().unwrap_or_default().to_owned(),
+            conflicting: !mergeable,
+            since_pull: since,
+            merge_commit_sha: sha.to_owned(),
+            base: base.to_owned(),
+        };
+        let data = serde_json::to_string(&read).unwrap_or_default();
+        // ponytail: a row per branch stays after its pull request closes (reads hide it); forget
+        // it beside the pull request's own forget if the table grows.
+        let (id, key) = (repo.id.clone(), head.to_owned());
+        let kind = super::merged_holds::MERGE_STATE_KIND;
+        db(state, move |store| {
+            store.observe(&id, kind, &key, &data, started)
+        })
+        .await?;
+        return Ok(());
+    }
+    eprintln!(
+        "hub: merge state of #{number} in {} still unknown after {MERGE_STATE_READS} reads",
+        repo.full_name
+    );
+    Ok(())
 }
 
 /// Re-reads one branch: `Some(changed)` while it exists, `None` once it is gone.

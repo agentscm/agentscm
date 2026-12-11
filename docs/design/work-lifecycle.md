@@ -427,7 +427,8 @@ and the Hub's in-memory record of why it stopped (`session_waiting.rs`).
   live sessions, which the conflict and check readers already use), a stale claim reads
   `freshness: active` on the row.
 - **Waiting for its person** (a permission prompt, a question, or the end of a turn that may have asked for something): the row is `awaiting_party`, names that person and reads `freshness: active`, from the moment the session stops. It does not set `needs_you`, because the person's `session_waiting` action asks them, 60 seconds later, and one wait counts once. Active and paused Work read this way. A reported blocker, a handover and an observed merge say more and are shown instead on the Work row. The separate `session_waiting` action still asks the person for a question or permission; routing a routine handover to an agent does not remove that action.
-- **Ended its turn and asked nothing**: a finished turn is read, not answered. The session's
+- **Ended its turn and asked nothing**: a finished turn is read, not answered (except that Claude
+  Code and Codex are sent back once with a conflict-with-the-base note; see [hub.md](../hub.md)). The session's
   hook judges its whole last message where it is and sends only the answer. The message asked
   nothing when it is English prose or only identifiers (an id, a path, a number) and its last
   paragraph has no sentence that closes with a question mark, no offer or request in so many

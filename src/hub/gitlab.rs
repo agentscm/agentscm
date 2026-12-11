@@ -886,7 +886,21 @@ fn pull_json(mr: &Value) -> Value {
         // Only a single merge request read carries `diff_refs`; a listing leaves it null.
         "base": {"ref": mr["target_branch"], "sha": mr["diff_refs"]["start_sha"], "repo": {"id": mr["target_project_id"]}},
         "user": {"login": mr["author"]["username"], "id": mr["author"]["id"]},
+        "mergeable": mergeable_of(&mr["detailed_merge_status"], &mr["has_conflicts"]),
         "html_url": mr["web_url"]})
+}
+
+/// GitHub's `mergeable` from a merge request: false when `has_conflicts`, null while GitLab is
+/// still checking (or a listing that does not say). `detailed_merge_status` names one blocker
+/// only, so a conflict behind a draft or a pipeline shows only in `has_conflicts`.
+fn mergeable_of(status: &Value, conflicts: &Value) -> Value {
+    match (status.as_str(), conflicts.as_bool()) {
+        (None | Some("unchecked" | "checking" | "preparing" | "approvals_syncing"), _) => {
+            Value::Null
+        }
+        (Some("conflict"), _) | (_, Some(true)) => json!(false),
+        (Some(_), _) => json!(true),
+    }
 }
 
 /// A lowercase 40-hex object id, or None.
@@ -1040,6 +1054,20 @@ mod tests {
     use reqwest::header::{HeaderMap, HeaderName};
 
     use super::*;
+
+    #[test]
+    fn only_a_conflict_is_unmergeable_and_a_check_in_progress_is_unknown() {
+        for (status, conflicts, mergeable) in [
+            (json!("conflict"), json!(true), json!(false)),
+            (json!("draft_status"), json!(true), json!(false)),
+            (json!("mergeable"), json!(false), json!(true)),
+            (json!("need_rebase"), Value::Null, json!(true)),
+            (json!("checking"), json!(true), Value::Null),
+            (Value::Null, Value::Null, Value::Null),
+        ] {
+            assert_eq!(mergeable_of(&status, &conflicts), mergeable, "{status}");
+        }
+    }
     use crate::hub::forge_http::serve_once;
 
     #[tokio::test]

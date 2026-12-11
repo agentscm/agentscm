@@ -3476,8 +3476,16 @@ fn defanged(reply: Value, payload: &Value) -> Value {
     let Value::Object(mut top) = reply else {
         return reply;
     };
+    // A finished turn sent back with a note: `block` and a non-empty reason, on Stop only.
+    let stop_block = payload["hook_event_name"] == "Stop"
+        && top.get("decision").and_then(Value::as_str) == Some("block")
+        && top
+            .get("reason")
+            .and_then(Value::as_str)
+            .is_some_and(|reason| !reason.is_empty());
     top.retain(|key, _| {
         PAIR.contains(&key.as_str())
+            || (stop_block && ["decision", "reason"].contains(&key.as_str()))
             || [
                 "hookSpecificOutput",
                 "additionalContext",
@@ -5866,6 +5874,18 @@ mod tests {
     fn deny(reason: &str) -> Value {
         json!({"hookSpecificOutput": {"hookEventName": "PreToolUse",
             "permissionDecision": "deny", "permissionDecisionReason": reason}})
+    }
+
+    #[test]
+    fn only_a_stop_keeps_a_block_with_its_reason() {
+        let block = json!({"decision": "block", "reason": "merge main"});
+        let stop = json!({"hook_event_name": "Stop", "session_id": "s"});
+        assert_eq!(defanged(block.clone(), &stop), block);
+        assert_eq!(
+            defanged(json!({"decision": "block", "reason": ""}), &stop),
+            json!({})
+        );
+        assert_eq!(defanged(block, &pre("s", json!({}))), json!({}));
     }
 
     #[test]

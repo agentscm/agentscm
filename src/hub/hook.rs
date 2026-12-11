@@ -172,6 +172,9 @@ enum Shape {
     Camel,
     /// Copilot CLI's preToolUse: `{}`, or the camelCase refusal; it has no context field.
     Pre,
+    /// A turn's end sent back with `{"decision":"block","reason"}`: the agent goes on with the
+    /// text instead of stopping. Only a one-time note the agent must act on uses it.
+    Stop,
     Generic,
     /// The body was not usable, so the event is not known.
     Unreadable,
@@ -528,6 +531,7 @@ async fn hook(
             _ => {}
         }
     }
+    let quiet_note = (token.clone(), repo.clone());
     if failure.is_none()
         && matches!(call.kind, Kind::Start | Kind::Prompt | Kind::Check)
         && let Some(token) = token
@@ -867,12 +871,12 @@ async fn hook(
                     let sub_deadline = Instant::now() + MERGED_NOTICE_BUDGET;
                     let store = state.store.clone();
                     let found = blocking(&state, move || {
-                        Ok(super::merged_holds::lead_notices(
-                            &*store,
-                            &scope,
-                            &name,
-                            unix_now(),
-                        ))
+                        let mut notices =
+                            super::merged_holds::lead_notices(&*store, &scope, &name, unix_now());
+                        notices.extend(super::merged_holds::conflict_notices(
+                            &*store, &scope, &name,
+                        ));
+                        Ok(notices)
                     });
                     let notices = timeout_at(deadline.min(sub_deadline), found).await;
                     let store = state.store.clone();
@@ -927,6 +931,58 @@ async fn hook(
             _ => {}
         }
     }
+    let mut told_conflict = false;
+    // The lead of Work whose branch a merge left conflicting also hears it on a tool call or a
+    // finished turn, which otherwise say nothing. Found under a short bound; the claim is the
+    // delivery, so it runs only where the text is kept.
+    if failure.is_none()
+        && outcome.status != "unknown"
+        && outcome.deny.is_none()
+        && call.notice.is_some()
+        && matches!(
+            call.kind,
+            Kind::Activity | Kind::Waiting(WaitReason::Finished)
+        )
+        && !call.child
+        && let (Some(token), Some(native)) = (quiet_note.0, call.session.clone())
+    {
+        let store = state.store.clone();
+        let found = async {
+            let principal = authenticate(&state, Some(token), quiet_note.1).await.ok()?;
+            if principal.read_only {
+                return None;
+            }
+            blocking(&state, move || {
+                let session =
+                    store.session_name_for(&principal.token_id, Some(&native), unix_now())?;
+                Ok(super::merged_holds::conflict_notices(
+                    &*store, &principal, &session,
+                ))
+            })
+            .await
+            .ok()
+        };
+        let sub_deadline = Instant::now() + MERGED_NOTICE_BUDGET;
+        if let Ok(Some(notices)) = timeout_at(deadline.min(sub_deadline), found).await
+            && !notices.is_empty()
+        {
+            let store = state.store.clone();
+            let claimed = blocking(&state, move || {
+                Ok(super::merged_holds::claim_notices(
+                    &*store,
+                    notices,
+                    unix_now(),
+                ))
+            })
+            .await;
+            for line in claimed.unwrap_or_default() {
+                outcome.text.push('\n');
+                outcome.text.push_str(&line);
+                outcome.status = "fyi";
+                told_conflict = true;
+            }
+        }
+    }
     if outcome.status == "unknown" {
         count_fail_open();
         // Said once per session; later failures are silent no-ops. A reply that carries no
@@ -946,8 +1002,10 @@ async fn hook(
         }
     }
     record_hook_ms(u32::try_from(started.elapsed().as_millis()).unwrap_or(u32::MAX));
-    // Shell observation is the only text an otherwise silent tool-activity call carries.
-    if matches!(call.kind, Kind::Activity)
+    // Shell observation and a conflict note are the only text an otherwise silent tool-activity
+    // call carries; a finished turn is sent back only for a conflict note.
+    if (call.kind == Kind::Activity
+        || (call.kind == Kind::Waiting(WaitReason::Finished) && told_conflict))
         && outcome.status == "fyi"
         && let Some(shape) = call.notice
     {
@@ -2625,6 +2683,7 @@ impl Call {
             (Shape::Hook(event), _) => {
                 json!({"hookSpecificOutput": {"hookEventName": event, "additionalContext": text}})
             }
+            (Shape::Stop, _) => json!({"decision": "block", "reason": text}),
             (Shape::Snake, _) => json!({"additional_context": text}),
             (Shape::Camel, _) => json!({"additionalContext": text}),
             (Shape::Silent | Shape::Pre | Shape::Unreadable, _) => json!({}),
@@ -2934,7 +2993,13 @@ fn pascal(agent: Agent, v: &Value, scope: &Scope) -> Call {
         // message asked; where that is not known, the session is shown.
         Some("Stop") => match WaitReason::turn_end(v["asked_nothing"].as_bool(), str_at(v, "asks"))
         {
-            WaitReason::Finished => call(Kind::Waiting(WaitReason::Finished), Shape::Silent),
+            WaitReason::Finished => {
+                let mut call = call(Kind::Waiting(WaitReason::Finished), Shape::Silent);
+                if matches!(agent, Agent::Claude | Agent::Codex) && !call.child {
+                    call.notice = Some(Shape::Stop);
+                }
+                call
+            }
             reason => waiting(reason),
         },
         Some("PreToolUse") if is_edit(tool) => {

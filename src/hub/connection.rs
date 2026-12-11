@@ -301,6 +301,7 @@ pub(super) fn observation_kinds(kind: &str) -> Result<(&'static str, &'static st
         "provider_context" => Ok(("provider_context_observed", "provider_context_removed")),
         "planned_issues" => Ok(("planned_issues_observed", "planned_issues_removed")),
         "issue_closure" => Ok(("issue_closure_observed", "issue_closure_removed")),
+        "merge_state" => Ok(("merge_state_observed", "merge_state_removed")),
         _ => Err(invalid("unsupported observation kind")),
     }
 }
@@ -337,6 +338,11 @@ pub(super) fn validate_observation(kind: &str, key: &str, data: &str) -> Result<
             || super::merged_holds::IssueClosure::decode(data).is_none())
     {
         return Err(invalid("issue closure does not fit its model"));
+    }
+    if kind == super::merged_holds::MERGE_STATE_KIND
+        && serde_json::from_str::<super::merged_holds::MergeState>(data).is_err()
+    {
+        return Err(invalid("merge state does not fit its model"));
     }
     if kind == "provider_context"
         && (data.len() > super::provider_context::MAX_SNAPSHOT_BYTES

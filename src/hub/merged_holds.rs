@@ -1259,8 +1259,8 @@ pub(super) fn merged_line(item: &WorkItem, pull: u64, issue: u64, ending: &str) 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct MergedNotice {
     work: String,
-    /// The audience the line is for (`lead` or `owner`).
-    audience: &'static str,
+    /// The audience the line is for (`lead`, `owner`, or `conflict:<merge commit>`).
+    audience: String,
     /// Audiences claimed with it, so the same session is not told twice.
     also: Option<&'static str>,
     line: String,
@@ -1279,7 +1279,7 @@ pub fn claim_notices(store: &dyn Store, notices: Vec<MergedNotice>, now: i64) ->
     let mut lines = Vec::new();
     for notice in notices {
         if !store
-            .claim_merge_prompt(&notice.work, notice.audience, now)
+            .claim_merge_prompt(&notice.work, &notice.audience, now)
             .unwrap_or(false)
         {
             continue;
@@ -1290,6 +1290,106 @@ pub fn claim_notices(store: &dyn Store, notices: Vec<MergedNotice>, now: i64) ->
         lines.push(notice.line);
     }
     lines
+}
+
+/// Observation kind of an open pull request's merge state against its base, keyed by its head
+/// branch, as read after the last merge into that base.
+pub const MERGE_STATE_KIND: &str = "merge_state";
+
+/// One read of an open pull request's merge state, taken after `since_pull` merged into `base`.
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+pub struct MergeState {
+    pub pull: i64,
+    pub head_sha: String,
+    pub conflicting: bool,
+    pub since_pull: i64,
+    pub merge_commit_sha: String,
+    pub base: String,
+}
+
+/// The conflict recorded for `branch`, while its pull request is still open at the head that was
+/// read. A push moves the head and hides it; the next merge into the base reads it again.
+pub fn branch_conflict(store: &dyn Store, repo: &str, branch: &str) -> Option<MergeState> {
+    let state: MergeState = serde_json::from_str(
+        &store
+            .observation(repo, MERGE_STATE_KIND, branch)
+            .ok()??
+            .data,
+    )
+    .ok()?;
+    let pull: Value = serde_json::from_str(
+        &store
+            .observation(repo, "pull_request", &state.pull.to_string())
+            .ok()??
+            .data,
+    )
+    .ok()?;
+    (state.conflicting && pull["head_sha"] == state.head_sha.as_str()).then_some(state)
+}
+
+/// The unclaimed conflict note for each branch of Work that `session` of `principal` leads whose
+/// open pull request the last merge into its base left conflicting. Claimed once per Work and
+/// merge commit.
+pub fn conflict_notices(
+    store: &dyn Store,
+    principal: &Principal,
+    session: &str,
+) -> Vec<MergedNotice> {
+    let Ok(led) = store.session_led_work(&principal.token_id, session) else {
+        return Vec::new();
+    };
+    if led.iter().all(|item| item.branch_list().is_empty()) {
+        return Vec::new();
+    }
+    let Ok(Some(repo)) = super::sync::find_repository(
+        store,
+        &principal.owner.identity.host,
+        &principal.repository,
+        principal.repository_id,
+    ) else {
+        return Vec::new();
+    };
+    led.iter()
+        .flat_map(|item| {
+            item.branch_list()
+                .into_iter()
+                .filter_map(|branch| branch_conflict(store, &repo.id, branch))
+                .map(|state| (item.id.clone(), state))
+                .collect::<Vec<_>>()
+        })
+        .map(|(work, state)| MergedNotice {
+            audience: format!("conflict:{}", state.merge_commit_sha),
+            also: None,
+            line: conflict_line(&state),
+            work,
+        })
+        .filter(|notice| {
+            !store
+                .merge_prompt_claimed(&notice.work, &notice.audience)
+                .unwrap_or(true)
+        })
+        .collect()
+}
+
+/// The imperative note for a conflict. Numbers and a plain ref name only: a base the forge names
+/// with anything else reads as "its base branch".
+fn conflict_line(state: &MergeState) -> String {
+    let plain = !state.base.is_empty()
+        && state.base.len() <= 100
+        && state
+            .base
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"._/-".contains(&b));
+    let (name, remote) = if plain {
+        (state.base.as_str(), format!("origin/{}", state.base))
+    } else {
+        ("its base branch", "origin/<base>".to_owned())
+    };
+    let fetch = remote.strip_prefix("origin/").unwrap_or(&remote);
+    format!(
+        "AgentSCM: {name} moved: #{} merged and your branch now conflicts with {name}. Run `git fetch origin {fetch} && git merge {remote}`, resolve, re-run the checks, then push. Run `agentscm collisions` for the files.",
+        state.since_pull
+    )
 }
 
 /// The unclaimed notice for each unfinished Work that `session` of `principal` leads whose merged
@@ -1328,7 +1428,7 @@ pub fn lead_notices(
             };
             Some(MergedNotice {
                 work: item.id.clone(),
-                audience: "lead",
+                audience: "lead".into(),
                 also: None,
                 line: merged_line(
                     &item,
@@ -1380,7 +1480,7 @@ pub fn owner_start_notices(
             let leads = item.lead_token == principal.token_id && item.lead_session == session;
             Some(MergedNotice {
                 work: item.id.clone(),
-                audience: "owner",
+                audience: "owner".into(),
                 also: leads.then_some("lead"),
                 line: merged_line(&item, pull, issue, "; complete it or say what is left."),
             })
