@@ -7347,17 +7347,21 @@ mod tests {
             with_note(json!({}), "cursor", &event("postToolUse"), "n"),
             json!({"additional_context": "n"})
         );
-        let none = Path::new("/nonexistent");
-        let advisory = |name: &str| {
-            branch_advisory_at(
-                none,
-                "cursor",
-                &event(name),
-                &event(name),
-                none,
-                Instant::now(),
-            )
-        };
-        assert_eq!(advisory("preToolUse"), None);
+        // The branch advisory is Unix-only.
+        #[cfg(unix)]
+        {
+            let none = Path::new("/nonexistent");
+            let advisory = |name: &str| {
+                branch_advisory_at(
+                    none,
+                    "cursor",
+                    &event(name),
+                    &event(name),
+                    none,
+                    Instant::now(),
+                )
+            };
+            assert_eq!(advisory("preToolUse"), None);
+        }
     }
 }

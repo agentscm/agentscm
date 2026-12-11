@@ -4656,7 +4656,7 @@ async fn same_start_order(
                 .get(&item.id)
                 .is_some_and(|s| matches!(s.stage, WorkStage::Working | WorkStage::PullRequestOpen))
         };
-        let facts = |item: &WorkItem| crate::git_collisions::LandingFacts {
+        let facts = |item: &WorkItem| super::advice::LandingFacts {
             open_pull_request: stages
                 .get(&item.id)
                 .is_some_and(|s| s.stage == WorkStage::PullRequestOpen),

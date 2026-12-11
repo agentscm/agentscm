@@ -19,6 +19,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use crate::git_snapshot::Git;
+use crate::hub::advice::LandingFacts;
 use crate::hub::coordination::PickupState;
 use crate::hub::hook::OBSERVED_PATHS;
 use crate::{Error, Result};
@@ -425,53 +426,6 @@ fn merge_tree(git: &Git, a: &str, b: &str) -> Value {
                 "conflicted_paths": paths.iter().take(MAX_SHARED_PATHS).collect::<Vec<_>>()})
         }
         Err(error) => json!({"result": "error", "reason": error.to_string()}),
-    }
-}
-
-/// What decides which of two conflicting in-flight changes lands first. A fact the caller
-/// cannot see is `false` or `None`; it never guesses one.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct LandingFacts {
-    pub open_pull_request: bool,
-    /// Finished or handed over.
-    pub finished: bool,
-    /// Orders starts, earlier lower: the Hub's Work creation sequence, or locally the author
-    /// date of the branch's oldest commit.
-    pub started: Option<i64>,
-    /// Stable tie-break: Work id or branch name.
-    pub id: String,
-}
-
-impl LandingFacts {
-    /// The landing order rule (`docs/collisions.md#landing-order`): an open pull request lands
-    /// first, then finished or handed-over work, then the work that started first, then the
-    /// lower id. Lower keys land first.
-    fn key(&self) -> (bool, bool, i64, &str) {
-        (
-            !self.open_pull_request,
-            !self.finished,
-            self.started.unwrap_or(i64::MAX),
-            &self.id,
-        )
-    }
-
-    /// Of `self` and `other`: which lands first, which follows, and the rule step that decided.
-    pub fn first<'a>(&'a self, other: &'a Self) -> (&'a Self, &'a Self, &'static str) {
-        let (first, then) = if self.key() <= other.key() {
-            (self, other)
-        } else {
-            (other, self)
-        };
-        let why = if first.open_pull_request != then.open_pull_request {
-            "it has an open pull request"
-        } else if first.finished != then.finished {
-            "it is finished or handed over"
-        } else if first.started.is_some() && first.started != then.started {
-            "it started first"
-        } else {
-            "no known fact sets them apart, so the lower name goes first"
-        };
-        (first, then, why)
     }
 }
 
