@@ -6812,3 +6812,113 @@ fn setup_diff_leaves_other_servers_secrets_out() {
     let written = std::fs::read_to_string(&settings).unwrap();
     assert!(written.contains("sk-not-for-printing"), "{written}");
 }
+
+#[test]
+fn empty_native_json_config_is_treated_as_empty_object() {
+    let (hub, machine) = (Hub::start(), Machine::new());
+    let repo = machine.repo();
+    let token = hub.token_file(machine.home.path());
+    let mcp = machine.home.path().join(".gemini/config/mcp_config.json");
+    std::fs::create_dir_all(mcp.parent().unwrap()).unwrap();
+    std::fs::write(&mcp, "").unwrap();
+    let output = machine.run(
+        repo.path(),
+        &quick(
+            &hub.url,
+            &token,
+            &["--agent", "antigravity", "--no-collisions"],
+        ),
+    );
+    let said = ok(&output);
+    assert!(said.contains("Done: Antigravity set up"), "{said}");
+    assert!(
+        last_line(&output).starts_with("Live warnings: on (hub "),
+        "{}",
+        last_line(&output)
+    );
+    let written: Value = serde_json::from_str(&std::fs::read_to_string(&mcp).unwrap()).unwrap();
+    assert!(written["mcpServers"]["agentscm"].is_object(), "{written}");
+}
+
+#[test]
+fn one_broken_agent_does_not_block_other_agents_or_report_live_warnings_off() {
+    let (hub, machine) = (Hub::start(), Machine::new().with_claude());
+    let repo = machine.repo();
+    let token = hub.token_file(machine.home.path());
+    let mcp = machine.home.path().join(".gemini/config/mcp_config.json");
+    std::fs::create_dir_all(mcp.parent().unwrap()).unwrap();
+    std::fs::write(&mcp, "{not valid json").unwrap();
+    let output = machine.run(
+        repo.path(),
+        &quick(
+            &hub.url,
+            &token,
+            &[
+                "--agent",
+                "claude",
+                "--agent",
+                "antigravity",
+                "--no-collisions",
+            ],
+        ),
+    );
+    let said = ok(&output);
+    assert!(
+        said.contains("Done: Claude Code set up for all your projects"),
+        "{said}"
+    );
+    assert!(said.contains("Antigravity wasn't set up:"), "{said}");
+    assert!(
+        !said.contains("This checkout isn't connected yet:"),
+        "{said}"
+    );
+    assert!(
+        last_line(&output).starts_with("Live warnings: on (hub "),
+        "{}",
+        last_line(&output)
+    );
+    assert_eq!(machine.connections().len(), 1);
+}
+
+#[test]
+fn failed_hub_switch_does_not_claim_live_warnings_on_for_the_old_repo_connection() {
+    let (old_hub, machine) = (Hub::start(), Machine::new().with_claude());
+    let new_hub = Hub::start();
+    let repo = machine.repo();
+    let old_token = old_hub.token_file(machine.home.path());
+    ok(&machine.run(
+        repo.path(),
+        &quick(&old_hub.url, &old_token, &["--no-collisions"]),
+    ));
+    // Saved expired session on the new Hub so switching hubs fails checkout connect while
+    // leaving the old Hub's connection on disk.
+    let session = machine.config().join("hub-session.json");
+    std::fs::write(
+        &session,
+        json!({"hub": new_hub.url, "session": "expired", "expires_at": unix_now() + 3600})
+            .to_string(),
+    )
+    .unwrap();
+    std::fs::set_permissions(&session, std::fs::Permissions::from_mode(0o600)).unwrap();
+
+    let output = machine.run(
+        repo.path(),
+        &[
+            "quickstart",
+            "--yes",
+            "--hub-url",
+            &new_hub.url,
+            "--no-collisions",
+        ],
+    );
+    let said = ok(&output);
+    assert!(
+        said.contains("This checkout isn't connected yet:"),
+        "{said}"
+    );
+    assert!(
+        last_line(&output).contains("each connects when an agent starts in it"),
+        "{}",
+        last_line(&output)
+    );
+}

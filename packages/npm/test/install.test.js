@@ -4,7 +4,7 @@ const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
-const { NOTICE_TEXT, announces, targetFor, assetNameFor, installNames, urlFor, launchArgs, verifiedInstallEnv, parseSums, matches, localSums, ghVerifyArgs, provenanceGap, checkProvenance, provenanceLine } = require('../lib/install.js');
+const { NOTICE_TEXT, noticeText, telemetryEnabled, announces, targetFor, assetNameFor, installNames, urlFor, launchArgs, verifiedInstallEnv, parseSums, matches, localSums, ghVerifyArgs, provenanceGap, checkProvenance, provenanceLine } = require('../lib/install.js');
 
 const fixtures = path.join(__dirname, 'fixtures');
 const sums = fs.readFileSync(path.join(fixtures, 'SHA256SUMS'), 'utf8');
@@ -217,4 +217,31 @@ test('the notice and provenance line appear when installing, never before help, 
   assert.equal(announces(['--help'], true, false), false);
   assert.equal(announces(['-h'], true, false), false);
   assert.equal(announces(['hub'], false, true), true);
+});
+
+test('notice omits the telemetry-off sentence when telemetry preference is already on', () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'agentscm-telemetry-'));
+  const cfg = path.join(dir, 'agentscm');
+  const file = path.join(cfg, 'telemetry.json');
+  try {
+    const env = { XDG_CONFIG_HOME: dir };
+    assert.equal(telemetryEnabled(env, dir), false);
+    assert.equal(noticeText(env, dir), NOTICE_TEXT);
+
+    fs.mkdirSync(cfg, { recursive: true });
+    fs.writeFileSync(file, JSON.stringify({ schema: 1, preference: 'off' }));
+    assert.equal(telemetryEnabled(env, dir), false);
+    assert.equal(noticeText(env, dir), NOTICE_TEXT);
+
+    fs.writeFileSync(file, JSON.stringify({ schema: 1, preference: 'on' }));
+    assert.equal(telemetryEnabled(env, dir), true);
+    assert.doesNotMatch(noticeText(env, dir), /Usage reporting is off/);
+    assert.match(noticeText(env, dir), /downloads the release binary/);
+
+    fs.writeFileSync(file, '{not-json');
+    assert.equal(telemetryEnabled(env, dir), false);
+    assert.equal(noticeText(env, dir), NOTICE_TEXT);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
 });

@@ -11,7 +11,24 @@ const BINARY_MAX = 200 * 1024 * 1024;
 const VERIFY_OUTPUT_MAX = 1024 * 1024;
 const BUDGET_MS = 600_000; // overall, for both downloads
 
-const NOTICE_TEXT = `npx agentscm downloads the release binary from GitHub Releases and checks its SHA-256 checksum before it runs; no install scripts. Usage reporting is off until you run \`agentscm telemetry on\`.`;
+const BASE_NOTICE_TEXT = 'npx agentscm downloads the release binary from GitHub Releases and checks its SHA-256 checksum before it runs; no install scripts.';
+const NOTICE_TEXT = `${BASE_NOTICE_TEXT} Usage reporting is off until you run \`agentscm telemetry on\`.`;
+const TELEMETRY_MAX = 128 * 1024;
+
+function telemetryEnabled(env = process.env, home = os.homedir()) {
+  const configRoot = env.XDG_CONFIG_HOME || path.join(env.HOME || env.USERPROFILE || home, '.config');
+  const file = path.join(configRoot, 'agentscm', 'telemetry.json');
+  try {
+    const stat = fs.statSync(file);
+    if (!stat.isFile() || stat.size > TELEMETRY_MAX) return false;
+    return JSON.parse(fs.readFileSync(file, 'utf8'))?.preference === 'on';
+  } catch {
+    return false;
+  }
+}
+
+const noticeText = (env = process.env, home = os.homedir()) =>
+  telemetryEnabled(env, home) ? BASE_NOTICE_TEXT : NOTICE_TEXT;
 
 const TARGETS = {
   'linux/x64': 'x86_64-unknown-linux-musl',
@@ -162,7 +179,7 @@ async function main(args) {
   const dir = path.join(os.homedir(), '.agentscm', 'bin');
   const binary = path.join(dir, names.versioned);
   const announce = announces(args, !fs.existsSync(binary), verboseInstall());
-  if (announce) console.log(NOTICE_TEXT);
+  if (announce) console.log(noticeText());
   const signal = AbortSignal.timeout(BUDGET_MS);
   const gap = provenanceGap(); // checked once: `gh auth status` goes over the network
   if (gap && process.env.AGENTSCM_REQUIRE_PROVENANCE === '1') throw new Error(`AGENTSCM_REQUIRE_PROVENANCE=1 but ${gap}`);
@@ -235,4 +252,4 @@ async function main(args) {
   return r.status ?? 128 + (os.constants.signals[r.signal] ?? 0);
 }
 
-module.exports = { NOTICE_TEXT, announces, targetFor, assetNameFor, installNames, urlFor, launchArgs, verifiedInstallEnv, parseSums, sha256File, matches, localSums, ghVerifyArgs, provenanceGap, checkProvenance, provenanceLine, main };
+module.exports = { NOTICE_TEXT, noticeText, telemetryEnabled, announces, targetFor, assetNameFor, installNames, urlFor, launchArgs, verifiedInstallEnv, parseSums, sha256File, matches, localSums, ghVerifyArgs, provenanceGap, checkProvenance, provenanceLine, main };

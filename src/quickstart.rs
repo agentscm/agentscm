@@ -366,6 +366,17 @@ struct Live {
 }
 
 impl Live {
+    fn has_installed(&self) -> bool {
+        #[cfg(unix)]
+        {
+            !self.installed.is_empty()
+        }
+        #[cfg(not(unix))]
+        {
+            false
+        }
+    }
+
     /// The last line of every run; `cli` is the program to run again (see `cli_command`).
     fn line(&self, cli: &str) -> String {
         let off = |reason: &str, todo: &str| format!("Live warnings: off — {reason} ({todo})");
@@ -414,7 +425,7 @@ impl Live {
                 "this checkout isn't connected to the hub",
                 &format!("run `{cli} quickstart` again, or pass `--agent-token-file`"),
             ),
-            (Some(_), Some(_)) if self.agents.is_empty() => off(
+            (Some(_), Some(_)) if self.agents.is_empty() && !self.has_installed() => off(
                 "no coding agent was set up",
                 &format!("run `{cli} quickstart --agent claude`"),
             ),
@@ -708,10 +719,11 @@ async fn resident_stage(cx: &mut Cx<'_>) -> bool {
     match result {
         Ok(changed) => changed,
         Err(error) => {
+            let why = short(&error);
             println!(
-                "Native maintenance setup did not finish: {error}. Program and recovery state were retained; run `agentscm client service status` before retrying setup."
+                "Native maintenance setup did not finish: {why}. Program and recovery state were retained; run `agentscm client service status` before retrying setup."
             );
-            cx.failure = Some(format!("native maintenance setup did not finish: {error}"));
+            cx.failure = Some(format!("native maintenance setup did not finish: {why}"));
             false
         }
     }
@@ -1268,10 +1280,22 @@ async fn agents_stage(cx: &mut Cx<'_>) {
     };
     let _ = cx.manifest.save();
     println!("Setting up {names} for all your projects…");
-    if let Some(root) = &root {
-        connect_checkout(cx, &agents, &hub, root.clone(), &program).await;
-    }
+    let mut ready = Vec::new();
     for agent in &agents {
+        if let Some(root) = &root
+            && let Err(error) = crate::client_setup::preflight(*agent, root, &program, Scope::User)
+        {
+            cx.live.failed.push((*agent, short(&error)));
+            continue;
+        }
+        ready.push(*agent);
+    }
+    if let Some(root) = &root
+        && !ready.is_empty()
+    {
+        connect_checkout(cx, &ready, &hub, root.clone(), &program).await;
+    }
+    for agent in &ready {
         if cx.live.agents.iter().any(|name| name == agent.name()) {
             cx.live.installed.push(*agent);
             continue;
@@ -1344,18 +1368,31 @@ async fn connect_checkout(
     let result = crate::client_cli::setup(&scoped, args, root, program, Some(&wait), false).await;
     // Uninstall undoes only a connection this run made (also when a later step failed), not one
     // it found and kept, such as a manual `client setup`.
-    if let Some(connection) = checkout_connection(&cx.found) {
+    let current = checkout_connection(&cx.found);
+    let same_hub = current
+        .as_ref()
+        .is_some_and(|connection| connection.hub == hub);
+    if let Some(connection) = current {
         let created = existing.as_ref().is_none_or(|before| {
             before.hub != connection.hub || before.token_file != connection.token_file
         });
         if created && !cx.manifest.clients.contains(&connection.root) {
             cx.manifest.clients.push(connection.root.clone());
         }
-        cx.live.repo = Some(connection.repo.clone());
-        cx.live.agents = connection.agents.clone();
+        if same_hub {
+            cx.live.repo = Some(connection.repo);
+            cx.live.agents = connection.agents;
+        }
     }
     if let Err(error) = result {
-        println!("This checkout isn't connected yet: {}.", short(&error));
+        if same_hub {
+            println!(
+                "Couldn't refresh this checkout's connection: {}.",
+                short(&error)
+            );
+        } else {
+            println!("This checkout isn't connected yet: {}.", short(&error));
+        }
         cx.live.agents.clear();
         cx.live.checkout_status = CheckoutStatus::Skipped;
     } else {
@@ -1369,7 +1406,23 @@ async fn connect_checkout(
 fn init_stage(cx: &mut Cx<'_>) {
     if !cx.args.init {
         if let Some(root) = &cx.found.repo_root {
-            let stale = crate::init_cli::instructions_state(root, &cx.live.agents);
+            let active_agents: Vec<String> = if !cx.live.agents.is_empty() {
+                cx.live.agents.clone()
+            } else {
+                #[cfg(unix)]
+                {
+                    cx.live
+                        .installed
+                        .iter()
+                        .map(|agent| agent.name().to_owned())
+                        .collect()
+                }
+                #[cfg(not(unix))]
+                {
+                    Vec::new()
+                }
+            };
+            let stale = crate::init_cli::instructions_state(root, &active_agents);
             if !stale.is_empty() {
                 println!(
                     "This checkout's agent instructions are not current ({}). Run `agentscm init-repo` to preview and write them.",
@@ -2024,3 +2077,7 @@ mod tests {
         );
     }
 }
+
+#[cfg(all(test, unix))]
+#[path = "quickstart_test.rs"]
+mod status_tests;

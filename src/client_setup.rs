@@ -799,8 +799,12 @@ fn edited_json(
     edit: impl FnOnce(&mut Value) -> Result<()>,
 ) -> Result<String> {
     let mut value = match before {
-        Some(text) => serde_json::from_str(text).map_err(|_| invalid("native configuration is not strict JSON; use the client's editor to migrate it first"))?,
-        None => json!({}),
+        Some(text) if !text.trim().is_empty() => serde_json::from_str(text).map_err(|_| {
+            invalid(
+                "native configuration is not strict JSON; use the client's editor to migrate it first",
+            )
+        })?,
+        _ => json!({}),
     };
     edit(&mut value)?;
     Ok(serde_json::to_string_pretty(&value)? + "\n")
@@ -1015,6 +1019,9 @@ fn check_table_hooks(table: &CommandHooks, folder: &Path) -> Result<()> {
     let Some(text) = read(&path)? else {
         return Ok(());
     };
+    if text.trim().is_empty() {
+        return Ok(());
+    }
     let value: Value = serde_json::from_str(&text).map_err(|_| {
         invalid(&format!(
             "{}: not strict JSON; review it before setup",
@@ -1058,6 +1065,7 @@ fn check_other_hooks(agent: Agent, root: &Path, scope: Scope) -> Result<()> {
     }
     if agent == Agent::Copilot
         && let Some(text) = read(&local_path(root, ".mcp.json")?)?
+        && !text.trim().is_empty()
     {
         let value: Value = serde_json::from_str(&text).map_err(|_| {
             invalid("workspace MCP configuration is not strict JSON; review it before setup")
@@ -1150,7 +1158,9 @@ fn check_other_hooks(agent: Agent, root: &Path, scope: Scope) -> Result<()> {
         _ => Vec::new(),
     };
     for (path, allow_owned) in paths {
-        if let Some(text) = read(&path)? {
+        if let Some(text) = read(&path)?
+            && !text.trim().is_empty()
+        {
             let value: Value = serde_json::from_str(&text).map_err(|_| {
                 invalid(
                     "another native hook configuration is not strict JSON; review it before setup",
@@ -2024,6 +2034,9 @@ fn without_setup(name: &str, text: &str, args: &Value, form: Form) -> Result<Opt
             _ => return Ok(None),
         }
     } else {
+        if text.trim().is_empty() {
+            return Ok(None);
+        }
         let value =
             without_ours(text, args, form).map_err(|error| invalid(&format!("{name}: {error}")))?;
         if serde_json::from_str::<Value>(text).ok().as_ref() == Some(&value) {

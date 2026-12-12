@@ -18,6 +18,8 @@ use crate::quickstart::manifest::{acquire_lease, sha_hex};
 
 const SCHEMA: u8 = 1;
 const RECORD_LIMIT: u64 = 32 * 1024;
+#[cfg(unix)]
+const PRIVATE_FILE_RETRIES: usize = 5;
 const START_WAIT: Duration = Duration::from_secs(10);
 const CONTROL_WAIT: Duration = Duration::from_secs(10);
 const LABEL_PREFIX: &str = "dev.agentscm.client.";
@@ -232,7 +234,14 @@ fn directory(path: &Path, private: bool) -> Result<()> {
     Ok(())
 }
 
-fn private_file(path: &Path, create: bool) -> Result<Option<File>> {
+fn error_detail(error: &Error) -> String {
+    match error {
+        Error::Invalid(message) => message.clone(),
+        other => other.to_string(),
+    }
+}
+
+fn open_bounded_file(path: &Path, create: bool) -> Result<Option<(File, std::fs::Metadata)>> {
     let mut options = OpenOptions::new();
     options
         .read(true)
@@ -255,18 +264,35 @@ fn private_file(path: &Path, create: bool) -> Result<Option<File>> {
     if !metadata.is_file() || metadata.len() > RECORD_LIMIT {
         return Err(invalid("resident record is not a bounded regular file"));
     }
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::MetadataExt;
+    Ok(Some((file, metadata)))
+}
+
+#[cfg(unix)]
+fn private_file(path: &Path, create: bool) -> Result<Option<File>> {
+    use std::os::unix::fs::MetadataExt;
+    for _ in 0..PRIVATE_FILE_RETRIES {
+        let Some((file, metadata)) = open_bounded_file(path, create)? else {
+            return Ok(None);
+        };
         // SAFETY: geteuid has no preconditions.
         if metadata.uid() != unsafe { libc::geteuid() }
             || metadata.mode() & 0o077 != 0
-            || metadata.nlink() != 1
+            || metadata.nlink() > 1
         {
             return Err(invalid("resident record permissions or ownership changed"));
         }
+        // An atomic rename or unlink between open() and fstat() drops nlink to 0; reopen.
+        if metadata.nlink() == 0 {
+            continue;
+        }
+        return Ok(Some(file));
     }
-    Ok(Some(file))
+    Err(invalid("resident record was replaced while reading"))
+}
+
+#[cfg(not(unix))]
+fn private_file(path: &Path, create: bool) -> Result<Option<File>> {
+    Ok(open_bounded_file(path, create)?.map(|(file, _)| file))
 }
 
 pub(crate) fn read<T: for<'de> Deserialize<'de>>(path: &Path) -> Result<Option<T>> {
@@ -865,12 +891,14 @@ async fn apply_handoff(
     }
     .await;
     if let Err(cause) = install {
+        let cause = error_detail(&cause);
         return match recover(paths).await {
             Ok(()) => Err(Error::Invalid(format!(
                 "{cause}; previous resident state restored"
             ))),
             Err(recovery) => Err(Error::Invalid(format!(
-                "{cause}; resident rollback incomplete: {recovery}"
+                "{cause}; resident rollback incomplete: {}",
+                error_detail(&recovery)
             ))),
         };
     }
@@ -1609,3 +1637,7 @@ mod tests {
         }
     }
 }
+
+#[cfg(all(test, unix))]
+#[path = "client_service_test.rs"]
+mod race_tests;
