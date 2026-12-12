@@ -927,7 +927,10 @@ async fn coordinate(
     let seen = observed.lock().ok().and_then(|slot| slot.clone());
     let line = match seen {
         Some(seen) if hub_failed => unreported_observation(&seen, Unreported::HubFailed),
-        Some(seen) if !has_context(&reply) => {
+        Some(seen)
+            if !(has_context(&reply)
+                || (silent_hook_mode() && is_silent_clean_observation(&seen))) =>
+        {
             unreported_observation(&seen, Unreported::Unacknowledged)
         }
         // The deadline passed before the observation finished; a Hub timeout on a shell call's
@@ -1042,6 +1045,14 @@ fn silent_hook_mode() -> bool {
     std::env::var("AGENTSCM_HOOK_MODE")
         .ok()
         .is_some_and(|value| value.trim().eq_ignore_ascii_case("silent"))
+}
+
+fn is_silent_clean_observation(seen: &Value) -> bool {
+    seen["outcome"].as_str() == Some("changed")
+        && seen["truncated"].as_bool() == Some(false)
+        && seen["paths"].as_array().is_some_and(|paths| {
+            !paths.is_empty() && paths.len() <= agentscm::hub::session::MAX_SESSION_PATHS
+        })
 }
 
 /// Fast, cross-platform Git branch lookup without spawning a subprocess.
@@ -7497,3 +7508,7 @@ mod tests {
         assert_eq!(read_git_branch(&wt).as_deref(), Some("fix/worktree"));
     }
 }
+
+#[cfg(test)]
+#[path = "hook_cli_silent_test.rs"]
+mod silent_test;

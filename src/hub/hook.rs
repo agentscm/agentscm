@@ -2499,24 +2499,34 @@ impl Call {
                     || !advice.touched.live_hold_ids.is_empty()
                     || !advice.touched.stale_work_ids.is_empty();
                 if applied {
-                    // The line that asks for Work comes right after the account of the change, so
-                    // that cutting a long reply to fit never drops it.
-                    let mut lead = observed.clone();
-                    if !self.silent_mode
-                        && coverage.item.is_none()
-                        && !holdable.is_empty()
-                        && !applied_blocked
-                        && has_mcp
-                    {
-                        lead = format!("{lead}\n{}", self.applied_undeclared(&holdable));
-                    }
-                    outcome.text = if outcome.text.is_empty() {
-                        lead
-                    } else {
-                        format!("{lead}\n{}", outcome.text)
-                    };
-                    if outcome.status == "clean" {
-                        outcome.status = "fyi";
+                    let silent_clean = self.silent_mode
+                        && matches!(
+                            &self.observed,
+                            Some(Observed::Changed { paths, truncated: false })
+                                if paths.len() <= super::session::MAX_SESSION_PATHS
+                        )
+                        && outcome.text.is_empty()
+                        && !applied_blocked;
+                    if !silent_clean {
+                        // The line that asks for Work comes right after the account of the change, so
+                        // that cutting a long reply to fit never drops it.
+                        let mut lead = observed.clone();
+                        if !self.silent_mode
+                            && coverage.item.is_none()
+                            && !holdable.is_empty()
+                            && !applied_blocked
+                            && has_mcp
+                        {
+                            lead = format!("{lead}\n{}", self.applied_undeclared(&holdable));
+                        }
+                        outcome.text = if outcome.text.is_empty() {
+                            lead
+                        } else {
+                            format!("{lead}\n{}", outcome.text)
+                        };
+                        if outcome.status == "clean" {
+                            outcome.status = "fyi";
+                        }
                     }
                 }
                 // For files a shell call already changed nothing can be refused, so the session is

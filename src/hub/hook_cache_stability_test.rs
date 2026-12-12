@@ -220,3 +220,129 @@ async fn silent_session_start_is_byte_stable_with_overlaps_and_open_coordination
         "open coordination request must be delivered at turn tail: {prompt}"
     );
 }
+
+#[tokio::test]
+async fn silent_shell_observed_edits_stay_silent_when_clean_and_warn_on_overlap_or_unknown() {
+    let (_dir, state, url, tok_a, _tok_b_id, tok_b, client) = spawn_test_hub().await;
+
+    // 1. Clean shell-observed edit in silent mode auto-starts Work and stays silent ({}).
+    let (_, clean_shell) = post_silent(
+        &client,
+        &url,
+        &tok_a,
+        "feat/alice-shell",
+        json!({
+            "hook_event_name": "PostToolUse",
+            "session_id": "alice-shell-1",
+            "tool_name": "Bash",
+            "tool_input": {"command": "echo hi > src/shell.rs"},
+            "observed": {
+                "outcome": "changed",
+                "paths": ["src/shell.rs"],
+                "truncated": false
+            }
+        }),
+    )
+    .await;
+    assert_eq!(
+        clean_shell,
+        json!({}),
+        "clean shell-observed edit in silent mode must return {{}}, got: {clean_shell}"
+    );
+    let overview = state
+        .store
+        .work_overview(
+            &_tok_b_id,
+            &super::super::work::WorkOverviewQuery::default(),
+            unix_now(),
+        )
+        .unwrap();
+    assert!(
+        overview.current.iter().any(|item| {
+            item.branch.as_deref() == Some("feat/alice-shell")
+                && item.scope.iter().any(|p| p == "src/shell.rs")
+        }),
+        "clean silent shell edit must auto-start Work covering src/shell.rs: {:?}",
+        overview.current
+    );
+
+    // 2. Peer B editing the same file via shell receives an advisory overlap notice.
+    let (_, peer_shell) = post_silent(
+        &client,
+        &url,
+        &tok_b,
+        "feat/bob-shell",
+        json!({
+            "hook_event_name": "PostToolUse",
+            "session_id": "bob-shell-1",
+            "tool_name": "Bash",
+            "tool_input": {"command": "echo yo > src/shell.rs"},
+            "observed": {
+                "outcome": "changed",
+                "paths": ["src/shell.rs"],
+                "truncated": false
+            }
+        }),
+    )
+    .await;
+    assert!(
+        peer_shell
+            .pointer("/hookSpecificOutput/additionalContext")
+            .and_then(Value::as_str)
+            .is_some_and(|ctx| ctx.contains("src/shell.rs")),
+        "peer-overlapping shell edit must still emit overlap advisory: {peer_shell}"
+    );
+
+    // 3. Truncated shell observation in silent mode still surfaces incomplete observation notice.
+    let (_, truncated_shell) = post_silent(
+        &client,
+        &url,
+        &tok_a,
+        "feat/alice-shell",
+        json!({
+            "hook_event_name": "PostToolUse",
+            "session_id": "alice-shell-1",
+            "tool_name": "Bash",
+            "tool_input": {"command": "touch many"},
+            "observed": {
+                "outcome": "changed",
+                "paths": ["src/other.rs"],
+                "truncated": true
+            }
+        }),
+    )
+    .await;
+    assert!(
+        truncated_shell
+            .pointer("/hookSpecificOutput/additionalContext")
+            .and_then(Value::as_str)
+            .is_some_and(|ctx| ctx.contains("and more")),
+        "truncated shell observation must not be silenced: {truncated_shell}"
+    );
+
+    // 4. Unknown shell observation in silent mode still surfaces the unknown warning.
+    let (_, unknown_shell) = post_silent(
+        &client,
+        &url,
+        &tok_a,
+        "feat/alice-shell",
+        json!({
+            "hook_event_name": "PostToolUse",
+            "session_id": "alice-shell-1",
+            "tool_name": "Bash",
+            "tool_input": {"command": "sleep 1 &"},
+            "observed": {
+                "outcome": "unknown",
+                "reason": "background"
+            }
+        }),
+    )
+    .await;
+    assert!(
+        unknown_shell
+            .pointer("/hookSpecificOutput/additionalContext")
+            .and_then(Value::as_str)
+            .is_some_and(|ctx| ctx.contains("cannot observe")),
+        "unknown shell observation must still emit warning in silent mode: {unknown_shell}"
+    );
+}
