@@ -139,7 +139,8 @@ function render(d) {
     proof: `About ${[...new Set(es.map((e) => byId[e.work_id]?.title).filter(Boolean))].map((t) => `“${esc(t)}”`).join(', ') || 'other work in this repository'}.`, files: [] })
   acts.sort((x, y) => y.at - x.at || y.seq - x.seq)
   const plural = (n, one, many = `${one}s`) => `${n} ${n === 1 ? one : many}`
-  const heads = (told.observed ?? overlaps.length) + notices.length, picks = picked.length, catchups = Object.keys(ctx).length
+  // The Hub can count fewer heads-ups than the shared files listed below; the figure never reads lower than its own rows.
+  const heads = Math.max(told.observed ?? 0, overlaps.length) + notices.length, picks = picked.length, catchups = Object.keys(ctx).length
   const stepped = heads + picks + catchups + requests.length + dup, mins = heads * MINUTES.headsup + picks * MINUTES.pickup
   const first = works.length ? Math.min(...works.map((w) => w.created_at)) : null
 
@@ -277,7 +278,8 @@ function show(id, focus) {
   if (id === 'now' && last?.overlaps) join(last.overlaps)
   if (id === 'tamed' && last && !counted && !matchMedia('(prefers-reduced-motion: reduce)').matches) { counted = true
     for (const n of document.querySelectorAll('.figures .n')) { const t = n.firstChild, to = Number(t.nodeValue), t0 = performance.now()
-      const step = (now) => { const k = Math.min(1, (now - t0) / 900); t.nodeValue = Math.round(to * (1 - (1 - k) ** 3)); if (k < 1) requestAnimationFrame(step) }; requestAnimationFrame(step) } }
+      const step = (now) => { const k = Math.min(1, (now - t0) / 900); t.nodeValue = Math.round(to * (1 - (1 - k) ** 3)); if (k < 1) requestAnimationFrame(step) }; requestAnimationFrame(step)
+      setTimeout(() => { t.nodeValue = to }, 1000) } } // a hidden tab pauses the frames; the figure must still end on its real value
 }
 $('tabs').innerHTML = TABS.map(([id, label, icon]) => `<button type="button" role="tab" id="t-${id}" aria-controls="p-${id}"><i class="bi bi-${icon}" aria-hidden="true"></i>${label}<b>0</b></button>`).join('')
 $('tabs').addEventListener('click', (e) => { const b = e.target.closest('[role=tab]'); if (b) show(b.id.slice(2)) })
