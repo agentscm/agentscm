@@ -531,10 +531,12 @@ fn killed_cli_leaves_durable_unknown_attempt_and_replay_does_not_launch() {
         .spawn()
         .unwrap();
     let deadline = Instant::now() + Duration::from_secs(10);
-    while !marker.exists() && Instant::now() < deadline {
+    // The shell creates the marker before `echo` writes the PID: wait for the whole line.
+    let written = || fs::read_to_string(&marker).is_ok_and(|pid| pid.ends_with('\n'));
+    while !written() && Instant::now() < deadline {
         std::thread::sleep(Duration::from_millis(10));
     }
-    let started = marker.exists();
+    let started = written();
     child.kill().unwrap();
     child.wait().unwrap();
     assert!(started, "explicit command did not reach fixture marker");
