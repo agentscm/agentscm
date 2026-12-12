@@ -182,3 +182,45 @@ fn drain_delivery_triggers_upkeep_automatically_when_spool_passes_upkeep_thresho
         server.abort();
     });
 }
+
+/// Hook and MCP proofs of one start race on the same cursor; losing that race is not a failure (#969).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn concurrent_native_start_proofs_all_succeed() {
+    let temp = tempfile::tempdir().unwrap();
+    let source = temp.path().join("source.jsonl");
+    let association = crate::client_session::CaptureAssociation {
+        session: "11111111-1111-4111-8111-111111111111".into(),
+        harness: AgentHarnessV1::Codex,
+        hub: "https://hub.example".into(),
+        repo: "acme/widgets".into(),
+        checkout: temp.path().to_path_buf(),
+        work_id: format!("wrk_{}", "1".repeat(32)),
+        generation: 1,
+        native_start_verified: true,
+    };
+    let header = json!({"type":"session_meta", "ordinal":0,
+        "payload":{"id":association.session,"subagent_history_start_ordinal":0}});
+    let start = json!({"type":"event_msg", "ordinal":1,
+        "payload":{"type":"item_completed", "thread_id":association.session,
+            "item":{"type":"McpToolCall","id":"start-1","server":"agentscm","tool":"agentscm_start",
+                "status":"completed","arguments":{"session":association.session},
+                "result":{"isError":false,"structuredContent":{"claim_acquired":true,
+                    "work":{"item":{"id":association.work_id,"generation":1,"repository":association.repo}}}}}}});
+    fs::write(&source, format!("{header}\n{start}\n")).unwrap();
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    let proofs: Vec<_> = (0..16)
+        .map(|_| {
+            let (association, source, config) = (
+                association.clone(),
+                source.clone(),
+                temp.path().to_path_buf(),
+            );
+            tokio::spawn(async move {
+                super::native_start_proven(&config, &association, &source, deadline).await
+            })
+        })
+        .collect();
+    for proof in proofs {
+        assert!(proof.await.unwrap());
+    }
+}

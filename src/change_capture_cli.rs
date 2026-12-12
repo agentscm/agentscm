@@ -456,6 +456,8 @@ async fn native_start_proven(
                 if !report.complete
                     && report.records > 0
                     && tokio::time::Instant::now() < deadline => {}
+            // Another proof of this start advanced the cursor first: re-read it.
+            Ok(Ok(Err(CaptureError::Conflict(_)))) if tokio::time::Instant::now() < deadline => {}
             _ => return false,
         }
     }

@@ -1042,6 +1042,8 @@ mod tests {
                 "-c",
                 "commit.gpgsign=false",
                 "-c",
+                "core.autocrlf=false",
+                "-c",
                 "core.hooksPath=/dev/null",
                 "-c",
                 "user.name=Synthetic User",
