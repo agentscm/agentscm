@@ -16,6 +16,11 @@ pub const MAX_PUBLICATIONS: usize = 16;
 pub const MAX_INSIGHT_PAGE: usize = 20;
 /// Bounds both individual values and the sums of a bounded work report within JSON's exact integers.
 pub const MAX_MEASUREMENT: i64 = 1_000_000_000_000;
+/// Maximum age of a newly ingested usage observation's `occurred_at` relative to server time.
+/// Already-committed observations remain idempotent replays regardless of age.
+pub const MAX_REPLAY_WINDOW_SECS: i64 = 7 * 86_400;
+/// Clock-skew tolerance for future `occurred_at` timestamps on newly ingested observations.
+pub const MAX_FUTURE_SKEW_SECS: i64 = 300;
 
 /// Explicit, per-request opt-in to best-effort completion observations.
 pub const COMPLETION_HEADER: &str = "x-agentscm-completion-reporting";
@@ -66,6 +71,9 @@ pub(crate) fn record_completion(
             output_tokens: None,
             cache_read_input_tokens: None,
             cache_creation_input_tokens: None,
+            cache_creation_5m_input_tokens: None,
+            cache_creation_1h_input_tokens: None,
+            occurred_at: None,
             action_id: None,
             attempt_id: None,
             provider_request_id: None,
@@ -75,6 +83,62 @@ pub(crate) fn record_completion(
         },
         now,
     )
+}
+
+/// Whether a provider's raw `input_tokens` includes cached input tokens or reports disjoint buckets.
+#[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum CacheAccountingMode {
+    /// Raw `input_tokens` includes `cache_read_input_tokens` (e.g., OpenAI, Codex, Google/Gemini).
+    InclusiveCache,
+    /// Raw `input_tokens` excludes `cache_read_input_tokens` and `cache_creation_input_tokens` (e.g., Anthropic/Claude).
+    DisjointCache,
+}
+
+/// Explicit per-provider cache-token accounting semantics table.
+/// Returns `None` when the provider and model are unknown so callers never guess.
+pub fn provider_cache_accounting(provider: &str, model: &str) -> Option<CacheAccountingMode> {
+    let provider = provider.trim().to_ascii_lowercase();
+    match provider.as_str() {
+        "anthropic" | "claude" => return Some(CacheAccountingMode::DisjointCache),
+        "openai" | "codex" | "google" | "gemini" | "google_vertex" | "vertex" | "deepseek" => {
+            return Some(CacheAccountingMode::InclusiveCache);
+        }
+        _ => {}
+    }
+    let model = model.trim().to_ascii_lowercase();
+    if model.starts_with("claude") || model.contains("anthropic.claude") {
+        Some(CacheAccountingMode::DisjointCache)
+    } else if model.starts_with("gpt-")
+        || model.starts_with("o1")
+        || model.starts_with("o3")
+        || model.starts_with("o4")
+        || model.starts_with("codex")
+        || model.starts_with("gemini")
+    {
+        Some(CacheAccountingMode::InclusiveCache)
+    } else {
+        None
+    }
+}
+
+/// Normalizes a provider's raw `input_tokens` to uncached (disjoint) input tokens.
+/// - `DisjointCache`: returns `input_tokens` unchanged.
+/// - `InclusiveCache`: requires both `input_tokens` and `cache_read_input_tokens` to be known
+///   and consistent (`input_tokens >= cache_read_input_tokens`), returning `input_tokens - cache_read_input_tokens`
+///   (so cached-only turns yield `Some(0)` and partial/error turns with missing cache counts yield `None`).
+pub fn normalize_uncached_input(
+    mode: CacheAccountingMode,
+    input_tokens: Option<i64>,
+    cache_read_input_tokens: Option<i64>,
+) -> Option<i64> {
+    match mode {
+        CacheAccountingMode::DisjointCache => input_tokens,
+        CacheAccountingMode::InclusiveCache => input_tokens
+            .zip(cache_read_input_tokens)
+            .and_then(|(input, cached)| input.checked_sub(cached))
+            .filter(|uncached| *uncached >= 0),
+    }
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq, PartialOrd, Ord)]
@@ -144,12 +208,20 @@ pub struct UsageRecord {
     pub model: String,
     pub usage_basis: UsageBasis,
     pub source_commit: Option<String>,
+    /// Uncached (disjoint) input tokens.
     pub input_tokens: Option<i64>,
     pub output_tokens: Option<i64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cache_read_input_tokens: Option<i64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cache_creation_input_tokens: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cache_creation_5m_input_tokens: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cache_creation_1h_input_tokens: Option<i64>,
+    /// Unix epoch seconds when the underlying model turn occurred (for occurrence-day attribution).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub occurred_at: Option<i64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub action_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -187,6 +259,9 @@ impl UsageRecord {
                 "source_commit must be a full lowercase Git object ID",
             ));
         }
+        if self.occurred_at.is_some_and(|at| at < 0) {
+            return Err(invalid("occurred_at must be non-negative"));
+        }
         for (name, value) in [
             ("action_id", self.action_id.as_deref()),
             ("attempt_id", self.attempt_id.as_deref()),
@@ -202,6 +277,8 @@ impl UsageRecord {
             self.output_tokens,
             self.cache_read_input_tokens,
             self.cache_creation_input_tokens,
+            self.cache_creation_5m_input_tokens,
+            self.cache_creation_1h_input_tokens,
         ]
         .into_iter()
         .flatten()
@@ -218,6 +295,21 @@ impl UsageRecord {
                 return Err(invalid("cost amount or currency is out of bounds"));
             }
             super::intent::text("cost basis", &cost.basis, 255)?;
+        }
+        Ok(())
+    }
+
+    /// Validates `occurred_at` against the server's replay window for newly inserted observations.
+    pub(super) fn validate_replay_window(&self, now: i64) -> Result<()> {
+        if let Some(occurred_at) = self.occurred_at {
+            if occurred_at < now.saturating_sub(MAX_REPLAY_WINDOW_SECS) {
+                return Err(invalid(
+                    "usage observation is older than the 7-day replay window",
+                ));
+            }
+            if occurred_at > now.saturating_add(MAX_FUTURE_SKEW_SECS) {
+                return Err(invalid("usage occurred_at is in the future"));
+            }
         }
         Ok(())
     }
@@ -253,6 +345,16 @@ pub struct InlineUsageArgs {
     #[serde(default)]
     pub cache_creation_input_tokens: Option<i64>,
     #[serde(default)]
+    pub cache_creation_5m_input_tokens: Option<i64>,
+    #[serde(default)]
+    pub cache_creation_1h_input_tokens: Option<i64>,
+    #[serde(default)]
+    pub occurred_at: Option<i64>,
+    /// When true, `input_tokens` includes `cache_read_input_tokens` and is normalized to uncached input.
+    /// When false, `input_tokens` is already disjoint. When omitted, inferred for `provider_result` via provider semantics.
+    #[serde(default)]
+    pub input_tokens_include_cache: Option<bool>,
+    #[serde(default)]
     pub provider_request_id: Option<String>,
     #[serde(default)]
     pub provider_event_id: Option<String>,
@@ -286,11 +388,16 @@ impl InlineUsageArgs {
                 "source_commit must be a full lowercase Git object ID",
             ));
         }
+        if self.occurred_at.is_some_and(|at| at < 0) {
+            return Err(invalid("occurred_at must be non-negative"));
+        }
         for count in [
             self.input_tokens,
             self.output_tokens,
             self.cache_read_input_tokens,
             self.cache_creation_input_tokens,
+            self.cache_creation_5m_input_tokens,
+            self.cache_creation_1h_input_tokens,
         ]
         .into_iter()
         .flatten()
@@ -346,6 +453,34 @@ impl InlineUsageArgs {
             (measurement_scope == Some(UsageMeasurementScope::Request))
                 .then(|| observation_id.clone())
         });
+        let provider = self.provider.unwrap_or_else(|| "unknown".into());
+        let model = self.model.unwrap_or_else(|| "unknown".into());
+        let usage_basis = self.usage_basis.unwrap_or(UsageBasis::Reported);
+        let accounting_mode = match self.input_tokens_include_cache {
+            Some(true) => Some(CacheAccountingMode::InclusiveCache),
+            Some(false) => Some(CacheAccountingMode::DisjointCache),
+            None if usage_basis == UsageBasis::ProviderResult => {
+                provider_cache_accounting(&provider, &model)
+            }
+            None => None,
+        };
+        let input_tokens = match accounting_mode {
+            Some(mode) => {
+                normalize_uncached_input(mode, self.input_tokens, self.cache_read_input_tokens)
+            }
+            None => self.input_tokens,
+        };
+        let cache_creation_input_tokens = self.cache_creation_input_tokens.or_else(|| {
+            match (
+                self.cache_creation_5m_input_tokens,
+                self.cache_creation_1h_input_tokens,
+            ) {
+                (Some(a), Some(b)) => a.checked_add(b),
+                (Some(a), None) => Some(a),
+                (None, Some(b)) => Some(b),
+                (None, None) => None,
+            }
+        });
         let record = UsageRecord {
             work_id: item.id.clone(),
             observation_id,
@@ -354,14 +489,17 @@ impl InlineUsageArgs {
             phase: self.phase.unwrap_or(AttemptPhase::Other),
             outcome: self.outcome.unwrap_or(default_outcome),
             agent: self.agent.unwrap_or_else(|| participant_agent.to_owned()),
-            provider: self.provider.unwrap_or_else(|| "unknown".into()),
-            model: self.model.unwrap_or_else(|| "unknown".into()),
-            usage_basis: self.usage_basis.unwrap_or(UsageBasis::Reported),
+            provider,
+            model,
+            usage_basis,
             source_commit: self.source_commit,
-            input_tokens: self.input_tokens,
+            input_tokens,
             output_tokens: self.output_tokens,
             cache_read_input_tokens: self.cache_read_input_tokens,
-            cache_creation_input_tokens: self.cache_creation_input_tokens,
+            cache_creation_input_tokens,
+            cache_creation_5m_input_tokens: self.cache_creation_5m_input_tokens,
+            cache_creation_1h_input_tokens: self.cache_creation_1h_input_tokens,
+            occurred_at: self.occurred_at,
             action_id: None,
             attempt_id: None,
             provider_request_id,
@@ -429,6 +567,8 @@ pub struct UsageReport {
     /// evidence uses, so a reader can tell reports apart without learning that ID.
     pub id: String,
     pub received_at: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub occurred_at: Option<i64>,
     pub generation: i64,
     pub phase: AttemptPhase,
     pub outcome: AttemptOutcome,
@@ -441,6 +581,10 @@ pub struct UsageReport {
     pub output_tokens: Option<i64>,
     pub cache_read_input_tokens: Option<i64>,
     pub cache_creation_input_tokens: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cache_creation_5m_input_tokens: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cache_creation_1h_input_tokens: Option<i64>,
     /// `session_cumulative` reports are listed here but are not in any insight total.
     pub measurement_scope: Option<UsageMeasurementScope>,
     pub cost: Option<ReportedCost>,
@@ -454,6 +598,7 @@ impl UsageReport {
                 super::value_metrics::identity(&[&record.work_id, &record.observation_id])
             ),
             received_at,
+            occurred_at: record.occurred_at,
             generation: record.generation,
             phase: record.phase,
             outcome: record.outcome,
@@ -467,6 +612,8 @@ impl UsageReport {
             output_tokens: record.output_tokens,
             cache_read_input_tokens: record.cache_read_input_tokens,
             cache_creation_input_tokens: record.cache_creation_input_tokens,
+            cache_creation_5m_input_tokens: record.cache_creation_5m_input_tokens,
+            cache_creation_1h_input_tokens: record.cache_creation_1h_input_tokens,
             measurement_scope: record.measurement_scope,
             cost: record.cost,
         }
@@ -658,16 +805,28 @@ pub struct UsageSummary {
     /// Cached input is reported beside `input_tokens` and never added to it.
     pub cache_read_input_tokens: Option<i64>,
     pub cache_creation_input_tokens: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cache_creation_5m_input_tokens: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cache_creation_1h_input_tokens: Option<i64>,
     pub input_known_observations: usize,
     pub output_known_observations: usize,
     pub cache_read_input_known_observations: usize,
     pub cache_creation_input_known_observations: usize,
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub cache_creation_5m_input_known_observations: usize,
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub cache_creation_1h_input_known_observations: usize,
     pub missing_cost_observations: usize,
     pub reported_failed_attempts: usize,
     pub cost_groups: Vec<CostGroup>,
     pub token_groups: Vec<TokenGroup>,
     /// False when a cohort page omits groups; the detail endpoint returns all bounded groups.
     pub groups_complete: bool,
+}
+
+fn is_zero(value: &usize) -> bool {
+    *value == 0
 }
 
 impl UsageSummary {
@@ -712,11 +871,23 @@ impl UsageSummary {
                 &mut same.cache_creation_input_tokens,
                 group.cache_creation_input_tokens,
             );
+            add(
+                &mut same.cache_creation_5m_input_tokens,
+                group.cache_creation_5m_input_tokens,
+            );
+            add(
+                &mut same.cache_creation_1h_input_tokens,
+                group.cache_creation_1h_input_tokens,
+            );
             same.input_known_observations += group.input_known_observations;
             same.output_known_observations += group.output_known_observations;
             same.cache_read_input_known_observations += group.cache_read_input_known_observations;
             same.cache_creation_input_known_observations +=
                 group.cache_creation_input_known_observations;
+            same.cache_creation_5m_input_known_observations +=
+                group.cache_creation_5m_input_known_observations;
+            same.cache_creation_1h_input_known_observations +=
+                group.cache_creation_1h_input_known_observations;
         }
         self.token_groups = tokens;
         let mut costs: Vec<CostGroup> = Vec::with_capacity(self.cost_groups.len());
@@ -758,13 +929,23 @@ impl UsageSummary {
         failed: i64,
     ) -> Self {
         let TokenColumns {
-            sums: [input, output, cache_read, cache_creation],
+            sums:
+                [
+                    input,
+                    output,
+                    cache_read,
+                    cache_creation,
+                    cache_creation_5m,
+                    cache_creation_1h,
+                ],
             known:
                 [
                     input_known,
                     output_known,
                     cache_read_known,
                     cache_creation_known,
+                    cache_creation_5m_known,
+                    cache_creation_1h_known,
                 ],
         } = tokens;
         Self {
@@ -779,10 +960,14 @@ impl UsageSummary {
             output_tokens: output,
             cache_read_input_tokens: cache_read,
             cache_creation_input_tokens: cache_creation,
+            cache_creation_5m_input_tokens: cache_creation_5m,
+            cache_creation_1h_input_tokens: cache_creation_1h,
             input_known_observations: input_known as usize,
             output_known_observations: output_known as usize,
             cache_read_input_known_observations: cache_read_known as usize,
             cache_creation_input_known_observations: cache_creation_known as usize,
+            cache_creation_5m_input_known_observations: cache_creation_5m_known as usize,
+            cache_creation_1h_input_known_observations: cache_creation_1h_known as usize,
             missing_cost_observations: missing_cost as usize,
             reported_failed_attempts: failed as usize,
             cost_groups: Vec::new(),
@@ -809,11 +994,11 @@ impl UsageSummary {
     }
 }
 
-/// Token totals as both stores read them: the input, output, cache-read and cache-creation sums,
-/// then how many observations reported each of the four.
+/// Token totals as both stores read them: input, output, cache-read, cache-creation,
+/// cache-creation 5m, and cache-creation 1h sums, then how many observations reported each.
 pub(super) struct TokenColumns {
-    pub sums: [Option<i64>; 4],
-    pub known: [i64; 4],
+    pub sums: [Option<i64>; 6],
+    pub known: [i64; 6],
 }
 
 /// One cost group as both stores read it: kind, currency, basis, usage basis, agent, provider,
@@ -846,13 +1031,23 @@ impl TokenGroup {
         tokens: TokenColumns,
     ) -> Result<Self> {
         let TokenColumns {
-            sums: [input, output, cache_read, cache_creation],
+            sums:
+                [
+                    input,
+                    output,
+                    cache_read,
+                    cache_creation,
+                    cache_creation_5m,
+                    cache_creation_1h,
+                ],
             known:
                 [
                     input_known,
                     output_known,
                     cache_read_known,
                     cache_creation_known,
+                    cache_creation_5m_known,
+                    cache_creation_1h_known,
                 ],
         } = tokens;
         Ok(Self {
@@ -865,10 +1060,14 @@ impl TokenGroup {
             output_tokens: output,
             cache_read_input_tokens: cache_read,
             cache_creation_input_tokens: cache_creation,
+            cache_creation_5m_input_tokens: cache_creation_5m,
+            cache_creation_1h_input_tokens: cache_creation_1h,
             input_known_observations: input_known as usize,
             output_known_observations: output_known as usize,
             cache_read_input_known_observations: cache_read_known as usize,
             cache_creation_input_known_observations: cache_creation_known as usize,
+            cache_creation_5m_input_known_observations: cache_creation_5m_known as usize,
+            cache_creation_1h_input_known_observations: cache_creation_1h_known as usize,
         })
     }
 }
@@ -946,10 +1145,18 @@ pub struct TokenGroup {
     pub output_tokens: Option<i64>,
     pub cache_read_input_tokens: Option<i64>,
     pub cache_creation_input_tokens: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cache_creation_5m_input_tokens: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cache_creation_1h_input_tokens: Option<i64>,
     pub input_known_observations: usize,
     pub output_known_observations: usize,
     pub cache_read_input_known_observations: usize,
     pub cache_creation_input_known_observations: usize,
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub cache_creation_5m_input_known_observations: usize,
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub cache_creation_1h_input_known_observations: usize,
 }
 
 /// A bounded, self-contained continuation. Scope is always supplied by authentication.
@@ -996,9 +1203,9 @@ pub fn summarize_usage(observations: &[UsageObservation]) -> Result<UsageSummary
     type CostKey = (String, String, String, UsageBasis, CostKind, String, String);
     let mut tokens: BTreeMap<(String, String, String, UsageBasis), TokenGroup> = BTreeMap::new();
     let mut costs: BTreeMap<CostKey, CostGroup> = BTreeMap::new();
-    // Input, output, cache read and cache creation, in that order.
-    let mut totals = [None; 4];
-    let mut known = [0; 4];
+    // Input, output, cache read, cache creation, cache creation 5m and cache creation 1h.
+    let mut totals = [None; 6];
+    let mut known = [0; 6];
     let mut missing_cost = 0;
     let mut failed = 0;
     let mut summarized_observations = 0;
@@ -1026,10 +1233,14 @@ pub fn summarize_usage(observations: &[UsageObservation]) -> Result<UsageSummary
             output_tokens: None,
             cache_read_input_tokens: None,
             cache_creation_input_tokens: None,
+            cache_creation_5m_input_tokens: None,
+            cache_creation_1h_input_tokens: None,
             input_known_observations: 0,
             output_known_observations: 0,
             cache_read_input_known_observations: 0,
             cache_creation_input_known_observations: 0,
+            cache_creation_5m_input_known_observations: 0,
+            cache_creation_1h_input_known_observations: 0,
         });
         group.observations += 1;
         for (slot, value, group_total, group_known) in [
@@ -1056,6 +1267,18 @@ pub fn summarize_usage(observations: &[UsageObservation]) -> Result<UsageSummary
                 r.cache_creation_input_tokens,
                 &mut group.cache_creation_input_tokens,
                 &mut group.cache_creation_input_known_observations,
+            ),
+            (
+                4,
+                r.cache_creation_5m_input_tokens,
+                &mut group.cache_creation_5m_input_tokens,
+                &mut group.cache_creation_5m_input_known_observations,
+            ),
+            (
+                5,
+                r.cache_creation_1h_input_tokens,
+                &mut group.cache_creation_1h_input_tokens,
+                &mut group.cache_creation_1h_input_known_observations,
             ),
         ] {
             // An absent count stays unknown: it adds nothing and is not counted as known.
@@ -1106,10 +1329,14 @@ pub fn summarize_usage(observations: &[UsageObservation]) -> Result<UsageSummary
         output_tokens: totals[1],
         cache_read_input_tokens: totals[2],
         cache_creation_input_tokens: totals[3],
+        cache_creation_5m_input_tokens: totals[4],
+        cache_creation_1h_input_tokens: totals[5],
         input_known_observations: known[0],
         output_known_observations: known[1],
         cache_read_input_known_observations: known[2],
         cache_creation_input_known_observations: known[3],
+        cache_creation_5m_input_known_observations: known[4],
+        cache_creation_1h_input_known_observations: known[5],
         missing_cost_observations: missing_cost,
         reported_failed_attempts: failed,
         cost_groups: costs.into_values().collect(),
@@ -1279,6 +1506,9 @@ mod tests {
                 output_tokens: None,
                 cache_read_input_tokens: None,
                 cache_creation_input_tokens: None,
+                cache_creation_5m_input_tokens: None,
+                cache_creation_1h_input_tokens: None,
+                occurred_at: None,
                 action_id: None,
                 attempt_id: None,
                 provider_request_id: None,
@@ -1663,3 +1893,7 @@ mod tests {
         assert!(InsightCursor::decode(&cursor, 100, 201, 5).is_err());
     }
 }
+
+#[cfg(test)]
+#[path = "insights_test.rs"]
+mod bucket_tests;

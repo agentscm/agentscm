@@ -46,9 +46,13 @@ fn sqlite_usage_summary(
         "SELECT COUNT(*), SUM(input_tokens), SUM(output_tokens),
                 SUM(json_extract(request,'$.cache_read_input_tokens')),
                 SUM(json_extract(request,'$.cache_creation_input_tokens')),
+                SUM(json_extract(request,'$.cache_creation_5m_input_tokens')),
+                SUM(json_extract(request,'$.cache_creation_1h_input_tokens')),
                 COUNT(input_tokens), COUNT(output_tokens),
                 COUNT(json_extract(request,'$.cache_read_input_tokens')),
                 COUNT(json_extract(request,'$.cache_creation_input_tokens')),
+                COUNT(json_extract(request,'$.cache_creation_5m_input_tokens')),
+                COUNT(json_extract(request,'$.cache_creation_1h_input_tokens')),
                 COALESCE(SUM(CASE WHEN cost_amount_micros IS NULL THEN 1 ELSE 0 END),0),
                 COALESCE(SUM(CASE WHEN outcome='failed' THEN 1 ELSE 0 END),0)
            FROM hub_work_model_usage WHERE work=?1
@@ -58,11 +62,25 @@ fn sqlite_usage_summary(
             Ok(UsageSummary::from_columns(
                 r.get(0)?,
                 TokenColumns {
-                    sums: [r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?],
-                    known: [r.get(5)?, r.get(6)?, r.get(7)?, r.get(8)?],
+                    sums: [
+                        r.get(1)?,
+                        r.get(2)?,
+                        r.get(3)?,
+                        r.get(4)?,
+                        r.get(5)?,
+                        r.get(6)?,
+                    ],
+                    known: [
+                        r.get(7)?,
+                        r.get(8)?,
+                        r.get(9)?,
+                        r.get(10)?,
+                        r.get(11)?,
+                        r.get(12)?,
+                    ],
                 },
-                r.get(9)?,
-                r.get(10)?,
+                r.get(13)?,
+                r.get(14)?,
             ))
         },
     )?;
@@ -70,9 +88,13 @@ fn sqlite_usage_summary(
         "SELECT agent,model_provider,model,usage_basis,COUNT(*),SUM(input_tokens),SUM(output_tokens),
                 SUM(json_extract(request,'$.cache_read_input_tokens')),
                 SUM(json_extract(request,'$.cache_creation_input_tokens')),
+                SUM(json_extract(request,'$.cache_creation_5m_input_tokens')),
+                SUM(json_extract(request,'$.cache_creation_1h_input_tokens')),
                 COUNT(input_tokens),COUNT(output_tokens),
                 COUNT(json_extract(request,'$.cache_read_input_tokens')),
-                COUNT(json_extract(request,'$.cache_creation_input_tokens'))
+                COUNT(json_extract(request,'$.cache_creation_input_tokens')),
+                COUNT(json_extract(request,'$.cache_creation_5m_input_tokens')),
+                COUNT(json_extract(request,'$.cache_creation_1h_input_tokens'))
            FROM hub_work_model_usage WHERE work=?1
              AND COALESCE(json_extract(request,'$.measurement_scope'),'request')<>'session_cumulative'
           GROUP BY agent,model_provider,model,usage_basis ORDER BY agent,model_provider,model,usage_basis LIMIT ?2")?;
@@ -85,8 +107,22 @@ fn sqlite_usage_summary(
                 r.get::<_, String>(3)?,
                 r.get(4)?,
                 TokenColumns {
-                    sums: [r.get(5)?, r.get(6)?, r.get(7)?, r.get(8)?],
-                    known: [r.get(9)?, r.get(10)?, r.get(11)?, r.get(12)?],
+                    sums: [
+                        r.get(5)?,
+                        r.get(6)?,
+                        r.get(7)?,
+                        r.get(8)?,
+                        r.get(9)?,
+                        r.get(10)?,
+                    ],
+                    known: [
+                        r.get(11)?,
+                        r.get(12)?,
+                        r.get(13)?,
+                        r.get(14)?,
+                        r.get(15)?,
+                        r.get(16)?,
+                    ],
                 },
             ))
         })?
@@ -852,7 +888,7 @@ impl SqliteStore {
         };
         let usage_cap = (usage_limit + 1) as i64;
         let usage_rows = {
-            let mut stmt=tx.prepare("SELECT u.request,u.work,u.received_at,t.owner FROM hub_work_model_usage u JOIN hub_work_items w ON w.id=u.work JOIN hub_agent_tokens t ON t.id=u.author_token WHERE w.provider=?1 AND w.host=?2 AND w.repository=?3 AND w.repository_id IS ?4 AND (?5 IS NULL OR u.work=?5) AND u.received_at>=?6 AND u.received_at<=?7 ORDER BY u.received_at DESC,u.work DESC,u.observation_id DESC LIMIT ?8")?;
+            let mut stmt=tx.prepare("SELECT u.request,u.work,COALESCE(u.occurred_at,u.received_at),t.owner FROM hub_work_model_usage u JOIN hub_work_items w ON w.id=u.work JOIN hub_agent_tokens t ON t.id=u.author_token WHERE w.provider=?1 AND w.host=?2 AND w.repository=?3 AND w.repository_id IS ?4 AND (?5 IS NULL OR u.work=?5) AND COALESCE(u.occurred_at,u.received_at)>=?6 AND COALESCE(u.occurred_at,u.received_at)<=?7 ORDER BY COALESCE(u.occurred_at,u.received_at) DESC,u.work DESC,u.observation_id DESC LIMIT ?8")?;
             stmt.query_map(
                 params![
                     provider,
@@ -1394,6 +1430,7 @@ impl SqliteStore {
             if author==token && existing==request { tx.commit()?; return Ok(UsageReceipt { work_id:usage.work_id.clone(),observation_id:usage.observation_id.clone(),received_at:received,replayed:true }); }
             return Err(HubError::Invalid("observation_id is already used by different usage".into()));
         }
+        usage.validate_replay_window(now)?;
         let authorized = if item.state == WorkState::Finished {
             item.lead_token == token
                 && item.lead_session == usage.session
@@ -1428,7 +1465,7 @@ impl SqliteStore {
             ));
         }
         let cost = usage.cost.as_ref();
-        tx.execute("INSERT INTO hub_work_model_usage (work,observation_id,author_token,request,generation,session,phase,outcome,agent,model_provider,model,usage_basis,source_commit,input_tokens,output_tokens,cost_kind,cost_currency,cost_amount_micros,cost_basis,received_at) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20)",params![usage.work_id,usage.observation_id,token,request,usage.generation,usage.session,enum_name(&usage.phase)?,enum_name(&usage.outcome)?,usage.agent,usage.provider,usage.model,enum_name(&usage.usage_basis)?,usage.source_commit,usage.input_tokens,usage.output_tokens,cost.map(|c|enum_name(&c.kind)).transpose()?,cost.map(|c|c.currency.as_str()),cost.map(|c|c.amount_micros),cost.map(|c|c.basis.as_str()),now])?;
+        tx.execute("INSERT INTO hub_work_model_usage (work,observation_id,author_token,request,generation,session,phase,outcome,agent,model_provider,model,usage_basis,source_commit,input_tokens,output_tokens,cost_kind,cost_currency,cost_amount_micros,cost_basis,received_at,occurred_at) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20,?21)",params![usage.work_id,usage.observation_id,token,request,usage.generation,usage.session,enum_name(&usage.phase)?,enum_name(&usage.outcome)?,usage.agent,usage.provider,usage.model,enum_name(&usage.usage_basis)?,usage.source_commit,usage.input_tokens,usage.output_tokens,cost.map(|c|enum_name(&c.kind)).transpose()?,cost.map(|c|c.currency.as_str()),cost.map(|c|c.amount_micros),cost.map(|c|c.basis.as_str()),now,usage.occurred_at])?;
         let delta = work_payload_row_bytes(request.len())?;
         adjust_work_payload_capacity(&tx, &who, delta, now)?;
         tx.commit()?;

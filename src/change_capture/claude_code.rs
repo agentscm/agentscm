@@ -3198,7 +3198,24 @@ fn provider_usage_record(line: TranscriptLine, request: &CaptureRequest) -> Opti
     let input_tokens = usage_count(usage, "input_tokens");
     let output_tokens = usage_count(usage, "output_tokens");
     let cache_read_input_tokens = usage_count(usage, "cache_read_input_tokens");
-    let cache_creation_input_tokens = usage_count(usage, "cache_creation_input_tokens");
+    let cache_creation_5m_input_tokens = usage
+        .get("cache_creation")
+        .and_then(|tier| usage_count(tier, "ephemeral_5m_input_tokens"));
+    let cache_creation_1h_input_tokens = usage
+        .get("cache_creation")
+        .and_then(|tier| usage_count(tier, "ephemeral_1h_input_tokens"));
+    let cache_creation_input_tokens =
+        usage_count(usage, "cache_creation_input_tokens").or_else(|| {
+            match (
+                cache_creation_5m_input_tokens,
+                cache_creation_1h_input_tokens,
+            ) {
+                (Some(a), Some(b)) => a.checked_add(b),
+                (Some(a), None) => Some(a),
+                (None, Some(b)) => Some(b),
+                (None, None) => None,
+            }
+        });
     if input_tokens.is_none()
         && output_tokens.is_none()
         && cache_read_input_tokens.is_none()
@@ -3206,6 +3223,7 @@ fn provider_usage_record(line: TranscriptLine, request: &CaptureRequest) -> Opti
     {
         return None;
     }
+    let occurred_at = line.timestamp.as_deref().and_then(parse_rfc3339);
     let event_id = line.uuid.filter(|value| identifier(value, 255));
     let request_id = line.request_id.filter(|value| identifier(value, 255));
     let (identity_kind, identity) = request_id
@@ -3226,6 +3244,9 @@ fn provider_usage_record(line: TranscriptLine, request: &CaptureRequest) -> Opti
     // different event UUID and the same cumulative request usage. Keep request observations
     // canonically identical so the spool's observation-id replay suppresses those duplicates.
     let provider_event_id = request_id.is_none().then_some(event_id).flatten();
+    let model = message
+        .and_then(|message| message.model.clone())
+        .unwrap_or_else(|| "unknown".into());
     Some(UsageRecord {
         work_id: request.work_id.clone(),
         observation_id,
@@ -3235,15 +3256,16 @@ fn provider_usage_record(line: TranscriptLine, request: &CaptureRequest) -> Opti
         outcome: AttemptOutcome::Unknown,
         agent: "claude".into(),
         provider: "unknown".into(),
-        model: message
-            .and_then(|message| message.model.clone())
-            .unwrap_or_else(|| "unknown".into()),
+        model,
         usage_basis: UsageBasis::ProviderResult,
         source_commit: None,
         input_tokens,
         output_tokens,
         cache_read_input_tokens,
         cache_creation_input_tokens,
+        cache_creation_5m_input_tokens,
+        cache_creation_1h_input_tokens,
+        occurred_at,
         action_id: None,
         attempt_id: None,
         provider_request_id: request_id,

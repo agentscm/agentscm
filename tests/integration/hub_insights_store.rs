@@ -273,6 +273,9 @@ fn usage(work_id: &str, observation_id: &str, generation: i64, session: &str) ->
         output_tokens: Some(11),
         cache_read_input_tokens: None,
         cache_creation_input_tokens: None,
+        cache_creation_5m_input_tokens: None,
+        cache_creation_1h_input_tokens: None,
+        occurred_at: None,
         action_id: None,
         attempt_id: None,
         provider_request_id: None,
@@ -2815,6 +2818,120 @@ fn value_handoff_pickup_linkage_keeps_claim_and_observation_distinct(db: &Db) {
     assert_eq!(pre_pickup.linked_handoffs[0].pickup, None);
 }
 
+fn usage_buckets_occurred_at_and_replay_window(db: &Db) {
+    use agentscm::hub::value_metrics::ValueMetricsQuery;
+
+    let store = db.open();
+    let lead = ordinary_agent(&*store, 1);
+    let day_0 = 1_700_000_000;
+    let day_2 = day_0 + 2 * 86_400;
+    let day_10 = day_0 + 10 * 86_400;
+    let work = store
+        .work_start(&lead.token, &start("bucketed", "Bucketed", "ses-1"), day_0)
+        .unwrap()
+        .item;
+
+    // Delayed retry: occurred on day_0, ingested on day_2 with 5m + 1h cache-write tiers.
+    let mut rec = usage(&work.id, "obs-day0", work.generation, "ses-1");
+    rec.provider = "anthropic".into();
+    rec.model = "claude-opus-4-6".into();
+    rec.usage_basis = UsageBasis::ProviderResult;
+    rec.input_tokens = Some(150);
+    rec.output_tokens = Some(60);
+    rec.cache_read_input_tokens = Some(12_000);
+    rec.cache_creation_input_tokens = Some(1_500);
+    rec.cache_creation_5m_input_tokens = Some(500);
+    rec.cache_creation_1h_input_tokens = Some(1_000);
+    rec.occurred_at = Some(day_0 + 60);
+    rec.measurement_scope = Some(UsageMeasurementScope::Request);
+    rec.provider_request_id = Some("req-day0".into());
+
+    let first = store.work_usage(&lead.token, &rec, day_2).unwrap();
+    assert!(!first.replayed);
+
+    // Duplicate replay even after 7-day window (day_10) returns replayed=true and does not double-count.
+    let replay = store.work_usage(&lead.token, &rec, day_10).unwrap();
+    assert!(replay.replayed);
+    assert_eq!(replay.received_at, first.received_at);
+
+    // Brand-new observation older than 7-day replay window is rejected.
+    let mut stale = rec.clone();
+    stale.observation_id = "obs-stale".into();
+    stale.provider_request_id = Some("req-stale".into());
+    invalid(
+        store.work_usage(&lead.token, &stale, day_10),
+        "usage observation is older than the 7-day replay window",
+    );
+
+    // Cumulative --resume observation is retained in UsageReportPage but excluded from UsageSummary totals.
+    let mut cumulative = rec.clone();
+    cumulative.observation_id = "obs-cumulative".into();
+    cumulative.provider_request_id = None;
+    cumulative.measurement_scope = Some(UsageMeasurementScope::SessionCumulative);
+    cumulative.input_tokens = Some(99_999);
+    store.work_usage(&lead.token, &cumulative, day_2).unwrap();
+
+    let insight = store
+        .work_insight(&lead.token, &work.id, day_2)
+        .unwrap()
+        .unwrap();
+    assert_eq!(insight.usage.observations, 1);
+    assert_eq!(insight.usage.input_tokens, Some(150));
+    assert_eq!(insight.usage.cache_read_input_tokens, Some(12_000));
+    assert_eq!(insight.usage.cache_creation_input_tokens, Some(1_500));
+    assert_eq!(insight.usage.cache_creation_5m_input_tokens, Some(500));
+    assert_eq!(insight.usage.cache_creation_1h_input_tokens, Some(1_000));
+    assert_eq!(insight.usage.cache_creation_5m_input_known_observations, 1);
+    assert_eq!(insight.usage.cache_creation_1h_input_known_observations, 1);
+
+    // UsageReportPage returns both records and preserves occurred_at + 5m/1h tiers.
+    let page = store
+        .work_usage_reports(&lead.token, &work.id, &UsageReportQuery::default(), day_2)
+        .unwrap()
+        .unwrap();
+    assert_eq!(page.items.len(), 2);
+    assert_eq!(page.items[0].occurred_at, Some(day_0 + 60));
+    assert_eq!(page.items[0].cache_creation_5m_input_tokens, Some(500));
+    assert_eq!(page.items[0].cache_creation_1h_input_tokens, Some(1_000));
+
+    // Occurrence-day attribution: value_metrics on day_0 window includes the day_2 delayed retry,
+    // while a window starting on day_1 does not shift it to retry day.
+    let day0_metrics = store
+        .value_metrics(
+            &lead.token,
+            &ValueMetricsQuery {
+                since: Some(day_0),
+                until: Some(day_0 + 3_600),
+                work_id: Some(work.id.clone()),
+                ..ValueMetricsQuery::default()
+            },
+            day_2,
+        )
+        .unwrap();
+    assert_eq!(day0_metrics.resources.groups.len(), 1);
+    assert_eq!(
+        day0_metrics.resources.groups[0].input_tokens.as_deref(),
+        Some("150")
+    );
+
+    let day2_only = store
+        .value_metrics(
+            &lead.token,
+            &ValueMetricsQuery {
+                since: Some(day_2 - 3_600),
+                until: Some(day_2),
+                work_id: Some(work.id.clone()),
+                ..ValueMetricsQuery::default()
+            },
+            day_2,
+        )
+        .unwrap();
+    assert!(
+        day2_only.resources.groups.is_empty(),
+        "delayed retry must attribute to occurred_at (day 0), not received_at (day 2)"
+    );
+}
+
 macro_rules! conformance {
     ($($case:ident),* $(,)?) => {
         mod on_sqlite {
@@ -2847,4 +2964,5 @@ conformance!(
     keyset_windows_and_cursor_bindings,
     compaction_retains_usage_and_marks_history_incomplete,
     publication_provenance_is_exact_scope_and_checkpoint_first,
+    usage_buckets_occurred_at_and_replay_window,
 );

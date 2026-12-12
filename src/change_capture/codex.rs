@@ -714,14 +714,18 @@ fn usage_record(
         usage_basis: UsageBasis::ProviderResult,
         source_commit: None,
         // Unknown unless both counts are known and consistent.
-        input_tokens: input
-            .zip(cached)
-            .and_then(|(input, cached)| input.checked_sub(cached))
-            .filter(|uncached| *uncached >= 0),
+        input_tokens: crate::hub::insights::normalize_uncached_input(
+            crate::hub::insights::CacheAccountingMode::InclusiveCache,
+            input,
+            cached,
+        ),
         output_tokens: output,
         cache_read_input_tokens: cached,
         // Codex writes 0 when the provider reported none, so only a positive count is a fact.
         cache_creation_input_tokens: count("cache_write_input_tokens").filter(|n| *n > 0),
+        cache_creation_5m_input_tokens: None,
+        cache_creation_1h_input_tokens: None,
+        occurred_at: None,
         action_id: None,
         attempt_id: None,
         provider_request_id: None,

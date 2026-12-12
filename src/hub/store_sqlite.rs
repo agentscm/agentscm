@@ -240,10 +240,10 @@ const VALUE_MEMBERSHIP_SQL: &str = r#"WITH target_reports AS MATERIALIZED (
 SELECT own.model_provider AS model_provider,json_extract(own.request,'$.provider_request_id') AS request_id
 FROM hub_work_model_usage own JOIN hub_work_items subject ON subject.id=own.work
 WHERE subject.provider=?1 AND subject.host=?2 AND subject.repository=?3 AND subject.repository_id IS ?4
-AND own.work=?5 AND own.received_at>=?6 AND own.received_at<=?7
+AND own.work=?5 AND COALESCE(own.occurred_at,own.received_at)>=?6 AND COALESCE(own.occurred_at,own.received_at)<=?7
 AND json_extract(own.request,'$.measurement_scope')='request'
 AND json_extract(own.request,'$.provider_request_id') IS NOT NULL
-ORDER BY own.received_at DESC,own.observation_id DESC LIMIT ?9
+ORDER BY COALESCE(own.occurred_at,own.received_at) DESC,own.observation_id DESC LIMIT ?9
 ),target_ids AS MATERIALIZED(SELECT DISTINCT model_provider,request_id FROM target_reports)
 SELECT u.work,u.model_provider,json_extract(u.request,'$.provider_request_id')
 FROM target_ids ids
@@ -962,6 +962,10 @@ mod value_metrics_lookup_tests {
             "migrations/named/value_metrics_capture_coverage.sqlite.sql"
         ))
         .unwrap();
+        db.execute_batch(include_str!(
+            "migrations/named/work_usage_occurred_at.sqlite.sql"
+        ))
+        .unwrap();
         let tx = db.transaction().unwrap();
         for (id, repository, repository_id) in [
             (TARGET, "example/repo", 42),
@@ -976,7 +980,7 @@ mod value_metrics_lookup_tests {
         }
         for n in 0..duplicate_reports {
             tx.execute(
-                "INSERT INTO hub_work_model_usage VALUES(?1,?2,'provider',?3,150)",
+                "INSERT INTO hub_work_model_usage VALUES(?1,?2,'provider',?3,150,NULL)",
                 params![
                     TARGET,
                     format!("own-{n:04}"),
@@ -986,13 +990,13 @@ mod value_metrics_lookup_tests {
             .unwrap();
         }
         tx.execute(
-            "INSERT INTO hub_work_model_usage VALUES('foreign','foreign','provider',?1,150)",
+            "INSERT INTO hub_work_model_usage VALUES('foreign','foreign','provider',?1,150,NULL)",
             [r#"{"provider_request_id":"exclusive","measurement_scope":"request"}"#],
         )
         .unwrap();
         if shared {
             tx.execute(
-                "INSERT INTO hub_work_model_usage VALUES(?1,'own-shared','provider',?2,150)",
+                "INSERT INTO hub_work_model_usage VALUES(?1,'own-shared','provider',?2,150,NULL)",
                 params![
                     TARGET,
                     r#"{"provider_request_id":"shared","measurement_scope":"request"}"#
@@ -1000,7 +1004,7 @@ mod value_metrics_lookup_tests {
             )
             .unwrap();
             tx.execute(
-                "INSERT INTO hub_work_model_usage VALUES('peer','before-window','provider',?1,20)",
+                "INSERT INTO hub_work_model_usage VALUES('peer','before-window','provider',?1,20,NULL)",
                 [r#"{"provider_request_id":"shared","measurement_scope":"request"}"#],
             )
             .unwrap();
@@ -1011,7 +1015,7 @@ mod value_metrics_lookup_tests {
                 tx.execute("INSERT INTO hub_work_items VALUES(?1,'github','forge.example','example/repo',42)",[&work]).unwrap();
             }
             tx.execute(
-                "INSERT INTO hub_work_model_usage VALUES(?1,?2,'provider',?3,20)",
+                "INSERT INTO hub_work_model_usage VALUES(?1,?2,'provider',?3,20,NULL)",
                 params![
                     work,
                     format!("unrelated-{n}"),
@@ -1125,7 +1129,7 @@ mod value_metrics_lookup_tests {
                 let work = format!("relevant-{n}");
                 tx.execute("INSERT INTO hub_work_items VALUES(?1,'github','forge.example','example/repo',42)",[&work]).unwrap();
                 tx.execute(
-                    "INSERT INTO hub_work_model_usage VALUES(?1,'retained','provider',?2,20)",
+                    "INSERT INTO hub_work_model_usage VALUES(?1,'retained','provider',?2,20,NULL)",
                     params![
                         work,
                         r#"{"provider_request_id":"exclusive","measurement_scope":"request"}"#

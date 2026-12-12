@@ -63,12 +63,14 @@ const SETUP_FILES: [&str; 9] = [
 const NOT_AGENTS: [&str; 1] = ["TransportBasis"];
 
 /// Items that name agents without singling any out: `cursor` is a page cursor in
-/// `native_query`; `agent_name` falls back to every agent's label in src/clients.rs; and
-/// `native_client` admits every agent there through `generic_native`.
-const NOT_GATES: [(&str, &str); 3] = [
+/// `native_query`; `agent_name` falls back to every agent's label in src/clients.rs;
+/// `native_client` admits every agent there through `generic_native`; and
+/// `provider_cache_accounting` classifies model-provider API token semantics rather than gating a coding agent.
+const NOT_GATES: [(&str, &str); 4] = [
     ("src/team/http.rs", "native_query"),
     ("src/hub/advice.rs", "agent_name"),
     ("src/hub/hook.rs", "native_client"),
+    ("src/hub/insights.rs", "provider_cache_accounting"),
 ];
 
 struct Gate {

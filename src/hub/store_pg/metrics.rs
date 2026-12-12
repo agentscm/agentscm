@@ -42,18 +42,25 @@ fn pg_usage_summary(
 ) -> Result<UsageSummary> {
     // The cache counts have no column of their own: they are read from the stored report, where
     // an absent count and a null are both unknown, so neither is summed or counted as known.
-    let r=tx.query_one("SELECT COUNT(*)::bigint,SUM(input_tokens)::bigint,SUM(output_tokens)::bigint,COUNT(input_tokens)::bigint,COUNT(output_tokens)::bigint,COUNT(*) FILTER (WHERE cost_amount_micros IS NULL)::bigint,COUNT(*) FILTER (WHERE outcome='failed')::bigint,SUM((request::jsonb->>'cache_read_input_tokens')::bigint)::bigint,SUM((request::jsonb->>'cache_creation_input_tokens')::bigint)::bigint,COUNT(request::jsonb->>'cache_read_input_tokens')::bigint,COUNT(request::jsonb->>'cache_creation_input_tokens')::bigint FROM hub_work_model_usage WHERE work=$1 AND COALESCE(request::jsonb->>'measurement_scope','request')<>'session_cumulative'",&[&work])?;
+    let r=tx.query_one("SELECT COUNT(*)::bigint,SUM(input_tokens)::bigint,SUM(output_tokens)::bigint,COUNT(input_tokens)::bigint,COUNT(output_tokens)::bigint,COUNT(*) FILTER (WHERE cost_amount_micros IS NULL)::bigint,COUNT(*) FILTER (WHERE outcome='failed')::bigint,SUM((request::jsonb->>'cache_read_input_tokens')::bigint)::bigint,SUM((request::jsonb->>'cache_creation_input_tokens')::bigint)::bigint,SUM((request::jsonb->>'cache_creation_5m_input_tokens')::bigint)::bigint,SUM((request::jsonb->>'cache_creation_1h_input_tokens')::bigint)::bigint,COUNT(request::jsonb->>'cache_read_input_tokens')::bigint,COUNT(request::jsonb->>'cache_creation_input_tokens')::bigint,COUNT(request::jsonb->>'cache_creation_5m_input_tokens')::bigint,COUNT(request::jsonb->>'cache_creation_1h_input_tokens')::bigint FROM hub_work_model_usage WHERE work=$1 AND COALESCE(request::jsonb->>'measurement_scope','request')<>'session_cumulative'",&[&work])?;
     let summary = UsageSummary::from_columns(
         r.get(0),
         TokenColumns {
-            sums: [r.get(1), r.get(2), r.get(7), r.get(8)],
-            known: [r.get(3), r.get(4), r.get(9), r.get(10)],
+            sums: [r.get(1), r.get(2), r.get(7), r.get(8), r.get(9), r.get(10)],
+            known: [
+                r.get(3),
+                r.get(4),
+                r.get(11),
+                r.get(12),
+                r.get(13),
+                r.get(14),
+            ],
         },
         r.get(5),
         r.get(6),
     );
     let mut token_groups = Vec::new();
-    for r in tx.query("SELECT agent,model_provider,model,usage_basis,COUNT(*)::bigint,SUM(input_tokens)::bigint,SUM(output_tokens)::bigint,COUNT(input_tokens)::bigint,COUNT(output_tokens)::bigint,SUM((request::jsonb->>'cache_read_input_tokens')::bigint)::bigint,SUM((request::jsonb->>'cache_creation_input_tokens')::bigint)::bigint,COUNT(request::jsonb->>'cache_read_input_tokens')::bigint,COUNT(request::jsonb->>'cache_creation_input_tokens')::bigint FROM hub_work_model_usage WHERE work=$1 AND COALESCE(request::jsonb->>'measurement_scope','request')<>'session_cumulative' GROUP BY agent,model_provider,model,usage_basis ORDER BY agent COLLATE \"C\",model_provider COLLATE \"C\",model COLLATE \"C\",usage_basis COLLATE \"C\" LIMIT $2",&[&work,&((group_limit+1)as i64)])? {
+    for r in tx.query("SELECT agent,model_provider,model,usage_basis,COUNT(*)::bigint,SUM(input_tokens)::bigint,SUM(output_tokens)::bigint,COUNT(input_tokens)::bigint,COUNT(output_tokens)::bigint,SUM((request::jsonb->>'cache_read_input_tokens')::bigint)::bigint,SUM((request::jsonb->>'cache_creation_input_tokens')::bigint)::bigint,SUM((request::jsonb->>'cache_creation_5m_input_tokens')::bigint)::bigint,SUM((request::jsonb->>'cache_creation_1h_input_tokens')::bigint)::bigint,COUNT(request::jsonb->>'cache_read_input_tokens')::bigint,COUNT(request::jsonb->>'cache_creation_input_tokens')::bigint,COUNT(request::jsonb->>'cache_creation_5m_input_tokens')::bigint,COUNT(request::jsonb->>'cache_creation_1h_input_tokens')::bigint FROM hub_work_model_usage WHERE work=$1 AND COALESCE(request::jsonb->>'measurement_scope','request')<>'session_cumulative' GROUP BY agent,model_provider,model,usage_basis ORDER BY agent COLLATE \"C\",model_provider COLLATE \"C\",model COLLATE \"C\",usage_basis COLLATE \"C\" LIMIT $2",&[&work,&((group_limit+1)as i64)])? {
         let basis: String = r.get(3);
         token_groups.push(TokenGroup::from_columns(
             r.get(0),
@@ -62,8 +69,8 @@ fn pg_usage_summary(
             &basis,
             r.get(4),
             TokenColumns {
-                sums: [r.get(5), r.get(6), r.get(9), r.get(10)],
-                known: [r.get(7), r.get(8), r.get(11), r.get(12)],
+                sums: [r.get(5), r.get(6), r.get(9), r.get(10), r.get(11), r.get(12)],
+                known: [r.get(7), r.get(8), r.get(13), r.get(14), r.get(15), r.get(16)],
             },
         )?);
     }
@@ -726,12 +733,12 @@ impl PgStore {
         let provider=&scope.provider;let host=&scope.host;let repository=&scope.repository;let repository_id=&scope.repository_id;
         let cap=(MAX_FACTS+1) as i64;let work_id=query.work_id.as_deref();
         let own_request_limit=MAX_OBSERVATIONS as i64;let usage_limit=if work_id.is_some(){MAX_OBSERVATIONS}else{MAX_FACTS};let usage_cap=(usage_limit+1) as i64;
-        let usage_rows=tx.query("SELECT u.request,u.work,u.received_at,t.owner FROM hub_work_model_usage u JOIN hub_work_items w ON w.id=u.work JOIN hub_agent_tokens t ON t.id=u.author_token WHERE w.provider=$1 AND w.host=$2 AND w.repository=$3 AND w.repository_id IS NOT DISTINCT FROM $4 AND ($5::text IS NULL OR u.work=$5) AND u.received_at>=$6 AND u.received_at<=$7 ORDER BY u.received_at DESC,u.work DESC,u.observation_id DESC LIMIT $8",&[&provider,&host,&repository,&repository_id,&work_id,&since,&until,&usage_cap])?.iter().map(|r|(r.get::<_,String>(0),r.get::<_,String>(1),r.get::<_,i64>(2),r.get::<_,String>(3))).collect::<Vec<_>>();
+        let usage_rows=tx.query("SELECT u.request,u.work,COALESCE(u.occurred_at,u.received_at),t.owner FROM hub_work_model_usage u JOIN hub_work_items w ON w.id=u.work JOIN hub_agent_tokens t ON t.id=u.author_token WHERE w.provider=$1 AND w.host=$2 AND w.repository=$3 AND w.repository_id IS NOT DISTINCT FROM $4 AND ($5::text IS NULL OR u.work=$5) AND COALESCE(u.occurred_at,u.received_at)>=$6 AND COALESCE(u.occurred_at,u.received_at)<=$7 ORDER BY COALESCE(u.occurred_at,u.received_at) DESC,u.work DESC,u.observation_id DESC LIMIT $8",&[&provider,&host,&repository,&repository_id,&work_id,&since,&until,&usage_cap])?.iter().map(|r|(r.get::<_,String>(0),r.get::<_,String>(1),r.get::<_,i64>(2),r.get::<_,String>(3))).collect::<Vec<_>>();
         let mut complete=usage_rows.len()<=usage_limit;
         let usage=usage_rows.into_iter().take(usage_limit).map(|(s,work,at,owner)|Ok(ValueUsage{owner,work,at,request:json_value::<UsageRecord>(&s)?})).collect::<Result<Vec<_>>>()?;
         // Membership scans retained history only for this authorized Work's bounded in-window request identities.
         // The outer history has no time bound; relevant metadata cap hits still fail closed.
-        let membership_rows=if work_id.is_some(){tx.query("SELECT u.work,u.model_provider,u.request::jsonb->>'provider_request_id' FROM hub_work_model_usage u JOIN hub_work_items w ON w.id=u.work WHERE w.provider=$1 AND w.host=$2 AND w.repository=$3 AND w.repository_id IS NOT DISTINCT FROM $4 AND (u.model_provider,u.request::jsonb->>'provider_request_id') IN (SELECT own.model_provider,own.request::jsonb->>'provider_request_id' FROM hub_work_model_usage own JOIN hub_work_items subject ON subject.id=own.work WHERE subject.provider=$1 AND subject.host=$2 AND subject.repository=$3 AND subject.repository_id IS NOT DISTINCT FROM $4 AND own.work=$5 AND own.received_at>=$6 AND own.received_at<=$7 AND own.request::jsonb->>'measurement_scope'='request' AND own.request::jsonb->>'provider_request_id' IS NOT NULL ORDER BY own.received_at DESC,own.observation_id DESC LIMIT $9) LIMIT $8",&[&provider,&host,&repository,&repository_id,&work_id,&since,&until,&cap,&own_request_limit])?.iter().map(|r|(r.get::<_,String>(0),r.get::<_,String>(1),r.get::<_,String>(2))).collect::<Vec<_>>()}else{Vec::new()};
+        let membership_rows=if work_id.is_some(){tx.query("SELECT u.work,u.model_provider,u.request::jsonb->>'provider_request_id' FROM hub_work_model_usage u JOIN hub_work_items w ON w.id=u.work WHERE w.provider=$1 AND w.host=$2 AND w.repository=$3 AND w.repository_id IS NOT DISTINCT FROM $4 AND (u.model_provider,u.request::jsonb->>'provider_request_id') IN (SELECT own.model_provider,own.request::jsonb->>'provider_request_id' FROM hub_work_model_usage own JOIN hub_work_items subject ON subject.id=own.work WHERE subject.provider=$1 AND subject.host=$2 AND subject.repository=$3 AND subject.repository_id IS NOT DISTINCT FROM $4 AND own.work=$5 AND COALESCE(own.occurred_at,own.received_at)>=$6 AND COALESCE(own.occurred_at,own.received_at)<=$7 AND own.request::jsonb->>'measurement_scope'='request' AND own.request::jsonb->>'provider_request_id' IS NOT NULL ORDER BY COALESCE(own.occurred_at,own.received_at) DESC,own.observation_id DESC LIMIT $9) LIMIT $8",&[&provider,&host,&repository,&repository_id,&work_id,&since,&until,&cap,&own_request_limit])?.iter().map(|r|(r.get::<_,String>(0),r.get::<_,String>(1),r.get::<_,String>(2))).collect::<Vec<_>>()}else{Vec::new()};
         let request_membership_complete=membership_rows.len()<=MAX_FACTS;
         let mut request_membership:BTreeMap<String,BTreeSet<String>>=BTreeMap::new();
         for (work,provider,request) in membership_rows.into_iter().take(MAX_FACTS){request_membership.entry(identity(&[&provider,&request])).or_default().insert(work);}
@@ -951,13 +958,14 @@ impl PgStore {
         self.run(false,|client|{let mut tx=client.transaction()?;let who=work_who(&mut tx,token,now)?;if who.read_only{return Err(HubError::Unauthorized);} lock_work_capacity(&mut tx,&who)?;
             let item=scoped_work(&mut tx,&who,&usage.work_id,now,true)?.ok_or_else(||HubError::Invalid("unknown work".into()))?;
             if let Some(r)=tx.query_opt("SELECT author_token,request,received_at FROM hub_work_model_usage WHERE work=$1 AND observation_id=$2",&[&usage.work_id,&usage.observation_id])? {let author:String=r.get(0);let existing:String=r.get(1);let received:i64=r.get(2);if author==token&&existing==request{tx.commit()?;return Ok(UsageReceipt{work_id:usage.work_id.clone(),observation_id:usage.observation_id.clone(),received_at:received,replayed:true});}return Err(HubError::Invalid("observation_id is already used by different usage".into()));}
+            usage.validate_replay_window(now)?;
             let authorized=if item.state==WorkState::Finished{item.lead_token==token&&item.lead_session==usage.session&&item.generation==usage.generation}else{item.generation==usage.generation&&tx.query_opt("SELECT 1 FROM hub_work_participants WHERE work=$1 AND token=$2 AND session=$3 AND generation=$4",&[&usage.work_id,&token,&usage.session,&usage.generation])?.is_some()};if !authorized{return Err(HubError::Invalid("usage author is not a current work participant".into()));}
             let count:i64=tx.query_one("SELECT COUNT(*)::bigint FROM hub_work_model_usage WHERE work=$1",&[&usage.work_id])?.get(0);if count>=MAX_OBSERVATIONS as i64{
                 tx.execute("INSERT INTO hub_value_capture_gaps(work,kind,rejected,updated_at) VALUES($1,'usage_cap',1,$2) ON CONFLICT(work,kind) DO UPDATE SET rejected=LEAST(hub_value_capture_gaps.rejected+1,1000000000),updated_at=excluded.updated_at",&[&usage.work_id,&now])?;
                 tx.commit()?;
                 return Err(HubError::Invalid("work has reached the usage observation limit".into()));}
             let phase=enum_name(&usage.phase)?;let outcome=enum_name(&usage.outcome)?;let basis=enum_name(&usage.usage_basis)?;let cost_kind=usage.cost.as_ref().map(|c|enum_name(&c.kind)).transpose()?;let currency=usage.cost.as_ref().map(|c|c.currency.as_str());let amount=usage.cost.as_ref().map(|c|c.amount_micros);let cost_basis=usage.cost.as_ref().map(|c|c.basis.as_str());
-            tx.execute("INSERT INTO hub_work_model_usage (work,observation_id,author_token,request,generation,session,phase,outcome,agent,model_provider,model,usage_basis,source_commit,input_tokens,output_tokens,cost_kind,cost_currency,cost_amount_micros,cost_basis,received_at) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20)",&[&usage.work_id,&usage.observation_id,&token,&request,&usage.generation,&usage.session,&phase,&outcome,&usage.agent,&usage.provider,&usage.model,&basis,&usage.source_commit,&usage.input_tokens,&usage.output_tokens,&cost_kind,&currency,&amount,&cost_basis,&now])?;
+            tx.execute("INSERT INTO hub_work_model_usage (work,observation_id,author_token,request,generation,session,phase,outcome,agent,model_provider,model,usage_basis,source_commit,input_tokens,output_tokens,cost_kind,cost_currency,cost_amount_micros,cost_basis,received_at,occurred_at) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,$21)",&[&usage.work_id,&usage.observation_id,&token,&request,&usage.generation,&usage.session,&phase,&outcome,&usage.agent,&usage.provider,&usage.model,&basis,&usage.source_commit,&usage.input_tokens,&usage.output_tokens,&cost_kind,&currency,&amount,&cost_basis,&now,&usage.occurred_at])?;
             adjust_work_payload_capacity(&mut tx,&who,work_payload_row_bytes(request.len())?,now)?;tx.commit()?;Ok(UsageReceipt{work_id:usage.work_id.clone(),observation_id:usage.observation_id.clone(),received_at:now,replayed:false})})
     }
 
