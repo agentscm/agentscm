@@ -81,6 +81,8 @@ fn entries(root: &Path) -> io::Result<Vec<PathBuf>> {
     Ok(entries)
 }
 const LIMIT: u64 = 16384;
+// ps lists every process; a host running many agent sessions passes 16 KiB.
+const PROBE_LIMIT: u64 = 1 << 20;
 fn read(path: &Path) -> io::Result<String> {
     let mut file = existing(path)?;
     let mut text = String::new();
@@ -186,7 +188,7 @@ fn bounded(command: &mut Command) -> io::Result<String> {
                 return Err(e);
             }
         }
-        if start.elapsed() > Duration::from_secs(3) || data.len() as u64 > LIMIT {
+        if start.elapsed() > Duration::from_secs(3) || data.len() as u64 > PROBE_LIMIT {
             let _ = child.kill();
             let _ = child.wait();
             return Err(io::Error::other("probe timeout or output exceeded limit"));
@@ -727,6 +729,14 @@ mod tests {
     use std::{os::unix::fs::PermissionsExt, sync::atomic::AtomicU64};
 
     static FIXTURE_SEQUENCE: AtomicU64 = AtomicU64::new(0);
+
+    #[test]
+    fn a_probe_reads_a_process_table_larger_than_queue_files() {
+        // About 1,700 processes print 19 KB of `ps -axo pgid=,stat=`.
+        let text = bounded(Command::new("sh").args(["-c", "head -c 65536 /dev/zero | tr '\\0' a"]))
+            .unwrap();
+        assert_eq!(text.len(), 65536);
+    }
 
     struct Fixture {
         root: PathBuf,
