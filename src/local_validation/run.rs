@@ -174,7 +174,7 @@ pub fn command_selections(
     }
     let trust_changed = changed(repo, merge_base, head, trust)? > 0;
     // Shared inputs feed every test, so they count wherever they sit relative to command paths.
-    let shared = git(
+    let all_paths = git(
         repo,
         &[
             "diff-tree",
@@ -187,9 +187,8 @@ pub fn command_selections(
             "--",
         ],
         GIT_OUTPUT,
-    )?
-    .split(|b| *b == 0)
-    .any(|p| {
+    )?;
+    let builtin_shared = all_paths.split(|b| *b == 0).any(|p| {
         p.starts_with(b"Cargo.")
             || p == b"build.rs"
             || p.starts_with(b".config/")
@@ -201,6 +200,12 @@ pub fn command_selections(
     for command in recipe.commands.iter().filter(|c| required.contains(&c.id)) {
         let Some(selection) = &command.test_selection else {
             continue;
+        };
+        let shared = match &selection.shared_paths {
+            None => builtin_shared,
+            Some(shared) => all_paths
+                .split(|b| *b == 0)
+                .any(|p| shared.iter().any(|s| rule_matches(s, p))),
         };
         // Only paths the command's own pathspecs cover can require it, so only they decide it.
         let mut args = vec![
@@ -222,7 +227,8 @@ pub fn command_selections(
         let mut paths = std::collections::BTreeSet::new();
         let mut modified_only = true;
         for pair in parts.chunks_exact(2) {
-            modified_only &= pair[0] == b"M";
+            modified_only &=
+                pair[0] == b"M" || (selection.allow_add_delete && matches!(pair[0], b"A" | b"D"));
             let path = std::str::from_utf8(pair[1]).map_err(|_| {
                 Error::Invalid("test selection cannot represent non-UTF8 paths".into())
             })?;
@@ -253,10 +259,7 @@ pub fn command_selections(
                 let rule = selection
                     .rules
                     .iter()
-                    .filter(|r| match r.path.strip_suffix('*') {
-                        Some(prefix) => path.starts_with(prefix),
-                        None => r.path == *path,
-                    })
+                    .filter(|r| rule_matches(&r.path, path.as_bytes()))
                     .max_by_key(|r| (!r.path.ends_with('*'), r.path.len()));
                 match rule {
                     Some(rule) => {
@@ -293,6 +296,14 @@ pub fn command_selections(
         });
     }
     Ok(result)
+}
+
+/// An exact selection path, or a prefix when it ends in '*'.
+fn rule_matches(rule: &str, path: &[u8]) -> bool {
+    match rule.strip_suffix('*') {
+        Some(prefix) => path.starts_with(prefix.as_bytes()),
+        None => rule.as_bytes() == path,
+    }
 }
 
 /// True when the change is non-empty, touches no trust input and every path matches `exempt`.

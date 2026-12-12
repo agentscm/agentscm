@@ -899,6 +899,7 @@ fn selected_cli_evidence_round_trips_and_tampering_is_rejected() {
                 path: "a.txt".into(),
                 filter: "test(/^synthetic::/)".into(),
             }],
+            ..Default::default()
         }),
     };
     let f = Fixture::new(vec![selected]);

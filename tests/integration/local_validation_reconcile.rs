@@ -2158,6 +2158,7 @@ async fn selected_evidence_discovers_an_unassociated_author_and_rechecks_git() {
                     path: "a.txt".into(),
                     filter: "test(/^synthetic::/)".into(),
                 }],
+                ..Default::default()
             }),
         }],
         Some(vec!["a.txt".into()]),

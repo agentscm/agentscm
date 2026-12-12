@@ -1301,6 +1301,7 @@ mod scoped {
                     filter: "test(/^b::/)".into(),
                 },
             ],
+            ..Default::default()
         });
         r
     }
@@ -1443,6 +1444,124 @@ mod scoped {
         for path in ["*", "/*", "src/"] {
             r.commands[0].test_selection.as_mut().unwrap().rules[0].path = path.into();
             assert!(r.validate().is_err(), "{path}");
+        }
+    }
+
+    #[test]
+    fn selected_tests_honor_declared_shared_paths_and_add_delete() {
+        use agentscm::local_validation::run::command_selections;
+        let mut r = selection_recipe();
+        r.commands[0].argv = [
+            "cargo",
+            "nextest",
+            "run",
+            "--manifest-path",
+            "sub/Cargo.toml",
+            "--workspace",
+            "--locked",
+        ]
+        .map(String::from)
+        .to_vec();
+        let selection = r.commands[0].test_selection.as_mut().unwrap();
+        selection.rules.push(TestSelectionRule {
+            path: "src/*".into(),
+            filter: "test(/^dir::/)".into(),
+        });
+        selection.shared_paths = Some(vec!["sub/Cargo.*".into(), "src/common/*".into()]);
+        r.validate().unwrap();
+        let reason = |r: &ValidationRecipe, change: &dyn Fn(&Path)| {
+            let (d, b, h) = repo(change);
+            command_selections(d.path(), &b, &h, r, &trust()).unwrap()[0].clone()
+        };
+        // Declared shared paths replace the root-relative built-ins.
+        assert_eq!(
+            reason(&r, &|p| write(p, "sub/Cargo.lock")).reason,
+            SelectionReason::SharedInput
+        );
+        assert_eq!(
+            reason(&r, &|p| write(p, "src/common/x.rs")).reason,
+            SelectionReason::SharedInput
+        );
+        assert_eq!(
+            reason(&r, &|p| write(p, "Cargo.toml")).reason,
+            SelectionReason::NonModifiedPath
+        );
+        // Without the opt-in an added file keeps the full command; with it, it is selected.
+        assert_eq!(
+            reason(&r, &|p| write(p, "src/b/new.rs")).reason,
+            SelectionReason::NonModifiedPath
+        );
+        r.commands[0]
+            .test_selection
+            .as_mut()
+            .unwrap()
+            .allow_add_delete = true;
+        let added = reason(&r, &|p| write(p, "src/b/new.rs"));
+        assert_eq!(added.reason, SelectionReason::Selected);
+        assert_eq!(added.filters, ["test(/^dir::/)"]);
+        assert_eq!(
+            added.argv[..7],
+            r.commands[0].argv[..],
+            "the filter follows the declared argv"
+        );
+        let deleted = reason(&r, &|p| std::fs::remove_file(p.join("src/a.rs")).unwrap());
+        assert_eq!(deleted.reason, SelectionReason::Selected);
+        assert_eq!(deleted.filters, ["test(/^a::/)"]);
+        // Unmapped and type-changed paths still keep the full command.
+        assert_eq!(
+            reason(&r, &|p| write(p, "other.rs")).reason,
+            SelectionReason::UnmappedPath
+        );
+        #[cfg(unix)]
+        assert_eq!(
+            reason(&r, &|p| {
+                std::fs::remove_file(p.join("src/a.rs")).unwrap();
+                std::os::unix::fs::symlink("README.md", p.join("src/a.rs")).unwrap();
+            })
+            .reason,
+            SelectionReason::NonModifiedPath
+        );
+        // Bounded argv shapes and shared paths only.
+        for argv in [
+            &["cargo", "nextest", "run", "--workspace"][..],
+            &[
+                "cargo",
+                "nextest",
+                "run",
+                "--manifest-path",
+                "../Cargo.toml",
+                "--locked",
+            ],
+            &[
+                "cargo",
+                "nextest",
+                "run",
+                "--manifest-path",
+                "sub/x.toml",
+                "--locked",
+            ],
+            &["cargo", "nextest", "run", "--locked", "--workspace"],
+        ] {
+            let mut bad = r.clone();
+            bad.commands[0].argv = argv.iter().map(|s| (*s).to_owned()).collect();
+            assert!(bad.validate().is_err(), "{argv:?}");
+        }
+        // A nested manifest must declare its own shared paths.
+        let mut bad = r.clone();
+        bad.commands[0]
+            .test_selection
+            .as_mut()
+            .unwrap()
+            .shared_paths = None;
+        assert!(bad.validate().is_err());
+        for shared in [vec![], vec!["*".to_owned()], vec!["../x".to_owned()]] {
+            let mut bad = r.clone();
+            bad.commands[0]
+                .test_selection
+                .as_mut()
+                .unwrap()
+                .shared_paths = Some(shared);
+            assert!(bad.validate().is_err());
         }
     }
 
@@ -2356,6 +2475,7 @@ fn selected_evidence_requires_independent_selection_and_exact_argv() {
                 path: "tests/a.rs".into(),
                 filter: "test(/^a::/)".into(),
             }],
+            ..Default::default()
         });
         c.policy.recipe_sha256 = c.recipe.sha256().unwrap();
         c.record.recipe_sha256 = c.policy.recipe_sha256.clone();
@@ -2392,6 +2512,21 @@ fn selected_evidence_requires_independent_selection_and_exact_argv() {
         argv: vec!["true".into()],
     }];
     assert_eq!(c.run().reason, "selection mismatch");
+}
+
+#[test]
+fn default_selection_fields_preserve_rules_only_serialization() {
+    let selection = TestSelection {
+        rules: vec![TestSelectionRule {
+            path: "a.rs".into(),
+            filter: "all()".into(),
+        }],
+        ..Default::default()
+    };
+    assert_eq!(
+        serde_json::to_string(&selection).unwrap(),
+        r#"{"rules":[{"path":"a.rs","filter":"all()"}]}"#
+    );
 }
 
 #[test]

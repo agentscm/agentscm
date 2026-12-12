@@ -114,10 +114,17 @@ pub struct ValidationRecipe {
 
 /// Reviewed nextest expressions for exact paths or path prefixes (a path ending in '*'),
 /// independent of forge scheduling.
-#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct TestSelection {
     pub rules: Vec<TestSelectionRule>,
+    /// Paths (rule syntax) whose change keeps the full command, replacing the built-in
+    /// root-relative list. Absent means the built-ins. Declaring them changes the recipe digest.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub shared_paths: Option<Vec<String>>,
+    /// Let mapped added and deleted paths select tests. Type changes still keep the full command.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub allow_add_delete: bool,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
@@ -280,6 +287,14 @@ fn validate_argv(argv: &[String]) -> Result<()> {
     argv.iter().try_for_each(|arg| text("argv item", arg))
 }
 
+/// A test selection path: exact, or a prefix when it ends in '*'.
+fn validate_selection_path(path: &str) -> Result<()> {
+    validate_dependency_path(match path.strip_suffix('*') {
+        Some(prefix) => prefix.strip_suffix('/').unwrap_or(prefix),
+        None => path,
+    })
+}
+
 /// A relative repository path that is also a valid evidence dependency identity.
 fn validate_dependency_path(path: &str) -> Result<()> {
     validate_identifier("dependency file", path)?;
@@ -383,9 +398,29 @@ impl ValidationRecipe {
             }
             pathspecs("command paths", &command.paths)?;
             if let Some(selection) = &command.test_selection {
-                if command.argv != ["cargo", "nextest", "run", "--locked"]
+                // `cargo nextest run [--manifest-path <dir/>Cargo.toml] [--workspace] --locked`
+                let argv: Vec<&str> = command.argv.iter().map(String::as_str).collect();
+                let rest = argv.strip_prefix(&["cargo", "nextest", "run"][..]);
+                let mut nested = false;
+                let rest = match rest {
+                    Some(["--manifest-path", manifest, rest @ ..])
+                        if manifest == &"Cargo.toml" || manifest.ends_with("/Cargo.toml") =>
+                    {
+                        validate_dependency_path(manifest)?;
+                        nested = manifest != &"Cargo.toml";
+                        Some(rest)
+                    }
+                    rest => rest,
+                };
+                let rest = rest.map(|r| r.strip_prefix(&["--workspace"][..]).unwrap_or(r));
+                let shared = selection.shared_paths.as_deref().unwrap_or(&[]);
+                if rest != Some(&["--locked"][..])
                     || selection.rules.is_empty()
                     || selection.rules.len() > MAX_PATHSPECS
+                    || selection.shared_paths.as_ref().is_some_and(Vec::is_empty)
+                    || shared.len() > MAX_PATHSPECS
+                    // The built-in shared inputs are root-relative and miss a nested workspace's.
+                    || (nested && selection.shared_paths.is_none())
                 {
                     return Err(Error::Invalid(
                         "test selection needs unfiltered cargo nextest run and bounded rules"
@@ -394,17 +429,13 @@ impl ValidationRecipe {
                 }
                 let mut paths = HashSet::new();
                 for rule in &selection.rules {
-                    // A trailing '*' makes the rule match every path starting with the rest.
-                    let path = match rule.path.strip_suffix('*') {
-                        Some(prefix) => prefix.strip_suffix('/').unwrap_or(prefix),
-                        None => &rule.path,
-                    };
-                    validate_dependency_path(path)?;
+                    validate_selection_path(&rule.path)?;
                     text("test filter", &rule.filter)?;
                     if !paths.insert(&rule.path) {
                         return Err(Error::Invalid("duplicate test selection path".into()));
                     }
                 }
+                shared.iter().try_for_each(|p| validate_selection_path(p))?;
             }
         }
         if let Some(files) = &self.dependency_files {
