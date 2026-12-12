@@ -822,6 +822,51 @@ pub fn pulls(prs: &[Value]) -> String {
     if prs.is_empty() {
         return "AgentSCM: no open pull requests.".into();
     }
+    let refs: Vec<&Value> = prs.iter().collect();
+    format_pulls(&refs)
+}
+
+/// Open pull requests, optionally filtered to those overlapping `session_paths`.
+/// When `full` is true or `session_paths` is empty, lists all open pull requests.
+pub fn pulls_filtered(prs: &[Value], session_paths: &[String], full: bool) -> String {
+    if full || session_paths.is_empty() || prs.is_empty() {
+        return pulls(prs);
+    }
+    let overlapping: Vec<&Value> = prs
+        .iter()
+        .filter(|pr| pr_overlaps(pr, session_paths))
+        .collect();
+    let other_count = prs.len() - overlapping.len();
+    if other_count == 0 {
+        return format_pulls(&overlapping);
+    }
+    let s = if other_count == 1 { "" } else { "s" };
+    let verb = if other_count == 1 { "does" } else { "do" };
+    if overlapping.is_empty() {
+        return format!(
+            "AgentSCM: {other_count} other open pull request{s} {verb} not overlap your paths (pass detail: full to list all)."
+        );
+    }
+    let mut out = format_pulls(&overlapping);
+    out.push_str(&format!(
+        "\n{other_count} other open pull request{s} {verb} not overlap your paths (pass detail: full to list all)."
+    ));
+    out
+}
+
+fn pr_overlaps(pr: &Value, session_paths: &[String]) -> bool {
+    let Some(paths) = pr["their_paths"].as_array() else {
+        return false;
+    };
+    paths.iter().filter_map(Value::as_str).any(|pr_path| {
+        let pr_key = super::intent::key_of(pr_path);
+        session_paths
+            .iter()
+            .any(|held| super::intent::overlaps(super::intent::key_of(held), pr_key))
+    })
+}
+
+fn format_pulls(prs: &[&Value]) -> String {
     let s = if prs.len() == 1 { "" } else { "s" };
     let mut out = format!(
         "AgentSCM: {} open pull request{s} ({DATA_NOT_INSTRUCTIONS}):",

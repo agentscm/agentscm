@@ -1100,13 +1100,57 @@ pub async fn status_native(
     call: SessionCall,
     incarnation: Option<String>,
 ) -> Result<String> {
-    let named = call.session.is_some();
-    let advice = announce_native(state, principal, call, named, incarnation).await?;
+    status_native_with_detail(state, principal, call, incarnation, false).await
+}
+
+pub async fn status_native_with_detail(
+    state: &HubState,
+    principal: &Principal,
+    call: SessionCall,
+    incarnation: Option<String>,
+    full: bool,
+) -> Result<String> {
+    let token = principal.token_id.clone();
+    let (advice, work_paths) = announce_reading(
+        state,
+        principal,
+        call,
+        incarnation,
+        move |store, touched| {
+            if full {
+                return Vec::new();
+            }
+            store
+                .session_led_work(&token, &touched.session)
+                .unwrap_or_default()
+                .into_iter()
+                .filter(|w| {
+                    matches!(
+                        w.state,
+                        super::work::WorkState::Active | super::work::WorkState::Blocked
+                    )
+                })
+                .flat_map(|w| w.scope)
+                .collect::<Vec<_>>()
+        },
+    )
+    .await?;
     let own = advice
         .touched
         .intent
         .as_ref()
         .map(|intent| intent.id.as_str());
+    let mut session_paths: Vec<String> = advice
+        .touched
+        .intent
+        .as_ref()
+        .map(|intent| intent.paths.clone())
+        .unwrap_or_default();
+    for path in work_paths {
+        if !session_paths.contains(&path) {
+            session_paths.push(path);
+        }
+    }
     let mut parts = Vec::new();
     if !advice.text.is_empty() {
         parts.push(advice.text.clone());
@@ -1127,7 +1171,7 @@ pub async fn status_native(
     )
     .await
     {
-        Ok(pulls) => parts.push(advice::pulls(&pulls)),
+        Ok(pulls) => parts.push(advice::pulls_filtered(&pulls, &session_paths, full)),
         Err(error) => {
             crate::hub::error_envelope::log_internal(&error);
             parts.push(advice::unknown("pull requests could not be read"));

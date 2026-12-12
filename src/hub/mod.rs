@@ -41,6 +41,8 @@ pub mod local_ci_devices;
 pub mod local_page;
 pub mod login;
 pub mod mcp;
+#[cfg(test)]
+mod mcp_compact_test;
 mod mcp_oauth;
 pub mod memory;
 pub mod merged_holds;

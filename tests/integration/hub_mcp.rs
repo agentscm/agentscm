@@ -1560,15 +1560,7 @@ async fn protocol_basics() {
     );
     assert_eq!(
         tool("agentscm_work_checkpoint")["inputSchema"]["required"],
-        json!([
-            "work_id",
-            "operation_id",
-            "generation",
-            "expected_updated_seq",
-            "session",
-            "kind",
-            "summary"
-        ])
+        json!(["session", "kind", "summary"])
     );
     assert_eq!(
         tool("agentscm_work_checkpoint")["inputSchema"]["properties"]["expected_updated_seq"]["type"],
