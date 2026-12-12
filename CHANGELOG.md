@@ -2,6 +2,38 @@
 
 All notable changes are listed here, newest first. The AgentSCM Community Edition is in public beta: any release may change the CLI, the HTTP API, storage and schemas without a migration.
 
+## [0.15.0](https://github.com/agentscm/agentscm/compare/v0.14.0...v0.15.0) - 2026-12-12
+
+### Added
+
+- *(hooks)* add 0-turn silent-hook happy path and hooked MCP rules
+- *(mcp)* support ?tools=core slim tool set
+- *(mcp)* capture initialize clientInfo.name as fallback agent_kind
+- *(mcp)* accept usage and turn summary on checkpoint and done
+- *(mcp)* add agentscm_subagent tool for cross-host subagent roster
+- test selection for workspaces below the repository root
+- Order every overlapping Work so the later one builds on the first
+- *(cloud)* add headless cloud init and zero-binary HTTP hooks
+- *(client)* inject 1-line repo constraints digest at startup
+- *(hub)* cut MCP token overhead and make work_checkpoint 1-step
+- *(auth)* Hub-native device login, env CA certs, and UI tokens
+- *(mcp)* add OAuth 2.1 discovery, multi-repo, and Mcp-Session-Id
+- *(hub)* surface untracked open PRs in setup status
+
+### Fixed
+
+- *(mcp)* deliver queued Hub messages on read status calls
+- *(hub)* set TMPDIR=/data in compose and name failed validation step
+- *(tools)* report what a queued heavy job waits on
+- *(client)* prevent journal lock timeouts under parallel load
+- *(hub)* answer an unknown validation-summary repository with 404
+- *(docker)* install CA certificates so git can fetch over HTTPS
+- *(tools)* let the heavy-job queue read a large process table
+- *(hub)* fix the local page's stuck figure and licence wording
+- *(engine)* gate test-only unconnected and keep overlap intent
+- Keep compact start and overview replies within their size budget
+- *(hub)* style engine-served /auth/complete/ sign-in landing page
+
 ## [0.14.0](https://github.com/agentscm/agentscm/compare/v0.13.0...v0.14.0) - 2026-12-11
 
 ### Added
