@@ -1044,9 +1044,12 @@ impl Client {
         }
         // A host drops a server whose initialize fails, so discovery also has a local answer.
         let reply = if elsewhere.is_none()
-            && let (Some(id), Some(result)) = (&id, local_result(&message, HUB_UNAVAILABLE))
+            && let (Some(id), Some(mut result)) = (&id, local_result(&message, HUB_UNAVAILABLE))
             && !matches!(&forwarded, Ok((200, true, reply)) if valid_reply(reply, id))
         {
+            if method == "initialize" {
+                append_constraints_to_initialize(&mut result, &self.start);
+            }
             self.answered_locally = true;
             return write_json(writer, &json!({"jsonrpc":"2.0", "id":id, "result":result}));
         } else {
@@ -1075,11 +1078,24 @@ impl Client {
         }
         // A reply from another repository's Hub says nothing about this one's.
         let announce = elsewhere.is_none() && std::mem::take(&mut self.answered_locally);
+        if method == "initialize"
+            && let Some(result) = reply.get_mut("result")
+        {
+            append_constraints_to_initialize(result, &self.start);
+        }
         if method == "tools/list"
             && let Some(tools) = reply.pointer_mut("/result/tools")
         {
             self.session_tools.extend(session_tools(tools));
             with_root(tools);
+        }
+        if method == "tools/call"
+            && message.pointer("/params/name").and_then(Value::as_str) == Some("agentscm_start")
+        {
+            let checkout = elsewhere
+                .as_ref()
+                .map_or(self.start.as_path(), |(_, root)| root.as_path());
+            append_constraints_to_start_reply(&mut reply, checkout);
         }
         // A call that left the default repository says so: a later call about the same Work
         // names no path, and needs `root` to follow it.
@@ -1238,10 +1254,22 @@ fn successful_capture_start(
 fn unconnected<T>(
     reader: &mut (impl BufRead + Send),
     writer: &mut impl Write,
+    find: impl FnMut() -> std::result::Result<T, String>,
+    poll: Duration,
+    look: impl FnMut(&Value) -> std::result::Result<bool, String>,
+    prompted: &mut bool,
+) -> Result<Option<Waited<T>>> {
+    unconnected_in(reader, writer, find, poll, look, prompted, None)
+}
+
+fn unconnected_in<T>(
+    reader: &mut (impl BufRead + Send),
+    writer: &mut impl Write,
     mut find: impl FnMut() -> std::result::Result<T, String>,
     poll: Duration,
     mut look: impl FnMut(&Value) -> std::result::Result<bool, String>,
     prompted: &mut bool,
+    start: Option<&Path>,
 ) -> Result<Option<Waited<T>>> {
     std::thread::scope(|scope| {
         // The reader thread reads one line per request, so none is pending once a connection is found
@@ -1301,8 +1329,14 @@ fn unconnected<T>(
                 continue;
             };
             let result = match message["method"].as_str() {
-                Some("initialize" | "tools/list") => {
-                    local_result(&message, NOT_CONNECTED).unwrap_or_default()
+                Some(method @ ("initialize" | "tools/list")) => {
+                    let mut result = local_result(&message, NOT_CONNECTED).unwrap_or_default();
+                    if method == "initialize"
+                        && let Some(dir) = start
+                    {
+                        append_constraints_to_initialize(&mut result, dir);
+                    }
+                    result
                 }
                 Some("ping") => json!({}),
                 Some("tools/call") => {
@@ -1330,6 +1364,52 @@ fn unconnected<T>(
             )?;
         }
     })
+}
+
+/// Append a bounded single-line repository constraint digest from `.agentscm/constraints.txt`
+/// to an MCP `initialize` result's `instructions` string.
+pub(crate) fn append_constraints_to_initialize(result: &mut Value, dir: &Path) {
+    let Some(note) = crate::repo_constraints::read_note_from_dir(dir) else {
+        return;
+    };
+    let Some(instructions) = result.get_mut("instructions") else {
+        return;
+    };
+    let Some(existing) = instructions.as_str() else {
+        return;
+    };
+    if existing.contains(&note) {
+        return;
+    }
+    *instructions = if existing.is_empty() {
+        json!(note)
+    } else {
+        json!(format!("{existing}\n\n{note}"))
+    };
+}
+
+/// Append a bounded single-line repository constraint digest from `.agentscm/constraints.txt`
+/// to a successful `agentscm_start` tool call reply.
+pub(crate) fn append_constraints_to_start_reply(reply: &mut Value, checkout: &Path) {
+    if reply.pointer("/result/isError") == Some(&Value::Bool(true)) {
+        return;
+    }
+    let Some(note) = crate::repo_constraints::read_note_from_dir(checkout) else {
+        return;
+    };
+    let Some(content) = reply
+        .pointer_mut("/result/content")
+        .and_then(Value::as_array_mut)
+    else {
+        return;
+    };
+    if content
+        .iter()
+        .any(|item| item.get("text").and_then(Value::as_str) == Some(note.as_str()))
+    {
+        return;
+    }
+    content.push(json!({"type": "text", "text": note}));
 }
 
 static TOOLS_CHANGED: std::sync::LazyLock<Value> = std::sync::LazyLock::new(
@@ -1518,7 +1598,15 @@ pub(crate) async fn run(root: Option<&Path>) -> Result<()> {
                         .map_err(|_| why_not_connected(root))
                 };
                 let look = |message: &Value| client.look(message);
-                match unconnected(&mut reader, &mut writer, find, POLL, look, &mut prompted)? {
+                match unconnected_in(
+                    &mut reader,
+                    &mut writer,
+                    find,
+                    POLL,
+                    look,
+                    &mut prompted,
+                    Some(root.unwrap_or(&cwd)),
+                )? {
                     Some(Waited::Connected(found, line)) => {
                         client.prompted_sign_in = prompted;
                         break (found, Some(line));

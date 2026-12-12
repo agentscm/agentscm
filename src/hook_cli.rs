@@ -530,6 +530,11 @@ async fn answer(
     } else {
         reply
     };
+    let reply = if session_start {
+        append_repo_constraints(reply, agent, &payload, &cwd_of(&payload))
+    } else {
+        reply
+    };
     if let Some((config, fence, _)) = end_cleanup {
         let _ = crate::client_session::forget(&config, &fence);
     }
@@ -2552,6 +2557,20 @@ fn with_local_note(mut reply: Value, agent: &str, payload: &Value, note: &str) -
         }
     }
     with_note(reply, agent, payload, note)
+}
+
+/// Append a bounded single-line repository constraint digest from `.agentscm/constraints.txt`
+/// to a `SessionStart` hook reply, respecting the host context limit.
+pub(crate) fn append_repo_constraints(
+    reply: Value,
+    agent: &str,
+    payload: &Value,
+    cwd: &Path,
+) -> Value {
+    match crate::repo_constraints::read_note_from_dir(cwd) {
+        Some(note) => within_context_limit(with_local_note(reply, agent, payload, &note)),
+        None => reply,
+    }
 }
 
 #[cfg(unix)]

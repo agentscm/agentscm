@@ -50,6 +50,7 @@ mod prompt;
 #[cfg(unix)]
 pub mod publish_cli;
 mod quickstart;
+pub(crate) mod repo_constraints;
 mod slack_cli;
 mod style;
 mod team_cli;
