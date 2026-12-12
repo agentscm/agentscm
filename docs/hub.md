@@ -1074,23 +1074,21 @@ notification is a 202. A batch or a non-object is `-32600`, bad JSON
 `-32700`, an unknown method `-32601`, an unknown tool `-32602`. The body limit
 is 64 KiB.
 
-An agent token sees a core set of tools: the ones the shipped skills, instruction files, hook
-context, replies, server instructions and MCP App views ask agents to call, including
-`agentscm_work_repositories`, plus `agentscm_skill_list`, `agentscm_skill_status` and
-`agentscm_skill_evidence` when the repository has adopted supported skills. `POST /mcp?tools=all`
-also lists the rarely needed tools, and its instructions describe them: `agentscm_change_record`,
+By default (`POST /mcp`, or explicitly `POST /mcp?tools=core`), an agent token sees the slim
+8-tool core coordination set (`agentscm_start`, `agentscm_status`, `agentscm_check`,
+`agentscm_done`, `agentscm_ask`, `agentscm_handoff`, `agentscm_work_checkpoint`,
+`agentscm_hub_message`) to minimize turn-1 schema overhead. `POST /mcp?tools=all` (or
+`AGENTSCM_MCP_TOOLS=all` for `agentscm client mcp`) lists the full tool set, including planning,
+insights, skill, promise, and rarely needed tools (`agentscm_work_repositories`,
+`agentscm_skill_list`, `agentscm_skill_status`, `agentscm_skill_evidence`, `agentscm_change_record`,
 `agentscm_workflow_status`, `agentscm_shared_conversation`, `agentscm_publications_list`,
 `agentscm_workflow_runs_list`, the five promise tools, `agentscm_contribution_receipt`,
 `agentscm_receipt_settings`, `agentscm_work_declarations(_set)`, `agentscm_work_pr_link(_set)`,
 `agentscm_work_reconciliation(_apply)`, `agentscm_work_transitions` and
-`agentscm_work_usage_reports`. `POST /mcp?tools=core` narrows the list to the slim 8-tool core
-coordination set (`agentscm_start`, `agentscm_status`, `agentscm_check`, `agentscm_done`,
-`agentscm_ask`, `agentscm_handoff`, `agentscm_work_checkpoint`, `agentscm_hub_message`) to reduce
-turn-1 schema overhead. `agentscm client mcp` asks for the full set when `AGENTSCM_MCP_TOOLS=all`
-is set, or the slim core set when `AGENTSCM_MCP_TOOLS=core` is set. Every tool stays callable by
-name either way. A read-only token lists every read tool it may call by default and with
-`?tools=all`, or the 3 core read tools (`agentscm_work_status`, `agentscm_work_overview`,
-`agentscm_work_preflight`) with `?tools=core`.
+`agentscm_work_usage_reports`). Every tool stays callable by name via `tools/call` either way. A
+read-only token lists the 3 core read tools (`agentscm_work_status`, `agentscm_work_overview`,
+`agentscm_work_preflight`) by default (and with `?tools=core`), or every read tool it may call with
+`?tools=all`.
 
 Tools:
 

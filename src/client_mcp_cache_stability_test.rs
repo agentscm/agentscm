@@ -35,7 +35,7 @@ async fn suppresses_redundant_list_changed_when_hub_tools_match_local_fallback()
 
 #[tokio::test]
 async fn emits_list_changed_when_hub_tools_differ_from_local_fallback() {
-    let different_tools = agentscm::hub::mcp::core_agent_tools();
+    let different_tools = agentscm::hub::mcp::all_agent_tools();
     let listed =
         json!({"jsonrpc": "2.0", "id": 2, "result": {"tools": different_tools}}).to_string();
     let (hub, _requests) = servers(&[

@@ -670,7 +670,7 @@ async fn reader_http_and_generic_mcp_reads_are_side_effect_free_and_usage_is_wri
     let (status, tools) = hub
         .request(
             reqwest::Method::POST,
-            "/mcp",
+            "/mcp?tools=all",
             &reader,
             Some(json!({"jsonrpc":"2.0","id":1,"method":"tools/list"})),
         )

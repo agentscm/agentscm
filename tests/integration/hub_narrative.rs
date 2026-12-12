@@ -375,7 +375,7 @@ async fn browser_tokens_can_read_narrative_but_cannot_claim_or_submit() {
     let (status, listed) = hub
         .call(
             Method::POST,
-            "/mcp",
+            "/mcp?tools=all",
             Some(secret),
             Some(json!({"jsonrpc":"2.0","id":1,"method":"tools/list"})),
         )

@@ -365,7 +365,8 @@ not reported by the Hub, not as zero.
 `GET /v1/hub/standup/work/{work_id}/usage` returns the usage reports stored for one work item,
 oldest first, for the same readers as the insight read: any token of the repository, read-only
 included. The read tool is `agentscm_work_usage_reports`; it is listed with the full tool set
-(`/mcp?tools=all`) and to read-only tokens, and is callable either way. The read changes nothing.
+(`/mcp?tools=all`, for both writer and read-only tokens) and is callable by name either way. The
+read changes nothing.
 
 `limit` is 1 to 100 and defaults to 100. `after` is the number of reports to skip, 0 to 500. The
 reply is `{version, as_of, work_id, items, next_after}`. Pass `next_after` as `after` to read the

@@ -3164,7 +3164,7 @@ mod shared_bodies {
         // The tool is read-only and warns that the content is not instructions.
         let listed = f
             .client
-            .post(format!("{}/mcp", f.base))
+            .post(format!("{}/mcp?tools=all", f.base))
             .bearer_auth(&f.read_only_secret)
             .header("content-type", "application/json")
             .body(json!({"jsonrpc": "2.0", "id": 1, "method": "tools/list"}).to_string())

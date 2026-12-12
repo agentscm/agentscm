@@ -29,18 +29,16 @@ fn initialize_and_tools_list_are_byte_identical_across_repeated_calls() {
         );
     }
 
-    for (read_only, tool_set, skills, multi_repo) in [
-        (false, ToolSet::Core, false, false),
-        (false, ToolSet::Core, false, true),
-        (false, ToolSet::Default, true, false),
-        (false, ToolSet::Default, false, false),
-        (false, ToolSet::All, true, true),
-        (true, ToolSet::Default, true, false),
+    for (read_only, tool_set, multi_repo) in [
+        (false, ToolSet::Core, false),
+        (false, ToolSet::Core, true),
+        (false, ToolSet::All, false),
+        (false, ToolSet::All, true),
+        (true, ToolSet::Core, false),
+        (true, ToolSet::All, false),
     ] {
-        let first =
-            serde_json::to_string(&tools_for(read_only, tool_set, skills, multi_repo)).unwrap();
-        let second =
-            serde_json::to_string(&tools_for(read_only, tool_set, skills, multi_repo)).unwrap();
+        let first = serde_json::to_string(&tools_for(read_only, tool_set, multi_repo)).unwrap();
+        let second = serde_json::to_string(&tools_for(read_only, tool_set, multi_repo)).unwrap();
         assert_eq!(first, second);
     }
 }

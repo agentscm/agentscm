@@ -545,9 +545,9 @@ async fn mcp_subagent_roster_shows_non_hook_orchestrators_across_hosts() {
     .await
     .unwrap();
 
-    // Local stdio MCP (agent_tools / session_agent_tools) exposes agentscm_subagent with session.
+    // Local stdio MCP (all_agent_tools / session_agent_tools) exposes agentscm_subagent with session.
     assert!(
-        agentscm::hub::mcp::agent_tools()
+        agentscm::hub::mcp::all_agent_tools()
             .as_array()
             .unwrap()
             .iter()

@@ -441,7 +441,7 @@ async fn valid_run_has_the_same_envelope_over_http_and_mcp_for_a_read_only_token
     assert_eq!(ping["result"], json!({}));
     let (status, listed) = hub
         .rpc(
-            "/mcp",
+            "/mcp?tools=all",
             &token,
             json!({"jsonrpc": "2.0", "id": "list", "method": "tools/list"}),
         )
@@ -461,6 +461,7 @@ async fn valid_run_has_the_same_envelope_over_http_and_mcp_for_a_read_only_token
             "agentscm_change_record",
             "agentscm_contribution_receipt",
             "agentscm_coordination_inbox",
+            "agentscm_memory_list",
             "agentscm_pr_context",
             "agentscm_promise_history",
             "agentscm_promise_show",

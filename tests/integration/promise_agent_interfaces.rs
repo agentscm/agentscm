@@ -687,7 +687,16 @@ async fn cli_reads_exact_versions_and_keeps_agent_inputs_advisory() {
             .status
             .success()
     );
-    let (status, reader_tools) = mcp(&env, reader.expose(), "tools/list", json!({})).await;
+    let (status, reader_tools) = env
+        .request(
+            Method::POST,
+            "/mcp?tools=all",
+            None,
+            None,
+            Some(reader.expose()),
+            Some(json!({"jsonrpc":"2.0","id":1,"method":"tools/list","params":{}})),
+        )
+        .await;
     assert_eq!(status, 200, "{reader_tools}");
     let names: Vec<_> = reader_tools["result"]["tools"]
         .as_array()

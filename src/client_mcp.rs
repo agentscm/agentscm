@@ -141,7 +141,8 @@ fn endpoint_for(connection: &Connection, tools_env: Option<&str>) -> Result<reqw
     let mut url = reqwest::Url::parse(&format!("{}/mcp", connection.hub))
         .map_err(|_| invalid("saved Hub URL is invalid"))?;
     url.query_pairs_mut().append_pair("repo", &connection.repo);
-    // The Hub lists the default set unless `all` (full set) or `core` (slim <=8-tool set) is requested.
+    // The Hub defaults to the slim <=8-tool core set unless `all` (full set) is requested;
+    // `core` remains accepted for compatibility with older Hubs.
     match tools_env {
         Some("all") => {
             url.query_pairs_mut().append_pair("tools", "all");
@@ -1485,8 +1486,8 @@ fn local_result(message: &Value, why: &str) -> Option<Value> {
             ),
         })),
         "tools/list" => {
-            let mut tools = if std::env::var("AGENTSCM_MCP_TOOLS").as_deref() == Ok("core") {
-                agentscm::hub::mcp::core_agent_tools()
+            let mut tools = if std::env::var("AGENTSCM_MCP_TOOLS").as_deref() == Ok("all") {
+                agentscm::hub::mcp::all_agent_tools()
             } else {
                 agentscm::hub::mcp::agent_tools()
             };
@@ -3486,7 +3487,12 @@ mod tests {
         // This Hub lists `session` on every tool; an older one lists it only where it is used,
         // which is where the client sends it before any Hub has listed its tools.
         let sessions = session_tools(&tools);
-        assert!(sessions.contains("agentscm_start") && sessions.contains("agentscm_work_status"));
+        assert!(sessions.contains("agentscm_start") && sessions.contains("agentscm_status"));
+        let all_sessions = session_tools(&agentscm::hub::mcp::all_agent_tools());
+        assert!(
+            all_sessions.contains("agentscm_start")
+                && all_sessions.contains("agentscm_work_status")
+        );
         let own = session_tools(&agentscm::hub::mcp::session_agent_tools());
         assert!(own.contains("agentscm_start") && !own.contains("agentscm_work_status"));
         with_root(&mut tools);
