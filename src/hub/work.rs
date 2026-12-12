@@ -918,10 +918,15 @@ impl ForgeWorkRef {
 impl WorkItem {
     /// A writing participant must target this Work's checkout once it has a binding.
     pub(super) fn check_writing_checkout(&self, actual: Option<&str>) -> Result<()> {
-        if self.checkout_id.is_some() && self.checkout_id.as_deref() != actual {
-            return Err(HubError::invalid_or_changed(
-                "Target this Work's assigned Git checkout and retry from its verified root.".into(),
-            ));
+        if let Some(assigned) = self.checkout_id.as_deref()
+            && Some(assigned) != actual
+        {
+            return Err(HubError::invalid_or_changed(format!(
+                "Target this Work's assigned Git checkout ({assigned}) and retry from its verified root. \
+                 If that checkout is gone or you are working from another worktree, hand over or supersede \
+                 Work {}, or start separate Work with new_work: true and related_work: [\"{}\"].",
+                self.id, self.id
+            )));
         }
         if self.checkout_id.is_none() && actual.is_some() {
             return Err(HubError::invalid_or_changed(
@@ -1551,6 +1556,20 @@ pub(super) fn work_event(kind: &'static str, item: &WorkItem) -> Result<Event> {
     Ok(event)
 }
 
+pub(super) fn work_takeover_event(
+    item: &WorkItem,
+    previous_checkout_id: Option<&str>,
+) -> Result<Event> {
+    let mut event = work_event("work_takeover", item)?;
+    if previous_checkout_id != item.checkout_id.as_deref() {
+        let mut data: serde_json::Value = decode_json(&event.data)?;
+        data["previous_checkout_id"] = serde_json::json!(previous_checkout_id);
+        data["checkout_id"] = serde_json::json!(&item.checkout_id);
+        event.data = encode_json(&data)?;
+    }
+    Ok(event)
+}
+
 /// Stored idempotency receipt row joined with the committed Work snapshot.
 #[derive(Clone, Debug)]
 pub(super) struct StoredWorkOp {
@@ -1852,3 +1871,7 @@ mod tests {
         }
     }
 }
+
+#[cfg(test)]
+#[path = "work_checkout_resume_test.rs"]
+mod checkout_resume_test;

@@ -281,8 +281,14 @@ fn start_in(
         }
         // Work that released its reservation can be resumed by any token of its owner, whatever
         // the state or claim age; the admission check below decides whether it may hold again.
-        let released_by_owner = item.owner == who.owner.id && !held;
-        let resuming_own_paused = (item.lead_token == who.token
+        let lead_is_owner = item
+            .participants
+            .iter()
+            .find(|participant| participant.role == WorkRole::Lead)
+            .is_none_or(|participant| participant.owner == who.owner.id);
+        let released_by_owner = item.owner == who.owner.id && lead_is_owner && !held;
+        let resuming_own_paused = ((item.lead_token == who.token
+            || (item.owner == who.owner.id && lead_is_owner))
             && item.state == WorkState::Paused
             && start.takeover_generation == Some(item.generation))
             || released_by_owner;
@@ -305,8 +311,16 @@ fn start_in(
                 preflight: None,
             });
         }
+        let same_owner_checkout_rebind = item.owner == who.owner.id
+            && lead_is_owner
+            && start.takeover_generation == Some(item.generation)
+            && start.checkout_id.is_some()
+            && (item.state == WorkState::Paused
+                || item.claim_status == ClaimStatus::Stale
+                || !held);
         if !item.scope.is_empty()
             && item.checkout_id.is_some()
+            && !same_owner_checkout_rebind
             && (start.checkout_id.is_none() || held)
         {
             item.check_writing_checkout(start.checkout_id.as_deref())?;
@@ -344,6 +358,7 @@ fn start_in(
             });
         }
         let previous_item_bytes = stored_work_item_bytes(tx, &item.id)?;
+        let previous_checkout_id = item.checkout_id.clone();
         if start.checkout_id.is_some() {
             item.checkout_id.clone_from(&start.checkout_id);
         }
@@ -394,7 +409,8 @@ fn start_in(
         item.last_checkin_at = now;
         item.reported_at = None;
         item.updated_at = now;
-        let event = work_event("work_takeover", &item)?;
+        let event =
+            super::super::work::work_takeover_event(&item, previous_checkout_id.as_deref())?;
         let seq = append(tx, &event)?;
         item.updated_seq = seq;
         tx.execute(

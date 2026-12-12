@@ -137,10 +137,13 @@ fn replay_checkpoint_verifies_request_lead_and_checkout_binding() {
     let mut foreign_checkout = checkpoint.clone();
     foreign_checkout.checkout_id = Some(checkout_other());
     let err = replay_checkpoint(&op, item, "tok_1", &foreign_checkout, &request).unwrap_err();
+    let msg = err.to_string();
     assert!(
-        err.to_string()
-            .contains("Target this Work's assigned Git checkout"),
-        "unexpected error: {err:?}"
+        msg.contains("Target this Work's assigned Git checkout")
+            && msg.contains(&checkout_one())
+            && msg.contains("hand over or supersede")
+            && msg.contains("related_work"),
+        "unexpected error: {msg}"
     );
 }
 
