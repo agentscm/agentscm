@@ -1751,3 +1751,52 @@ async fn reservation_race_preserves_another_attempting_owner() {
         assert_eq!(f.counts(), counts);
     }
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn verification_setup_failures_name_the_failed_step() {
+    // 1. Default-branch lookup failure.
+    {
+        let f = Fixture::new().await;
+        f.forge.with(|s| {
+            s.repos.get_mut(&42).unwrap().default_branch = None;
+        });
+        f.run().await.unwrap();
+        f.forge.with(|s| {
+            let body = &s.repos[&42].comments[&1][0].body;
+            assert!(
+                body.contains("Verification unavailable: default branch lookup failed."),
+                "unexpected body: {body}"
+            );
+        });
+    }
+
+    // 2. Default-branch pin failure (branch missing from git remote).
+    {
+        let f = Fixture::new().await;
+        f.forge.with(|s| {
+            s.repos.get_mut(&42).unwrap().default_branch = Some("no-such-branch".into());
+        });
+        f.run().await.unwrap();
+        f.forge.with(|s| {
+            let body = &s.repos[&42].comments[&1][0].body;
+            assert!(
+                body.contains("Verification unavailable: default branch pin failed."),
+                "unexpected body: {body}"
+            );
+        });
+    }
+
+    // 3. PR fetch failure (refs/pull/1/head missing from git remote).
+    {
+        let f = Fixture::new().await;
+        git(&f.remote, &["update-ref", "-d", "refs/pull/1/head"]);
+        f.run().await.unwrap();
+        f.forge.with(|s| {
+            let body = &s.repos[&42].comments[&1][0].body;
+            assert!(
+                body.contains("Verification unavailable: PR fetch failed."),
+                "unexpected body: {body}"
+            );
+        });
+    }
+}

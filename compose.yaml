@@ -15,6 +15,7 @@ services:
       - ALL
     security_opt:
       - no-new-privileges:true
+    # Read-only native `serve` only; `agentscm hub serve` with validation summaries sets TMPDIR=/data (see compose.hub.yaml).
     tmpfs:
       - /tmp:size=16m,mode=1777
     pids_limit: 128

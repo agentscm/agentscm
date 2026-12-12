@@ -33,6 +33,9 @@ x-hub: &hub
     AGENTSCM_GITLAB_WEBHOOK_SECRET_FILE: ${AGENTSCM_GITLAB_WEBHOOK_SECRET_FILE:-}
     AGENTSCM_ADMINS: ${AGENTSCM_ADMINS:-}
     AGENTSCM_ALLOWED_USERS: ${AGENTSCM_ALLOWED_USERS:-}
+    # The validation verifier fetches repository history into a temporary directory. The 16m
+    # /tmp tmpfs cannot hold it and counts against mem_limit, so temporary files go to /data.
+    TMPDIR: /data
   # Prefer the *_FILE forms: plain secret env vars show in `docker inspect`. To pass files, mount
   # a directory read-only and point the *_FILE variables at it; each file must be mode 0600 and
   # owned by uid 10001 (`chown 10001 f && chmod 600 f`). Add under the service's own volumes:

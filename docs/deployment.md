@@ -55,7 +55,7 @@ The proxy must apply connection, request-header and request/write deadlines, bou
 
 ### Stock container gap
 
-The stock Dockerfile is not the selected Community workspace runtime. Its default command is `agentscm --data-dir /data serve --bind 0.0.0.0:7331 --public --max-concurrency 1`, which exposes the unauthenticated read-only native source API, not `agentscm hub serve`. Its runtime layer installs Git only. It does not install a Docker CLI or Claude Code, configure a local Docker socket, mount workspace/execution configuration, provision collector keys/tokens/state, or supervise trusted-local collection.
+The stock Dockerfile is not the selected Community workspace runtime. Its default command is `agentscm --data-dir /data serve --bind 0.0.0.0:7331 --public --max-concurrency 1`, which exposes the unauthenticated read-only native source API, not `agentscm hub serve`. Its runtime layer installs Git and CA certificates only. It does not install a Docker CLI or Claude Code, configure a local Docker socket, mount workspace/execution configuration, provision collector keys/tokens/state, or supervise trusted-local collection.
 
 The general Hub Compose profiles exercise coordination Hub storage, but they do not qualify this combined task-only native-store/collector layout. Running the stock image with a replaced entrypoint would still require reviewed mounts, credentials, runtime binaries and host qualification. No container or packaging readiness is claimed for this phase; use the native-process profile above until a container mode is deliberately prepared and tested.
 
@@ -75,7 +75,7 @@ docker run --rm \
   agentscm
 ```
 
-Compose applies the same loopback publication, read-only root filesystem, dropped capabilities, non-root user, durable named volume, and default resource limits:
+Compose applies the same loopback publication, read-only root filesystem, dropped capabilities, non-root user, durable named volume, and default resource limits. When running `agentscm hub serve` with validation summaries enabled, set `TMPDIR=/data` (as `compose.hub.yaml` does) so the verifier's temporary Git fetch uses the disk volume instead of overflowing the 16 MiB `/tmp` tmpfs:
 
 ```sh
 docker compose up --build

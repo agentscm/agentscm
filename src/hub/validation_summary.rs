@@ -1023,39 +1023,86 @@ async fn reconcile_pull_inner(
         .filter(|p| p["head"]["sha"].as_str() == Some(head.head_sha.as_str()))
         .count()
         != 1;
-    let default = api.default_branch(token, &repo.full_name).await.ok();
-    let fetch =
-        tokio::task::block_in_place(|| FetchContext::hosted_github(&repo.full_name, token)).ok();
-    let commit = fetch
-        .as_ref()
-        .zip(default.as_ref())
-        .and_then(|(fetch, default)| {
-            tokio::task::block_in_place(|| fetch.pin_default_branch(default)).ok()
+    let default = match api.default_branch(token, &repo.full_name).await {
+        Ok(branch) => Ok(branch),
+        Err(err) => {
+            eprintln!(
+                "hub: validation pull {number} ({}): default-branch lookup failed: {err:?}",
+                repo.full_name
+            );
+            Err("default branch lookup failed")
+        }
+    };
+    let fetch = match default.as_ref() {
+        Ok(_) => {
+            match tokio::task::block_in_place(|| {
+                FetchContext::hosted_github(&repo.full_name, token)
+            }) {
+                Ok(fetch) => Ok(fetch),
+                Err(err) => {
+                    eprintln!(
+                        "hub: validation pull {number} ({}): temporary repository creation failed: {err}",
+                        repo.full_name
+                    );
+                    Err("temporary repository creation failed")
+                }
+            }
+        }
+        Err(problem) => Err(*problem),
+    };
+    let commit = match (fetch.as_ref(), default.as_ref()) {
+        (Ok(fetch), Ok(default)) => {
+            match tokio::task::block_in_place(|| fetch.pin_default_branch(default)) {
+                Ok(commit) => Ok(commit),
+                Err(err) => {
+                    eprintln!(
+                        "hub: validation pull {number} ({}): default-branch pin failed: {err}",
+                        repo.full_name
+                    );
+                    Err("default branch pin failed")
+                }
+            }
+        }
+        (Err(problem), _) | (_, Err(problem)) => Err(*problem),
+    };
+    let evaluated: std::result::Result<Plan, &'static str> =
+        tokio::task::block_in_place(|| match (fetch.as_ref(), commit.as_ref()) {
+            (Ok(fetch), Ok(commit)) => {
+                match fetch.fetch_pull(&head.base_ref, number, &head.head_sha) {
+                    Ok(()) => evaluate(
+                        hub,
+                        repo,
+                        &snapshot,
+                        inventory_available,
+                        fetch,
+                        commit,
+                        &head,
+                    )
+                    .map_err(|err| {
+                        eprintln!(
+                            "hub: validation pull {number} ({}): evaluation failed: {err:?}",
+                            repo.full_name
+                        );
+                        "configuration, source or evidence unavailable"
+                    }),
+                    Err(err) => {
+                        eprintln!(
+                            "hub: validation pull {number} ({}): PR fetch failed: {err}",
+                            repo.full_name
+                        );
+                        Err("PR fetch failed")
+                    }
+                }
+            }
+            (Err(problem), _) | (_, Err(problem)) => Err(*problem),
         });
-    let evaluated = tokio::task::block_in_place(|| match (fetch.as_ref(), commit.as_ref()) {
-        (Some(fetch), Some(commit)) => fetch
-            .fetch_pull(&head.base_ref, number, &head.head_sha)
-            .map_err(|_| failed("pull source unavailable"))
-            .and_then(|()| {
-                evaluate(
-                    hub,
-                    repo,
-                    &snapshot,
-                    inventory_available,
-                    fetch,
-                    commit,
-                    &head,
-                )
-            }),
-        _ => Err(failed("configuration, source or evidence unavailable")),
-    });
     let evaluated_source = evaluated.is_ok();
     let (mut plan, problem) = match evaluated {
         Ok(plan) => {
             let problem = plan.problem;
             (plan, problem)
         }
-        Err(_) => (
+        Err(problem) => (
             Plan {
                 rows: Vec::new(),
                 statuses: Vec::new(),
@@ -1065,7 +1112,7 @@ async fn reconcile_pull_inner(
                 problem: None,
                 invalidations: Vec::new(),
             },
-            Some("configuration, source or evidence unavailable"),
+            Some(problem),
         ),
     };
     if shared_head {
@@ -1114,8 +1161,14 @@ async fn reconcile_pull_inner(
             .ok_or_else(|| failed("pull unavailable before unchanged summary"))?;
         let source_current = same_head(&head, &current)
             && (!evaluated_source
-                || configuration_current(api, token, repo, default.as_deref(), fetch.as_ref())
-                    .await?);
+                || configuration_current(
+                    api,
+                    token,
+                    repo,
+                    default.as_deref().ok(),
+                    fetch.as_ref().ok(),
+                )
+                .await?);
         let fresh = plan.fresh();
         let fence = store_call(|| hub.store.validation_fence(&repo.id, number))?;
         if !source_current
@@ -1165,7 +1218,14 @@ async fn reconcile_pull_inner(
         .ok_or_else(|| failed("pull unavailable on recheck"))?;
     if !same_head(&head, &current)
         || (evaluated_source
-            && !configuration_current(api, token, repo, default.as_deref(), fetch.as_ref()).await?)
+            && !configuration_current(
+                api,
+                token,
+                repo,
+                default.as_deref().ok(),
+                fetch.as_ref().ok(),
+            )
+            .await?)
     {
         return Err(failed("validation source changed before publication"));
     }
@@ -1227,8 +1287,14 @@ async fn reconcile_pull_inner(
                     && pulls.unread == 0
                     && shared_now == shared_head
                     && evidence_current
-                    && configuration_current(api, token, repo, default.as_deref(), fetch.as_ref())
-                        .await?,
+                    && configuration_current(
+                        api,
+                        token,
+                        repo,
+                        default.as_deref().ok(),
+                        fetch.as_ref().ok(),
+                    )
+                    .await?,
             )
         }
         .await;
@@ -1267,8 +1333,14 @@ async fn reconcile_pull_inner(
                 && fence.generation == snapshot.generation
                 && fence.config == snapshot.config
                 && (!evaluated_source
-                    || configuration_current(api, token, repo, default.as_deref(), fetch.as_ref())
-                        .await?),
+                    || configuration_current(
+                        api,
+                        token,
+                        repo,
+                        default.as_deref().ok(),
+                        fetch.as_ref().ok(),
+                    )
+                    .await?),
         )
     }
     .await;
