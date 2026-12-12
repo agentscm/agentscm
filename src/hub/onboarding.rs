@@ -1,6 +1,6 @@
 //! Short-lived onboarding observations, never an authorization or host attestation.
 //! Restarting the Hub deliberately loses proof. No provider output or credentials are retained.
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::convert::Infallible;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -24,6 +24,9 @@ const TTL: i64 = 15 * 60;
 const MAX_ROWS: usize = 256;
 const MAX_TOKEN_ROWS: usize = 16;
 const MAX_REPO_ROWS: usize = 64;
+const MAX_UNTRACKED_PRS: usize = 10;
+const MAX_UNTRACKED_TITLE_CHARS: usize = 120;
+const MAX_WORK_SCAN_PAGES: usize = 5;
 pub const PENDING_SESSION: &str = "agentscm-setup-pending";
 
 #[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq, PartialOrd, Ord)]
@@ -171,6 +174,23 @@ pub struct SetupCall {
     pub blocker: Option<Blocker>,
 }
 
+/// One open forge pull/merge request with no matching Work record.
+#[derive(Clone, Debug, Serialize, PartialEq, Eq)]
+pub struct UntrackedPr {
+    pub number: i64,
+    pub branch: String,
+    pub title: String,
+    pub author: String,
+}
+
+/// Compact summary of open forge pull/merge requests not matched to any Work record.
+#[derive(Clone, Debug, Serialize, PartialEq, Eq)]
+pub struct UntrackedPrs {
+    pub count: usize,
+    pub items: Vec<UntrackedPr>,
+    pub guidance: String,
+}
+
 #[derive(Clone, Serialize)]
 pub struct Status {
     pub key: String,
@@ -195,6 +215,8 @@ pub struct Status {
     pub native_since: Option<i64>,
     pub expires_at: i64,
     pub next_action: &'static str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub untracked_prs: Option<UntrackedPrs>,
 }
 
 #[derive(Clone)]
@@ -281,6 +303,7 @@ impl Row {
             native_since: native.then_some(self.native_first).flatten(),
             expires_at: expires.min(self.principal.expires_at),
             next_action: action,
+            untracked_prs: None,
         }
     }
 }
@@ -715,6 +738,7 @@ async fn list(
         .cloned()
         .collect();
     let store = state.store.clone();
+    let public_url = state.public_url().map(str::to_owned);
     // Recheck each observed token's current revocation and owner status before showing readiness.
     let statuses = blocking(&state, move || {
         let mut out = Vec::new();
@@ -747,6 +771,14 @@ async fn list(
                 out.push(status);
             }
         }
+        if !out.is_empty()
+            && let Ok(Some(untracked)) =
+                untracked_prs(&*store, &principal, public_url.as_deref(), now)
+        {
+            for status in &mut out {
+                status.untracked_prs = Some(untracked.clone());
+            }
+        }
         Ok(out)
     })
     .await?;
@@ -760,25 +792,168 @@ async fn report(
     JsonBody(call): JsonBody<SetupCall>,
 ) -> std::result::Result<Json<Status>, ApiError> {
     let client = client(&headers).ok_or_else(ApiError::invalid)?;
+    let now = unix_now();
     // HTTP reports can describe blockers, but can never manufacture transport proof.
-    Ok(Json(state.onboarding.update(
-        &principal,
-        client,
-        call,
-        false,
-        false,
-        unix_now(),
-    )?))
+    let mut status = state
+        .onboarding
+        .update(&principal, client, call, false, false, now)?;
+    status.untracked_prs = untracked_prs_for(&state, &principal, now).await;
+    Ok(Json(status))
 }
 
-pub(super) fn mcp(
+pub(super) async fn mcp(
     state: &HubState,
     principal: &Principal,
     client: Option<&str>,
     call: SetupCall,
     epoch: u64,
 ) -> Result<Status> {
-    state.onboarding.verify_mcp(principal, client, call, epoch)
+    let mut status = state
+        .onboarding
+        .verify_mcp(principal, client, call, epoch)?;
+    status.untracked_prs = untracked_prs_for(state, principal, unix_now()).await;
+    Ok(status)
+}
+
+async fn untracked_prs_for(
+    state: &HubState,
+    principal: &Principal,
+    now: i64,
+) -> Option<UntrackedPrs> {
+    let store = state.store.clone();
+    let principal = principal.clone();
+    let public_url = state.public_url().map(str::to_owned);
+    blocking(state, move || {
+        untracked_prs(&*store, &principal, public_url.as_deref(), now)
+    })
+    .await
+    .ok()
+    .flatten()
+}
+
+fn untracked_pr_guidance(public_url: Option<&str>) -> String {
+    let mcp_url = match public_url {
+        Some(url) => format!("{}/mcp", url.trim_end_matches('/')),
+        None => "<public_url>/mcp".to_owned(),
+    };
+    format!(
+        "Some open PRs have no matching AgentSCM Work record. For cloud or isolated agent environments, connect Remote MCP at {mcp_url} or run `agentscm cloud init`."
+    )
+}
+
+/// Detect open forge pull/merge requests for `principal`'s repository that have no matching Work
+/// record (neither linked by PR number nor matching the PR's head branch). Returns `None` when no
+/// connected forge repository exists or every observed open PR is tracked.
+pub(super) fn untracked_prs(
+    store: &dyn Store,
+    principal: &Principal,
+    public_url: Option<&str>,
+    now: i64,
+) -> Result<Option<UntrackedPrs>> {
+    let Some(repo) = super::sync::find_repository(
+        store,
+        &principal.owner.identity.host,
+        &principal.repository,
+        principal.repository_id,
+    )?
+    else {
+        return Ok(None);
+    };
+    let open: Vec<super::sync::OpenPull> = store
+        .observations(&repo.id, "pull_request")?
+        .iter()
+        .filter_map(|row| serde_json::from_str::<serde_json::Value>(&row.data).ok())
+        .map(|pull| super::sync::OpenPull::from_observation(&pull))
+        .filter(|pull| pull.pull.number > 0)
+        .collect();
+    if open.is_empty() {
+        return Ok(None);
+    }
+
+    let mut claimed_branches = BTreeSet::new();
+    let mut work_ids = BTreeSet::new();
+    let mut after: Option<String> = None;
+    for page in 0..MAX_WORK_SCAN_PAGES {
+        let query = super::work::WorkOverviewQuery {
+            after: after.clone(),
+            ..Default::default()
+        };
+        let overview = store.work_overview(&principal.token_id, &query, now)?;
+        for item in &overview.current {
+            work_ids.insert(item.id.clone());
+            for branch in item.branch_list() {
+                claimed_branches.insert(branch.to_owned());
+            }
+        }
+        if page == 0 {
+            for outcome in &overview.recent {
+                work_ids.insert(outcome.item.id.clone());
+                for branch in outcome.item.branch_list() {
+                    claimed_branches.insert(branch.to_owned());
+                }
+            }
+        }
+        if overview.current_complete || overview.current.is_empty() {
+            break;
+        }
+        after = overview.current.last().map(|item| item.id.clone());
+    }
+
+    let reader = super::work_transition::WorkLifecycleReader::Token(&principal.token_id);
+    let mut claimed_numbers = BTreeSet::new();
+    for id in &work_ids {
+        if let Some(target) = store.work_pr_target_scoped(&reader, id, now)?
+            && target.repository_id == repo.repository_id
+        {
+            claimed_numbers.insert(target.number);
+        }
+        if let Some(links) = store.work_declared_links_scoped(&reader, id, now)? {
+            for target in links {
+                if target.repository_id == repo.repository_id {
+                    claimed_numbers.insert(target.number);
+                }
+            }
+        }
+    }
+
+    let mut untracked: Vec<&super::sync::OpenPull> = open
+        .iter()
+        .filter(|pull| {
+            if claimed_numbers.contains(&pull.pull.number) {
+                return false;
+            }
+            let same_repo =
+                pull.head_repository_id.is_some() && pull.head_repository_id == pull.repository_id;
+            let by_branch =
+                same_repo && !pull.head_ref.is_empty() && claimed_branches.contains(&pull.head_ref);
+            !by_branch
+        })
+        .collect();
+    if untracked.is_empty() {
+        return Ok(None);
+    }
+
+    untracked.sort_by_key(|pull| std::cmp::Reverse(pull.pull.number));
+    let count = untracked.len();
+    let items = untracked
+        .into_iter()
+        .take(MAX_UNTRACKED_PRS)
+        .map(|pull| UntrackedPr {
+            number: pull.pull.number,
+            branch: pull.pull.head_ref.clone(),
+            title: crate::third_party::ThirdPartyText::new(
+                &pull.pull.title,
+                MAX_UNTRACKED_TITLE_CHARS,
+            )
+            .to_string(),
+            author: pull.pull.author.clone(),
+        })
+        .collect();
+    Ok(Some(UntrackedPrs {
+        count,
+        items,
+        guidance: untracked_pr_guidance(public_url),
+    }))
 }
 
 impl Observations {
@@ -1300,3 +1475,7 @@ mod tests {
         );
     }
 }
+
+#[cfg(test)]
+#[path = "onboarding_test.rs"]
+mod untracked_prs_tests;

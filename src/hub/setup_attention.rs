@@ -229,6 +229,7 @@ mod tests {
             native_since: native,
             expires_at: 0,
             next_action: "",
+            untracked_prs: None,
         }
     }
 

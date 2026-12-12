@@ -577,6 +577,11 @@ impl Login {
         Some((provider, self.forge.as_ref()?))
     }
 
+    pub(super) fn public_url(&self) -> Option<&str> {
+        let url = self.config.public_url.trim_end_matches('/');
+        (!url.is_empty()).then_some(url)
+    }
+
     fn redirect_uri(&self, provider: &str) -> String {
         format!(
             "{}/v1/hub/login/{provider}/callback",

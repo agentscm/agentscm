@@ -516,7 +516,9 @@ async fn mcp(
                                 super::onboarding::client(&headers),
                                 call,
                                 epoch,
-                            ) {
+                            )
+                            .await
+                            {
                                 Ok(status) => result(
                                     &serde_json::to_string(&status).unwrap_or_default(),
                                     false,

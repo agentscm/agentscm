@@ -395,6 +395,10 @@ impl HubState {
         self
     }
 
+    pub(super) fn public_url(&self) -> Option<&str> {
+        self.sync.public_url().or_else(|| self.login.public_url())
+    }
+
     /// Offers metadata for completed calls on the main MCP endpoint. A full or closed channel
     /// drops observations without delaying the caller.
     pub fn with_mcp_tool_observer(

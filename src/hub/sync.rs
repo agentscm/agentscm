@@ -388,6 +388,13 @@ impl Sync {
         cache.generation += 1;
         cache.entries.remove(repo);
     }
+
+    pub(super) fn public_url(&self) -> Option<&str> {
+        self.config
+            .as_ref()
+            .map(|c| c.public_url.trim_end_matches('/'))
+            .filter(|s| !s.is_empty())
+    }
 }
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
