@@ -35,6 +35,7 @@ pub enum AgentHarnessV1 {
     Cursor,
     Copilot,
     GeminiCli,
+    Mcp,
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]

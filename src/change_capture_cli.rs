@@ -346,7 +346,10 @@ fn history_root(harness: AgentHarnessV1, checkout: &std::path::Path) -> Option<P
         AgentHarnessV1::ClaudeCode => crate::client_plugin::claude_config_dir(checkout)
             .ok()
             .map(|root| root.join("projects")),
-        AgentHarnessV1::Cursor | AgentHarnessV1::Copilot | AgentHarnessV1::GeminiCli => None,
+        AgentHarnessV1::Cursor
+        | AgentHarnessV1::Copilot
+        | AgentHarnessV1::GeminiCli
+        | AgentHarnessV1::Mcp => None,
     }
 }
 
@@ -354,7 +357,10 @@ fn find_history(root: &std::path::Path, session: &str, harness: AgentHarnessV1) 
     match harness {
         AgentHarnessV1::Codex => codex::find_rollout(root, session).ok().flatten(),
         AgentHarnessV1::ClaudeCode => claude_code::find_transcript(root, session).ok().flatten(),
-        AgentHarnessV1::Cursor | AgentHarnessV1::Copilot | AgentHarnessV1::GeminiCli => None,
+        AgentHarnessV1::Cursor
+        | AgentHarnessV1::Copilot
+        | AgentHarnessV1::GeminiCli
+        | AgentHarnessV1::Mcp => None,
     }
 }
 
@@ -427,11 +433,12 @@ async fn native_start_proven(
                 AgentHarnessV1::ClaudeCode => {
                     claude_code::verify_history_start(&path, &request, &repo, &spool)
                 }
-                AgentHarnessV1::Cursor | AgentHarnessV1::Copilot | AgentHarnessV1::GeminiCli => {
-                    Err(CaptureError::Invalid(
-                        "this harness has no native history reader".into(),
-                    ))
-                }
+                AgentHarnessV1::Cursor
+                | AgentHarnessV1::Copilot
+                | AgentHarnessV1::GeminiCli
+                | AgentHarnessV1::Mcp => Err(CaptureError::Invalid(
+                    "this harness has no native history reader".into(),
+                )),
             }
         });
         match tokio::time::timeout_at(deadline, read).await {
@@ -1039,7 +1046,8 @@ async fn capture_native(
                             }
                             AgentHarnessV1::Cursor
                             | AgentHarnessV1::Copilot
-                            | AgentHarnessV1::GeminiCli => Err(CaptureError::Invalid(
+                            | AgentHarnessV1::GeminiCli
+                            | AgentHarnessV1::Mcp => Err(CaptureError::Invalid(
                                 "this harness has no native history reader".into(),
                             )),
                         }

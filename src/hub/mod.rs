@@ -42,6 +42,8 @@ pub mod local_page;
 pub mod login;
 pub mod mcp;
 #[cfg(test)]
+mod mcp_cloud_reporting_test;
+#[cfg(test)]
 mod mcp_compact_test;
 mod mcp_oauth;
 pub mod memory;

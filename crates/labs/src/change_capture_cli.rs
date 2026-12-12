@@ -572,7 +572,10 @@ fn import(args: ImportArgs, harness: AgentHarnessV1) -> Result<i32> {
                 codex::import_rollout(input, &request, &spool).map_err(capture_error)?;
             (report, Some(usage))
         }
-        AgentHarnessV1::Cursor | AgentHarnessV1::Copilot | AgentHarnessV1::GeminiCli => {
+        AgentHarnessV1::Cursor
+        | AgentHarnessV1::Copilot
+        | AgentHarnessV1::GeminiCli
+        | AgentHarnessV1::Mcp => {
             return Err(Error::Invalid(
                 "this harness has no native history importer".into(),
             ));

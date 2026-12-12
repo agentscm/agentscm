@@ -114,22 +114,27 @@ impl PgStore {
                 tx.commit()?;
                 return Ok(receipt);
             }
-            if !item.state.accepts_capture() || item.generation != batch.generation {
+            let mcp_terminal_lead =
+                change_record::allows_mcp_terminal_turn_summary(&item, token, batch);
+            if (!item.state.accepts_capture() && !mcp_terminal_lead)
+                || item.generation != batch.generation
+            {
                 return Err(HubError::Invalid(
                     "capture work is no longer current".into(),
                 ));
             }
-            if tx
-                .query_opt(
-                    store_sql::WORK_PARTICIPANT_EXISTS,
-                    &[
-                        &batch.work_id,
-                        &token,
-                        &batch.session.session_id,
-                        &batch.generation,
-                    ],
-                )?
-                .is_none()
+            if !mcp_terminal_lead
+                && tx
+                    .query_opt(
+                        store_sql::WORK_PARTICIPANT_EXISTS,
+                        &[
+                            &batch.work_id,
+                            &token,
+                            &batch.session.session_id,
+                            &batch.generation,
+                        ],
+                    )?
+                    .is_none()
             {
                 return Err(HubError::Invalid(
                     "capture session is not a current work participant".into(),

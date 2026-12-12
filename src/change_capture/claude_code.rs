@@ -3971,7 +3971,10 @@ fn native_identity_uncertain(
     provider_id.is_none()
         && match harness {
             AgentHarnessV1::ClaudeCode | AgentHarnessV1::Codex => provider_timestamp.is_none(),
-            AgentHarnessV1::Cursor | AgentHarnessV1::Copilot | AgentHarnessV1::GeminiCli => true,
+            AgentHarnessV1::Cursor
+            | AgentHarnessV1::Copilot
+            | AgentHarnessV1::GeminiCli
+            | AgentHarnessV1::Mcp => true,
         }
 }
 

@@ -225,6 +225,10 @@ pub(super) struct WorkCheckpointArgs {
     #[serde(default)]
     finished_paths: Option<Vec<String>>,
     #[serde(default)]
+    usage: Option<super::insights::InlineUsageArgs>,
+    #[serde(default)]
+    turn_summary: Option<String>,
+    #[serde(default)]
     detail: Detail,
 }
 
@@ -248,6 +252,10 @@ struct DoneArgs {
     summary: Option<String>,
     branch: Option<String>,
     source_revision: Option<String>,
+    #[serde(default)]
+    usage: Option<super::insights::InlineUsageArgs>,
+    #[serde(default)]
+    turn_summary: Option<String>,
 }
 
 /// What `agentscm_done` says about the Work the session leads.
@@ -1248,6 +1256,14 @@ fn tool_list(read_only: bool, all: bool, skills: bool) -> Value {
                 "required":["kind","currency","amount_micros","basis"]}]}
         }), &["work_id","observation_id","generation","session","phase","outcome","agent","provider","model","usage_basis"])
     });
+    let inline_usage_schema = json!({
+        "type": "object",
+        "description": "Optional turn token usage (model, provider, input_tokens, output_tokens, cache_read_input_tokens, cache_creation_input_tokens, cost)."
+    });
+    let turn_summary_schema = json!({
+        "type": "string",
+        "description": "Optional brief turn summary for shared conversation."
+    });
     let checkpoint = json!({"name": "agentscm_work_checkpoint",
          "description": "Records one progress, decision, blocker, pause, finish or handover checkpoint. Omit work_id, operation_id, generation and expected_updated_seq to checkpoint the session's active lead Work in one call; pass them explicitly for idempotent retries or strict compare-and-set fencing.",
          "inputSchema": schema(json!({
@@ -1285,6 +1301,8 @@ fn tool_list(read_only: bool, all: bool, skills: bool) -> Value {
                  ]}},
              "depends_on": {"type": "array", "items": {"type": "string"}},
              "related_work": {"type": "array", "items": {"type": "string"}},
+             "usage": inline_usage_schema.clone(),
+             "turn_summary": turn_summary_schema.clone(),
              "detail": detail("compact (default) returns concise text alongside structuredContent; full echoes the full JSON in text as well.")
          }), &["session", "kind", "summary"])});
     let participant_ref = json!({"type": "object", "additionalProperties": false,
@@ -1381,6 +1399,8 @@ fn tool_list(read_only: bool, all: bool, skills: bool) -> Value {
                  "description": "With complete: what landed, in one line, such as the merged pull request."},
              "branch": {"type": "string", "description": "Pushed git branch."},
              "source_revision": {"type": "string", "description": "Full commit id pushed."},
+             "usage": inline_usage_schema,
+             "turn_summary": turn_summary_schema,
              "session": session}), &[])},
         {"name": "agentscm_ask",
          "description": "Asks the agent that holds a file to hand it over to this session. One request per file; the holder answers with agentscm_handoff.",
@@ -4252,14 +4272,25 @@ pub(super) fn compact_checkpoint_text(result: &super::work::WorkCheckpointResult
 async fn work_checkpoint(
     state: &HubState,
     principal: &Principal,
-    args: WorkCheckpointArgs,
+    mut args: WorkCheckpointArgs,
     checkout_id: Option<String>,
     completion_reporting: bool,
     incarnation: Option<String>,
 ) -> Value {
+    let usage = args.usage.take();
+    let turn_summary = args.turn_summary.take();
+    let hub = state.clone();
     let store = state.store.clone();
+    let principal_owned = principal.clone();
     let token = principal.token_id.clone();
     match blocking(state, move || {
+        if let Some(inline_usage) = &usage {
+            inline_usage.validate_fields()?;
+        }
+        let turn_summary = turn_summary
+            .as_deref()
+            .map(super::change_record_http::validate_turn_summary)
+            .transpose()?;
         let now = unix_now();
         let (checkpoint, detail) = resolve_checkpoint(&*store, &token, args, checkout_id, now)?;
         let result = store
@@ -4268,7 +4299,48 @@ async fn work_checkpoint(
                 super::work_intent::enrich_error(&*store, &token, &mut error, now);
                 error
             })?;
+        let has_usage = usage.is_some();
+        if let Some(inline_usage) = usage {
+            let default_outcome = if checkpoint.kind == CheckpointKind::Finish {
+                super::insights::AttemptOutcome::Succeeded
+            } else {
+                super::insights::AttemptOutcome::Unknown
+            };
+            let op_key = format!("checkpoint:{}", checkpoint.operation_id);
+            if inline_usage
+                .into_record(
+                    &token,
+                    &result.item,
+                    &checkpoint.session,
+                    &op_key,
+                    default_outcome,
+                )
+                .and_then(|record| store.work_usage(&token, &record, now))
+                .is_err()
+            {
+                eprintln!("hub: checkpoint usage report failed");
+            }
+        }
+        if let Some(summary) = turn_summary.as_deref() {
+            let seq = (result.item.updated_seq as u64).saturating_mul(2);
+            let turn = super::change_record_http::McpTurnSummary {
+                work_id: &result.item.id,
+                generation: result.item.generation,
+                session_id: &checkpoint.session,
+                operation_id: &checkpoint.operation_id,
+                sequence: seq,
+                observed_at: result.item.last_checkin_at,
+                summary,
+                now,
+            };
+            if super::change_record_http::publish_mcp_turn_summary(&hub, &principal_owned, &turn)
+                .is_err()
+            {
+                eprintln!("hub: checkpoint turn summary failed");
+            }
+        }
         if completion_reporting
+            && !has_usage
             && checkpoint.kind == CheckpointKind::Finish
             && result.item.generation == checkpoint.generation
             && result.item.state == WorkState::Finished
@@ -4667,42 +4739,36 @@ async fn run(
             .map(|outcome| answered(&outcome, &path))
         }
         "agentscm_done" => {
-            let DoneArgs {
-                session,
-                outcome,
-                summary,
-                branch,
-                source_revision,
-            } = try_args(arguments)?;
-            done(
-                state,
-                principal,
-                session,
-                outcome,
-                summary,
-                branch,
-                source_revision,
-                completion_reporting,
-                incarnation,
-            )
-            .await
+            let args: DoneArgs = try_args(arguments)?;
+            done(state, principal, args, completion_reporting, incarnation).await
         }
         _ => return Err("unknown tool".into()),
     })
 }
 
-#[allow(clippy::too_many_arguments)]
 async fn done(
     state: &HubState,
     principal: &Principal,
-    session: Option<String>,
-    outcome: DoneOutcome,
-    summary: Option<String>,
-    branch: Option<String>,
-    source_revision: Option<String>,
+    args: DoneArgs,
     completion_reporting: bool,
     incarnation: Option<String>,
 ) -> Result<String> {
+    let DoneArgs {
+        session,
+        outcome,
+        summary,
+        branch,
+        source_revision,
+        usage,
+        turn_summary,
+    } = args;
+    if let Some(inline_usage) = &usage {
+        inline_usage.validate_fields()?;
+    }
+    let turn_summary = turn_summary
+        .as_deref()
+        .map(super::change_record_http::validate_turn_summary)
+        .transpose()?;
     let branch_missed = match (branch, source_revision) {
         (None, None) => false,
         (branch, revision) => {
@@ -4774,6 +4840,64 @@ async fn done(
             .unwrap_or(false)
         }
     };
+    let has_usage = usage.is_some();
+    if usage.is_some() || turn_summary.is_some() {
+        let hub = state.clone();
+        let store = state.store.clone();
+        let principal_owned = principal.clone();
+        let token = principal.token_id.clone();
+        let sess = session.clone();
+        let complete = outcome == DoneOutcome::Complete;
+        let _ = blocking(state, move || -> Result<()> {
+            let now = unix_now();
+            let name = store.session_name_for(&token, sess.as_deref(), now)?;
+            let Some(item) = store.capture_work_for_session(&token, &name, now)? else {
+                return Ok(());
+            };
+            if let Some(inline_usage) = usage {
+                let default_outcome = if complete {
+                    super::insights::AttemptOutcome::Succeeded
+                } else {
+                    super::insights::AttemptOutcome::Unknown
+                };
+                let op_key = format!("done:{}:{}", item.generation, item.updated_seq);
+                if inline_usage
+                    .into_record(&token, &item, &name, &op_key, default_outcome)
+                    .and_then(|record| store.work_usage(&token, &record, now))
+                    .is_err()
+                {
+                    eprintln!("hub: done usage report failed");
+                }
+            }
+            if let Some(summary) = turn_summary.as_deref() {
+                let op_key = format!("done-{}-{}", item.generation, item.updated_seq);
+                let seq = (item.updated_seq as u64)
+                    .saturating_mul(2)
+                    .saturating_add(1);
+                let turn = super::change_record_http::McpTurnSummary {
+                    work_id: &item.id,
+                    generation: item.generation,
+                    session_id: &name,
+                    operation_id: &op_key,
+                    sequence: seq,
+                    observed_at: item.last_checkin_at,
+                    summary,
+                    now,
+                };
+                if super::change_record_http::publish_mcp_turn_summary(
+                    &hub,
+                    &principal_owned,
+                    &turn,
+                )
+                .is_err()
+                {
+                    eprintln!("hub: done turn summary failed");
+                }
+            }
+            Ok(())
+        })
+        .await;
+    }
     let completed = match outcome {
         DoneOutcome::Complete => Some(
             complete_led(
@@ -4781,7 +4905,7 @@ async fn done(
                 principal,
                 session.clone(),
                 summary,
-                completion_reporting,
+                completion_reporting && !has_usage,
                 incarnation.clone(),
             )
             .await,
@@ -4795,7 +4919,7 @@ async fn done(
         principal,
         session,
         "mcp",
-        completion_reporting,
+        completion_reporting && !has_usage,
         incarnation,
     )
     .await?;

@@ -2,18 +2,20 @@
 
 use crate::change_record::{
     ActionFinishV1, ActionKindV1, ActionMutationReceiptV1, ActionOutcomeV1, ActionStartV1,
-    ActionSummaryV1, ApplicabilityV1, AssuranceBasisV1, CapturedAttributionV1, CapturedEventKindV1,
-    CapturedEventV1, ChangeRecordSummaryV1, CheckResultV1, CompletenessV1, ContentAvailabilityV1,
-    ConversationEntryV1, CoverageV1, DecisionAuthorKindV1, DecisionSourceRefV1, DecisionStatusV1,
-    DecisionSummaryV1, DiffReferenceV1, DriftV1, IngestReceiptV1, IntentSummaryV1,
-    MAX_PROJECTED_DECISION_REFS, MAX_PROJECTED_SCOPE, RecipeProvenanceV1, ReviewProjectionV1,
-    SessionCoverageV1, SessionSetupV1, SourceBindingV1, SubjectSummaryV1, UnknownFactV1,
+    ActionSummaryV1, AgentHarnessV1, ApplicabilityV1, AssuranceBasisV1, CaptureBatchV1,
+    CapturedAttributionV1, CapturedEventKindV1, CapturedEventV1, ChangeRecordSummaryV1,
+    CheckResultV1, CompletenessV1, ContentAvailabilityV1, ConversationEntryV1, CoverageV1,
+    DecisionAuthorKindV1, DecisionSourceRefV1, DecisionStatusV1, DecisionSummaryV1,
+    DiffReferenceV1, DriftV1, IngestReceiptV1, IntentSummaryV1, MAX_PROJECTED_DECISION_REFS,
+    MAX_PROJECTED_SCOPE, RecipeProvenanceV1, ReviewProjectionV1, SessionCoverageV1, SessionSetupV1,
+    SourceBindingV1, SubjectSummaryV1, UnknownFactV1,
 };
 
 use super::capacity::CapacityLimit;
 use super::viewer::Viewer;
 use super::work::{
-    Checkpoint, SourceRef, WorkItem, WorkWho, decode_json, encode_json, work_payload_row_bytes,
+    Checkpoint, SourceRef, WorkItem, WorkState, WorkWho, decode_json, encode_json,
+    work_payload_row_bytes,
 };
 use super::work_http::actionable_status;
 use super::{HubError, Result};
@@ -777,6 +779,24 @@ pub(super) fn ingest_capture_bytes(request_len: usize, new_event_bytes: i64) -> 
     work_payload_row_bytes(request_len)?
         .checked_add(new_event_bytes)
         .ok_or_else(|| HubError::Invalid("change capture size is too large".into()))
+}
+
+/// Permits an MCP-only lead session to record its final turn summary immediately after a
+/// `Finish` or `Handover` checkpoint commits, matching `work_usage`'s post-finish allowance.
+pub(super) fn allows_mcp_terminal_turn_summary(
+    item: &WorkItem,
+    token: &str,
+    batch: &CaptureBatchV1,
+) -> bool {
+    matches!(item.state, WorkState::Finished | WorkState::Handover)
+        && item.generation == batch.generation
+        && item.lead_token == token
+        && item.lead_session == batch.session.session_id
+        && batch.session.harness == AgentHarnessV1::Mcp
+        && batch
+            .events
+            .iter()
+            .all(|event| event.kind == CapturedEventKindV1::AssistantMessage)
 }
 
 pub(super) fn validate_action_start(start: &ActionStartV1, now: i64) -> Result<String> {

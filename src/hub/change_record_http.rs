@@ -588,6 +588,184 @@ async fn upload_body(
     Ok(StatusCode::NO_CONTENT)
 }
 
+/// Largest brief turn summary accepted inline on MCP checkpoint / done calls.
+pub(super) const MAX_TURN_SUMMARY_BYTES: usize = 8 * 1024;
+
+/// Validates an inline MCP turn summary before any work mutation runs.
+pub(super) fn validate_turn_summary(summary: &str) -> super::Result<String> {
+    let trimmed = summary.trim();
+    if trimmed.is_empty() {
+        return Err(HubError::Invalid("turn_summary must not be empty".into()));
+    }
+    if trimmed.len() > MAX_TURN_SUMMARY_BYTES {
+        return Err(HubError::Invalid(format!(
+            "turn_summary exceeds {MAX_TURN_SUMMARY_BYTES} bytes"
+        )));
+    }
+    if trimmed.bytes().any(|b| b == 0) {
+        return Err(HubError::Invalid(
+            "turn_summary must not contain NUL bytes".into(),
+        ));
+    }
+    Ok(trimmed.to_owned())
+}
+
+pub(super) struct McpTurnSummary<'a> {
+    pub work_id: &'a str,
+    pub generation: i64,
+    pub session_id: &'a str,
+    pub operation_id: &'a str,
+    pub sequence: u64,
+    pub observed_at: i64,
+    pub summary: &'a str,
+    pub now: i64,
+}
+
+/// Records an MCP-only session's brief turn summary into the existing shared-conversation
+/// pipeline when the repository shares conversations and the author has not opted out.
+pub(super) fn publish_mcp_turn_summary(
+    hub: &HubState,
+    principal: &Principal,
+    turn: &McpTurnSummary<'_>,
+) -> super::Result<bool> {
+    use crate::change_record::{
+        AgentHarnessV1, ArtifactMediaV1, ArtifactRefV1, CaptureModeV1, CapturedEventKindV1,
+        CapturedEventV1, ContentAvailabilityV1, RetentionClassV1, SCHEMA_VERSION_V1,
+        SessionIdentityV1,
+    };
+    use sha2::{Digest, Sha256};
+
+    let repository = WorkRepositoryScope::of(principal);
+    let retention = hub.shared_conversation_retention_days(&repository)? * 24 * 60 * 60;
+    if retention == 0
+        || !super::conversation_sharing::person_shares(
+            hub.store.as_ref(),
+            &repository.host,
+            &principal.owner.id,
+            principal.repository_id,
+        )?
+    {
+        return Ok(false);
+    }
+
+    let mut hash = Sha256::new();
+    for value in [
+        principal.token_id.as_str(),
+        turn.work_id,
+        turn.session_id,
+        turn.operation_id,
+    ] {
+        hash.update((value.len() as u64).to_be_bytes());
+        hash.update(value.as_bytes());
+    }
+    hash.update(turn.generation.to_be_bytes());
+    let id_hex = crate::store::hex_encode(&hash.finalize());
+    let event_id = format!("evt:mcp-turn:{id_hex}");
+    let batch_op_id = format!("mcp-turn-{id_hex}");
+
+    let body = serde_json::to_vec(&serde_json::json!({
+        "content": turn.summary,
+        "message_id": event_id,
+    }))
+    .map_err(|_| HubError::Invalid("turn summary could not be encoded".into()))?;
+    let sha256 = digest(&body);
+    let size_bytes = body.len() as u64;
+
+    let batch = CaptureBatchV1 {
+        schema_version: SCHEMA_VERSION_V1,
+        operation_id: batch_op_id,
+        work_id: turn.work_id.to_owned(),
+        generation: turn.generation,
+        session: SessionIdentityV1 {
+            harness: AgentHarnessV1::Mcp,
+            adapter_version: "mcp-v1".into(),
+            session_id: turn.session_id.to_owned(),
+            parent_session_id: None,
+            capture_mode: CaptureModeV1::SharedConversation,
+        },
+        events: vec![CapturedEventV1 {
+            event_id,
+            sequence: turn.sequence,
+            observed_at: turn.observed_at,
+            kind: CapturedEventKindV1::AssistantMessage,
+            tool: None,
+            artifact: Some(ArtifactRefV1 {
+                digest: sha256.clone(),
+                size_bytes,
+                media: ArtifactMediaV1::Json,
+                retention: RetentionClassV1::SharedApproved,
+                availability: ContentAvailabilityV1::Local,
+            }),
+            setup: None,
+            gap: None,
+            boundary: None,
+            subagent: None,
+        }],
+    };
+    hub.store
+        .change_ingest(&principal.token_id, &batch, turn.now)?;
+
+    let Some(access) =
+        hub.store
+            .shared_body_lookup(&principal.token_id, turn.work_id, &sha256, turn.now)?
+    else {
+        return Ok(false);
+    };
+    let Some(row) = access.own().cloned() else {
+        return Ok(false);
+    };
+    match row.state_at(turn.now) {
+        SharedBodyState::Available => return Ok(true),
+        SharedBodyState::Expired | SharedBodyState::Deleted => return Ok(false),
+        SharedBodyState::Declared => {}
+    }
+
+    let key = shared_body_key(turn.work_id, &sha256)?;
+    hub.objects
+        .prepare_publication(&key, SHARED_BODY_INCARNATION)?;
+    if hub.store.shared_body_mark_available(
+        turn.work_id,
+        &sha256,
+        &row.author,
+        turn.now,
+        retention,
+    )? != Some(SharedBodyState::Available)
+    {
+        return Ok(false);
+    }
+    if let Err(error) = hub
+        .objects
+        .put_if_absent(&key, SHARED_BODY_INCARNATION, &body)
+    {
+        if let Err(revert) =
+            hub.store
+                .shared_body_demote_available(turn.work_id, &sha256, Some(&row.author))
+        {
+            super::error_envelope::log_internal(&revert);
+        }
+        return Err(error.into());
+    }
+    if !hub.store.shared_body_object_in_use(turn.work_id, &sha256)? {
+        let own = hub
+            .store
+            .shared_body_lookup(&principal.token_id, turn.work_id, &sha256, unix_now())?
+            .and_then(|access| access.own().cloned());
+        if !matches!(own, Some(own) if own.state == SharedBodyState::Declared)
+            && let Err(error) = physically_delete(
+                hub.store.as_ref(),
+                hub.objects.as_ref(),
+                &row,
+                turn.now,
+                true,
+            )
+        {
+            super::error_envelope::log_internal(&error);
+        }
+        return Ok(false);
+    }
+    Ok(true)
+}
+
 async fn delete_body(
     State(state): State<HubState>,
     Authenticated(principal): Authenticated,

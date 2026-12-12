@@ -120,28 +120,34 @@ impl SqliteStore {
             tx.commit()?;
             return Ok(receipt);
         }
-        if !item.state.accepts_capture() || item.generation != batch.generation {
+        let mcp_terminal_lead =
+            change_record::allows_mcp_terminal_turn_summary(&item, token, batch);
+        if (!item.state.accepts_capture() && !mcp_terminal_lead)
+            || item.generation != batch.generation
+        {
             return Err(HubError::Invalid(
                 "capture work is no longer current".into(),
             ));
         }
-        let participant = tx
-            .query_row(
-                &store_sql::sqlite(store_sql::WORK_PARTICIPANT_EXISTS),
-                params![
-                    batch.work_id,
-                    token,
-                    batch.session.session_id,
-                    batch.generation
-                ],
-                |_| Ok(()),
-            )
-            .optional()?
-            .is_some();
-        if !participant {
-            return Err(HubError::Invalid(
-                "capture session is not a current work participant".into(),
-            ));
+        if !mcp_terminal_lead {
+            let participant = tx
+                .query_row(
+                    &store_sql::sqlite(store_sql::WORK_PARTICIPANT_EXISTS),
+                    params![
+                        batch.work_id,
+                        token,
+                        batch.session.session_id,
+                        batch.generation
+                    ],
+                    |_| Ok(()),
+                )
+                .optional()?
+                .is_some();
+            if !participant {
+                return Err(HubError::Invalid(
+                    "capture session is not a current work participant".into(),
+                ));
+            }
         }
         let existing = tx
             .query_row(

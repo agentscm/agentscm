@@ -223,6 +223,157 @@ impl UsageRecord {
     }
 }
 
+/// Optional usage payload accepted inline on `agentscm_work_checkpoint` and `agentscm_done`
+/// so MCP-only and cloud sessions feed into `value-metrics` and task insight views.
+#[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct InlineUsageArgs {
+    #[serde(default)]
+    pub observation_id: Option<String>,
+    #[serde(default)]
+    pub agent: Option<String>,
+    #[serde(default)]
+    pub provider: Option<String>,
+    #[serde(default)]
+    pub model: Option<String>,
+    #[serde(default)]
+    pub usage_basis: Option<UsageBasis>,
+    #[serde(default)]
+    pub phase: Option<AttemptPhase>,
+    #[serde(default)]
+    pub outcome: Option<AttemptOutcome>,
+    #[serde(default)]
+    pub source_commit: Option<String>,
+    #[serde(default)]
+    pub input_tokens: Option<i64>,
+    #[serde(default)]
+    pub output_tokens: Option<i64>,
+    #[serde(default)]
+    pub cache_read_input_tokens: Option<i64>,
+    #[serde(default)]
+    pub cache_creation_input_tokens: Option<i64>,
+    #[serde(default)]
+    pub provider_request_id: Option<String>,
+    #[serde(default)]
+    pub provider_event_id: Option<String>,
+    #[serde(default)]
+    pub measurement_scope: Option<UsageMeasurementScope>,
+    #[serde(default)]
+    pub cost: Option<ReportedCost>,
+}
+
+impl InlineUsageArgs {
+    /// Validates caller-supplied fields before any work mutation runs.
+    pub fn validate_fields(&self) -> Result<()> {
+        for (name, value) in [
+            ("observation_id", self.observation_id.as_deref()),
+            ("agent", self.agent.as_deref()),
+            ("provider", self.provider.as_deref()),
+            ("model", self.model.as_deref()),
+            ("provider_request_id", self.provider_request_id.as_deref()),
+            ("provider_event_id", self.provider_event_id.as_deref()),
+        ] {
+            if let Some(value) = value {
+                super::intent::text(name, value, 255)?;
+            }
+        }
+        if self
+            .source_commit
+            .as_ref()
+            .is_some_and(|oid| !valid_oid(oid))
+        {
+            return Err(invalid(
+                "source_commit must be a full lowercase Git object ID",
+            ));
+        }
+        for count in [
+            self.input_tokens,
+            self.output_tokens,
+            self.cache_read_input_tokens,
+            self.cache_creation_input_tokens,
+        ]
+        .into_iter()
+        .flatten()
+        {
+            if !(0..=MAX_MEASUREMENT).contains(&count) {
+                return Err(invalid("token count is out of bounds"));
+            }
+        }
+        if let Some(cost) = &self.cost {
+            if !(0..=MAX_MEASUREMENT).contains(&cost.amount_micros)
+                || cost.currency.len() != 3
+                || !cost.currency.bytes().all(|b| b.is_ascii_uppercase())
+            {
+                return Err(invalid("cost amount or currency is out of bounds"));
+            }
+            super::intent::text("cost basis", &cost.basis, 255)?;
+        }
+        Ok(())
+    }
+
+    /// Resolves defaults against the work item and session into a validated [`UsageRecord`].
+    pub fn into_record(
+        self,
+        token: &str,
+        item: &WorkItem,
+        session: &str,
+        default_op_key: &str,
+        default_outcome: AttemptOutcome,
+    ) -> Result<UsageRecord> {
+        let participant_agent = item
+            .participants
+            .iter()
+            .find(|p| p.token == token && p.session == session)
+            .map(|p| p.agent.as_str())
+            .unwrap_or("unknown");
+        let observation_id = match self.observation_id {
+            Some(id) => id,
+            None => {
+                let mut hash = Sha256::new();
+                for value in [token, item.id.as_str(), session, default_op_key] {
+                    hash.update((value.len() as u64).to_be_bytes());
+                    hash.update(value.as_bytes());
+                }
+                hash.update(item.generation.to_be_bytes());
+                format!("mcp-usage-{}", crate::store::hex_encode(&hash.finalize()))
+            }
+        };
+        let measurement_scope = Some(
+            self.measurement_scope
+                .unwrap_or(UsageMeasurementScope::Request),
+        );
+        let provider_request_id = self.provider_request_id.or_else(|| {
+            (measurement_scope == Some(UsageMeasurementScope::Request))
+                .then(|| observation_id.clone())
+        });
+        let record = UsageRecord {
+            work_id: item.id.clone(),
+            observation_id,
+            generation: item.generation,
+            session: session.to_owned(),
+            phase: self.phase.unwrap_or(AttemptPhase::Other),
+            outcome: self.outcome.unwrap_or(default_outcome),
+            agent: self.agent.unwrap_or_else(|| participant_agent.to_owned()),
+            provider: self.provider.unwrap_or_else(|| "unknown".into()),
+            model: self.model.unwrap_or_else(|| "unknown".into()),
+            usage_basis: self.usage_basis.unwrap_or(UsageBasis::Reported),
+            source_commit: self.source_commit,
+            input_tokens: self.input_tokens,
+            output_tokens: self.output_tokens,
+            cache_read_input_tokens: self.cache_read_input_tokens,
+            cache_creation_input_tokens: self.cache_creation_input_tokens,
+            action_id: None,
+            attempt_id: None,
+            provider_request_id,
+            provider_event_id: self.provider_event_id,
+            measurement_scope,
+            cost: self.cost,
+        };
+        record.validate()?;
+        Ok(record)
+    }
+}
+
 pub(super) fn valid_oid(value: &str) -> bool {
     matches!(value.len(), 40 | 64)
         && value
