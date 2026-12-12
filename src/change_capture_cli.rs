@@ -1686,7 +1686,7 @@ mod tests {
                     .block_on(drain_delivery(
                         &root,
                         &requested,
-                        tokio::time::Instant::now() + Duration::from_secs(2),
+                        tokio::time::Instant::now() + Duration::from_secs(30),
                         None,
                     ));
                 assert_eq!(result.is_ok(), status != 500);
@@ -1731,7 +1731,7 @@ mod tests {
                     .block_on(drain_delivery(
                         &root,
                         &requested,
-                        tokio::time::Instant::now() + Duration::from_secs(5),
+                        tokio::time::Instant::now() + Duration::from_secs(30),
                         None,
                     ))
                     .unwrap();
@@ -1766,7 +1766,7 @@ mod tests {
                 .block_on(drain_delivery(
                     &root,
                     &requested,
-                    tokio::time::Instant::now() + Duration::from_secs(2),
+                    tokio::time::Instant::now() + Duration::from_secs(30),
                     None,
                 ))
                 .unwrap();
@@ -1787,7 +1787,7 @@ mod tests {
                 let (root, spool, requests) =
                     delivery_fixture_reply(config, blocked, false, move |body| {
                         // One page exceeds the injected worker budget without timing out any request.
-                        std::thread::sleep(Duration::from_millis(75));
+                        std::thread::sleep(Duration::from_millis(150));
                         let number: u16 = body["operation_id"]
                             .as_str()
                             .unwrap()
@@ -1821,7 +1821,7 @@ mod tests {
                         .block_on(drain_delivery(
                             &root,
                             &requested,
-                            tokio::time::Instant::now() + Duration::from_millis(500),
+                            tokio::time::Instant::now() + Duration::from_millis(1200),
                             remaining,
                         ))
                         .unwrap();
@@ -1867,7 +1867,7 @@ mod tests {
                 .block_on(drain_delivery(
                     &root,
                     &requested,
-                    tokio::time::Instant::now() + Duration::from_secs(5),
+                    tokio::time::Instant::now() + Duration::from_secs(30),
                     Some(1),
                 ))
                 .unwrap();

@@ -10,7 +10,7 @@ use serde_json::Value;
 const VERSION: u8 = 1;
 const MAX_RECORDS: usize = 512;
 const MAX_BYTES: u64 = 64 * 1024;
-const LOCK_WAIT: Duration = Duration::from_millis(50);
+const LOCK_WAIT: Duration = Duration::from_secs(2);
 
 #[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
@@ -125,15 +125,7 @@ fn open(path: &Path, create: bool) -> io::Result<File> {
     Ok(file)
 }
 
-pub(crate) fn locked<T>(config: &Path, run: impl FnOnce() -> io::Result<T>) -> io::Result<T> {
-    locked_until(config, Instant::now() + LOCK_WAIT, run)
-}
-
-pub(crate) fn locked_until<T>(
-    config: &Path,
-    deadline: Instant,
-    run: impl FnOnce() -> io::Result<T>,
-) -> io::Result<T> {
+fn prepare_directory(config: &Path) -> io::Result<PathBuf> {
     let directory = directory(config);
     for path in [
         config,
@@ -167,6 +159,37 @@ pub(crate) fn locked_until<T>(
             return Err(invalid());
         }
     }
+    Ok(directory)
+}
+
+pub(crate) fn locked<T>(config: &Path, run: impl FnOnce() -> io::Result<T>) -> io::Result<T> {
+    let directory = prepare_directory(config)?;
+    let deadline = Instant::now() + LOCK_WAIT;
+    let lease = loop {
+        match agentscm::lease::Lease::try_exclusive(open(&directory.join("journal.lock"), true)?) {
+            Ok(lease) => break lease,
+            Err(TryLockError::WouldBlock) if Instant::now() < deadline => {
+                std::thread::sleep(
+                    deadline
+                        .saturating_duration_since(Instant::now())
+                        .min(Duration::from_millis(5)),
+                );
+            }
+            Err(TryLockError::WouldBlock) => return Err(io::ErrorKind::WouldBlock.into()),
+            Err(error) => return Err(error.into()),
+        }
+    };
+    let result = run();
+    drop(lease);
+    result
+}
+
+pub(crate) fn locked_until<T>(
+    config: &Path,
+    deadline: Instant,
+    run: impl FnOnce() -> io::Result<T>,
+) -> io::Result<T> {
+    let directory = prepare_directory(config)?;
     // The blocking host recorder can wait behind durable writes within its hook budget.
     let lease = loop {
         if Instant::now() >= deadline {
@@ -421,15 +444,33 @@ mod tests {
         .unwrap();
         std::thread::scope(|scope| {
             scope.spawn(move || {
-                std::thread::sleep(LOCK_WAIT * 2);
+                std::thread::sleep(LOCK_WAIT + Duration::from_millis(100));
                 drop(lease);
             });
             locked_until(
                 config.path(),
-                Instant::now() + Duration::from_secs(2),
+                Instant::now() + LOCK_WAIT + Duration::from_secs(3),
                 || write(config.path(), &record()),
             )
             .unwrap();
+        });
+        assert_eq!(inspect(config.path()).unwrap().records, [record()]);
+    }
+
+    #[test]
+    fn default_lock_waits_across_slow_durable_write_contention() {
+        let config = tempfile::tempdir().unwrap();
+        locked(config.path(), || Ok(())).unwrap();
+        let lease = agentscm::lease::Lease::try_exclusive(
+            open(&directory(config.path()).join("journal.lock"), true).unwrap(),
+        )
+        .unwrap();
+        std::thread::scope(|scope| {
+            scope.spawn(move || {
+                std::thread::sleep(Duration::from_millis(150));
+                drop(lease);
+            });
+            put(config.path(), &record()).unwrap();
         });
         assert_eq!(inspect(config.path()).unwrap().records, [record()]);
     }
@@ -458,7 +499,7 @@ mod tests {
             locked::<()>(config.path(), || panic!("contended write must not run")).unwrap_err();
         assert_eq!(error.kind(), io::ErrorKind::WouldBlock);
         assert!(started.elapsed() >= LOCK_WAIT);
-        assert!(started.elapsed() < Duration::from_secs(1));
+        assert!(started.elapsed() < LOCK_WAIT + Duration::from_secs(2));
         assert!(inspect(config.path()).unwrap().records.is_empty());
         drop(lease);
         put(config.path(), &record()).unwrap();
