@@ -3,11 +3,48 @@ nextest-version = { required = "0.9.148", recommended = "0.9.148" }
 [profile.default]
 fail-fast = false
 retries = 0
+# Slow tests that never failed in 265 hosted runs, moved out of pull request and gate runs; the nightly profile runs
+# them. The list and its evidence are slice 4a of monorepo issue 960.
+# Names match in every binary. Run one locally with --profile nightly or --ignore-default-filter.
+default-filter = '''not (
+    test(=git_reconcile::incoming_delta_across_batches_preserves_deletion_and_one_direct_baseline_parent) |
+    test(=local_recovery_git_reconcile::recovery_qualifies_more_than_256_independent_source_heads_with_asgr_history) |
+    test(=hub_publish::attached_joined_https_candidate_uses_existing_hub_and_continues_same_pr) |
+    test(=hub_workspace_execution::two_git_worktrees_exercise_shared_candidate_branch_publication) |
+    test(=hub_workspace_execution::two_git_worktrees_require_independent_exact_human_merge) |
+    test(=hub_workspace_execution::two_git_worktrees_refuse_revoked_executor) |
+    test(=hub_workspace_execution::two_git_worktrees_cold_restore_at_same_paths) |
+    test(=hub_workspace_execution::two_git_worktrees_refuse_revoked_publication_token) |
+    test(=hub_notice_delivery::postgres_notice_history_does_not_block_delivery_or_terminal) |
+    test(=hub_catchup::postgres_rename_over_the_online_ceiling_skips_the_repair) |
+    test(=hub::validation_summary::tests::expiry_after_preparation_or_success_invalidates_and_releases) |
+    test(=hub_change_record::postgres_action_capture_receipt) |
+    test(=client_mcp::tests::inbox_long_poll_survives_ordinary_deadline) |
+    test(=workspace::tests::seeded_fuzz_patterns_match_git_check_ignore) |
+    test(=hub_sync::a_merge_is_not_recorded_when_the_forge_read_outlasts_the_deadline) |
+    test(=hub_mcp::onboarding_lifecycle_invalidates_even_when_coordination_writes_fail) |
+    test(=continuity_remote::provider_timeout_is_unverified) |
+    test(=git_collisions::deadline_truncates_with_marker) |
+    test(=hub_merged_release::postgres_an_issue_closed_as_completed_completes_its_merged_work) |
+    test(=hub_merged_release::postgres_other_facts_keep_the_hold) |
+    test(=attached_worktree_gitlab::attached_candidate_pushes_a_branch_and_adopts_a_lost_merge_request_in_a_nested_group) |
+    test(=snapshot_blackbox::independent_cli_roundtrip_and_quiesced_recovery) |
+    test(=hook_relay::accepted_then_dead_is_not_resent_and_wedged_calls_keep_the_hook_deadlines) |
+    test(=workspace::selection::tests::suffix_rules_are_rejected_before_the_matching_program_runs) |
+    test(=pipeline_rules::writes_stop_at_the_row_caps_that_open_enforces) |
+    test(=quickstart::managed_quickstart_timeout_stops_nested_docker_before_cleanup) |
+    test(=hub_merged_release::postgres_an_open_or_unsettled_issue_keeps_the_work_open) |
+    test(=change_capture_cli::tests::delivery_continuations_cross_a_slow_refused_prefix_with_a_finite_attempt_allowance)
+)'''
 
 # The merge batch gate stops at the first failure; pull request runs keep the default and list them all.
 # Inherits everything else, including the default profile's test-group overrides.
 [profile.gate]
 fail-fast = true
+
+# Everything, including the default filter's exclusions: hosted engine-ci runs it on pushes to main and nightly.
+[profile.nightly]
+default-filter = "all()"
 
 [profile.default.junit]
 path = "junit.xml"
