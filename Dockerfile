@@ -31,8 +31,9 @@ FROM debian:trixie-slim@sha256:8aa5a7bf5a1955bddbe7d74fcdd0b91ab30e74362a8b73af6
 LABEL org.opencontainers.image.licenses="FSL-1.1-ALv2" \
       org.opencontainers.image.source="https://github.com/agentscm/agentscm" \
       org.opencontainers.image.vendor="DUVATL, Inc."
+# The validation verifier fetches the repository with git over HTTPS, which needs the CA bundle.
 RUN apt-get update \
-    && apt-get install -y --no-install-recommends git \
+    && apt-get install -y --no-install-recommends git ca-certificates \
     && rm -rf /var/lib/apt/lists/* \
     && groupadd --gid 10001 agentscm \
     && useradd --uid 10001 --gid 10001 --no-create-home --home-dir /nonexistent agentscm \

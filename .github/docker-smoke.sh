@@ -46,6 +46,8 @@ test "$(docker image inspect --format '{{.Config.User}}' "$image")" = "10001:100
 test "$(docker run --rm --network none --entrypoint id "$image" -u)" = 10001
 docker run --rm --network none --read-only --tmpfs /tmp "$image" --version
 docker run --rm --network none --entrypoint git "$image" --version
+# The validation verifier's git fetch over HTTPS needs the system CA bundle.
+docker run --rm --network none --entrypoint test "$image" -s /etc/ssl/certs/ca-certificates.crt
 ldd_out=$(docker run --rm --network none --entrypoint /usr/bin/ldd "$image" /usr/local/bin/agentscm)
 grep -q 'libc\.so' <<<"$ldd_out"
 
