@@ -113,10 +113,46 @@ pub fn routes() -> Router<HubState> {
     Router::new().route("/mcp", post(mcp))
 }
 
+/// Slim core tool set listed with `/mcp?tools=core` (or `AGENTSCM_MCP_TOOLS=core`) to minimize
+/// turn-1 MCP schema prefix overhead; all other tools remain callable via `tools/call`.
+const CORE_TOOLS: [&str; 8] = [
+    "agentscm_start",
+    "agentscm_status",
+    "agentscm_check",
+    "agentscm_done",
+    "agentscm_ask",
+    "agentscm_handoff",
+    "agentscm_work_checkpoint",
+    "agentscm_hub_message",
+];
+/// Slim read-only tool set listed with `/mcp?tools=core` for read-only tokens.
+const CORE_READ_ONLY_TOOLS: [&str; 3] = [
+    "agentscm_work_status",
+    "agentscm_work_overview",
+    "agentscm_work_preflight",
+];
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ToolSet {
+    Default,
+    Core,
+    All,
+}
+
+impl ToolSet {
+    fn from_query(value: Option<&str>) -> Self {
+        match value {
+            Some("all") => Self::All,
+            Some("core") => Self::Core,
+            _ => Self::Default,
+        }
+    }
+}
+
 #[derive(Deserialize)]
 struct McpQuery {
     repo: Option<String>,
-    /// `all` lists every tool instead of the default set.
+    /// `all` lists every tool; `core` lists the slim <=8-tool coordination set.
     tools: Option<String>,
 }
 
@@ -385,7 +421,7 @@ pub enum ToolOutcome {
 }
 
 static ANALYTICS_TOOL_NAMES: LazyLock<BTreeSet<String>> = LazyLock::new(|| {
-    tool_list(false, true, true)
+    tool_list(false, ToolSet::All, true)
         .as_array()
         .into_iter()
         .flatten()
@@ -429,7 +465,8 @@ async fn mcp(
     body: Bytes,
 ) -> std::result::Result<Response, ApiError> {
     let Query(query) = query.map_err(|_| ApiError::invalid())?;
-    let all_tools = query.tools.as_deref() == Some("all");
+    let tool_set = ToolSet::from_query(query.tools.as_deref());
+    let all_tools = tool_set == ToolSet::All;
     let Ok(message) = serde_json::from_slice::<Value>(&body) else {
         return Ok(failure(&Value::Null, PARSE_ERROR));
     };
@@ -473,18 +510,20 @@ async fn mcp(
             );
             // The skill tools matter only where the repository adopted skills. A failed read
             // lists them: listing is advice, and must not cost an agent its tools.
-            let skills = all_tools || principal.read_only || {
-                match super::store::scope_of(&state, &principal).await {
-                    Ok(scope) => {
-                        let store = state.store.clone();
-                        blocking(&state, move || store.skill_adoption(&scope))
-                            .await
-                            .map_or(true, |adoption| adoption.is_some())
+            let skills = tool_set == ToolSet::All
+                || (tool_set != ToolSet::Core && principal.read_only)
+                || (tool_set != ToolSet::Core && {
+                    match super::store::scope_of(&state, &principal).await {
+                        Ok(scope) => {
+                            let store = state.store.clone();
+                            blocking(&state, move || store.skill_adoption(&scope))
+                                .await
+                                .map_or(true, |adoption| adoption.is_some())
+                        }
+                        Err(_) => true,
                     }
-                    Err(_) => true,
-                }
-            };
-            Ok(json!({"tools": tools(principal.read_only, all_tools, skills)}))
+                });
+            Ok(json!({"tools": tools(principal.read_only, tool_set, skills)}))
         }
         "tools/call" => {
             let name = params.and_then(|p| p["name"].as_str());
@@ -685,20 +724,20 @@ fn initialize(params: Option<&Value>, read_only: bool, all_tools: bool) -> Value
 /// read-write agent by default, skill tools included. The checkout's MCP server lists these
 /// first so a session that connects mid-start still has every tool.
 pub fn agent_tools() -> Value {
-    tools(false, false, true)
+    tools(false, ToolSet::Default, true)
 }
 
 /// Every tool a read-write agent may call, listed before `session` is added to each: its schemas
 /// list `session` only where the tool's arguments take it, as a Hub released before #530 accepts
 /// it. The local client sends `session` only to those until a Hub lists more.
 pub fn session_agent_tools() -> Value {
-    tool_list(false, true, true)
+    tool_list(false, ToolSet::All, true)
 }
 
 /// Agents are told to pass `session` on every call, so every tool lists it; `try_args` drops it
 /// where the tool's arguments have no use for it.
-fn tools(read_only: bool, all: bool, skills: bool) -> Value {
-    let mut listed = tool_list(read_only, all, skills);
+fn tools(read_only: bool, tool_set: ToolSet, skills: bool) -> Value {
+    let mut listed = tool_list(read_only, tool_set, skills);
     for tool in listed.as_array_mut().into_iter().flatten() {
         if let Some(properties) = tool
             .pointer_mut("/inputSchema/properties")
@@ -712,7 +751,7 @@ fn tools(read_only: bool, all: bool, skills: bool) -> Value {
     listed
 }
 
-fn tool_list(read_only: bool, all: bool, skills: bool) -> Value {
+fn tool_list(read_only: bool, tool_set: ToolSet, skills: bool) -> Value {
     let session = json!({"type": "string", "description": "Your native session ID (the AgentSCM SessionStart context shows it). Pass it on every call; omitting it is refused while this agent token has more than one hook session or only an idle one."});
     let paths = |description: &str| json!({"type": "array", "items": {"type": "string"}, "description": description});
     let detail = |description: &str| json!({"type": "string", "enum": ["compact", "full"], "default": "compact", "description": description});
@@ -1087,10 +1126,17 @@ fn tool_list(read_only: bool, all: bool, skills: bool) -> Value {
             promise_history,
         ]);
         let tools = listed.as_array_mut().expect("tool list");
-        if all {
+        if tool_set == ToolSet::All {
             tools.push(memory_list);
         }
-        tools.extend(dependency_tools());
+        if tool_set == ToolSet::Core {
+            tools.retain(|tool| {
+                let name = tool["name"].as_str().unwrap_or_default();
+                CORE_READ_ONLY_TOOLS.contains(&name)
+            });
+        } else {
+            tools.extend(dependency_tools());
+        }
         return listed;
     }
     let usage = json!({"name":"agentscm_work_usage",
@@ -1335,13 +1381,21 @@ fn tool_list(read_only: bool, all: bool, skills: bool) -> Value {
         tools.extend(mutations.iter().cloned());
         tools.retain(|tool| {
             let name = tool["name"].as_str().unwrap_or_default();
-            all || !(OPT_IN_TOOLS.contains(&name) || (!skills && SKILL_TOOLS.contains(&name)))
+            match tool_set {
+                ToolSet::All => true,
+                ToolSet::Core => CORE_TOOLS.contains(&name),
+                ToolSet::Default => {
+                    !(OPT_IN_TOOLS.contains(&name) || (!skills && SKILL_TOOLS.contains(&name)))
+                }
+            }
         });
     }
-    listed
-        .as_array_mut()
-        .expect("tool list")
-        .extend(dependency_tools());
+    if tool_set != ToolSet::Core {
+        listed
+            .as_array_mut()
+            .expect("tool list")
+            .extend(dependency_tools());
+    }
     listed
 }
 
@@ -5684,20 +5738,51 @@ mod tests {
 
     #[test]
     fn read_only_tool_list_names_only_callable_tools() {
-        for all in [false, true] {
+        for tool_set in [
+            super::ToolSet::Default,
+            super::ToolSet::Core,
+            super::ToolSet::All,
+        ] {
             for skills in [false, true] {
-                for tool in super::tool_list(true, all, skills).as_array().unwrap() {
+                for tool in super::tool_list(true, tool_set, skills).as_array().unwrap() {
                     let name = &tool["name"];
                     assert!(
                         super::read_only_call(
                             "tools/call",
                             Some(&serde_json::json!({ "name": name }))
                         ),
-                        "read-only list shows {name}, which read_only_call refuses"
+                        "read-only list ({tool_set:?}) shows {name}, which read_only_call refuses"
                     );
                 }
             }
         }
+    }
+
+    #[test]
+    fn core_tool_list_stays_within_turn_one_prefix_budget() {
+        let core = super::tools(false, super::ToolSet::Core, false);
+        let core_arr = core.as_array().unwrap();
+        assert_eq!(core_arr.len(), super::CORE_TOOLS.len());
+        assert!(core_arr.len() <= 8);
+        let core_bytes = core.to_string().len();
+        let default_bytes = super::tools(false, super::ToolSet::Default, false)
+            .to_string()
+            .len();
+        // Slim core set must stay under 15 KiB (~4k tokens) and cut default schema bytes by >60%.
+        assert!(
+            core_bytes < 15_000,
+            "core tools/list grew to {core_bytes} bytes (budget 15_000)"
+        );
+        assert!(
+            core_bytes * 100 < default_bytes * 40,
+            "core ({core_bytes} B) did not cut default ({default_bytes} B) by >60%"
+        );
+
+        let ro_core = super::tools(true, super::ToolSet::Core, false);
+        assert_eq!(
+            ro_core.as_array().unwrap().len(),
+            super::CORE_READ_ONLY_TOOLS.len()
+        );
     }
 
     #[test]
@@ -5779,7 +5864,7 @@ mod tests {
 
     #[test]
     fn start_declares_new_work_so_clients_can_send_it() {
-        let tools = super::tools(false, true, true);
+        let tools = super::tools(false, super::ToolSet::All, true);
         let start = tools
             .as_array()
             .unwrap()
@@ -5799,7 +5884,7 @@ mod tests {
     fn every_tool_lists_and_accepts_session() {
         use super::*;
         for read_only in [false, true] {
-            let tools = tools(read_only, true, true);
+            let tools = tools(read_only, ToolSet::All, true);
             for tool in tools.as_array().unwrap() {
                 assert!(
                     tool.pointer("/inputSchema/properties/session").is_some(),

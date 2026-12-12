@@ -129,9 +129,15 @@ fn endpoint(connection: &Connection) -> Result<reqwest::Url> {
     let mut url = reqwest::Url::parse(&format!("{}/mcp", connection.hub))
         .map_err(|_| invalid("saved Hub URL is invalid"))?;
     url.query_pairs_mut().append_pair("repo", &connection.repo);
-    // The Hub lists only core tools by default; this asks it for the full set.
-    if std::env::var("AGENTSCM_MCP_TOOLS").as_deref() == Ok("all") {
-        url.query_pairs_mut().append_pair("tools", "all");
+    // The Hub lists the default set unless `all` (full set) or `core` (slim <=8-tool set) is requested.
+    match std::env::var("AGENTSCM_MCP_TOOLS").as_deref() {
+        Ok("all") => {
+            url.query_pairs_mut().append_pair("tools", "all");
+        }
+        Ok("core") => {
+            url.query_pairs_mut().append_pair("tools", "core");
+        }
+        _ => {}
     }
     Ok(url)
 }
