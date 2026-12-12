@@ -1457,6 +1457,15 @@ fn tool_list(read_only: bool, all: bool, skills: bool) -> Value {
              "id": {"type": "string", "description": "The message id (msg_...)."},
              "status": {"type": "string", "enum": ["accepted", "declined", "done"]},
              "session": session}), &["id", "status", "session"])},
+        {"name": "agentscm_subagent",
+         "description": "Registers, updates or stops a child subagent under this parent session so multi-agent runs appear in the Hub.",
+         "inputSchema": schema(json!({
+             "action": {"type": "string", "enum": ["start", "update", "stop"]},
+             "session": session,
+             "subagent_id": {"type": "string", "minLength": 1, "maxLength": super::session_subagents::MAX_ID_CHARS},
+             "kind": {"type": "string", "maxLength": super::session_subagents::MAX_TYPE_CHARS, "description": "Subagent role or type (required for start)."},
+             "does": {"type": "string", "maxLength": super::session_subagents::MAX_DOES_CHARS, "description": "Short task description."},
+             "waiting": {"type": "boolean", "description": "True while waiting on user input."}}), &["action", "session", "subagent_id"])},
         {"name": "agentscm_work_dependency_ack",
          "description": "Acknowledge a dependency notice you read after inspecting its current Work and conditions. Does not authorize execution or release holds.",
          "inputSchema": schema(json!({"session":session,"delivery_id":{"type":"string"},"work_id":{"type":"string"},"generation":{"type":"integer","minimum":1},"declaration_seq":{"type":"integer","minimum":0},"semantic_version":{"type":"integer","minimum":1}}), &["session","delivery_id","work_id","generation","declaration_seq","semantic_version"])},
@@ -2683,6 +2692,7 @@ async fn call_inner(
             | "agentscm_work_usage"
             | "agentscm_coordination_inbox"
             | "agentscm_hub_message"
+            | "agentscm_subagent"
             | "agentscm_coordination_ack"
             | "agentscm_coordination_reply"
             | "agentscm_coordination_resolve"
@@ -3102,6 +3112,53 @@ async fn call_inner(
             .await
             {
                 Ok(answered) => result(&answered.text(&id), false),
+                Err(error) => hub_failure(&error),
+            },
+        );
+    }
+    if name == "agentscm_subagent" {
+        let args = match try_args::<super::session_subagents::SubagentArgs>(arguments) {
+            Ok(value) => value,
+            Err(error) => return Ok(invalid_args(name, &error)),
+        };
+        let validated = match args.validate() {
+            Ok(value) => value,
+            Err(error) => return Ok(hub_failure(&error)),
+        };
+        let (store, observations, scope, fence, raw_session) = (
+            state.store.clone(),
+            state.onboarding.clone(),
+            principal.clone(),
+            incarnation.clone(),
+            args.session,
+        );
+        return Ok(
+            match blocking(state, move || {
+                let now = unix_now();
+                let session =
+                    store.session_name_for(&scope.token_id, Some(raw_session.as_str()), now)?;
+                let heartbeat = session_call(Some(session.clone()), None, Vec::new());
+                store.session_activity_with_transport(
+                    &scope.token_id,
+                    &heartbeat,
+                    fence.as_deref(),
+                    now,
+                )?;
+                observations.native_effect(
+                    &*store,
+                    &scope,
+                    Some(&session),
+                    fence.as_deref(),
+                    || {
+                        observations
+                            .subagents()
+                            .report_mcp(&scope, &session, &validated, now)
+                    },
+                )
+            })
+            .await
+            {
+                Ok(report) => structured(&report),
                 Err(error) => hub_failure(&error),
             },
         );

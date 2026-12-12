@@ -520,3 +520,247 @@ async fn overlapping_work_is_told_which_lands_first() {
         "{coordination}"
     );
 }
+
+/// #945: Non-Claude orchestrators register, update, and stop child subagents via MCP so
+/// multi-agent runs appear under their parent session in the Hub activity read.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn mcp_subagent_roster_shows_non_hook_orchestrators_across_hosts() {
+    let hub = Hub::start(None).await;
+    let alice = hub.secret(1, WIDGETS).await;
+    let bob = hub.secret(2, WIDGETS).await;
+    let store = hub.store.clone();
+    let alice_ro = tokio::task::spawn_blocking(move || {
+        let identity = ForgeIdentity {
+            provider: "github".into(),
+            host: "github.com".into(),
+            user_id: 1,
+        };
+        let owner = store.upsert_user(&identity, "person1").unwrap();
+        let (_, secret, _) = mint_bound_agent_token(
+            &*store, &owner.id, "reader", WIDGETS.0, WIDGETS.1, 3600, true,
+        )
+        .unwrap();
+        secret.expose().to_owned()
+    })
+    .await
+    .unwrap();
+
+    // Local stdio MCP (agent_tools / session_agent_tools) exposes agentscm_subagent with session.
+    assert!(
+        agentscm::hub::mcp::agent_tools()
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|tool| tool["name"] == "agentscm_subagent")
+    );
+    assert!(
+        agentscm::hub::mcp::session_agent_tools()
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|tool| tool["name"] == "agentscm_subagent"
+                && tool.pointer("/inputSchema/properties/session").is_some())
+    );
+
+    let mcp_subagent = |secret: &str, arguments: Value| {
+        let secret = secret.to_owned();
+        let hub = &hub;
+        async move {
+            let body = json!({
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "tools/call",
+                "params": {"name": "agentscm_subagent", "arguments": arguments}
+            });
+            hub.call(Method::POST, "/mcp", &secret, Some(body)).await
+        }
+    };
+
+    // Non-UUID orchestrator session (e.g. Antigravity / Codex without Claude hooks).
+    let orch = "antigravity-orch-1";
+    let started1 = mcp_subagent(
+        &alice,
+        json!({
+            "action": "start",
+            "session": orch,
+            "subagent_id": "sub-a",
+            "kind": "Backend Worker",
+            "does": "Implement MCP subagent tool"
+        }),
+    )
+    .await;
+    assert_eq!(started1["result"]["isError"], json!(false), "{started1}");
+    assert_eq!(
+        started1["result"]["structuredContent"]["state"],
+        json!("running")
+    );
+    assert_eq!(
+        started1["result"]["structuredContent"]["found"],
+        json!(true)
+    );
+
+    let started2 = mcp_subagent(
+        &alice,
+        json!({
+            "action": "start",
+            "session": orch,
+            "subagent_id": "sub-b",
+            "kind": "Reviewer",
+            "does": "Check session scoping",
+            "waiting": true
+        }),
+    )
+    .await;
+    assert_eq!(started2["result"]["isError"], json!(false), "{started2}");
+    assert_eq!(
+        started2["result"]["structuredContent"]["state"],
+        json!("waiting")
+    );
+
+    // Owner sees both subagents with kind ("type") and does under the parent session.
+    let (alice_sessions, _) = hub.sessions(&alice, WIDGETS).await;
+    let parent_row = alice_sessions
+        .iter()
+        .find(|s| s["session"] == orch)
+        .expect("orchestrator session should appear in activity");
+    let subs = parent_row["subagents"].as_array().unwrap();
+    assert_eq!(subs.len(), 2, "{parent_row}");
+    assert_eq!(
+        (&subs[0]["state"], &subs[0]["type"], &subs[0]["does"]),
+        (
+            &json!("running"),
+            &json!("Backend Worker"),
+            &json!("Implement MCP subagent tool")
+        )
+    );
+    assert_eq!(
+        (&subs[1]["state"], &subs[1]["type"], &subs[1]["does"]),
+        (
+            &json!("waiting"),
+            &json!("Reviewer"),
+            &json!("Check session scoping")
+        )
+    );
+
+    // Another teammate sees the subagent states but none of the owner's private text.
+    let (bob_sessions, bob_text) = hub.sessions(&bob, WIDGETS).await;
+    let bob_parent = bob_sessions
+        .iter()
+        .find(|s| s["owner"]["login"] == "person1")
+        .unwrap();
+    let bob_subs = bob_parent["subagents"].as_array().unwrap();
+    assert_eq!(bob_subs.len(), 2);
+    assert!(
+        bob_subs
+            .iter()
+            .all(|s| s["type"].is_null() && s["does"].is_null())
+    );
+    assert!(!bob_text.contains("Backend Worker") && !bob_text.contains("Check session scoping"));
+
+    // Update sub-b to running, and stop sub-a using the "complete" alias.
+    let updated = mcp_subagent(
+        &alice,
+        json!({
+            "action": "update",
+            "session": orch,
+            "subagent_id": "sub-b",
+            "waiting": false,
+            "does": "Verify activity endpoint"
+        }),
+    )
+    .await;
+    assert_eq!(updated["result"]["isError"], json!(false), "{updated}");
+    assert_eq!(
+        updated["result"]["structuredContent"]["state"],
+        json!("running")
+    );
+
+    let stopped = mcp_subagent(
+        &alice,
+        json!({
+            "action": "complete",
+            "session": orch,
+            "subagent_id": "sub-a"
+        }),
+    )
+    .await;
+    assert_eq!(stopped["result"]["isError"], json!(false), "{stopped}");
+    assert_eq!(
+        stopped["result"]["structuredContent"]["state"],
+        json!("ended")
+    );
+
+    let (alice_sessions, _) = hub.sessions(&alice, WIDGETS).await;
+    let subs = alice_sessions
+        .iter()
+        .find(|s| s["session"] == orch)
+        .unwrap()["subagents"]
+        .as_array()
+        .unwrap();
+    assert_eq!(subs[0]["state"], json!("ended"));
+    assert_eq!(subs[1]["state"], json!("running"));
+    assert_eq!(subs[1]["does"], json!("Verify activity endpoint"));
+
+    // Another token using the same session name cannot stop Alice's subagent.
+    let bob_stop = mcp_subagent(
+        &bob,
+        json!({
+            "action": "stop",
+            "session": orch,
+            "subagent_id": "sub-b"
+        }),
+    )
+    .await;
+    assert_eq!(
+        bob_stop["result"]["structuredContent"]["found"],
+        json!(false)
+    );
+    let (alice_sessions, _) = hub.sessions(&alice, WIDGETS).await;
+    let subs = alice_sessions
+        .iter()
+        .find(|s| s["session"] == orch)
+        .unwrap()["subagents"]
+        .as_array()
+        .unwrap();
+    assert_eq!(subs[1]["state"], json!("running"));
+
+    // Invalid inputs return an error without polluting the roster.
+    let bad = mcp_subagent(
+        &alice,
+        json!({
+            "action": "start",
+            "session": orch,
+            "subagent_id": "sub-bad"
+        }),
+    )
+    .await;
+    assert_eq!(bad["result"]["isError"], json!(true), "{bad}");
+
+    // Read-only token is refused.
+    let ro_reply = hub
+        .client
+        .post(format!("{}/mcp", hub.base))
+        .bearer_auth(&alice_ro)
+        .header("content-type", "application/json")
+        .body(
+            json!({
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "tools/call",
+                "params": {
+                    "name": "agentscm_subagent",
+                    "arguments": {
+                        "action": "start",
+                        "session": orch,
+                        "subagent_id": "sub-ro",
+                        "kind": "Worker"
+                    }
+                }
+            })
+            .to_string(),
+        )
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(ro_reply.status().as_u16(), 403);
+}

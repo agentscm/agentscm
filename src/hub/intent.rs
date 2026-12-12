@@ -829,10 +829,13 @@ async fn activity(
     let roster = state.onboarding.subagents();
     let row = |s: &SessionView| {
         // Null when not known; a subagent's type and what it does are its own person's. Hooks
-        // report under the host's session ID, so a session stored under another name (one that
-        // adopted `default`, or a client's own) cannot be matched and is not known either.
-        let known = s.name.as_ref();
-        let subagents = known.and_then(|_| roster.of(&s.token, &s.session, &my_id, now));
+        // report under the host's native UUID session ID, while MCP orchestrators can report
+        // under any session ID they passed to `agentscm_subagent`. Show an explicit roster for
+        // any session that has reported subagents; for a non-UUID session with none recorded,
+        // keep null so it is not misread as known-empty when hooks might use another ID.
+        let subagents = roster
+            .of(&s.token, &s.session, &my_id, now)
+            .filter(|all| s.name.is_some() || !all.is_empty());
         let subagents = subagents.map(|all| {
             all.iter()
                 .map(|sub| {

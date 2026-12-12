@@ -69,6 +69,8 @@ mod retention;
 pub mod session;
 pub mod session_lifecycle;
 pub mod session_subagents;
+#[cfg(test)]
+mod session_subagents_test;
 pub mod session_waiting;
 pub mod setup_attention;
 pub mod skill_workflow;

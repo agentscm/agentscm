@@ -1357,6 +1357,7 @@ async fn protocol_basics() {
             "agentscm_promise_propose",
             "agentscm_promise_report",
             "agentscm_hub_message",
+            "agentscm_subagent",
             "agentscm_work_dependency_ack",
             "agentscm_coordination_ack",
             "agentscm_coordination_reply",
@@ -3468,7 +3469,7 @@ async fn default_tool_list_cost() {
     eprintln!("default tools: {count}, description chars: {chars}, serialized bytes: {bytes}");
     // Before the core profile: 51 tools, 23,319 description characters, 53,455 bytes.
     // A tool joins every session's default list only by being named here.
-    const CORE: [&str; 42] = [
+    const CORE: [&str; 43] = [
         "agentscm_ask",
         "agentscm_briefing_pending",
         "agentscm_briefing_prepare",
@@ -3491,6 +3492,7 @@ async fn default_tool_list_cost() {
         "agentscm_setup_status",
         "agentscm_start",
         "agentscm_status",
+        "agentscm_subagent",
         "agentscm_value_metrics",
         "agentscm_why",
         "agentscm_work_ack",

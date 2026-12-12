@@ -12,24 +12,121 @@ use std::collections::BTreeMap;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicI64, Ordering};
 
+use serde::{Deserialize, Serialize};
+
 use super::session::SESSION_TTL_SECONDS;
 use super::session_waiting::IN_FLIGHT_CAP_SECONDS;
 use super::store::Principal;
+use super::{HubError, Result};
 use crate::third_party::ThirdPartyText;
 
 const MAX_SESSIONS: usize = 1024;
 /// The most sessions of one agent token, which is one person's agent in one repository.
 const MAX_PER_TOKEN: usize = 128;
 const MAX_PER_SESSION: usize = 32;
-const MAX_TYPE_CHARS: usize = 64;
+pub(super) const MAX_ID_CHARS: usize = 128;
+pub(super) const MAX_TYPE_CHARS: usize = 64;
 /// The longest description of a subagent's task that is kept, in characters.
-const MAX_DOES_CHARS: usize = 120;
+pub(super) const MAX_DOES_CHARS: usize = 120;
+const MAX_RAW_KIND_BYTES: usize = 512;
+const MAX_RAW_DOES_BYTES: usize = 1024;
 /// A subagent that stopped stays listed this long, so its session's page shows that it ended.
 const ENDED_KEEP_SECONDS: i64 = SESSION_TTL_SECONDS;
 /// A running subagent that made no call for this long went away without stopping. Hook calls
 /// arrive at least once a minute while it uses tools, and nothing longer than a running shell
 /// call is believed without one.
 const UNSEEN_KEEP_SECONDS: i64 = IN_FLIGHT_CAP_SECONDS;
+
+#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub(super) enum SubagentAction {
+    Start,
+    Update,
+    #[serde(alias = "complete")]
+    Stop,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct SubagentArgs {
+    pub action: SubagentAction,
+    pub session: String,
+    pub subagent_id: String,
+    pub kind: Option<String>,
+    pub does: Option<String>,
+    pub waiting: Option<bool>,
+}
+
+pub(super) struct ValidatedSubagent {
+    action: SubagentAction,
+    id: String,
+    kind: Option<String>,
+    does: Option<String>,
+    waiting: Option<bool>,
+}
+
+impl SubagentArgs {
+    pub(super) fn validate(&self) -> Result<ValidatedSubagent> {
+        let id = self.subagent_id.trim();
+        if id.is_empty() || id.chars().count() > MAX_ID_CHARS || id.chars().any(char::is_control) {
+            return Err(HubError::Invalid(format!(
+                "subagent_id must be 1..={MAX_ID_CHARS} characters with no control characters"
+            )));
+        }
+        if let Some(kind) = self.kind.as_deref()
+            && kind.len() > MAX_RAW_KIND_BYTES
+        {
+            return Err(HubError::Invalid(format!(
+                "kind must be at most {MAX_RAW_KIND_BYTES} bytes"
+            )));
+        }
+        if let Some(does) = self.does.as_deref()
+            && does.len() > MAX_RAW_DOES_BYTES
+        {
+            return Err(HubError::Invalid(format!(
+                "does must be at most {MAX_RAW_DOES_BYTES} bytes"
+            )));
+        }
+        let kind = self
+            .kind
+            .as_deref()
+            .map(|kind| ThirdPartyText::name(kind.trim(), MAX_TYPE_CHARS).to_string())
+            .filter(|kind| !kind.is_empty());
+        if self.action == SubagentAction::Start && kind.is_none() {
+            return Err(HubError::Invalid(
+                "agentscm_subagent start requires a non-empty kind".into(),
+            ));
+        }
+        let does = self
+            .does
+            .as_deref()
+            .map(|does| ThirdPartyText::new(does.trim(), MAX_DOES_CHARS).to_string())
+            .filter(|does| !does.is_empty());
+        Ok(ValidatedSubagent {
+            action: self.action,
+            id: id.to_owned(),
+            kind,
+            does,
+            waiting: self.waiting,
+        })
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub(super) struct SubagentReport {
+    pub session: String,
+    pub subagent_id: String,
+    pub state: &'static str,
+    pub found: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub started_at: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub seen_at: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub kind: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub does: Option<String>,
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SubagentState {
@@ -78,6 +175,14 @@ impl Row {
         match self.ended {
             Some(at) => now - at < ENDED_KEEP_SECONDS,
             None => now - self.seen < UNSEEN_KEEP_SECONDS,
+        }
+    }
+
+    fn state(&self) -> SubagentState {
+        match (self.ended, self.waiting) {
+            (Some(_), _) => SubagentState::Ended,
+            (None, true) => SubagentState::Waiting,
+            (None, false) => SubagentState::Running,
         }
     }
 }
@@ -237,6 +342,111 @@ impl Subagents {
         }
     }
 
+    /// Records one MCP `agentscm_subagent` start, update, or stop for `native`.
+    pub(super) fn report_mcp(
+        &self,
+        principal: &Principal,
+        native: &str,
+        call: &ValidatedSubagent,
+        now: i64,
+    ) -> Result<SubagentReport> {
+        let mut snapshot: Option<(SubagentState, i64, i64, String, Option<String>)> = None;
+        let capture = |row: &Row| {
+            (
+                row.state(),
+                row.started,
+                row.ended.unwrap_or(row.seen),
+                row.kind.clone(),
+                row.does.clone(),
+            )
+        };
+        match call.action {
+            SubagentAction::Start => {
+                self.with(
+                    principal,
+                    native,
+                    &call.id,
+                    call.kind.as_deref(),
+                    now,
+                    |row| {
+                        row.seen = now;
+                        row.ended = None;
+                        row.waiting = call.waiting.unwrap_or(false);
+                        if let Some(does) = &call.does {
+                            row.does = Some(does.clone());
+                        }
+                        snapshot = Some(capture(row));
+                    },
+                );
+                if snapshot.is_none() {
+                    return Err(HubError::Busy);
+                }
+            }
+            SubagentAction::Update => {
+                self.with(
+                    principal,
+                    native,
+                    &call.id,
+                    call.kind.as_deref(),
+                    now,
+                    |row| {
+                        row.seen = now;
+                        row.ended = None;
+                        if let Some(waiting) = call.waiting {
+                            row.waiting = waiting;
+                        }
+                        if let Some(does) = &call.does {
+                            row.does = Some(does.clone());
+                        }
+                        snapshot = Some(capture(row));
+                    },
+                );
+                if snapshot.is_none() {
+                    return Err(if call.kind.is_none() {
+                        HubError::Invalid(
+                            "unknown subagent_id; call agentscm_subagent with action \"start\" and kind first"
+                                .into(),
+                        )
+                    } else {
+                        HubError::Busy
+                    });
+                }
+            }
+            SubagentAction::Stop => {
+                self.with(principal, native, &call.id, None, now, |row| {
+                    row.ended = Some(now);
+                    row.waiting = false;
+                    if let Some(does) = &call.does {
+                        row.does = Some(does.clone());
+                    }
+                    snapshot = Some(capture(row));
+                });
+            }
+        }
+        Ok(match snapshot {
+            Some((state, started_at, seen_at, kind, does)) => SubagentReport {
+                session: native.to_owned(),
+                subagent_id: call.id.clone(),
+                state: state.code(),
+                found: true,
+                started_at: Some(started_at),
+                seen_at: Some(seen_at),
+                kind: Some(kind),
+                does,
+            },
+            None => SubagentReport {
+                session: native.to_owned(),
+                subagent_id: call.id.clone(),
+                state: SubagentState::Ended.code(),
+                found: false,
+                started_at: None,
+                seen_at: None,
+                kind: None,
+                does: None,
+            },
+        })
+    }
+
     /// The subagents of `native`, oldest first, with their text only for `viewer` when that is
     /// the session's own person. `None` when they are not known: this Hub holds none and started
     /// too recently to have heard from one that was already running.
@@ -255,11 +465,7 @@ impl Subagents {
             .flat_map(|session| &session.rows)
             .filter(|row| row.current(now) && !row.kind.is_empty())
             .map(|row| Subagent {
-                state: match (row.ended, row.waiting) {
-                    (Some(_), _) => SubagentState::Ended,
-                    (None, true) => SubagentState::Waiting,
-                    (None, false) => SubagentState::Running,
-                },
+                state: row.state(),
                 started_at: row.started,
                 seen_at: row.ended.unwrap_or(row.seen),
                 kind: own.then(|| row.kind.clone()),
