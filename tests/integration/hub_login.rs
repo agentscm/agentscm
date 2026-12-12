@@ -426,6 +426,18 @@ impl Env {
         )
     }
 
+    async fn send_text(&self, url: &str, cookie: Option<&str>) -> (u16, HeaderMap, String) {
+        let mut request = self.http.request(Method::GET, url);
+        if let Some(cookie) = cookie {
+            request = request.header(header::COOKIE, cookie);
+        }
+        let response = request.send().await.unwrap();
+        let (status, headers) = (response.status().as_u16(), response.headers().clone());
+        let text = response.text().await.unwrap();
+        self.log.lock().unwrap().push(text.clone());
+        (status, headers, text)
+    }
+
     async fn get(&self, path: &str, bearer: Option<&str>) -> (u16, Value) {
         let (status, _, body) = self
             .send(
@@ -855,7 +867,7 @@ async fn device_flow_pending_slow_down_then_signed_in() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn device_flow_expired_denied_and_unavailable() {
-    let env = Env::start("").await;
+    let env = Env::start("github:#7,gitlab:#8").await;
     for (step, status) in [(Step::Expired, "expired"), (Step::Denied, "denied")] {
         env.fake.lock().unwrap().script.push_back(step);
         let (_, started) = env
@@ -879,13 +891,121 @@ async fn device_flow_expired_denied_and_unavailable() {
             .0,
         400
     );
-    env.fake.lock().unwrap().no_device = true;
-    for provider in ["github", "gitlab"] {
-        let reply = env
-            .post(&format!("/v1/hub/login/{provider}/device"), None, json!({}))
-            .await;
-        assert_eq!(refusal(&reply), (409, "device_flow_unavailable"));
+    // When the forge disables Device Flow, the Hub falls back to Hub-native device codes.
+    {
+        let mut fake = env.fake.lock().unwrap();
+        fake.no_device = true;
+        fake.current_user = 7;
     }
+    let (status, started) = env
+        .post("/v1/hub/login/github/device", None, json!({}))
+        .await;
+    assert_eq!(status, 200);
+    assert_eq!(started["hub_native"], json!(true));
+    let handle = started["handle"].as_str().unwrap().to_owned();
+    let user_code = started["user_code"].as_str().unwrap().to_owned();
+    let uri = started["verification_uri"].as_str().unwrap().to_owned();
+    assert!(uri.starts_with(&format!("{}/v1/hub/login/github?device_code=", env.url())));
+    assert_eq!(user_code.len(), 9);
+    // Poll before approval returns pending.
+    let (poll_status, poll_body) = env
+        .post("/v1/hub/login/device/poll", None, json!({"handle": handle}))
+        .await;
+    assert_eq!(
+        (poll_status, poll_body["status"].as_str()),
+        (200, Some("pending"))
+    );
+    // Visiting the verification URI shows the confirmation page first and sets a nonce cookie.
+    let browser = no_redirect();
+    let (confirm_status, confirm_headers, html) = env.send_text(&uri, None).await;
+    assert_eq!(confirm_status, 200);
+    let confirm_cookie = confirm_headers[header::SET_COOKIE]
+        .to_str()
+        .unwrap()
+        .split(';')
+        .next()
+        .unwrap()
+        .to_owned();
+    assert!(
+        confirm_cookie.starts_with("agentscm_device_confirm="),
+        "{confirm_cookie}"
+    );
+    let confirm_href = html
+        .split("href=\"")
+        .nth(1)
+        .and_then(|rest| rest.split('"').next())
+        .unwrap()
+        .to_owned();
+    assert!(
+        html.contains(&user_code) && confirm_href.contains("&confirm="),
+        "{html}"
+    );
+    // Forging &confirm=... without the matching cookie re-renders the confirmation page (never redirects).
+    let (forged_status, _, _) = env
+        .send(
+            Method::GET,
+            &format!("{}{confirm_href}", env.url()),
+            None,
+            None,
+            None,
+        )
+        .await;
+    assert_eq!(forged_status, 200);
+    // Confirming with the matching nonce cookie starts normal OAuth with a login cookie.
+    let (start_status, headers, _) = env
+        .send(
+            Method::GET,
+            &format!("{}{confirm_href}", env.url()),
+            None,
+            Some(&confirm_cookie),
+            None,
+        )
+        .await;
+    assert_eq!(start_status, 302);
+    let location = headers[header::LOCATION].to_str().unwrap().to_owned();
+    let cookie = headers
+        .get_all(header::SET_COOKIE)
+        .iter()
+        .filter_map(|v| v.to_str().ok())
+        .find_map(|v| {
+            let pair = v.split(';').next()?;
+            pair.starts_with("__Host-agentscm_login=")
+                .then(|| pair.to_owned())
+        })
+        .unwrap();
+    let callback = env.authorize_at_forge(&location).await;
+    let (cb_status, _, cb_body) = env.callback(&callback, Some(&cookie)).await;
+    assert_eq!(cb_status, 200, "{cb_body}");
+    // Next poll succeeds with session + computer credential, and handle is single-use.
+    let (done_status, done) = env
+        .post(
+            "/v1/hub/login/device/poll",
+            None,
+            json!({"handle": handle, "device": {"name": "cloud-vm"}}),
+        )
+        .await;
+    assert_eq!(
+        (done_status, done["status"].as_str()),
+        (200, Some("signed_in"))
+    );
+    assert!(done["session"].as_str().is_some());
+    assert!(done["device"]["secret"].as_str().is_some());
+    assert_eq!(
+        env.post("/v1/hub/login/device/poll", None, json!({"handle": handle}))
+            .await
+            .0,
+        400
+    );
+    // Invalid device code shows an expired page.
+    let bad = browser
+        .get(format!(
+            "{}/v1/hub/login/github?device_code=AAAA-BBBB",
+            env.url()
+        ))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(bad.status(), 400);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -1978,7 +2098,7 @@ async fn cli_signs_in_with_the_device_flow_and_manages_tokens() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn cli_falls_back_to_the_loopback_flow_when_device_flow_is_unavailable() {
+async fn cli_uses_hub_native_device_flow_when_forge_device_flow_is_unavailable() {
     let env = Env::start("gitlab:#8").await;
     {
         let mut fake = env.fake.lock().unwrap();
@@ -1988,7 +2108,7 @@ async fn cli_falls_back_to_the_loopback_flow_when_device_flow_is_unavailable() {
     let cli = Cli::new();
     let hub = env.url();
     let mut child = cli
-        .command(&["login", "--hub", &hub, "--provider", "gitlab"])
+        .command(&["login", "--device", "--hub", &hub, "--provider", "gitlab"])
         .stderr(Stdio::piped())
         .spawn()
         .unwrap();
@@ -1996,42 +2116,50 @@ async fn cli_falls_back_to_the_loopback_flow_when_device_flow_is_unavailable() {
     let url = loop {
         let mut line = String::new();
         assert!(stderr.read_line(&mut line).unwrap() > 0, "cli exited early");
-        if line.starts_with(&format!("{hub}/v1/hub/login/gitlab?cli_port=")) {
+        if line.starts_with(&format!("{hub}/v1/hub/login/gitlab?device_code=")) {
             break line.trim().to_owned();
         }
     };
-    let (_, headers, _) = env.send(Method::GET, &url, None, None, None).await;
-    let location = headers[header::LOCATION].to_str().unwrap().to_owned();
-    let cookie = headers[header::SET_COOKIE]
+    let (confirm_status, confirm_headers, html) = env.send_text(&url, None).await;
+    assert_eq!(confirm_status, 200);
+    let confirm_cookie = confirm_headers[header::SET_COOKIE]
         .to_str()
         .unwrap()
         .split(';')
         .next()
         .unwrap()
         .to_owned();
+    let confirm_href = html
+        .split("href=\"")
+        .nth(1)
+        .and_then(|rest| rest.split('"').next())
+        .unwrap()
+        .to_owned();
+    let (start_status, headers, _) = env
+        .send(
+            Method::GET,
+            &format!("{hub}{confirm_href}"),
+            None,
+            Some(&confirm_cookie),
+            None,
+        )
+        .await;
+    assert_eq!(start_status, 302);
+    let location = headers[header::LOCATION].to_str().unwrap().to_owned();
+    let cookie = headers
+        .get_all(header::SET_COOKIE)
+        .iter()
+        .filter_map(|v| v.to_str().ok())
+        .find_map(|v| {
+            let pair = v.split(';').next()?;
+            pair.starts_with("__Host-agentscm_login=")
+                .then(|| pair.to_owned())
+        })
+        .unwrap();
     let callback = env.authorize_at_forge(&location).await;
-    let (status, headers, _) = env.callback(&callback, Some(&cookie)).await;
-    assert_eq!(status, 302);
-    let loopback = headers[header::LOCATION].to_str().unwrap();
-    assert!(loopback.starts_with("http://127.0.0.1:"));
-    // The CLI trades the code first, then sends the browser to the Hub's own result page.
-    let browser = no_redirect();
-    let response = browser.get(loopback).send().await.unwrap();
-    assert_eq!(response.status(), 303);
-    assert_eq!(response.headers()[header::CACHE_CONTROL], "no-store");
-    let page = response.headers()[header::LOCATION].to_str().unwrap();
-    assert!(
-        page == format!("{}/auth/complete/", env.url()),
-        "expected the plain Hub sign-in landing URL"
-    );
-    let page = browser.get(page).send().await.unwrap();
-    assert_eq!(page.status(), 200);
-    assert!(
-        page.text()
-            .await
-            .unwrap()
-            .contains("Return to your terminal or application")
-    );
+    let (status, _, body) = env.send_text(&callback, Some(&cookie)).await;
+    assert_eq!(status, 200, "{body}");
+    assert!(body.contains("Signed in"), "{body}");
     let mut rest = String::new();
     std::io::Read::read_to_string(&mut stderr, &mut rest).unwrap();
     assert!(child.wait().unwrap().success(), "{rest}");
@@ -2088,6 +2216,10 @@ async fn a_refused_browser_sign_in_ends_the_cli_wait_with_the_reason() {
     let hub = env.url();
     let mut child = cli
         .command(&["login", "--hub", &hub, "--provider", "github"])
+        .env_remove("AGENTSCM_NO_BROWSER")
+        .env_remove("SSH_CONNECTION")
+        .env_remove("SSH_TTY")
+        .env("DISPLAY", ":99")
         .stderr(Stdio::piped())
         .spawn()
         .unwrap();

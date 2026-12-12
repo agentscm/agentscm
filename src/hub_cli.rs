@@ -1420,10 +1420,12 @@ async fn device_login(
             .as_str()
             .unwrap_or("the forge's device page"),
     );
-    eprintln!(
-        "open {page} and enter the code {}",
-        clean(device["user_code"].as_str().unwrap_or("?"))
-    );
+    let user_code = clean(device["user_code"].as_str().unwrap_or("?"));
+    if device["hub_native"].as_bool() == Some(true) {
+        eprintln!("Open this URL in any browser to sign in (verify code {user_code}):\n{page}");
+    } else {
+        eprintln!("open {page} and enter the code {user_code}");
+    }
     if open_host.is_some_and(|host| opens_page(&page, host)) {
         open_url(&page);
     }

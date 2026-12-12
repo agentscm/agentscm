@@ -11,12 +11,78 @@ use super::{HubError, Result};
 
 const FORGE_BODY_BYTES: usize = 64 * 1024;
 
+const MAX_CA_BUNDLE_BYTES: u64 = 4 * 1024 * 1024;
+
+/// Loads PEM root certificates from `SSL_CERT_FILE`, `REQUESTS_CA_BUNDLE`, or
+/// `NODE_EXTRA_CA_CERTS` when set, so `rustls-tls` trusts custom or proxy CAs
+/// in cloud sandboxes and corporate networks.
+pub fn apply_env_ca_certs(mut builder: reqwest::ClientBuilder) -> reqwest::ClientBuilder {
+    use std::io::Read;
+
+    let mut seen = std::collections::HashSet::new();
+    for var in ["SSL_CERT_FILE", "REQUESTS_CA_BUNDLE", "NODE_EXTRA_CA_CERTS"] {
+        let Some(path) = std::env::var_os(var).filter(|v| !v.is_empty()) else {
+            continue;
+        };
+        if !seen.insert(path.clone()) {
+            continue;
+        }
+        let Ok(file) = std::fs::File::open(&path) else {
+            continue;
+        };
+        let Ok(meta) = file.metadata() else {
+            continue;
+        };
+        if !meta.is_file() || meta.len() > MAX_CA_BUNDLE_BYTES {
+            continue;
+        }
+        let mut pem = Vec::new();
+        if file
+            .take(MAX_CA_BUNDLE_BYTES + 1)
+            .read_to_end(&mut pem)
+            .is_err()
+            || pem.len() as u64 > MAX_CA_BUNDLE_BYTES
+        {
+            continue;
+        }
+        for cert in parse_pem_certs(&pem) {
+            builder = builder.add_root_certificate(cert);
+        }
+    }
+    builder
+}
+
+fn parse_pem_certs(pem: &[u8]) -> Vec<reqwest::Certificate> {
+    if let Ok(certs) = reqwest::Certificate::from_pem_bundle(pem) {
+        return certs;
+    }
+    let Ok(text) = std::str::from_utf8(pem) else {
+        return Vec::new();
+    };
+    const BEGIN: &str = "-----BEGIN CERTIFICATE-----";
+    const END: &str = "-----END CERTIFICATE-----";
+    let mut certs = Vec::new();
+    let mut rest = text;
+    while let Some(start) = rest.find(BEGIN) {
+        rest = &rest[start..];
+        let Some(end) = rest.find(END) else {
+            break;
+        };
+        let block = &rest[..end + END.len()];
+        if let Ok(cert) = reqwest::Certificate::from_pem(block.as_bytes()) {
+            certs.push(cert);
+        }
+        rest = &rest[end + END.len()..];
+    }
+    certs
+}
+
 /// The client for every outbound call, including the CLI's: no redirects (a
 /// forge must not bounce tokens elsewhere), short timeouts, JSON replies.
 pub fn client() -> Result<Client> {
     let mut headers = HeaderMap::new();
     headers.insert(ACCEPT, HeaderValue::from_static("application/json"));
-    Client::builder()
+    apply_env_ca_certs(Client::builder())
         .user_agent("agentscm-hub")
         .default_headers(headers)
         .redirect(Policy::none())

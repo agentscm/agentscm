@@ -3511,7 +3511,7 @@ async fn the_web_sign_in_survives_a_restart_and_needs_csrf_to_change_anything() 
         204
     );
 
-    // A web sign-in makes no agent tokens and is no administrator unless listed.
+    // A web sign-in with CSRF can mint an agent token, but cannot enroll a computer credential.
     let minted = browser()
         .post(format!("{}/v1/hub/tokens", env.hub))
         .header(header::COOKIE, format!("__Host-agentscm_session={cookie}"))
@@ -3521,7 +3521,7 @@ async fn the_web_sign_in_survives_a_restart_and_needs_csrf_to_change_anything() 
         .send()
         .await
         .unwrap();
-    assert_eq!(minted.status(), 403);
+    assert_eq!(minted.status(), 201);
     // Nor a computer credential, which would outlive the page's sign-in.
     let enrolled = browser()
         .post(format!("{}/v1/hub/devices", env.hub))
@@ -6813,4 +6813,36 @@ async fn the_sign_in_page_words_only_known_refusals_and_echoes_nothing() {
     let other = page("?status=refused&reason=made_up_code").await;
     assert!(other.contains("Sign-in didn"), "{other}");
     assert!(!other.contains("made_up_code"), "{other}");
+}
+
+#[tokio::test]
+async fn web_session_can_create_agent_token_with_csrf() {
+    let env = Env::start("github").await;
+    let page = page(&env, ADMIN).await;
+    // Without CSRF, POST /v1/hub/tokens is refused.
+    let (status, _) = page_post(
+        &env,
+        &page,
+        false,
+        "/v1/hub/tokens",
+        json!({"name": "cloud-sandbox", "repository": REPO, "ttl_seconds": 3600}),
+    )
+    .await;
+    assert_eq!(status, 403);
+    // With CSRF, the web session mints a usable agent token bound to the connected repository.
+    let (status, created) = page_post(
+        &env,
+        &page,
+        true,
+        "/v1/hub/tokens",
+        json!({"name": "cloud-sandbox", "repository": REPO, "ttl_seconds": 3600, "read_only": false}),
+    )
+    .await;
+    assert_eq!(status, 201, "{created}");
+    let secret = created["token"].as_str().unwrap();
+    let (who_status, who) = env.get("/v1/hub/whoami", secret).await;
+    assert_eq!(who_status, 200, "{who}");
+    assert_eq!(who["token"]["name"], "cloud-sandbox");
+    assert_eq!(who["token"]["repository"], REPO);
+    assert_eq!(who["token"]["read_only"], false);
 }

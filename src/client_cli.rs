@@ -729,7 +729,21 @@ fn write_owned_token(path: &Path, token: &str) -> Result<()> {
         .map_err(|_| invalid("managed token could not be saved durably"))
 }
 
+/// Agent token from `AGENTSCM_CLOUD_TOKEN` or `AGENTSCM_TOKEN` for headless cloud sandboxes.
+fn env_token() -> Option<String> {
+    for var in ["AGENTSCM_CLOUD_TOKEN", "AGENTSCM_TOKEN"] {
+        if let Ok(value) = std::env::var(var) {
+            let trimmed = value.trim();
+            if !trimmed.is_empty() {
+                return Some(trimmed.to_owned());
+            }
+        }
+    }
+    None
+}
+
 struct Verified {
+    token_id: Option<String>,
     repository: String,
     provider: String,
     host: String,
@@ -873,7 +887,9 @@ async fn verify_token(connection: &Connection, token: &str) -> Result<Verified> 
             "agent identity provider does not match checkout origin",
         ));
     }
+    let token_id = reply["token"]["id"].as_str().map(str::to_owned);
     Ok(Verified {
+        token_id,
         repository: named.to_owned(),
         provider: crate::hub_cli::clean(provider),
         host: crate::hub_cli::clean(host),
@@ -1622,6 +1638,12 @@ async fn connect_inner(
             .unwrap_or_default(),
     };
     let mut owned_minted = None;
+    let mut env_secret_to_write = None;
+    let env_secret = if supplied_token.is_none() && !args.auto && preminted.is_none() {
+        env_token()
+    } else {
+        None
+    };
     let verified = if supplied_token.is_some() {
         let verified = verify_token(
             &connection,
@@ -1631,6 +1653,13 @@ async fn connect_inner(
         )
         .await?;
         connection.repo = verified.repository.clone();
+        verified
+    } else if let Some(secret) = env_secret {
+        let verified = verify_token(&connection, &secret).await?;
+        connection.repo = verified.repository.clone();
+        let key = format!("env-{}", verified.token_id.as_deref().unwrap_or("token"));
+        connection.token_file = owned_token_path(&connection, &key)?;
+        env_secret_to_write = Some(secret);
         verified
     } else {
         let inferred = inferred_provider(&connection.origin_host);
@@ -1735,8 +1764,16 @@ async fn connect_inner(
         revoke_minted(&connection, minted).await;
         return Err(error);
     }
+    if let Some(secret) = env_secret_to_write.as_ref()
+        && let Err(error) =
+            crate::hub_cli::write_private(&connection.token_file, &format!("{secret}\n"))
+                .map_err(|_| invalid("token could not be saved durably"))
+    {
+        drop(final_lifecycle);
+        return Err(error);
+    }
     if let Err(error) = update(&root, existing.as_ref(), Some(connection.clone())) {
-        if owned_minted.is_some() {
+        if owned_minted.is_some() || env_secret_to_write.is_some() {
             let _ = std::fs::remove_file(&connection.token_file);
         }
         drop(final_lifecycle);

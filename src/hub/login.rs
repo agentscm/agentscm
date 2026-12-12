@@ -11,7 +11,7 @@ use axum::Router;
 use axum::extract::{ConnectInfo, FromRequestParts, Path, RawQuery, State};
 use axum::http::request::Parts;
 use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
-use axum::response::{IntoResponse, Json, Response};
+use axum::response::{Html, IntoResponse, Json, Response};
 use axum::routing::{delete, get, post};
 use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
@@ -27,6 +27,7 @@ use super::store::{
     ForgeIdentity, MAX_AGENT_TOKEN_TTL_SECONDS, User, clean_display_name, mint_bound_agent_token,
     unix_now, validate_agent_name, validate_login, validate_repository,
 };
+use super::sync::escape;
 use super::{HubError, HubState, Result};
 use crate::team::auth::{generate_secret, token_digest};
 
@@ -35,6 +36,7 @@ pub(super) mod devices;
 
 const SESSION_DIGEST_DOMAIN: &[u8] = b"agentscm.hub.session.v1\0";
 const COOKIE: &str = "__Host-agentscm_login";
+const DEVICE_CONFIRM_COOKIE: &str = "agentscm_device_confirm";
 /// The web pages' sign-in. The secret is only in this HttpOnly cookie; the Hub keeps its digest.
 const BROWSER_COOKIE: &str = "__Host-agentscm_session";
 /// Every request that changes something with the web sign-in names this token in this header.
@@ -44,6 +46,7 @@ const SESSION_SECONDS: i64 = 8 * 60 * 60;
 const BROWSER_LOGIN_SECONDS: i64 = 600;
 const HANDOFF_SECONDS: i64 = 60;
 const MAX_DEVICE_SECONDS: i64 = 900;
+const HUB_DEVICE_POLL_SECONDS: i64 = 3;
 const MAX_ENTRIES: usize = 1024;
 /// Unauthenticated starts one client may have pending, so one client cannot fill the table.
 const MAX_PENDING_PER_CLIENT: usize = 8;
@@ -407,6 +410,8 @@ struct BrowserLogin {
     web: bool,
     /// The Hub page a web sign-in returns to: a same-origin path, the sign-in landing unless the caller asked.
     return_to: String,
+    /// Pending Hub-native device login handle approved by this browser OAuth flow.
+    device_handle: Option<String>,
     client: IpAddr,
 }
 
@@ -432,11 +437,75 @@ fn web_return_path(path: &str) -> Option<&str> {
     plain.then_some(path)
 }
 
+enum HubDeviceState {
+    Pending,
+    Approved(Signed),
+    Denied,
+}
+
+enum DeviceKind {
+    Forge {
+        device_code: String,
+    },
+    Hub {
+        user_code: String,
+        state: HubDeviceState,
+    },
+}
+
 struct DeviceLogin {
     client: IpAddr,
     provider: String,
-    device_code: String,
+    kind: DeviceKind,
     interval: i64,
+}
+
+/// Short human-readable verification code (`XXXX-XXXX`, 40 bits from an unambiguous 32-char alphabet).
+fn generate_user_code() -> Result<String> {
+    const ALPHABET: &[u8; 32] = b"ABCDEFGHJKLMNPQRSTUVWXYZ23456789";
+    let mut bytes = [0_u8; 8];
+    getrandom::fill(&mut bytes).map_err(|_| HubError::Unavailable("random source".into()))?;
+    let mut out = String::with_capacity(9);
+    for (i, byte) in bytes.iter().enumerate() {
+        if i == 4 {
+            out.push('-');
+        }
+        out.push(ALPHABET[(byte & 0x1f) as usize] as char);
+    }
+    Ok(out)
+}
+
+/// Hardened server-rendered HTML page for Hub-native device sign-in confirmation and results.
+fn device_page(status: StatusCode, title: &str, body: &str) -> Response {
+    let html = format!(
+        "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\">\
+         <meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">\
+         <title>{}</title><style>body{{font:16px/1.5 system-ui,sans-serif;max-width:34rem;\
+         margin:2rem auto;padding:0 1rem;color:#222;background:#fff}}code.code{{font-size:1.5rem;\
+         letter-spacing:.12em;padding:.25rem .6rem;background:#f4f4f6;border-radius:6px;\
+         display:inline-block}}a.button{{display:inline-block;font:inherit;padding:.55rem 1.1rem;\
+         background:#111;color:#fff;text-decoration:none;border-radius:6px}}</style></head>\
+         <body><main>{body}</main></body></html>",
+        escape(title)
+    );
+    let mut response = (status, Html(html)).into_response();
+    let headers = response.headers_mut();
+    headers.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    headers.insert(
+        header::REFERRER_POLICY,
+        HeaderValue::from_static("no-referrer"),
+    );
+    headers.insert(
+        header::X_CONTENT_TYPE_OPTIONS,
+        HeaderValue::from_static("nosniff"),
+    );
+    headers.insert(
+        header::CONTENT_SECURITY_POLICY,
+        HeaderValue::from_static(
+            "default-src 'none'; style-src 'unsafe-inline'; base-uri 'none'; frame-ancestors 'none'",
+        ),
+    );
+    response
 }
 
 struct Handoff {
@@ -850,6 +919,35 @@ fn cookie_matches(headers: &HeaderMap, state: &str) -> bool {
     matches!((found.next(), found.next()), (Some(value), None) if value == state)
 }
 
+fn device_confirm_cookie_attributes(value: &str, max_age: u32, secure: bool) -> String {
+    let sec = if secure { "; Secure" } else { "" };
+    format!(
+        "{DEVICE_CONFIRM_COOKIE}={value}; Path=/; HttpOnly; SameSite=Lax{sec}; Max-Age={max_age}"
+    )
+}
+
+/// True when the request carries exactly one device confirmation cookie matching `nonce`.
+fn device_confirm_cookie_matches(headers: &HeaderMap, nonce: &str) -> bool {
+    if nonce.is_empty() {
+        return false;
+    }
+    let mut found = headers
+        .get_all(header::COOKIE)
+        .iter()
+        .filter_map(|value| value.to_str().ok())
+        .flat_map(|value| value.split(';'))
+        .filter_map(|cookie| {
+            cookie
+                .trim()
+                .strip_prefix(DEVICE_CONFIRM_COOKIE)?
+                .strip_prefix('=')
+        });
+    matches!(
+        (found.next(), found.next()),
+        (Some(value), None) if crate::hmac::constant_time_eq(value.as_bytes(), nonce.as_bytes())
+    )
+}
+
 /// The caller's address. Behind a reverse proxy on a loopback or private peer the last
 /// `X-Forwarded-For` entry (the one the proxy appended) is used; anyone else cannot choose
 /// their own key.
@@ -886,11 +984,83 @@ async fn browser_start(
     let (provider, _) = state.login.provider(&name).ok_or_else(not_found)?;
     let client = client_ip(peer, &headers);
     let params = query(raw);
-    let workspace = params.get("workspace").is_some_and(|value| value == "1");
+    let secure_cookie = state.login.config.public_url.starts_with("https://");
+    let device_handle = if let Some(raw_code) = params.get("device_code") {
+        let code = raw_code.trim().to_ascii_uppercase();
+        let now = unix_now();
+        let matched =
+            state
+                .login
+                .pending()
+                .device
+                .0
+                .iter()
+                .find_map(|(handle, (expires_at, entry))| {
+                    if *expires_at > now
+                        && entry.provider == name
+                        && matches!(
+                            &entry.kind,
+                            DeviceKind::Hub {
+                                user_code,
+                                state: HubDeviceState::Pending
+                            } if *user_code == code
+                        )
+                    {
+                        Some(handle.clone())
+                    } else {
+                        None
+                    }
+                });
+        let Some(handle) = matched else {
+            return Ok(device_page(
+                StatusCode::BAD_REQUEST,
+                "Sign-in code expired",
+                "<h1>Sign-in code expired</h1>\
+                 <p>This sign-in code is invalid or expired. Start <code>agentscm hub login</code> again in your terminal.</p>",
+            ));
+        };
+        let confirmed = params
+            .get("confirm")
+            .is_some_and(|nonce| device_confirm_cookie_matches(&headers, nonce));
+        if !confirmed {
+            let nonce = random_hex()?;
+            let next = format!(
+                "/v1/hub/login/{}?device_code={}&confirm={}",
+                escape(&name),
+                escape(&code),
+                escape(&nonce)
+            );
+            let body = format!(
+                "<h1>Confirm terminal sign-in</h1>\
+                 <p>Verify that your terminal shows this code:</p>\
+                 <p><code class=\"code\">{}</code></p>\
+                 <p>Only continue if you started <code>agentscm hub login</code> yourself.</p>\
+                 <p><a class=\"button\" href=\"{next}\">Continue with {}</a></p>",
+                escape(&code),
+                forge_name(&name),
+            );
+            let mut response = device_page(StatusCode::OK, "Confirm terminal sign-in", &body);
+            let cookie = HeaderValue::from_str(&device_confirm_cookie_attributes(
+                &nonce,
+                BROWSER_LOGIN_SECONDS as u32,
+                secure_cookie,
+            ))
+            .map_err(|_| ApiError::invalid())?;
+            response.headers_mut().insert(header::SET_COOKIE, cookie);
+            return Ok(response);
+        }
+        Some(handle)
+    } else {
+        None
+    };
+    let workspace =
+        device_handle.is_none() && params.get("workspace").is_some_and(|value| value == "1");
     if workspace && state.workspace.is_none() {
         return Err(not_found());
     }
-    let web = !workspace && params.get("web").is_some_and(|value| value == "1");
+    let web = device_handle.is_none()
+        && !workspace
+        && params.get("web").is_some_and(|value| value == "1");
     let return_to = match params.get("return_to") {
         Some(path) if web => web_return_path(path).ok_or_else(ApiError::invalid)?,
         // A Hub UI build from before `/` was a valid return path sends none from the root.
@@ -898,7 +1068,7 @@ async fn browser_start(
         _ => super::landing::landing(),
     }
     .to_owned();
-    let cli_port = if workspace || web {
+    let cli_port = if workspace || web || device_handle.is_some() {
         0
     } else {
         params
@@ -907,7 +1077,7 @@ async fn browser_start(
             .filter(|port| *port >= 1024)
             .ok_or_else(ApiError::invalid)?
     };
-    let cli_challenge = if workspace || web {
+    let cli_challenge = if workspace || web || device_handle.is_some() {
         String::new()
     } else {
         params
@@ -944,6 +1114,7 @@ async fn browser_start(
         pairs.append_pair("code_challenge_method", "S256");
     }
     let now = unix_now();
+    let is_device = device_handle.is_some();
     let login = BrowserLogin {
         provider: name,
         verifier,
@@ -952,6 +1123,7 @@ async fn browser_start(
         workspace,
         web,
         return_to,
+        device_handle,
         client,
     };
     let mut pending = state.login.pending();
@@ -962,10 +1134,17 @@ async fn browser_start(
         .browser
         .insert(csrf.clone(), now + BROWSER_LOGIN_SECONDS, login, now);
     drop(pending);
-    found(
+    let mut response = found(
         url.as_str(),
         cookie_attributes(&csrf, BROWSER_LOGIN_SECONDS as u32),
-    )
+    )?;
+    if is_device
+        && let Ok(clear) =
+            HeaderValue::from_str(&device_confirm_cookie_attributes("", 0, secure_cookie))
+    {
+        response.headers_mut().append(header::SET_COOKIE, clear);
+    }
+    Ok(response)
 }
 
 async fn callback(
@@ -990,7 +1169,25 @@ async fn callback(
 /// A browser sign-in that fails goes back to the CLI with the reason and the message, and a web
 /// one to the Hub's sign-in page with the reason code alone (anyone can forge that link, so the
 /// page words a known code itself); a workspace sign-in keeps its JSON error.
-fn refused_page(pending: &BrowserLogin, error: ApiError) -> ApiResult<Response> {
+fn refused_page(state: &HubState, pending: &BrowserLogin, error: ApiError) -> ApiResult<Response> {
+    if let Some(handle) = &pending.device_handle {
+        if let Some((_, entry)) = state.login.pending().device.0.get_mut(handle)
+            && let DeviceKind::Hub {
+                state: hub_state, ..
+            } = &mut entry.kind
+            && matches!(hub_state, HubDeviceState::Pending)
+        {
+            *hub_state = HubDeviceState::Denied;
+        }
+        let message = error
+            .message()
+            .unwrap_or("The sign-in was refused; return to your terminal and try again.");
+        let body = format!(
+            "<h1>Sign-in refused</h1><p>{}</p><p>You can close this tab and return to your terminal.</p>",
+            escape(message)
+        );
+        return Ok(device_page(StatusCode::FORBIDDEN, "Sign-in refused", &body));
+    }
     if pending.workspace {
         return Err(error);
     }
@@ -1036,7 +1233,7 @@ async fn callback_inner(
     let pending = pending
         .filter(|p| p.provider == name && cookie_matches(headers, csrf))
         .ok_or_else(expired_link)?;
-    let refuse = |error: ApiError| refused_page(&pending, error);
+    let refuse = |error: ApiError| refused_page(state, &pending, error);
     if let Some(error) = params.get("error") {
         return refuse(if error == "access_denied" {
             ApiError::new(StatusCode::FORBIDDEN, "login_denied").with_message(format!(
@@ -1071,7 +1268,9 @@ async fn callback_inner(
         log_forge_error("code exchange failed", &body);
         return refuse(forge_stopped(name, "didn't accept the sign-in code", &body));
     }
-    let method = if pending.workspace {
+    let method = if pending.device_handle.is_some() {
+        "device"
+    } else if pending.workspace {
         "workspace"
     } else {
         "browser"
@@ -1080,6 +1279,38 @@ async fn callback_inner(
         Ok(signed) => signed,
         Err(error) => return refuse(error),
     };
+    if let Some(handle) = pending.device_handle {
+        let now = unix_now();
+        let mut table = state.login.pending();
+        let approved = table
+            .device
+            .0
+            .get_mut(&handle)
+            .filter(|(expires_at, _)| *expires_at > now)
+            .is_some_and(|(_, entry)| match &mut entry.kind {
+                DeviceKind::Hub {
+                    state: hub_state, ..
+                } if matches!(hub_state, HubDeviceState::Pending) => {
+                    *hub_state = HubDeviceState::Approved(signed);
+                    true
+                }
+                _ => false,
+            });
+        drop(table);
+        if !approved {
+            return Ok(device_page(
+                StatusCode::BAD_REQUEST,
+                "Sign-in code expired",
+                "<h1>Sign-in code expired</h1>\
+                 <p>This sign-in code expired before sign-in finished. Start <code>agentscm hub login</code> again in your terminal.</p>",
+            ));
+        }
+        return Ok(device_page(
+            StatusCode::OK,
+            "Signed in",
+            "<h1>Signed in</h1><p>You can close this tab and return to your terminal.</p>",
+        ));
+    }
     if pending.web {
         let location = if apps::return_path(&pending.return_to) {
             pending.return_to.clone()
@@ -1581,20 +1812,6 @@ async fn device_start(
     {
         return Err(too_many());
     }
-    let unavailable = |body: &Value| {
-        // Only the forge saying the app has device sign-in off makes clients skip it; a forge
-        // error or outage does not.
-        if matches!(
-            body["error"].as_str(),
-            Some("device_flow_disabled" | "unauthorized_client")
-        ) {
-            state.login.pending().no_device.insert(name.clone());
-        }
-        ApiError::new(StatusCode::CONFLICT, "device_flow_unavailable").with_message(format!(
-            "This Hub's {} app doesn't allow device sign-in; sign in through the browser instead",
-            forge_name(&name)
-        ))
-    };
     let (url, scope) = if provider.is_gitlab() {
         (
             format!("{}/oauth/authorize_device", provider.web),
@@ -1606,32 +1823,62 @@ async fn device_start(
     let mut form = vec![("client_id", provider.client_id.as_str())];
     form.extend(scope.map(|scope| ("scope", scope)));
     let (status, body) = forge.post_form(&url, &form).await?;
-    let (Some(device_code), Some(user_code), Some(uri)) = (
-        body["device_code"].as_str(),
-        body["user_code"].as_str(),
-        body["verification_uri"].as_str(),
-    ) else {
-        return Err(unavailable(&body));
-    };
-    if status != 200 {
-        return Err(unavailable(&body));
-    }
-    let expires_in = body["expires_in"]
-        .as_i64()
-        .filter(|seconds| *seconds > 0)
-        .map_or(MAX_DEVICE_SECONDS, |seconds| {
-            seconds.min(MAX_DEVICE_SECONDS)
-        });
-    let interval = body["interval"]
-        .as_i64()
-        .filter(|s| (1..=60).contains(s))
-        .unwrap_or(5);
     let (handle, now) = (random_hex()?, unix_now());
     state.login.pending().no_device.remove(&name);
+    if status == 200
+        && let (Some(device_code), Some(user_code), Some(uri)) = (
+            body["device_code"].as_str(),
+            body["user_code"].as_str(),
+            body["verification_uri"].as_str(),
+        )
+    {
+        let expires_in = body["expires_in"]
+            .as_i64()
+            .filter(|seconds| *seconds > 0)
+            .map_or(MAX_DEVICE_SECONDS, |seconds| {
+                seconds.min(MAX_DEVICE_SECONDS)
+            });
+        let interval = body["interval"]
+            .as_i64()
+            .filter(|s| (1..=60).contains(s))
+            .unwrap_or(5);
+        let login = DeviceLogin {
+            client,
+            provider: name,
+            kind: DeviceKind::Forge {
+                device_code: device_code.to_owned(),
+            },
+            interval,
+        };
+        state
+            .login
+            .pending()
+            .device
+            .insert(handle.clone(), now + expires_in, login, now);
+        return Ok(Json(json!({
+            "handle": handle,
+            "user_code": user_code,
+            "verification_uri": uri,
+            "interval": interval,
+            "expires_in": expires_in,
+        })));
+    }
+    // Forge device flow is disabled or unavailable: issue a Hub-native code that the person
+    // approves in any browser through the Hub's normal web OAuth callback.
+    let user_code = generate_user_code()?;
+    let expires_in = BROWSER_LOGIN_SECONDS;
+    let interval = HUB_DEVICE_POLL_SECONDS;
+    let uri = format!(
+        "{}/v1/hub/login/{name}?device_code={user_code}",
+        state.login.config.public_url
+    );
     let login = DeviceLogin {
         client,
         provider: name,
-        device_code: device_code.to_owned(),
+        kind: DeviceKind::Hub {
+            user_code: user_code.clone(),
+            state: HubDeviceState::Pending,
+        },
         interval,
     };
     state
@@ -1639,10 +1886,14 @@ async fn device_start(
         .pending()
         .device
         .insert(handle.clone(), now + expires_in, login, now);
-    Ok(Json(
-        json!({"handle": handle, "user_code": user_code, "verification_uri": uri,
-        "interval": interval, "expires_in": expires_in}),
-    ))
+    Ok(Json(json!({
+        "handle": handle,
+        "user_code": user_code,
+        "verification_uri": uri,
+        "interval": interval,
+        "expires_in": expires_in,
+        "hub_native": true,
+    })))
 }
 
 #[derive(Deserialize)]
@@ -1654,23 +1905,78 @@ struct PollBody {
     device: Option<devices::DeviceRequest>,
 }
 
+enum PollAction {
+    Forge {
+        name: String,
+        device_code: String,
+        interval: i64,
+    },
+    Pending {
+        interval: i64,
+    },
+    Denied,
+    Approved(Signed),
+}
+
 async fn device_poll(
     State(state): State<HubState>,
     JsonBody(body): JsonBody<PollBody>,
 ) -> ApiResult<Json<Value>> {
-    let (name, device_code, interval) = {
-        let pending = state.login.pending();
-        let device = pending
-            .device
-            .get(&body.handle, unix_now())
-            .ok_or_else(|| {
-                failed().with_message("This sign-in code expired; start signing in again")
-            })?;
-        (
-            device.provider.clone(),
-            device.device_code.clone(),
-            device.interval,
-        )
+    let action = {
+        let now = unix_now();
+        let mut pending = state.login.pending();
+        let expired = || failed().with_message("This sign-in code expired; start signing in again");
+        let peek = pending.device.get(&body.handle, now).ok_or_else(expired)?;
+        match &peek.kind {
+            DeviceKind::Forge { device_code } => PollAction::Forge {
+                name: peek.provider.clone(),
+                device_code: device_code.clone(),
+                interval: peek.interval,
+            },
+            DeviceKind::Hub {
+                state: HubDeviceState::Pending,
+                ..
+            } => PollAction::Pending {
+                interval: peek.interval,
+            },
+            DeviceKind::Hub {
+                state: HubDeviceState::Denied,
+                ..
+            } => {
+                pending.device.take(&body.handle, now);
+                PollAction::Denied
+            }
+            DeviceKind::Hub {
+                state: HubDeviceState::Approved(_),
+                ..
+            } => {
+                let entry = pending.device.take(&body.handle, now).ok_or_else(expired)?;
+                let DeviceKind::Hub {
+                    state: HubDeviceState::Approved(signed),
+                    ..
+                } = entry.kind
+                else {
+                    return Err(expired());
+                };
+                PollAction::Approved(signed)
+            }
+        }
+    };
+    let (name, device_code, interval) = match action {
+        PollAction::Pending { interval } => {
+            return Ok(Json(json!({"status": "pending", "interval": interval})));
+        }
+        PollAction::Denied => return Ok(Json(json!({"status": "denied"}))),
+        PollAction::Approved(signed) => {
+            let mut out = signed_reply(&state, &signed, body.device).await?;
+            out["status"] = json!("signed_in");
+            return Ok(Json(out));
+        }
+        PollAction::Forge {
+            name,
+            device_code,
+            interval,
+        } => (name, device_code, interval),
     };
     let (provider, forge) = state.login.provider(&name).ok_or_else(failed)?;
     let form = [
@@ -1777,84 +2083,94 @@ async fn create_token(
     HumanSession(human): HumanSession,
     JsonBody(body): JsonBody<NewToken>,
 ) -> ApiResult<Response> {
-    if human.browser.is_some() {
-        return Err(forbidden().with_message(
-            "Agent tokens are made by the CLI or this computer's sign-in, not the web page; run agentscm client setup",
-        ));
-    }
     validate_agent_name(&body.name)?;
     validate_repository(&body.repository)?;
     if !(1..=MAX_AGENT_TOKEN_TTL_SECONDS).contains(&body.ttl_seconds) {
         return Err(ApiError::invalid());
     }
-    let (provider, forge) = state
-        .login
-        .provider(&human.user.identity.provider)
-        .ok_or_else(ApiError::unauthorized)?;
-    let url = if provider.is_gitlab() {
-        format!(
-            "{}/projects/{}",
-            provider.api,
-            body.repository.replace('/', "%2F")
-        )
-    } else if body.repository.split('/').count() == 2 {
-        format!("{}/repos/{}", provider.api, body.repository)
-    } else {
-        return Err(ApiError::invalid());
-    };
-    let (status, reply) = forge.get_json(&url, Some(&human.forge_token)).await?;
-    // The forge's own spelling is what gets stored, whatever case was asked for.
-    let canonical = reply[if provider.is_gitlab() {
-        "path_with_namespace"
-    } else {
-        "full_name"
-    }]
-    .as_str();
-    if status == 200
-        && let Some((visibility, has, needs)) = missing_role(provider, &reply)
-    {
-        let repository = canonical
-            .filter(|name| validate_repository(name).is_ok())
-            .unwrap_or(&body.repository);
-        return Err(insufficient_role(
-            &human.user.login,
-            repository,
-            (visibility, has, needs),
-        ));
-    }
-    let (repository_id, repository) = match (status, reply["id"].as_i64(), canonical) {
-        (200, Some(id), Some(name)) if id > 0 && validate_repository(name).is_ok() => {
-            (id, name.to_owned())
-        }
-        (300..=399 | 403 | 404, ..) => return Err(forbidden()),
-        (401, ..) => return Err(ApiError::unauthorized()),
-        _ => return Err(HubError::Unavailable("forge repository lookup failed".into()).into()),
-    };
-    // Only connected repositories get tokens, and the name must still be the connected repository.
-    let (store, host, named) = (
-        state.store.clone(),
-        provider.host.clone(),
-        repository.clone(),
-    );
-    let connected = match blocking(&state, move || store.repository_named(&host, &named)).await? {
-        None => return Err(ApiError::new(StatusCode::FORBIDDEN, "not_connected")),
-        Some(connected) if connected.repository_id != repository_id => return Err(forbidden()),
-        Some(connected) => connected,
-    };
-    // An embedder's grant must allow the repository too, and a writing token where they contribute.
-    let decision = access::decide(&state, &human.user).await?;
-    if !matches!(decision, Decision::HubRules) {
+    let (repository_id, repository) = if human.browser.is_some() {
         let need = if body.read_only {
             access::Level::Read
         } else {
             access::Level::Contribute
         };
-        match decision.level(&connected.id) {
-            None => return Err(access::not_granted()),
-            Some(level) if level < need => return Err(ApiError::read_only()),
-            Some(_) => {}
+        let connected =
+            devices::mint_check(&state, &human.user, &body.repository, "web_token", need).await?;
+        (connected.repository_id, connected.full_name)
+    } else {
+        let (provider, forge) = state
+            .login
+            .provider(&human.user.identity.provider)
+            .ok_or_else(ApiError::unauthorized)?;
+        let url = if provider.is_gitlab() {
+            format!(
+                "{}/projects/{}",
+                provider.api,
+                body.repository.replace('/', "%2F")
+            )
+        } else if body.repository.split('/').count() == 2 {
+            format!("{}/repos/{}", provider.api, body.repository)
+        } else {
+            return Err(ApiError::invalid());
+        };
+        let (status, reply) = forge.get_json(&url, Some(&human.forge_token)).await?;
+        // The forge's own spelling is what gets stored, whatever case was asked for.
+        let canonical = reply[if provider.is_gitlab() {
+            "path_with_namespace"
+        } else {
+            "full_name"
+        }]
+        .as_str();
+        if status == 200
+            && let Some((visibility, has, needs)) = missing_role(provider, &reply)
+        {
+            let repository = canonical
+                .filter(|name| validate_repository(name).is_ok())
+                .unwrap_or(&body.repository);
+            return Err(insufficient_role(
+                &human.user.login,
+                repository,
+                (visibility, has, needs),
+            ));
         }
-    }
+        let (repository_id, repository) = match (status, reply["id"].as_i64(), canonical) {
+            (200, Some(id), Some(name)) if id > 0 && validate_repository(name).is_ok() => {
+                (id, name.to_owned())
+            }
+            (300..=399 | 403 | 404, ..) => return Err(forbidden()),
+            (401, ..) => return Err(ApiError::unauthorized()),
+            _ => return Err(HubError::Unavailable("forge repository lookup failed".into()).into()),
+        };
+        // Only connected repositories get tokens, and the name must still be the connected repository.
+        let (store, host, named) = (
+            state.store.clone(),
+            provider.host.clone(),
+            repository.clone(),
+        );
+        let connected =
+            match blocking(&state, move || store.repository_named(&host, &named)).await? {
+                None => return Err(ApiError::new(StatusCode::FORBIDDEN, "not_connected")),
+                Some(connected) if connected.repository_id != repository_id => {
+                    return Err(forbidden());
+                }
+                Some(connected) => connected,
+            };
+        // An embedder's grant must allow the repository too, and a writing token where they contribute.
+        let decision = access::decide(&state, &human.user).await?;
+        if !matches!(decision, Decision::HubRules) {
+            let need = if body.read_only {
+                access::Level::Read
+            } else {
+                access::Level::Contribute
+            };
+            match decision.level(&connected.id) {
+                None => return Err(access::not_granted()),
+                Some(level) if level < need => return Err(ApiError::read_only()),
+                Some(_) => {}
+            }
+        }
+        (repository_id, repository)
+    };
     let store = state.store.clone();
     let (owner, name, stored) = (human.user.id, body.name.clone(), repository.clone());
     let (id, secret, expires_at) = blocking(&state, move || {
