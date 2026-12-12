@@ -147,10 +147,18 @@ The local checks see only start times, and the line says so. In the edit hook's 
 reply, a fact the rule needs that is unknown (a start time Git could not read, a pull request
 stage the Hub could not settle) gives no order rather than a guess. `--merge-order`, which must
 pick a set, ranks an unknown start last. The order is advisory and never refuses an edit, a start or a stop.
-It is given only for a proven conflict (Git's `merge-tree`) and for Work one session started
-together (see [agents](agents.md)). Overlap without that proof gets no order: the `agentscm_start`
-reply says "same file, not a proven conflict", and the edit hook's same-file advice says same file
-is not proof of conflict.
+Locally it is given only for a proven conflict (Git's `merge-tree`); the edit hook's same-file
+advice says same file is not proof of conflict. The Hub has no Git objects and cannot check for a
+conflict, so it orders every overlap between live Works it can read, whoever started them: the
+`agentscm_start` reply tells the Work that lands later to do other work, or end its turn and wait,
+until the earlier one pushes its branch, then merge that branch before editing the shared lines.
+A Hub with no forge connection for the repository sees no pull requests, so it skips the first
+step and says so in the line. Only active Work whose lead is there (a recent report, or a session
+still calling the Hub) is waited on: paused, blocked, handed-over or quiet Work gets no order, so
+nobody waits on a session that may not come back. The Work that started first is not told; the
+line goes only to the later start. Without the order, both agents in the
+`evals/coordination-scenarios` `same_function` cases edited at once and needed a repair in 12 to
+14 of 15 pairs; with it, 4 of 15.
 
 The edit hook's session-start branch advisory checks this checkout's `HEAD` against each peer
 branch that changes the same paths with `merge-tree`, when `HEAD` has commits beyond the base. It

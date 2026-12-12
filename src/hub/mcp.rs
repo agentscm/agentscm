@@ -4871,10 +4871,12 @@ async fn started_by(
     ))
 }
 
-/// #768: the landing order between this Work and overlapping Work that the same session, or
-/// sessions one session started (`started_by`), began. Scope overlap alone proves no conflict,
-/// so other Work gets no order. A fact the Hub cannot read gives no order rather than a guess.
-async fn same_start_order(
+/// #768: the landing order between this Work and each overlapping Work the Hub can read, by
+/// the rule in `docs/collisions.md#landing-order`. The Hub cannot check for a conflict, so the
+/// order says who builds on whom, not that they conflict. A fact the Hub cannot read gives no
+/// order rather than a guess, and quiet Work (a stale claim, neither finished nor handed over)
+/// gets none, so nobody waits on a session that may not come back.
+async fn overlap_order(
     state: &HubState,
     principal: &Principal,
     mine: &WorkItem,
@@ -4886,25 +4888,30 @@ async fn same_start_order(
     let (store, principal, mine) = (state.store.clone(), principal.clone(), mine.clone());
     let others: Vec<WorkItem> = overlaps.iter().map(|o| o.item.clone()).collect();
     blocking(state, move || {
-        let starts = store.session_starts(&principal.owner.id)?;
-        let parent = |session: &str| {
-            starts
-                .iter()
-                .find(|(child, _)| child == session)
-                .map(|(_, parent)| parent.as_str())
+        // Only active Work whose lead is there (a recent report, or a session still calling) can
+        // be waited on; paused, blocked, handed-over or quiet Work gets no order. A finish
+        // releases its files, so finished Work never overlaps.
+        let now = unix_now();
+        let sessions = store
+            .live_sessions(&principal, now, 256)
+            .unwrap_or_default();
+        let calling = |o: &WorkItem| {
+            let key = super::store::session_key(&o.lead_token, &o.lead_session);
+            sessions.iter().any(|s| s.key == key)
         };
-        let together = |other: &WorkItem| {
-            other.owner == mine.owner
-                && (other.lead_session == mine.lead_session
-                    || parent(&other.lead_session)
-                        .is_some_and(|p| parent(&mine.lead_session) == Some(p)))
-        };
-        let family: Vec<&WorkItem> = others.iter().filter(|o| together(o)).collect();
-        if family.is_empty() {
+        let live: Vec<&WorkItem> = others
+            .iter()
+            .filter(|o| {
+                o.state == WorkState::Active
+                    && super::work::effective_claim_status(o.claim_status, calling(o), false)
+                        == super::work::ClaimStatus::Active
+            })
+            .collect();
+        if live.is_empty() {
             return Ok(BTreeMap::new());
         }
         let items: Vec<(&WorkItem, super::work_lifecycle::OutcomeValue)> = std::iter::once(&mine)
-            .chain(family.iter().copied())
+            .chain(live.iter().copied())
             .map(|item| (item, super::work_lifecycle::OutcomeValue::None))
             .collect();
         let token = principal.token_id.clone();
@@ -4913,14 +4920,26 @@ async fn same_start_order(
             &principal,
             &WorkLifecycleReader::Token(&token),
             &items,
-            unix_now(),
+            now,
         );
         use super::work_reconcile::WorkStage;
-        // An unknown or already merged stage is a fact the rule cannot use: no order.
+        // A Hub with no forge connection for this repository sees no pull requests at all, so
+        // the open-pull-request step cannot set two Works apart: the rest of the rule orders them.
+        let blind = matches!(
+            super::sync::find_repository(
+                &*store,
+                &principal.owner.identity.host,
+                &principal.repository,
+                principal.repository_id,
+            ),
+            Ok(None)
+        );
+        // Otherwise an unknown or already merged stage is a fact the rule cannot use: no order.
         let readable = |item: &WorkItem| {
-            stages
-                .get(&item.id)
-                .is_some_and(|s| matches!(s.stage, WorkStage::Working | WorkStage::PullRequestOpen))
+            stages.get(&item.id).is_some_and(|s| {
+                matches!(s.stage, WorkStage::Working | WorkStage::PullRequestOpen)
+                    || (blind && s.stage == WorkStage::Unknown && s.pull_request.is_none())
+            })
         };
         let facts = |item: &WorkItem| super::advice::LandingFacts {
             open_pull_request: stages
@@ -4935,14 +4954,19 @@ async fn same_start_order(
             return Ok(BTreeMap::new());
         }
         let me = facts(&mine);
-        Ok(family
+        Ok(live
             .iter()
             .filter(|other| readable(other))
             .map(|other| {
                 let them = facts(other);
                 let (first, _, why) = me.first(&them);
                 let mine_first = first.id == me.id;
-                (other.id.clone(), super::advice::Landing { mine_first, why })
+                let landing = super::advice::Landing {
+                    mine_first,
+                    why,
+                    no_pull_requests: blind,
+                };
+                (other.id.clone(), landing)
             })
             .collect())
     })
@@ -5218,7 +5242,7 @@ async fn start(
     })
     .await?;
     let (mut work, unreserved, lead_live, resolved, paths) = work;
-    let landing = same_start_order(state, principal, &work.item, &work.overlaps).await;
+    let landing = overlap_order(state, principal, &work.item, &work.overlaps).await;
     work.context = Some(context);
     // The reply's text reads ids and counts only, so it can be built from the redacted copy.
     let viewer = Viewer(&principal.owner.id);

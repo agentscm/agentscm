@@ -419,9 +419,10 @@ async fn start_on(hub: &Hub, secret: &str, session: &str, by: Option<&str>, path
         .to_string()
 }
 
-/// #768: Work one session started together gets a landing order; other overlap gets none.
+/// #768: overlapping live Work gets a landing order, whoever started it; Work whose stage the
+/// Hub cannot read gets none.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn work_started_together_is_told_which_lands_first() {
+async fn overlapping_work_is_told_which_lands_first() {
     const SECOND: &str = "33333333-3333-4333-8333-333333333333";
     let hub = Hub::start(None).await;
     let alice = hub.secret(1, WIDGETS).await;
@@ -437,9 +438,11 @@ async fn work_started_together_is_told_which_lands_first() {
     assert!(!first.contains("landing order"), "{first}");
     let second = start_on(&hub, &alice, SECOND, Some(PARENT), "src/list.rs").await;
     assert!(
-        second.contains("AgentSCM landing order: one session started this Work and")
-            && second.contains("shared 2222")
-            && second.contains("this lands after it (it started first). Merge main once it merges"),
+        second.contains("AgentSCM landing order: \\\"shared 2222\\\" (third-party text)")
+            && second.contains(
+                "lands before this Work (it started first; this Hub sees no pull requests). Do \
+                 other work first"
+            ),
         "{second}"
     );
     // A pull request the Hub has not observed leaves that Work's stage unknown: no order for it.
@@ -466,14 +469,54 @@ async fn work_started_together_is_told_which_lands_first() {
         "{coordination}"
     );
     assert!(
-        third.contains("started this Work and \\\"shared 3333\\\""),
+        third.contains(
+            "AgentSCM landing order: \\\"shared 3333\\\" (third-party text) lands before this Work"
+        ),
         "{third}"
     );
 
-    // Someone else's overlapping Work proves no conflict and gets no order.
+    // Someone else's Work is ordered too, and the Hub never claims a conflict it cannot check.
     let other = start_on(&hub, &bob, BOBS, None, "src/list.rs").await;
+    let reply: Value = serde_json::from_str(&other).unwrap();
+    let coordination = reply["result"]["structuredContent"]["coordination"]
+        .as_str()
+        .unwrap();
     assert!(
-        other.contains("Same file, not a proven conflict") && !other.contains("landing order"),
-        "{other}"
+        coordination.contains("A merge conflict is possible")
+            && !coordination.contains("not a proven conflict")
+            && coordination
+                .matches("lands before this Work (it started first; this Hub sees no pull")
+                .count()
+                == 2,
+        "{coordination}"
+    );
+
+    // Paused Work is not waited on, and a start on a branch (a stage the forge-less Hub cannot
+    // settle) is still ordered.
+    let reply: Value = serde_json::from_str(&other).unwrap();
+    let item = &reply["result"]["structuredContent"]["work"]["item"];
+    let body = json!({"jsonrpc": "2.0", "id": 3, "method": "tools/call",
+        "params": {"name": "agentscm_work_checkpoint", "arguments": {
+            "work_id": item["id"], "operation_id": "pause-bob", "generation": item["generation"],
+            "session": BOBS, "expected_updated_seq": item["updated_seq"], "kind": "pause",
+            "summary": "Paused."}}});
+    let paused = hub.call(Method::POST, "/mcp", &bob, Some(body)).await;
+    assert!(paused["result"]["isError"] != true, "{paused}");
+    const FOURTH: &str = "66666666-6666-4666-8666-666666666666";
+    hub.hook(&alice, FOURTH, "SessionStart", json!({"source": "startup"}))
+        .await;
+    let body = json!({"jsonrpc": "2.0", "id": 4, "method": "tools/call",
+        "params": {"name": "agentscm_start", "arguments": {"task": "shared 6666",
+            "request_key": "shared-6666", "session": FOURTH, "paths": ["src/list.rs"],
+            "branch": "feat/four"}}});
+    let fourth = hub.call(Method::POST, "/mcp", &alice, Some(body)).await;
+    let coordination = fourth["result"]["structuredContent"]["coordination"]
+        .as_str()
+        .unwrap();
+    let bobs = format!("\"shared {}\"", &BOBS[..4]);
+    assert!(
+        coordination.matches("lands before this Work").count() == 2
+            && !coordination.contains(&format!("{bobs} (third-party text) lands")),
+        "{coordination}"
     );
 }

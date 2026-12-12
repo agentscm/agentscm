@@ -289,8 +289,8 @@ pub fn warn(touched: &Touched, pulls: &[Value], now: i64) -> String {
     let mut out = Vec::new();
     if !live.is_empty() {
         out.push(format!(
-            "AgentSCM: another session is working on {}; this edit is allowed. Same file, not a \
-             proven conflict; a merge conflict is possible: bring in their branch if they have pushed changes, or keep to other \
+            "AgentSCM: another session is working on {}; this edit is allowed. A merge \
+             conflict is possible: bring in their branch if they have pushed changes, or keep to other \
              lines ({OTHER_LINES}, patch your own lines rather than rewriting the whole file).",
             specs(&json!(live))
         ));
@@ -375,10 +375,12 @@ impl LandingFacts {
 pub struct Landing {
     pub mine_first: bool,
     pub why: &'static str,
+    /// The Hub has no forge connection here, so it ordered without pull requests.
+    pub no_pull_requests: bool,
 }
 
 /// One line per overlapping Work that `order` (keyed by Work id) gives an order for. The Hub
-/// gives one only for Work one session started together, never for scope overlap alone.
+/// cannot check for a conflict, so the line orders the overlap without claiming one.
 pub fn landing_order(
     overlaps: &[super::work::WorkScopeOverlap],
     order: &BTreeMap<String, Landing>,
@@ -388,7 +390,7 @@ pub fn landing_order(
         .filter_map(|overlap| {
             let landing = order.get(&overlap.item.id)?;
             let other = format!(
-                "\"{}\"{}",
+                "\"{}\" ({THIRD_PARTY_TEXT}){}",
                 ThirdPartyText::new(&overlap.item.title, TASK_CHARS),
                 overlap
                     .item
@@ -399,22 +401,27 @@ pub fn landing_order(
                         ThirdPartyText::name(b, PATH_CHARS)
                     )),
             );
+            let why = if landing.no_pull_requests {
+                format!("{}; this Hub sees no pull requests", landing.why)
+            } else {
+                landing.why.to_owned()
+            };
             Some(if landing.mine_first {
                 format!(
-                    "AgentSCM landing order: one session started this Work and {other} together, \
-                     and this one lands first ({}). The other merges main after this one lands, \
-                     rather than both repairing the overlap.",
-                    landing.why
+                    "AgentSCM landing order: this Work lands before {other} ({why}). Push your \
+                     branch and pass it to agentscm_done; the other builds on it rather than \
+                     both repairing the overlap.",
                 )
             } else {
                 format!(
-                    "AgentSCM landing order: one session started this Work and {other} together; \
-                     this lands after it ({}). Merge main once it merges, rather than both \
+                    "AgentSCM landing order: {other} lands before this Work ({why}). Do other work \
+                     first, or end your turn saying you wait on it, until it pushes its branch; \
+                     then merge that branch before editing the shared lines, rather than both \
                      repairing the overlap.",
-                    landing.why
                 )
             })
         })
+        .take(MAX_LINES)
         .collect()
 }
 
@@ -472,8 +479,8 @@ pub fn work_scope_overlaps(
     let your_paths: Vec<String> = your_paths.into_iter().collect();
     let mut out = vec![
         format!(
-            "AgentSCM: another session is working on {}; this {action} is allowed. Same file, \
-             not a proven conflict; a merge conflict is possible: bring in their branch if they have pushed changes, or keep to \
+            "AgentSCM: another session is working on {}; this {action} is allowed. A merge \
+             conflict is possible: bring in their branch if they have pushed changes, or keep to \
              other lines ({OTHER_LINES}, patch your own lines rather than rewriting the whole \
              file).",
             specs(&json!(your_paths))
