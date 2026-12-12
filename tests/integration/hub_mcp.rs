@@ -6135,3 +6135,150 @@ async fn mcp_notices_reach_structured_content_and_mcp_ack_rejects_pickup() {
         "{delivered}"
     );
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn read_status_mcp_calls_deliver_pending_hub_messages_without_guessing() {
+    use agentscm::hub::agent_messages;
+
+    let hub = Hub::start().await;
+    let now = unix_now();
+    let owner = hub
+        .store
+        .upsert_user(
+            &ForgeIdentity {
+                provider: "github".into(),
+                host: "github.com".into(),
+                user_id: 9421,
+            },
+            "status-msg-owner",
+        )
+        .unwrap();
+    let (token, secret, _) =
+        mint_bound_agent_token(&*hub.store, &owner.id, "cloud-agent", REPO, 7, 3600, false)
+            .unwrap();
+    let msg_key = format!("agent_messages:{}:7", owner.id);
+    let queue_msg = |id: &str, session: &str, note: &str| {
+        let queued = json!([{
+            "id": id,
+            "token": token,
+            "session": session,
+            "note": note,
+            "from": "status-msg-owner",
+            "state": "queued",
+            "created_at": now,
+            "deadline_at": now + 600
+        }]);
+        hub.store
+            .set_setting(&msg_key, &queued.to_string(), &owner.id)
+            .unwrap();
+    };
+    let has_content_msg = |reply: &Value, id: &str| {
+        reply["content"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|item| item["text"].as_str())
+            .any(|text| text.contains(id) && text.contains("agentscm_hub_message"))
+    };
+
+    // 1. agentscm_work_status with explicit session mirrors hub_message into structuredContent
+    //    and content, and does not duplicate on an immediate second call.
+    let id1 = format!("msg_{}", "1".repeat(32));
+    queue_msg(&id1, "cloud-1", "check the failing test");
+    let first = hub
+        .tool_result(
+            secret.expose(),
+            "agentscm_work_status",
+            json!({"session": "cloud-1"}),
+        )
+        .await;
+    assert_eq!(first["isError"], false, "{first}");
+    assert!(
+        first["structuredContent"]["hub_message"]
+            .as_str()
+            .is_some_and(|text| text.contains(&id1) && text.contains("agentscm_hub_message")),
+        "{first}"
+    );
+    assert!(has_content_msg(&first, &id1), "{first}");
+    let again = hub
+        .tool_result(
+            secret.expose(),
+            "agentscm_work_status",
+            json!({"session": "cloud-1"}),
+        )
+        .await;
+    assert!(
+        again["structuredContent"].get("hub_message").is_none(),
+        "already-delivered message must not duplicate: {again}"
+    );
+    assert!(!has_content_msg(&again, &id1), "{again}");
+
+    // 2. Omitting session on agentscm_work_status still delivers to the sole live MCP session.
+    let id2 = format!("msg_{}", "2".repeat(32));
+    queue_msg(&id2, "cloud-1", "rebase onto main");
+    let unnamed_work_status = hub
+        .tool_result(secret.expose(), "agentscm_work_status", json!({}))
+        .await;
+    assert_eq!(
+        unnamed_work_status["isError"], false,
+        "{unnamed_work_status}"
+    );
+    assert!(
+        unnamed_work_status["structuredContent"]["hub_message"]
+            .as_str()
+            .is_some_and(|text| text.contains(&id2)),
+        "{unnamed_work_status}"
+    );
+    assert!(
+        has_content_msg(&unnamed_work_status, &id2),
+        "{unnamed_work_status}"
+    );
+
+    // 3. Unnamed agentscm_status never takes a queued message; named agentscm_status delivers it
+    //    into both content and structuredContent, and a follow-up agentscm_work_status does not
+    //    duplicate it.
+    let id3 = format!("msg_{}", "3".repeat(32));
+    queue_msg(&id3, "cloud-1", "hold off on merging");
+    let unnamed_status = hub
+        .tool_result(secret.expose(), "agentscm_status", json!({}))
+        .await;
+    assert_eq!(unnamed_status["isError"], false, "{unnamed_status}");
+    assert!(!has_content_msg(&unnamed_status, &id3), "{unnamed_status}");
+    let named_status = hub
+        .tool_result(
+            secret.expose(),
+            "agentscm_status",
+            json!({"session": "cloud-1"}),
+        )
+        .await;
+    assert_eq!(named_status["isError"], false, "{named_status}");
+    assert!(has_content_msg(&named_status, &id3), "{named_status}");
+    let follow_up = hub
+        .tool_result(secret.expose(), "agentscm_work_status", json!({}))
+        .await;
+    assert!(
+        follow_up["structuredContent"].get("hub_message").is_none(),
+        "{follow_up}"
+    );
+
+    // 4. With a second live MCP session on the same token, omitting session is ambiguous and
+    //    must not guess or deliver either session's message.
+    agent_messages::note_mcp(&token, None, "cloud-2", now);
+    assert_eq!(agent_messages::sole_mcp_session(&token, now), None);
+    let id4 = format!("msg_{}", "4".repeat(32));
+    queue_msg(&id4, "cloud-1", "only for cloud-1");
+    let ambiguous = hub
+        .tool_result(secret.expose(), "agentscm_work_status", json!({}))
+        .await;
+    assert_eq!(ambiguous["isError"], false, "{ambiguous}");
+    assert!(
+        ambiguous["structuredContent"].get("hub_message").is_none(),
+        "ambiguous multi-session token must not guess: {ambiguous}"
+    );
+    assert!(!has_content_msg(&ambiguous, &id4), "{ambiguous}");
+
+    // 5. A hook-context session is never chosen by sole_mcp_session.
+    let hook_token = "tok_942_hook_only";
+    agent_messages::note_hook(hook_token, "claude-hook", "hook:claude", true, true, now);
+    assert_eq!(agent_messages::sole_mcp_session(hook_token, now), None);
+}

@@ -923,6 +923,23 @@ pub fn mcp_delivers(token: &str, session: &str) -> bool {
         .is_some_and(|client| !client.hook_context && (client.top_level || client.mcp))
 }
 
+/// The token's sole live MCP-delivering session, when unambiguous: no other non-ended session
+/// and no hook-context session has been seen recently. Used when a status call omits `session`.
+pub fn sole_mcp_session(token: &str, now: i64) -> Option<String> {
+    let map = SESSIONS.lock().unwrap_or_else(PoisonError::into_inner);
+    let mut sole: Option<String> = None;
+    for ((t, session), client) in map.iter() {
+        if t != token || client.ended || now - client.seen_at > SAVED_FOR_SECS {
+            continue;
+        }
+        if client.hook_context || !client.mcp || sole.is_some() {
+            return None;
+        }
+        sole = Some(session.clone());
+    }
+    sole
+}
+
 /// The person's live agent tokens for one repository that can write.
 fn writing_tokens(
     store: &dyn Store,

@@ -1963,7 +1963,7 @@ async fn call(
                 Ok(Some(offer)) => {
                     let offer_json = json!(offer);
                     value["_meta"]["agentscm"]["source_notice"] = offer_json.clone();
-                    if enrich_structured
+                    if (enrich_structured || name == "agentscm_work_status")
                         && let Some(object) = value["structuredContent"].as_object_mut()
                     {
                         object.insert("source_notice".into(), offer_json);
@@ -1976,7 +1976,7 @@ async fn call(
                 Err(_) => {
                     let unknown = json!({"status":"unknown"});
                     value["_meta"]["agentscm"]["source_notice"] = unknown.clone();
-                    if enrich_structured
+                    if (enrich_structured || name == "agentscm_work_status")
                         && let Some(object) = value["structuredContent"].as_object_mut()
                     {
                         object.insert("source_notice".into(), unknown);
@@ -2234,7 +2234,12 @@ async fn call(
     // it, so the notice tells a subagent to leave the message for the session that started it.
     if !principal.read_only && value["isError"] != true {
         let install = super::onboarding::client(headers).map(str::to_owned);
-        if let Some(requested) = native_session.map(str::to_owned) {
+        let message_session = native_session.map(str::to_owned).or_else(|| {
+            (native.is_none() && name == "agentscm_work_status")
+                .then(|| super::agent_messages::sole_mcp_session(&principal.token_id, unix_now()))
+                .flatten()
+        });
+        if let Some(requested) = message_session {
             let (store, scope) = (state.store.clone(), principal.clone());
             let observations = state.onboarding.clone();
             if let Ok(Some(text)) = blocking(state, move || {
@@ -2270,7 +2275,7 @@ async fn call(
             })
             .await
             {
-                if enrich_structured
+                if (enrich_structured || matches!(name, "agentscm_status" | "agentscm_work_status"))
                     && let Some(object) = value["structuredContent"].as_object_mut()
                 {
                     object.insert("hub_message".into(), json!(&text));
