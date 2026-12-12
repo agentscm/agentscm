@@ -60,14 +60,19 @@ async fn configure(
 ) -> Result<Json<Value>, ApiError> {
     human.admin()?;
     let store = state.store.clone();
+    // Only an administrator gets here, and they can list every repository, so an unknown id is
+    // `not_found`, not a request to sign in again (the path takes the Hub's `rep_` id).
     let (row, conn) = blocking(&state, move || {
-        let row = store.repository_row(&repo)?.ok_or(HubError::Unauthorized)?;
+        let Some(row) = store.repository_row(&repo)? else {
+            return Ok(None);
+        };
         let conn = store
             .connection(&row.connection)?
             .ok_or(HubError::Unauthorized)?;
-        Ok((row, conn))
+        Ok(Some((row, conn)))
     })
-    .await?;
+    .await?
+    .ok_or_else(ApiError::not_found)?;
     let publisher = publisher(&state, &conn, &row).await;
     // Summaries publish only commit statuses and one comment. Without `statuses: write` every
     // verdict is refused and required checks stay expected, so refuse to enable; grant nothing.

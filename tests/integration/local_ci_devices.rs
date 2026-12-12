@@ -658,6 +658,23 @@ async fn only_an_administrator_session_can_change_devices() {
         .unwrap();
     assert_eq!(config.connection, repository.connection);
     assert!(config.enabled);
+    // An administrator naming the repository by full name, not its Hub id, is told it was not
+    // found, not asked to sign in again.
+    let by_name = format!(
+        "/v1/hub/admin/repos/{}/validation-summary",
+        REPO.replace('/', "%2F")
+    );
+    let (status, reply) = t
+        .env
+        .call(
+            Method::POST,
+            &by_name,
+            Some(&t.admin),
+            Some(json!({"enabled": true})),
+        )
+        .await;
+    assert_eq!(status, StatusCode::NOT_FOUND, "{reply}");
+    assert_eq!(reply["error"], "not_found");
     let credentials: [(&str, Option<&str>); 5] = [
         ("signed-in non-admin", Some(&t.alice)),
         ("computer credential", Some(&t.alice_computer)),
