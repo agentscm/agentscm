@@ -1251,6 +1251,7 @@ fn successful_capture_start(
 ///
 /// `look` sees every request first. `Ok(true)` hands a tool call back to the caller, which sends
 /// it to the other connected checkout it names; `Err` is why that call cannot be sent.
+#[cfg(test)]
 fn unconnected<T>(
     reader: &mut (impl BufRead + Send),
     writer: &mut impl Write,

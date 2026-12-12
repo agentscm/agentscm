@@ -457,8 +457,14 @@ pub fn work_scope_overlaps(
             ),
             _ => String::new(),
         };
+        let intent = match overlap.item.description.as_deref() {
+            Some(desc) if !desc.is_empty() => {
+                format!(" ({})", ThirdPartyText::new(desc, TASK_CHARS))
+            }
+            _ => String::new(),
+        };
         lines.push(format!(
-            "{who} holds {} for \"{}\"{branch}{stale}{checkpoint}.",
+            "{who} holds {} for \"{}\"{intent}{branch}{stale}{checkpoint}.",
             specs(&json!(their_paths)),
             ThirdPartyText::new(&overlap.item.title, TASK_CHARS),
         ));
