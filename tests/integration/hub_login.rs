@@ -2220,6 +2220,8 @@ async fn a_refused_browser_sign_in_ends_the_cli_wait_with_the_reason() {
         .env_remove("SSH_CONNECTION")
         .env_remove("SSH_TTY")
         .env("DISPLAY", ":99")
+        // Browser sign-in looks for `open`/`xdg-open` on PATH; an empty directory keeps a real tab shut.
+        .env("PATH", cli.config.path())
         .stderr(Stdio::piped())
         .spawn()
         .unwrap();
