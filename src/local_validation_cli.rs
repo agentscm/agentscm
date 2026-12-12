@@ -164,6 +164,9 @@ pub struct RunArgs {
     /// Defaults to the policy maximum age.
     #[arg(long, value_parser = clap::value_parser!(u64).range(1..=MAX_EXPIRES_SECONDS))]
     expires_in_seconds: Option<u64>,
+    /// Print full unpruned command stdout/stderr to stderr instead of a compact failing-only summary.
+    #[arg(long)]
+    verbose: bool,
 }
 
 #[derive(Debug, Args)]
@@ -360,13 +363,41 @@ fn run_recipe(args: RunArgs, cancel: &Cancellation) -> Result<i32> {
     // Command output first (diagnosis for failures), then the record: an envelope on disk
     // always has its record. File names use the command position, never the recipe's ID.
     let mut output_files = Vec::new();
+    let mut stream_pairs = Vec::with_capacity(produced.outputs.len());
     for (index, output) in produced.outputs.iter().enumerate() {
-        for (stream, bytes) in [("stdout", &output.stdout), ("stderr", &output.stderr)] {
-            let name = format!("{sha}.cmd{}.{stream}", index + 1);
-            retain(&args.state_dir, &name, bytes)?;
-            output_files.push(args.state_dir.join(name).display().to_string());
-        }
+        let stdout_name = format!("{sha}.cmd{}.stdout", index + 1);
+        let stderr_name = format!("{sha}.cmd{}.stderr", index + 1);
+        retain(&args.state_dir, &stdout_name, &output.stdout)?;
+        retain(&args.state_dir, &stderr_name, &output.stderr)?;
+        let stdout_path = args.state_dir.join(stdout_name).display().to_string();
+        let stderr_path = args.state_dir.join(stderr_name).display().to_string();
+        output_files.push(stdout_path.clone());
+        output_files.push(stderr_path.clone());
+        stream_pairs.push((stdout_path, stderr_path));
     }
+    let command_logs: Vec<_> = produced
+        .record
+        .results
+        .iter()
+        .zip(produced.outputs.iter())
+        .zip(stream_pairs.iter())
+        .map(|((result, output), (stdout_path, stderr_path))| {
+            agentscm::local_validation::output::CommandLog {
+                result,
+                stdout: &output.stdout,
+                stderr: &output.stderr,
+                stdout_path,
+                stderr_path,
+            }
+        })
+        .collect();
+    let compact_summary =
+        agentscm::local_validation::output::format_run_output(&command_logs, pass, false);
+    let stderr_output = if args.verbose {
+        agentscm::local_validation::output::format_run_output(&command_logs, pass, true)
+    } else {
+        compact_summary.clone()
+    };
     retain(
         &args.state_dir,
         &format!("{sha}.record.json"),
@@ -377,6 +408,7 @@ fn run_recipe(args: RunArgs, cancel: &Cancellation) -> Result<i32> {
         &format!("{sha}.envelope.json"),
         &envelope_bytes,
     )?;
+    eprint!("{stderr_output}");
     println!(
         "{}",
         json!({
@@ -384,6 +416,7 @@ fn run_recipe(args: RunArgs, cancel: &Cancellation) -> Result<i32> {
             "outcome": if pass { "pass" } else { "fail" },
             "commit": produced.record.subject.commit,
             "output_files": output_files,
+            "summary": compact_summary.trim_end(),
         })
     );
     Ok(i32::from(!pass))

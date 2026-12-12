@@ -13,6 +13,7 @@ pub mod checks;
 pub mod comment;
 #[cfg(unix)]
 pub mod fetch;
+pub mod output;
 #[cfg(unix)]
 pub mod reconcile;
 #[cfg(unix)]
