@@ -34,18 +34,66 @@ fn refusal_sentence(code: &str) -> &'static str {
     }
 }
 
+const STYLE: &str = "\
+:root{\
+--bg:#fafafc;--card:#fff;--ink:#1d1c28;--muted:#4f4e63;--line:#dddce6;\
+--brand:#5947cc;--ok:#127a52;--ok-bg:#e7f6ef;--err:#c0391f;--err-bg:#fdeee9;\
+--shadow:0 1px 2px rgba(29,28,40,.04),0 20px 40px -30px rgba(70,55,160,.24);\
+color-scheme:light dark\
+}\
+@media(prefers-color-scheme:dark){\
+:root{\
+--bg:#111119;--card:#17171f;--ink:#ededf4;--muted:#babacb;--line:rgba(255,255,255,.12);\
+--brand:#c6bbff;--ok:#6fdba6;--ok-bg:rgba(80,200,140,.14);--err:#ff9c84;--err-bg:rgba(255,122,92,.14);\
+--shadow:0 0 0 1px rgba(255,255,255,.06),0 24px 48px -32px rgba(0,0,0,.9)\
+}}\
+*{box-sizing:border-box}\
+html,body{margin:0;min-height:100%}\
+body{\
+min-height:100dvh;display:grid;place-items:center;padding:1.5rem;\
+background:var(--bg);color:var(--ink);\
+font:15px/1.6 system-ui,-apple-system,'Segoe UI',Roboto,sans-serif;\
+-webkit-font-smoothing:antialiased;text-rendering:optimizeLegibility\
+}\
+main{\
+width:min(100%,27rem);padding:2rem;border-radius:20px;\
+background:var(--card);border:1px solid var(--line);box-shadow:var(--shadow)\
+}\
+.brand{margin:0 0 1.25rem;font-size:.8125rem;font-weight:600;letter-spacing:.02em;color:var(--brand)}\
+.mark{\
+width:2.75rem;height:2.75rem;border-radius:50%;display:grid;place-items:center;\
+margin-bottom:1.125rem;font-size:1.25rem;font-weight:700;line-height:1\
+}\
+.ok .mark{background:var(--ok-bg);color:var(--ok)}\
+.err .mark{background:var(--err-bg);color:var(--err)}\
+h1{margin:0 0 .625rem;font-size:1.375rem;font-weight:600;letter-spacing:-.02em;line-height:1.25}\
+p{margin:0;color:var(--muted)}";
+
+const CSP: &str =
+    "default-src 'none'; style-src 'unsafe-inline'; base-uri 'none'; frame-ancestors 'none'";
+
 fn page(params: &HashMap<String, String>) -> String {
-    let (heading, body) = if params.get("status").map(String::as_str) == Some("refused") {
+    let (state, mark, heading, body) = if params.get("status").map(String::as_str)
+        == Some("refused")
+    {
         let code = params.get("reason").map_or("", String::as_str);
-        ("Sign-in refused", refusal_sentence(code))
+        ("err", "!", "Sign-in refused", refusal_sentence(code))
     } else {
         (
+            "ok",
+            "&#x2713;",
             "Return to AgentSCM",
             "Return to your terminal or application for the sign-in result. You can close this window.",
         )
     };
     format!(
-        "<!doctype html><html lang=\"en\"><meta charset=\"utf-8\"><title>AgentSCM sign-in</title><h1>{heading}</h1><p>{body}</p></html>"
+        "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\">\
+         <meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">\
+         <meta name=\"color-scheme\" content=\"light dark\">\
+         <title>AgentSCM sign-in</title><style>{STYLE}</style></head>\
+         <body><main class=\"{state}\"><div class=\"brand\">AgentSCM</div>\
+         <div class=\"mark\" aria-hidden=\"true\">{mark}</div>\
+         <h1>{heading}</h1><p>{body}</p></main></body></html>"
     )
 }
 
@@ -57,10 +105,7 @@ pub fn routes<S: Clone + Send + Sync + 'static>() -> Router<S> {
                 [
                     (header::CONTENT_TYPE, "text/html; charset=utf-8"),
                     (header::CACHE_CONTROL, "no-store"),
-                    (
-                        header::CONTENT_SECURITY_POLICY,
-                        "default-src 'none'; base-uri 'none'; frame-ancestors 'none'",
-                    ),
+                    (header::CONTENT_SECURITY_POLICY, CSP),
                     (header::X_CONTENT_TYPE_OPTIONS, "nosniff"),
                     (header::REFERRER_POLICY, "no-referrer"),
                 ],
@@ -69,3 +114,7 @@ pub fn routes<S: Clone + Send + Sync + 'static>() -> Router<S> {
         }),
     )
 }
+
+#[cfg(test)]
+#[path = "landing_test.rs"]
+mod tests;

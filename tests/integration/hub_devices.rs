@@ -6794,7 +6794,7 @@ async fn the_sign_in_page_words_only_known_refusals_and_echoes_nothing() {
             assert_eq!(response.status(), 200);
             assert_eq!(
                 response.headers()[header::CONTENT_SECURITY_POLICY],
-                "default-src 'none'; base-uri 'none'; frame-ancestors 'none'"
+                "default-src 'none'; style-src 'unsafe-inline'; base-uri 'none'; frame-ancestors 'none'"
             );
             response.text().await.unwrap()
         }
