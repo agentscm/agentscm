@@ -88,7 +88,8 @@ fn busy(hub: &Hub) -> Vec<(String, String)> {
     let tokens: Vec<(String, String)> = (0..6)
         .map(|n| hub.token(1 + n / 2, &format!("client-{:016x}-{:08x}", n + 1, n + 7)))
         .collect();
-    let now = unix_now();
+    // Stamp every event at or before the overview's own clock, so `recent` is always listed.
+    let now = unix_now() - 2;
     for n in 0..76 {
         let token = &tokens[n % tokens.len()].0;
         let session = format!("fixture-session-{n:03}-0123456789abcdef0123456789");
@@ -215,6 +216,14 @@ async fn default_start_and_overview_replies_fit_the_budget_on_a_busy_repository(
         ("agentscm_work_overview limit 20", overview_20.len()),
         ("agentscm_work_checkpoint", checkpoint.len()),
     ];
+    let listed: Value = serde_json::from_str(&overview).unwrap();
+    assert_eq!(
+        listed["structuredContent"]["recent"]
+            .as_array()
+            .map(Vec::len),
+        Some(10),
+        "the busy fixture's finished Work is listed as recent"
+    );
     for (name, reply) in [("start", &start), ("overview", &overview)] {
         let reply: Value = serde_json::from_str(reply).unwrap();
         for (part, value) in reply["structuredContent"].as_object().unwrap() {

@@ -1765,13 +1765,17 @@ fn fixed_failure(error: &HubError, recovery: error_envelope::RecoveryAction) -> 
     envelope.mcp()
 }
 
-/// Optional read enrichment never replaces a committed mutation or delivery receipt.
+/// Optional read enrichment never replaces a committed mutation or delivery receipt. A compact
+/// reply gets the one-line-per-Work start text; claims and provider coverage stay on `full`.
 fn append_actionable_status(
     value: &mut Value,
     status: Option<&super::work_http::actionable_status::ActionableStatus>,
+    full: bool,
 ) {
+    use super::work_http::actionable_status::{render_compact_text, render_start_text};
     let (facts, text) = match status {
-        Some(status) => (json!(status), super::work_http::actionable_status::render_compact_text(status)),
+        Some(status) if full => (json!(status), render_compact_text(status)),
+        Some(status) => (compact::status(status), render_start_text(status)),
         None => (json!({"available":false}), "Current actionable status unavailable; do not interpret this as clear coverage. Retry agentscm_work_status.".into()),
     };
     if let Some(object) = value["structuredContent"].as_object_mut() {
@@ -1826,13 +1830,7 @@ async fn call(
         .await
         .ok()
         .map(|status| shown(status, &principal.owner.id));
-        append_actionable_status(&mut value, status.as_ref());
-        if !full
-            && let Some(status) = &status
-            && let Some(object) = value["structuredContent"].as_object_mut()
-        {
-            object.insert("actionable_status".into(), compact::status(status));
-        }
+        append_actionable_status(&mut value, status.as_ref(), full);
     }
     contribution_receipt::append(
         state,
@@ -6019,7 +6017,7 @@ mod tests {
     #[test]
     fn status_enrichment_keeps_committed_receipts_when_the_optional_read_fails() {
         let mut result = serde_json::json!({"isError":false,"structuredContent":{"claim_acquired":true,"work":{"item":{"id":"wrk_synthetic"}},"delivery":"synthetic-delivery"},"content":[{"type":"text","text":"Claim acquired"}]});
-        super::append_actionable_status(&mut result, None);
+        super::append_actionable_status(&mut result, None, false);
         assert_eq!(result["isError"], false);
         assert_eq!(result["structuredContent"]["claim_acquired"], true);
         assert_eq!(
@@ -6032,7 +6030,7 @@ mod tests {
         );
         let fixture =
             serde_json::from_str(include_str!("fixtures/actionable-status.json")).unwrap();
-        super::append_actionable_status(&mut result, Some(&fixture));
+        super::append_actionable_status(&mut result, Some(&fixture), false);
         assert_eq!(
             result["structuredContent"]["actionable_status"]["counts"]["needs_you"],
             3
@@ -6042,6 +6040,18 @@ mod tests {
                 .as_str()
                 .unwrap()
                 .contains("awaiting a named party")
+        );
+        // Claims and evidence lines stay on `detail: "full"`.
+        assert!(
+            !result["content"][2]
+                .to_string()
+                .contains("Evidence revision")
+        );
+        super::append_actionable_status(&mut result, Some(&fixture), true);
+        assert!(
+            result["content"][3]
+                .to_string()
+                .contains("Evidence revision")
         );
     }
 
