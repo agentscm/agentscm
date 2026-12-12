@@ -155,6 +155,8 @@ struct McpQuery {
     repo: Option<String>,
     /// `all` lists every tool; `core` lists the slim <=8-tool coordination set.
     tools: Option<String>,
+    /// `1` or `true` when native hooks handle routine lifecycle automatically.
+    hooks: Option<String>,
 }
 
 #[derive(Deserialize, Serialize)]
@@ -511,6 +513,7 @@ async fn mcp(
     let Query(query) = query.map_err(|_| ApiError::invalid())?;
     let tool_set = ToolSet::from_query(query.tools.as_deref());
     let all_tools = tool_set == ToolSet::All;
+    let hooked = matches!(query.hooks.as_deref(), Some("1" | "true"));
     let Ok(message) = serde_json::from_slice::<Value>(&body) else {
         return Ok(failure(&Value::Null, PARSE_ERROR));
     };
@@ -552,7 +555,7 @@ async fn mcp(
             let session_id = super::mcp_oauth::ensure_session_id(&headers)?;
             super::agent_messages::note_initialize_session(owner, &session_id, params);
             response_session_id = Some(session_id);
-            initialize(params, auth.read_only_default(), all_tools)
+            initialize_for_mode(params, auth.read_only_default(), all_tools, hooked)
         }),
         "ping" => Ok(json!({})),
         "tools/list" => {
@@ -836,7 +839,17 @@ fn failure(id: &Value, (code, message): (i32, &str)) -> Response {
     response
 }
 
+#[cfg(test)]
 fn initialize(params: Option<&Value>, read_only: bool, all_tools: bool) -> Value {
+    initialize_for_mode(params, read_only, all_tools, false)
+}
+
+fn initialize_for_mode(
+    params: Option<&Value>,
+    read_only: bool,
+    all_tools: bool,
+    hooked: bool,
+) -> Value {
     let capabilities = json!({"tools": {"listChanged": false}});
     let version = params
         .and_then(|params| params["protocolVersion"].as_str())
@@ -846,7 +859,7 @@ fn initialize(params: Option<&Value>, read_only: bool, all_tools: bool) -> Value
         "protocolVersion": version,
         "capabilities": capabilities,
         "serverInfo": {"name": "agentscm", "version": SERVER_VERSION},
-        "instructions": super::agent_rules::mcp_instructions(read_only, all_tools),
+        "instructions": super::agent_rules::mcp_instructions_for_mode(read_only, all_tools, hooked),
     })
 }
 
@@ -6355,6 +6368,26 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn initialize_for_mode_hooked_serves_compact_rules() {
+        use super::super::agent_rules;
+        let hooked = super::initialize_for_mode(None, false, false, true);
+        let text = hooked["instructions"].as_str().unwrap();
+        assert_eq!(text, agent_rules::hooked_prose());
+        assert!(
+            text.len() < 800,
+            "hooked instructions too long: {}",
+            text.len()
+        );
+        assert!(text.contains("do NOT call AgentSCM MCP tools"));
+        assert!(!text.contains("agentscm_work_overview"));
+        // Fallback non-hooked mode keeps full rules.
+        let fallback = super::initialize_for_mode(None, false, false, false);
+        assert!(agent_rules::carries_all(
+            fallback["instructions"].as_str().unwrap()
+        ));
     }
 
     #[test]

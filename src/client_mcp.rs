@@ -125,6 +125,13 @@ fn current_token(
     Ok((saved, current))
 }
 
+fn mcp_hooks_enabled() -> bool {
+    matches!(
+        std::env::var("AGENTSCM_MCP_HOOKS").as_deref(),
+        Ok("1" | "true")
+    )
+}
+
 fn endpoint(connection: &Connection) -> Result<reqwest::Url> {
     let tools_env = std::env::var("AGENTSCM_MCP_TOOLS").ok();
     endpoint_for(connection, tools_env.as_deref())
@@ -143,6 +150,9 @@ fn endpoint_for(connection: &Connection, tools_env: Option<&str>) -> Result<reqw
             url.query_pairs_mut().append_pair("tools", "core");
         }
         _ => {}
+    }
+    if mcp_hooks_enabled() {
+        url.query_pairs_mut().append_pair("hooks", "1");
     }
     Ok(url)
 }
@@ -1450,7 +1460,14 @@ fn local_result(message: &Value, why: &str) -> Option<Value> {
             "capabilities": {"tools": {"listChanged": true}},
             "serverInfo": {"name": "agentscm", "version": env!("CARGO_PKG_VERSION")},
             // Initialize happens once, so a session that connects later keeps these.
-            "instructions": format!("{} {why}", agentscm::hub::agent_rules::mcp_instructions(false, false)),
+            "instructions": format!(
+                "{} {why}",
+                agentscm::hub::agent_rules::mcp_instructions_for_mode(
+                    false,
+                    false,
+                    mcp_hooks_enabled()
+                )
+            ),
         })),
         "tools/list" => {
             let mut tools = if std::env::var("AGENTSCM_MCP_TOOLS").as_deref() == Ok("core") {

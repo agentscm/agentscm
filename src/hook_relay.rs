@@ -110,6 +110,12 @@ pub struct HookRequest {
     /// The client checks a handed-off commit itself (`hook::PICKUP_HEADER`).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub pickup: bool,
+    /// Opt-in 0-turn silent hook mode (`hook::HOOK_MODE_HEADER`).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub silent_mode: bool,
+    /// Optional local Git branch (`hook::BRANCH_HEADER`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub branch: Option<String>,
     pub report_completion: bool,
     /// The hook client's measure of its earlier calls (`hook_overhead::REPORT_HEADER`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -157,6 +163,16 @@ impl HookRequest {
         }
         if self.pickup {
             request = request.header(crate::hub::hook::PICKUP_HEADER, "1");
+        }
+        if self.silent_mode {
+            request = request.header(crate::hub::hook::HOOK_MODE_HEADER, "silent");
+        }
+        if let Some(branch) = self
+            .branch
+            .as_deref()
+            .and_then(|branch| branch.parse::<reqwest::header::HeaderValue>().ok())
+        {
+            request = request.header(crate::hub::hook::BRANCH_HEADER, branch);
         }
         if self.report_completion {
             request = request.header(crate::hub::insights::COMPLETION_HEADER, "true");

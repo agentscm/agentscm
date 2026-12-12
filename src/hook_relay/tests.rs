@@ -39,6 +39,8 @@ fn request() -> HookRequest {
         client: None,
         auth_status: false,
         pickup: false,
+        silent_mode: false,
+        branch: None,
         report_completion: false,
         report: None,
         body: b"{}".to_vec(),

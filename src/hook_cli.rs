@@ -1038,6 +1038,64 @@ struct HubCallContext {
     end_contexts: Option<(Vec<crate::client_session::SessionContext>, bool)>,
 }
 
+fn silent_hook_mode() -> bool {
+    std::env::var("AGENTSCM_HOOK_MODE")
+        .ok()
+        .is_some_and(|value| value.trim().eq_ignore_ascii_case("silent"))
+}
+
+/// Fast, cross-platform Git branch lookup without spawning a subprocess.
+/// Reads `.git/HEAD` (including linked worktree `.git` pointer files) and returns `None` on
+/// detached HEAD, invalid ref names, or any I/O error.
+fn read_git_branch(start: &Path) -> Option<String> {
+    let mut current = Some(start);
+    let mut git_dir = None;
+    for _ in 0..32 {
+        let dir = current?;
+        let candidate = dir.join(".git");
+        if candidate.is_dir() {
+            git_dir = Some(candidate);
+            break;
+        }
+        if candidate.is_file() {
+            let mut buf = String::new();
+            std::fs::File::open(&candidate)
+                .ok()?
+                .take(1024)
+                .read_to_string(&mut buf)
+                .ok()?;
+            let target = buf.trim().strip_prefix("gitdir:")?.trim();
+            if target.is_empty() {
+                return None;
+            }
+            let target_path = Path::new(target);
+            git_dir = Some(if target_path.is_absolute() {
+                target_path.to_path_buf()
+            } else {
+                dir.join(target_path)
+            });
+            break;
+        }
+        current = dir.parent();
+    }
+    let head_path = git_dir?.join("HEAD");
+    let mut head = String::new();
+    std::fs::File::open(head_path)
+        .ok()?
+        .take(512)
+        .read_to_string(&mut head)
+        .ok()?;
+    let branch = head.trim().strip_prefix("ref: refs/heads/")?.trim();
+    if branch.is_empty()
+        || branch.len() > 256
+        || branch.chars().any(|c| c.is_control() || c.is_whitespace())
+        || branch.contains("..")
+    {
+        return None;
+    }
+    Some(branch.to_owned())
+}
+
 async fn call_hub(
     agent: String,
     flag_url: Option<String>,
@@ -1163,23 +1221,25 @@ async fn call_hub(
                 }
             }
             if session_start {
-                // Every connected session says where it coordinates, unless something stops it.
+                // Every connected session says where it coordinates, unless something stops it
+                // or silent hook mode is active (0-turn happy path).
                 let coordinating = format!(
                     "AgentSCM: coordinating on {} at {}.",
                     routed.connection.repo, routed.connection.hub
                 );
-                note = Some(
-                    match (
-                        note.is_some(),
-                        crate::client_cli::attention(&routed.connection.root),
-                    ) {
+                let attention = crate::client_cli::attention(&routed.connection.root);
+                note = if silent_hook_mode() {
+                    attention.map(|message| format!("AgentSCM: {message}."))
+                } else {
+                    Some(match (note.is_some(), attention) {
                         (true, _) => format!("{coordinating} This checkout was just connected."),
                         (false, Some(message)) => format!("AgentSCM: {message}."),
                         (false, None) => coordinating,
-                    },
-                );
+                    })
+                };
             }
             if session_start
+                && !silent_hook_mode()
                 && let Some(also) = client_config::load().ok().and_then(|all| {
                     let now = agentscm::hub::store::unix_now();
                     also_connected(&routed.connection, &all, now)
@@ -1233,6 +1293,14 @@ async fn call_hub(
                 false,
             )
         };
+    let silent_mode = silent_hook_mode();
+    let branch_root = checkout_dir
+        .as_deref()
+        .or(root.as_deref())
+        .or_else(|| client_connection.as_ref().map(|c| c.root.as_path()));
+    let branch = branch_root
+        .and_then(read_git_branch)
+        .or_else(|| read_git_branch(&cwd_of(&payload)));
     let token = match token {
         Token::Value(token) => token,
         Token::File(path) => std::fs::read_to_string(path)
@@ -1295,6 +1363,8 @@ async fn call_hub(
                     .as_ref()
                     .is_some_and(|connection| connection.owned_token_id.is_some()),
             pickup: plugin_route && end_contexts.is_none() && checkout_dir.is_some(),
+            silent_mode,
+            branch: branch.clone(),
             token: token.to_owned(),
             root: root.as_deref().and_then(Path::to_str).map(str::to_owned),
             checkout_id: checkout_id.clone(),
@@ -2703,6 +2773,8 @@ pub(crate) async fn forward_questions(
         client: Some(client_config::onboarding_client(&connection.root, &token)),
         auth_status: false,
         pickup: false,
+        silent_mode: false,
+        branch: None,
         token,
         root: None,
         checkout_id: None,
@@ -6762,6 +6834,8 @@ mod tests {
             client: None,
             auth_status: false,
             pickup: false,
+            silent_mode: false,
+            branch: None,
             report_completion: false,
             report: None,
             body: serde_json::to_vec(&routed.payload).unwrap(),
@@ -7382,5 +7456,38 @@ mod tests {
             };
             assert_eq!(advisory("preToolUse"), None);
         }
+    }
+
+    #[test]
+    fn read_git_branch_handles_repo_worktree_and_detached_head() {
+        let dir = tempfile::tempdir().unwrap();
+        // Normal .git directory
+        let repo = dir.path().join("repo");
+        let nested = repo.join("src").join("nested");
+        std::fs::create_dir_all(repo.join(".git")).unwrap();
+        std::fs::create_dir_all(&nested).unwrap();
+        std::fs::write(
+            repo.join(".git").join("HEAD"),
+            "ref: refs/heads/feat/silent\n",
+        )
+        .unwrap();
+        assert_eq!(read_git_branch(&nested).as_deref(), Some("feat/silent"));
+
+        // Detached HEAD returns None
+        std::fs::write(
+            repo.join(".git").join("HEAD"),
+            "0123456789abcdef0123456789abcdef01234567\n",
+        )
+        .unwrap();
+        assert_eq!(read_git_branch(&nested), None);
+
+        // Linked worktree .git file pointing to gitdir
+        let wt = dir.path().join("wt");
+        let gitdir = dir.path().join("wt-gitdir");
+        std::fs::create_dir_all(&wt).unwrap();
+        std::fs::create_dir_all(&gitdir).unwrap();
+        std::fs::write(wt.join(".git"), format!("gitdir: {}\n", gitdir.display())).unwrap();
+        std::fs::write(gitdir.join("HEAD"), "ref: refs/heads/fix/worktree\n").unwrap();
+        assert_eq!(read_git_branch(&wt).as_deref(), Some("fix/worktree"));
     }
 }

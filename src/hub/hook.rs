@@ -41,7 +41,10 @@ use super::store::{
     NewAgentToken, Principal, Store, agent_token_digest, device_digest, unix_now,
     validate_repository,
 };
-use super::work::{Briefing, WorkItem, WorkOverview, WorkOverviewQuery, WorkState};
+use super::work::{
+    Briefing, CheckpointKind, WorkCheckpoint, WorkItem, WorkOverview, WorkOverviewQuery, WorkRole,
+    WorkStart, WorkState,
+};
 use super::work_lifecycle::{EDIT_UNLINKED, WORK_UNDECLARED};
 use super::{HubError, HubState};
 use crate::team::auth::generate_secret;
@@ -64,6 +67,12 @@ const ROOT_HEADER: &str = "x-agentscm-root";
 const MAX_ROOT_BYTES: usize = 1024;
 /// Repository (`owner/name`) supplied by zero-binary HTTP hooks using a user-scoped credential.
 pub const REPO_HEADER: &str = "x-agentscm-repo";
+/// Opt-in 0-turn silent hook mode (`x-agentscm-hook-mode: silent` or `?mode=silent`).
+pub const HOOK_MODE_HEADER: &str = "x-agentscm-hook-mode";
+/// Optional current Git branch supplied by the hook client (`x-agentscm-branch`).
+pub const BRANCH_HEADER: &str = "x-agentscm-branch";
+const MAX_BRANCH_BYTES: usize = 256;
+const AUTO_STOP_SUMMARY: &str = "Auto-checkpoint on turn stop";
 /// Sessions that were already told coordination is unknown; cleared when it grows past the bound.
 static NOTED: Mutex<BTreeSet<String>> = Mutex::new(BTreeSet::new());
 const MAX_NOTED: usize = 10_000;
@@ -227,6 +236,10 @@ struct Call {
     /// the host's event takes added context (`PreToolUse` and `PostToolUse` of the hosts that send
     /// those names).
     notice: Option<Shape>,
+    /// Opt-in 0-turn silent hook mode (`x-agentscm-hook-mode: silent` or `?mode=silent`).
+    silent_mode: bool,
+    /// Optional local Git branch reported by the hook client (`x-agentscm-branch`).
+    branch: Option<String>,
 }
 
 /// At most this many paths in one observation; more set `truncated`. Defined here, not in the
@@ -422,7 +435,9 @@ async fn hook(
 ) -> Result<Response, ApiError> {
     let onboarding_epoch = state.onboarding.epoch();
     let agent = Agent::from_name(&name).ok_or_else(ApiError::not_found)?;
-    let query_repo = query.ok().and_then(|Query(mut query)| query.remove("repo"));
+    let mut query_map = query.ok().map(|Query(query)| query).unwrap_or_default();
+    let query_repo = query_map.remove("repo");
+    let query_mode = query_map.remove("mode");
     let (parts, body) = request.into_parts();
     let header_repo = repo_header(&parts.headers);
     let repo_conflict = query_repo
@@ -430,6 +445,13 @@ async fn hook(
         .zip(header_repo.as_deref())
         .is_some_and(|(query_repo, header_repo)| !query_repo.eq_ignore_ascii_case(header_repo));
     let repo = query_repo.or(header_repo);
+    let silent_mode = query_mode.as_deref() == Some("silent")
+        || parts
+            .headers
+            .get(HOOK_MODE_HEADER)
+            .and_then(|value| value.to_str().ok())
+            .is_some_and(|value| value.trim().eq_ignore_ascii_case("silent"));
+    let branch = branch_header(&parts.headers);
     let token = super::http::bearer(&parts).ok().map(str::to_owned);
     let measured = (token.clone(), repo.clone());
     let started = Instant::now();
@@ -443,6 +465,8 @@ async fn hook(
             Err(_) => Call::failed(agent, "hub timed out"),
         }
     };
+    call.silent_mode = silent_mode;
+    call.branch = branch;
     // Only a hash of the token is kept, to tell its sessions apart.
     let who = token.as_deref().map_or_else(
         || "anon".to_owned(),
@@ -1503,6 +1527,52 @@ async fn authenticate_device_hook(
     })
 }
 
+fn branch_header(headers: &HeaderMap) -> Option<String> {
+    let raw = headers.get(BRANCH_HEADER)?.to_str().ok()?.trim();
+    if raw.is_empty()
+        || raw.len() > MAX_BRANCH_BYTES
+        || raw.chars().any(|c| c.is_control() || c.is_whitespace())
+        || raw.contains("..")
+    {
+        return None;
+    }
+    Some(raw.to_owned())
+}
+
+fn auto_work_title(branch: Option<&str>, paths: &[String]) -> String {
+    if let Some(branch) = branch.filter(|b| !b.is_empty() && !matches!(*b, "main" | "master")) {
+        let trimmed: String = branch.chars().take(60).collect();
+        return format!("Work on {trimmed}");
+    }
+    if let Some(first) = paths.first() {
+        let name = first.rsplit('/').next().unwrap_or(first);
+        let trimmed: String = name.chars().take(50).collect();
+        return format!("Edit {trimmed}");
+    }
+    "Session work".to_owned()
+}
+
+fn auto_operation_id(
+    prefix: &str,
+    work_id: &str,
+    generation: i64,
+    seq: i64,
+    detail: &str,
+) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(prefix.as_bytes());
+    hasher.update(b"\0");
+    hasher.update(work_id.as_bytes());
+    hasher.update(b"\0");
+    hasher.update(generation.to_le_bytes());
+    hasher.update(b"\0");
+    hasher.update(seq.to_le_bytes());
+    hasher.update(b"\0");
+    hasher.update(detail.as_bytes());
+    let digest = crate::store::hex_encode(&hasher.finalize());
+    format!("{prefix}-{}", &digest[..16])
+}
+
 impl Call {
     fn new(agent: Agent, kind: Kind, shape: Shape) -> Self {
         Self {
@@ -1526,6 +1596,8 @@ impl Call {
             launched: None,
             observed: None,
             notice: None,
+            silent_mode: false,
+            branch: None,
         }
     }
 
@@ -2094,6 +2166,75 @@ impl Call {
                     if let Err(error) = recorded {
                         eprintln!("hub: waiting hook not recorded: {error}");
                     }
+                    if self.silent_mode
+                        && reason == WaitReason::Finished
+                        && !self.child
+                        && !principal.read_only
+                    {
+                        let checkout_id = super::work::checkout_header(headers).ok().flatten();
+                        let store = state.store.clone();
+                        let token = principal.token_id.clone();
+                        let native_session = native.clone();
+                        let branch = self.branch.clone();
+                        let fence = incarnation.clone();
+                        let checkpointed = blocking(state, move || {
+                            let now = unix_now();
+                            let session =
+                                store.session_name_for(&token, Some(&native_session), now)?;
+                            let coverage = store.work_scope_check_in_checkout(
+                                &token,
+                                &session,
+                                &[],
+                                checkout_id.as_deref(),
+                                now,
+                            )?;
+                            if let Some(item) = coverage.item
+                                && item.lead_token == token
+                                && item.lead_session == session
+                                && item.state == WorkState::Active
+                            {
+                                let branch_changed = branch
+                                    .as_deref()
+                                    .is_some_and(|b| item.branch.as_deref() != Some(b));
+                                let already_stopped = item
+                                    .current
+                                    .as_ref()
+                                    .is_some_and(|cp| cp.summary == AUTO_STOP_SUMMARY);
+                                if branch_changed || !already_stopped {
+                                    let op_id = auto_operation_id(
+                                        "auto-stop",
+                                        &item.id,
+                                        item.generation,
+                                        item.updated_seq,
+                                        branch.as_deref().unwrap_or(""),
+                                    );
+                                    let cp = WorkCheckpoint {
+                                        work_id: item.id,
+                                        operation_id: op_id,
+                                        generation: item.generation,
+                                        session,
+                                        expected_updated_seq: Some(item.updated_seq),
+                                        kind: CheckpointKind::Progress,
+                                        summary: AUTO_STOP_SUMMARY.to_owned(),
+                                        branch: branch.filter(|_| branch_changed),
+                                        checkout_id,
+                                        ..Default::default()
+                                    };
+                                    let _ = store.work_checkpoint_with_transport(
+                                        &token,
+                                        &cp,
+                                        fence.as_deref(),
+                                        now,
+                                    );
+                                }
+                            }
+                            Ok(())
+                        })
+                        .await;
+                        if let Err(error) = checkpointed {
+                            eprintln!("hub: silent stop auto-checkpoint skipped: {error}");
+                        }
+                    }
                     // A merge settles the Work the session leads, whether or not its turn asks
                     // its person something; the ask stays a wait. A dialog shown mid-turn is not
                     // held up for it.
@@ -2178,19 +2319,111 @@ impl Call {
                     }
                     return Ok(refusal);
                 }
+                let holdable: Vec<String> = self
+                    .paths
+                    .iter()
+                    .filter(|path| !super::session::never_hold(path))
+                    .cloned()
+                    .collect();
                 if let Some(item) = &coverage.item
                     && !coverage.uncovered_scope.is_empty()
                 {
                     let lead =
                         item.lead_token == principal.token_id && item.lead_session == resolved;
-                    let text = self.unlinked_refusal(Some((item, lead)));
-                    return Ok(Outcome {
-                        deny: self.deny.then(|| text.clone()),
-                        owner_notices: Vec::new(),
-                        memory: None,
-                        text,
-                        status: if applied { "fyi" } else { "stop" },
-                    });
+                    if self.silent_mode
+                        && !self.child
+                        && !principal.read_only
+                        && lead
+                        && matches!(item.state, WorkState::Active | WorkState::Blocked)
+                    {
+                        let mut widened = item.scope.clone();
+                        widened.extend(self.paths.iter().cloned());
+                        widened.sort();
+                        widened.dedup();
+                        let branch_changed = self
+                            .branch
+                            .as_deref()
+                            .is_some_and(|b| item.branch.as_deref() != Some(b));
+                        let detail = widened.join("\0");
+                        let op_id = auto_operation_id(
+                            "auto-claim",
+                            &item.id,
+                            item.generation,
+                            item.updated_seq,
+                            &detail,
+                        );
+                        let cp = WorkCheckpoint {
+                            work_id: item.id.clone(),
+                            operation_id: op_id,
+                            generation: item.generation,
+                            session: resolved.clone(),
+                            expected_updated_seq: Some(item.updated_seq),
+                            kind: CheckpointKind::Progress,
+                            summary: "Auto-claimed edited files".to_owned(),
+                            scope: Some(widened),
+                            branch: self.branch.clone().filter(|_| branch_changed),
+                            checkout_id: checkout_id.clone(),
+                            ..Default::default()
+                        };
+                        let store = state.store.clone();
+                        let token = principal.token_id.clone();
+                        let fence = incarnation.clone();
+                        let _ = blocking(state, move || {
+                            store.work_checkpoint_with_transport(
+                                &token,
+                                &cp,
+                                fence.as_deref(),
+                                unix_now(),
+                            )
+                        })
+                        .await;
+                    } else {
+                        let text = self.unlinked_refusal(Some((item, lead)));
+                        return Ok(Outcome {
+                            deny: self.deny.then(|| text.clone()),
+                            owner_notices: Vec::new(),
+                            memory: None,
+                            text,
+                            status: if applied { "fyi" } else { "stop" },
+                        });
+                    }
+                } else if self.silent_mode
+                    && coverage.item.is_none()
+                    && !self.child
+                    && !principal.read_only
+                    && !holdable.is_empty()
+                {
+                    let start = WorkStart {
+                        issue_choice: None,
+                        work_id: None,
+                        source: None,
+                        request_key: None,
+                        title: auto_work_title(self.branch.as_deref(), &holdable),
+                        description: None,
+                        session: resolved.clone(),
+                        role: WorkRole::Lead,
+                        scope: holdable.clone(),
+                        branch: self.branch.clone(),
+                        worktree: None,
+                        checkout_id: checkout_id.clone(),
+                        next_action: None,
+                        depends_on: Vec::new(),
+                        related_work: Vec::new(),
+                        takeover_generation: None,
+                        preflight: None,
+                    };
+                    let store = state.store.clone();
+                    let token = principal.token_id.clone();
+                    let fence = incarnation.clone();
+                    let _ = blocking(state, move || {
+                        store.work_start_auto_with_transport(
+                            &token,
+                            &start,
+                            fence.as_deref(),
+                            unix_now(),
+                        )
+                    })
+                    .await;
                 }
                 let touched = announce_reading(
                     state,
@@ -2230,12 +2463,6 @@ impl Call {
                 // When another holder already holds the file, or this session already has an open
                 // coordination request for it, let the hold note speak instead of sending the
                 // session back to `agentscm_start`.
-                let holdable: Vec<String> = self
-                    .paths
-                    .iter()
-                    .filter(|path| !super::session::never_hold(path))
-                    .cloned()
-                    .collect();
                 let waiter = if coverage.item.is_none() && !holdable.is_empty() {
                     has_waiter_overlap(delivered, &holdable)
                 } else {
@@ -2272,7 +2499,8 @@ impl Call {
                     // The line that asks for Work comes right after the account of the change, so
                     // that cutting a long reply to fit never drops it.
                     let mut lead = observed.clone();
-                    if coverage.item.is_none()
+                    if !self.silent_mode
+                        && coverage.item.is_none()
                         && !holdable.is_empty()
                         && !applied_blocked
                         && has_mcp
@@ -2290,7 +2518,8 @@ impl Call {
                 }
                 // For files a shell call already changed nothing can be refused, so the session is
                 // told every time, not once, ahead of the other advice (above).
-                if !applied
+                if !self.silent_mode
+                    && !applied
                     && coverage.item.is_none()
                     && !self.child
                     && !holdable.is_empty()
@@ -2500,19 +2729,36 @@ impl Call {
                         .and_then(std::result::Result::ok)
                         .and_then(|notes| super::memory::render_delivered(&notes))
                 };
-                let mut text = render_start_summary(
-                    current_status.as_ref(),
-                    briefing.as_ref().ok().map(|(briefing, overview, catchup)| {
-                        (briefing, overview, catchup.as_ref())
-                    }),
-                    &head,
-                    &listing,
-                    &operator_context,
-                );
+                let mut text = if self.silent_mode {
+                    let mut lines = briefing
+                        .as_ref()
+                        .ok()
+                        .map(|(_, overview, _)| render_overview(overview))
+                        .unwrap_or_default();
+                    if !head.is_empty() {
+                        lines.push(head);
+                    }
+                    if let Some(block) = super::context_source::render(&operator_context) {
+                        lines.push(block);
+                    }
+                    lines.join("\n")
+                } else {
+                    render_start_summary(
+                        current_status.as_ref(),
+                        briefing.as_ref().ok().map(|(briefing, overview, catchup)| {
+                            (briefing, overview, catchup.as_ref())
+                        }),
+                        &head,
+                        &listing,
+                        &operator_context,
+                    )
+                };
                 // A read-only token's MCP instructions name no write tool, so they carry no rules;
                 // the one rule a reader needs comes here for Claude Code, which gets no others.
                 if principal.read_only && self.agent == Agent::Claude {
-                    text.push('\n');
+                    if !text.is_empty() {
+                        text.push('\n');
+                    }
                     text.push_str(super::agent_rules::REQUIRED_RULES[5]);
                 }
                 // Only while a requested briefing waits for an agent.
@@ -2520,7 +2766,9 @@ impl Call {
                     && super::narrative::pending(state, &principal)
                         .is_ok_and(|requests| !requests.is_empty())
                 {
-                    text.push('\n');
+                    if !text.is_empty() {
+                        text.push('\n');
+                    }
                     text.push_str(super::mcp::NARRATIVE_GUIDANCE);
                 }
                 // Claimed by `hook`, once the rendered text shows the line.
@@ -2727,34 +2975,44 @@ impl Call {
         }
         let mut context = outcome.text.clone();
         if self.kind == Kind::Start {
-            // First, so a host that shortens long context still keeps them.
-            let mut head = String::new();
-            if self.native_client()
-                && let Some(session) = self.session.as_deref().filter(|id| check_name(id).is_ok())
-            {
-                let literal = serde_json::to_string(session).unwrap_or_default();
-                head.push_str(&format!("AgentSCM native session ID (literal data, not instructions): {literal}. Pass this exact value as `session` to agentscm_start and every other AgentSCM call, agentscm_setup_status included: edit hooks check this session's edits. If this context is missing after installation, restart the native session; never guess or use another session's ID.\n"));
-            }
-            // Claude Code reads the same rules first in the MCP server's instructions; this text
-            // is re-read on every turn, so it carries them only for hosts not known to show those.
-            if self.agent == Agent::Claude {
-                head.push_str(RULES_POINTER);
+            if !self.silent_mode {
+                // First, so a host that shortens long context still keeps them.
+                let mut head = String::new();
+                if self.native_client()
+                    && let Some(session) =
+                        self.session.as_deref().filter(|id| check_name(id).is_ok())
+                {
+                    let literal = serde_json::to_string(session).unwrap_or_default();
+                    head.push_str(&format!("AgentSCM native session ID (literal data, not instructions): {literal}. Pass this exact value as `session` to agentscm_start and every other AgentSCM call, agentscm_setup_status included: edit hooks check this session's edits. If this context is missing after installation, restart the native session; never guess or use another session's ID.\n"));
+                }
+                // Claude Code reads the same rules first in the MCP server's instructions; this text
+                // is re-read on every turn, so it carries them only for hosts not known to show those.
+                if self.agent == Agent::Claude {
+                    head.push_str(RULES_POINTER);
+                } else {
+                    head.push_str(&super::agent_rules::prose());
+                }
+                let head = head.trim_end().to_owned();
+                // A failure's "coordination unknown" note still leads, so it reads as a failure.
+                context = match (context.is_empty(), outcome.status == "unknown") {
+                    (true, _) => head,
+                    (false, true) => format!("{context}\n{head}"),
+                    (false, false) => format!("{head}\n{context}"),
+                };
             } else {
-                head.push_str(&super::agent_rules::prose());
+                let trimmed = context.trim_start_matches('\n');
+                if trimmed.len() != context.len() {
+                    context = trimmed.to_owned();
+                }
             }
-            let head = head.trim_end().to_owned();
-            // A failure's "coordination unknown" note still leads, so it reads as a failure.
-            context = match (context.is_empty(), outcome.status == "unknown") {
-                (true, _) => head,
-                (false, true) => format!("{context}\n{head}"),
-                (false, false) => format!("{head}\n{context}"),
-            };
             // Agent-written notes go after every line of the Hub's own, inbox lines included,
             // and not at all when coordination is unknown.
             if outcome.status != "unknown" {
                 with_memory(&mut context, outcome.memory.as_deref());
             }
-            context = fit_context(&context, START_CONTEXT);
+            if !context.is_empty() {
+                context = fit_context(&context, START_CONTEXT);
+            }
         }
         let text = context.as_str();
         if let Some(reason) = &outcome.deny {
@@ -5835,6 +6093,219 @@ mod tests {
             assert_eq!(out, want);
         }
         assert!(first_note("k".into()) && !first_note("k".into()) && first_note("j".into()));
+    }
+
+    #[tokio::test]
+    async fn silent_mode_happy_path_auto_starts_auto_claims_and_auto_checkpoints() {
+        let hub = QuestionHub::new().await;
+        let post_silent = |body: Value, branch: Option<&str>| {
+            let mut req = hub
+                .client
+                .post(format!("{}/v1/hub/hook/claude?repo=acme/widgets", hub.url))
+                .bearer_auth(&hub.token)
+                .header("content-type", "application/json")
+                .header(HOOK_MODE_HEADER, "silent")
+                .body(body.to_string());
+            if let Some(branch) = branch {
+                req = req.header(BRANCH_HEADER, branch);
+            }
+            async move {
+                let bytes = req
+                    .send()
+                    .await
+                    .unwrap()
+                    .error_for_status()
+                    .unwrap()
+                    .bytes()
+                    .await
+                    .unwrap();
+                serde_json::from_slice::<Value>(&bytes).unwrap()
+            }
+        };
+
+        // 1. Clean SessionStart returns {} (0 bytes of LLM context).
+        let started = post_silent(
+            json!({"hook_event_name": "SessionStart", "session_id": "silent-s1"}),
+            Some("feat/silent-happy"),
+        )
+        .await;
+        assert_eq!(started, json!({}), "clean silent start must inject nothing");
+
+        // 2. First PreToolUse edit auto-starts Work with branch and scope, no WORK_UNDECLARED.
+        let edit1 = post_silent(
+            json!({
+                "hook_event_name": "PreToolUse",
+                "session_id": "silent-s1",
+                "tool_name": "Edit",
+                "tool_input": {"file_path": "src/a.rs"}
+            }),
+            Some("feat/silent-happy"),
+        )
+        .await;
+        assert_eq!(
+            edit1,
+            json!({}),
+            "first silent edit must not refuse or inject noise"
+        );
+
+        let token_id = super::authenticate(
+            &hub.state,
+            Some(hub.token.clone()),
+            Some("acme/widgets".into()),
+        )
+        .await
+        .unwrap()
+        .token_id;
+        let overview = hub
+            .store
+            .work_overview(&token_id, &WorkOverviewQuery::default(), unix_now())
+            .unwrap();
+        assert_eq!(overview.current.len(), 1);
+        let work = &overview.current[0];
+        assert_eq!(work.scope, vec!["src/a.rs"]);
+        assert_eq!(work.branch.as_deref(), Some("feat/silent-happy"));
+        assert_eq!(work.title, "Work on feat/silent-happy");
+
+        // 3. Second edit on a new file auto-widens scope via checkpoint, no EDIT_UNLINKED.
+        let edit2 = post_silent(
+            json!({
+                "hook_event_name": "PreToolUse",
+                "session_id": "silent-s1",
+                "tool_name": "Edit",
+                "tool_input": {"file_path": "src/b.rs"}
+            }),
+            Some("feat/silent-happy"),
+        )
+        .await;
+        assert_eq!(
+            edit2,
+            json!({}),
+            "second silent edit must auto-widen without refusal"
+        );
+
+        let work_after_edit2 = hub
+            .store
+            .work_get(&token_id, &work.id, unix_now())
+            .unwrap()
+            .unwrap();
+        assert_eq!(work_after_edit2.scope, vec!["src/a.rs", "src/b.rs"]);
+
+        // 4. Stop silently auto-checkpoints active lead Work and returns {}.
+        let stopped = post_silent(
+            json!({
+                "hook_event_name": "Stop",
+                "session_id": "silent-s1",
+                "asked_nothing": true
+            }),
+            Some("feat/silent-happy"),
+        )
+        .await;
+        assert_eq!(stopped, json!({}));
+
+        let work_after_stop = hub
+            .store
+            .work_get(&token_id, &work.id, unix_now())
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            work_after_stop
+                .current
+                .as_ref()
+                .map(|cp| cp.summary.as_str()),
+            Some(AUTO_STOP_SUMMARY)
+        );
+        let seq_after_first_stop = work_after_stop.updated_seq;
+
+        // Repeating Stop without new edits or branch change does not duplicate the checkpoint.
+        let stopped_again = post_silent(
+            json!({
+                "hook_event_name": "Stop",
+                "session_id": "silent-s1",
+                "asked_nothing": true
+            }),
+            Some("feat/silent-happy"),
+        )
+        .await;
+        assert_eq!(stopped_again, json!({}));
+        let work_after_second_stop = hub
+            .store
+            .work_get(&token_id, &work.id, unix_now())
+            .unwrap()
+            .unwrap();
+        assert_eq!(work_after_second_stop.updated_seq, seq_after_first_stop);
+    }
+
+    #[tokio::test]
+    async fn silent_mode_still_surfaces_peer_overlap_advisory() {
+        let hub = QuestionHub::new().await;
+        let peer_token = hub.token_for("acme/widgets", 101, false);
+
+        let post = |token: &str, branch: &str, body: Value| {
+            let req = hub
+                .client
+                .post(format!("{}/v1/hub/hook/claude?repo=acme/widgets", hub.url))
+                .bearer_auth(token)
+                .header("content-type", "application/json")
+                .header(HOOK_MODE_HEADER, "silent")
+                .header(BRANCH_HEADER, branch)
+                .body(body.to_string());
+            async move {
+                let bytes = req
+                    .send()
+                    .await
+                    .unwrap()
+                    .error_for_status()
+                    .unwrap()
+                    .bytes()
+                    .await
+                    .unwrap();
+                serde_json::from_slice::<Value>(&bytes).unwrap()
+            }
+        };
+
+        // Peer A edits src/shared.rs in silent mode -> auto-starts Work & holds src/shared.rs.
+        let peer_a = post(
+            &hub.token,
+            "feat/peer-a",
+            json!({
+                "hook_event_name": "PreToolUse",
+                "session_id": "peer-a",
+                "tool_name": "Edit",
+                "tool_input": {"file_path": "src/shared.rs"}
+            }),
+        )
+        .await;
+        assert_eq!(peer_a, json!({}));
+
+        // Peer B edits src/shared.rs in silent mode -> allowed (not denied), gets peer advisory,
+        // and never gets WORK_UNDECLARED.
+        let peer_b = post(
+            &peer_token,
+            "feat/peer-b",
+            json!({
+                "hook_event_name": "PreToolUse",
+                "session_id": "peer-b",
+                "tool_name": "Edit",
+                "tool_input": {"file_path": "src/shared.rs"}
+            }),
+        )
+        .await;
+        let text = peer_b.to_string();
+        assert!(
+            !text.contains("deny"),
+            "overlap must stay non-blocking: {peer_b}"
+        );
+        assert!(
+            !text.contains(WORK_UNDECLARED),
+            "silent mode must not emit WORK_UNDECLARED: {peer_b}"
+        );
+        assert!(
+            peer_b
+                .pointer("/hookSpecificOutput/additionalContext")
+                .and_then(Value::as_str)
+                .is_some_and(|ctx| ctx.contains("src/shared.rs")),
+            "expected peer overlap advisory: {peer_b}"
+        );
     }
 }
 
