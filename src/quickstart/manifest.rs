@@ -49,6 +49,8 @@ pub(crate) struct Manifest {
     pub(crate) agents: Vec<String>,
     /// Quickstart added the rule allowing AgentSCM's MCP tools to Claude Code's user settings.
     pub(crate) claude_allow: bool,
+    /// Shell startup files quickstart added `~/.agentscm/bin` to; `uninstall` removes the marked line.
+    pub(crate) shell_rc_files: Vec<PathBuf>,
 }
 
 pub(crate) fn path() -> Result<PathBuf> {
@@ -187,6 +189,7 @@ impl Manifest {
             && self.bin_dir.is_none()
             && self.agents.is_empty()
             && !self.claude_allow
+            && self.shell_rc_files.is_empty()
     }
 }
 

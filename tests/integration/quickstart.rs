@@ -6814,6 +6814,156 @@ fn setup_diff_leaves_other_servers_secrets_out() {
 }
 
 #[test]
+fn quickstart_adds_shell_path_with_opt_out_dry_run_and_clean_uninstall() {
+    let machine = Machine::transient();
+    let (repo, link) = (machine.repo(), install_dir_program(&machine));
+    let zshrc = machine.home.path().join(".zshrc");
+    std::fs::write(&zshrc, "export EDITOR=vim\n").unwrap();
+    std::fs::set_permissions(&zshrc, std::fs::Permissions::from_mode(0o640)).unwrap();
+
+    // --dry-run reports what it would do without writing ~/.zshrc.
+    let dry = ok(&machine
+        .command_as(&link, repo.path(), &["quickstart", "--dry-run", "--yes"])
+        .env("SHELL", "/bin/zsh")
+        .output()
+        .unwrap());
+    assert!(
+        dry.contains("add ~/.agentscm/bin to PATH in ~/.zshrc"),
+        "{dry}"
+    );
+    assert_eq!(
+        std::fs::read_to_string(&zshrc).unwrap(),
+        "export EDITOR=vim\n"
+    );
+
+    let dry_opt_out = ok(&machine
+        .command_as(
+            &link,
+            repo.path(),
+            &["quickstart", "--dry-run", "--no-modify-path"],
+        )
+        .env("SHELL", "/bin/zsh")
+        .output()
+        .unwrap());
+    assert!(
+        dry_opt_out.contains("leave shell PATH unchanged (--no-modify-path)"),
+        "{dry_opt_out}"
+    );
+
+    // --no-modify-path leaves ~/.zshrc untouched but prints the immediate export one-liner.
+    let opt_out = ok(&machine
+        .command_as(
+            &link,
+            repo.path(),
+            &[
+                "quickstart",
+                "--yes",
+                "--hub",
+                "skip",
+                "--no-agents",
+                "--no-modify-path",
+            ],
+        )
+        .env("SHELL", "/bin/zsh")
+        .output()
+        .unwrap());
+    assert!(
+        opt_out.contains("export PATH=\"$HOME/.agentscm/bin:$PATH\""),
+        "{opt_out}"
+    );
+    assert_eq!(
+        std::fs::read_to_string(&zshrc).unwrap(),
+        "export EDITOR=vim\n"
+    );
+
+    // Default --yes adds the marked line, records ~/.zshrc, and prints the immediate one-liner.
+    let added = ok(&machine
+        .command_as(
+            &link,
+            repo.path(),
+            &["quickstart", "--yes", "--hub", "skip", "--no-agents"],
+        )
+        .env("SHELL", "/bin/zsh")
+        .output()
+        .unwrap());
+    assert!(
+        added.contains("Added ~/.agentscm/bin to PATH in ~/.zshrc."),
+        "{added}"
+    );
+    assert!(
+        added.contains("export PATH=\"$HOME/.agentscm/bin:$PATH\"")
+            && added.contains("source ~/.zshrc"),
+        "{added}"
+    );
+    assert_eq!(
+        std::fs::read_to_string(&zshrc).unwrap(),
+        "export EDITOR=vim\nexport PATH=\"$HOME/.agentscm/bin:$PATH\" # agentscm\n"
+    );
+    assert_eq!(mode(&zshrc), 0o640);
+    let record = json_file(&machine.config().join("quickstart.json"));
+    assert_eq!(record["shell_rc_files"], json!([zshrc.to_str().unwrap()]));
+
+    // Rerun is idempotent and reports no changes.
+    let rerun = ok(&machine
+        .command_as(
+            &link,
+            repo.path(),
+            &["quickstart", "--yes", "--hub", "skip", "--no-agents"],
+        )
+        .env("SHELL", "/bin/zsh")
+        .output()
+        .unwrap());
+    assert!(rerun.contains("No changes made."), "{rerun}");
+    assert_eq!(
+        std::fs::read_to_string(&zshrc).unwrap(),
+        "export EDITOR=vim\nexport PATH=\"$HOME/.agentscm/bin:$PATH\" # agentscm\n"
+    );
+
+    // Uninstall removes only the marked line and preserves user content and permissions.
+    let removed = ok(&machine
+        .command_as(&link, repo.path(), &["uninstall", "--yes"])
+        .env("SHELL", "/bin/zsh")
+        .output()
+        .unwrap());
+    assert!(
+        removed.contains("Removed the AgentSCM PATH entry from ~/.zshrc."),
+        "{removed}"
+    );
+    assert_eq!(
+        std::fs::read_to_string(&zshrc).unwrap(),
+        "export EDITOR=vim\n"
+    );
+    assert_eq!(mode(&zshrc), 0o640);
+    assert!(!machine.config().join("quickstart.json").exists());
+}
+
+#[test]
+fn quickstart_skips_shell_path_when_already_on_path() {
+    let machine = Machine::transient();
+    let (repo, link) = (machine.repo(), install_dir_program(&machine));
+    let zshrc = machine.home.path().join(".zshrc");
+    let mut path = std::ffi::OsString::from(machine.bin_dir());
+    path.push(":");
+    path.push(machine.path());
+
+    let said = ok(&machine
+        .command_as(
+            &link,
+            repo.path(),
+            &["quickstart", "--yes", "--hub", "skip", "--no-agents"],
+        )
+        .env("SHELL", "/bin/zsh")
+        .env("PATH", &path)
+        .output()
+        .unwrap());
+    assert!(
+        !zshrc.exists(),
+        "should not touch rc file when already on PATH"
+    );
+    assert!(!said.contains("export PATH="), "{said}");
+}
+
+#[test]
 fn empty_native_json_config_is_treated_as_empty_object() {
     let (hub, machine) = (Hub::start(), Machine::new());
     let repo = machine.repo();

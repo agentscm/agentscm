@@ -94,6 +94,7 @@ These options are shown in `agentscm quickstart --help`:
 | `--hub-url URL` | Join the Hub at URL instead of running one here. |
 | `--yes` | Take the recommended answers; never ask. |
 | `--only AGENT` | Set up only this agent: `claude`, `codex`, `cursor`, `copilot`, `gemini`, `droid`, `qwen`, `junie`, `crush`, `grok` or `antigravity` (repeatable). |
+| `--no-modify-path` | Do not add `~/.agentscm/bin` to your shell startup file (macOS/Linux). |
 | `--dry-run` | Print what it would do and write nothing. |
 | `--json` | Print one JSON result on stdout and progress on stderr (not on Windows). |
 
@@ -124,6 +125,7 @@ command list instead; `install.sh --help` shows these flags):
 | `--hub-url URL` | Connect to the hub that already runs at URL. |
 | `--yes` | Answer every question with the recommended choice (needed without a terminal). |
 | `--only AGENT` | Set up this coding agent (`claude`, `codex`, `cursor`, `copilot`, `gemini`, `droid`, `qwen`, `junie`, `crush`, `grok` or `antigravity`); repeat for more. Default: every detected agent on supported Unix hosts. |
+| `--no-modify-path` | Do not add `~/.agentscm/bin` to your shell startup file (macOS/Linux). |
 | `--dry-run` | Print what would be written and stop without writing. |
 | `--json` | Print one JSON object on stdout when done (`agents.installed`, `agents.skipped`, `agents.needs_user`, `hub`, `hub_up`, `signed_in`); the progress text goes to stderr. Not on Windows. |
 
@@ -239,10 +241,7 @@ On Linux and macOS, `~/.agentscm/bin/agentscm-<version>` is the binary, and `~/.
 
 On Windows, `%USERPROFILE%\.agentscm\bin\agentscm-<version>.exe` is the binary, and `agentscm.exe` in the same directory is a copy of the latest installed one, not a symlink (symlinks need extra privileges on Windows). If `agentscm.exe` is running when you install a newer version, it cannot be replaced; the installer warns, keeps the old copy and runs the new versioned binary.
 
-Quickstart prints the installed executable's full path, so it works before `agentscm`
-is on PATH. On macOS or Linux, use `export PATH="$HOME/.agentscm/bin:$PATH"` in the
-current shell, or add that line to your shell's startup file for future terminals.
-You can also keep using `npx agentscm <subcommand>`.
+On macOS and Linux, when `~/.agentscm/bin` is not already on `PATH`, quickstart detects your shell from `$SHELL` (`zsh` → `~/.zshrc`, `bash` → `~/.bashrc` or `~/.bash_profile`, `fish` → `~/.config/fish/config.fish`, fallback `~/.profile`) and asks to append one idempotent `# agentscm`-marked line (with `--yes` it adds it automatically; pass `--no-modify-path` to skip editing shell startup files). Whenever `~/.agentscm/bin` is not yet in the current terminal's `PATH`, quickstart also prints the immediate `export PATH="$HOME/.agentscm/bin:$PATH"` (or `fish_add_path`) command so `agentscm` works right away without reopening the terminal. `agentscm uninstall` removes only the `# agentscm`-marked line from any recorded startup file, preserving unrelated lines and permissions. You can also keep using `npx agentscm <subcommand>`.
 
 Remove them with `agentscm uninstall`. It leaves `~/.config/agentscm` (or `$XDG_CONFIG_HOME/agentscm`)
 with empty `.lock` files and a `connections.json` that lists no connections. The lock files stay on

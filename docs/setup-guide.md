@@ -64,7 +64,7 @@ not own this separate configuration. See [local change capture](change-capture.m
 
 ## Other flags
 
-The flags `--hub-url`, `--yes`, `--only`, `--dry-run` and `--json` are the ones `quickstart --help` shows. The rest still parse and are for scripts and special cases. Without a terminal quickstart refuses unless you pass `--yes`, which takes the recommended setup answers. Telemetry still requires an earlier eligible choice or explicit enablement.
+The flags `--hub-url`, `--yes`, `--only`, `--no-modify-path`, `--dry-run` and `--json` are the ones `quickstart --help` shows. The rest still parse and are for scripts and special cases. Without a terminal quickstart refuses unless you pass `--yes`, which takes the recommended setup answers. Telemetry still requires an earlier eligible choice or explicit enablement.
 
 | Flag | Meaning |
 | --- | --- |
@@ -98,6 +98,7 @@ It reads `quickstart.json`, shows exactly what it will remove, and asks (or `--y
 - For every checkout quickstart connected, it runs [`agentscm client remove`](team-member-onboarding.md): the agents' entries come out of the checkout's files, the Claude Code or Codex plugin is uninstalled when no other connected checkout uses it, the managed token is revoked on the hub (the token revokes itself, so no sign-in is needed), and then the connection and the token file are removed. If the hub can't be reached or refuses, uninstall says so and exits non-zero, and the connection, its token file and the record stay so that running `uninstall` (or `agentscm client remove`) again retries. A token file you supplied is never deleted or revoked. A connection quickstart found and kept, rather than made, is left alone.
 - The sign-in session quickstart created is ended (the hub is told, best effort) and its file removed.
 - The program files directly in `~/.agentscm/bin` named `agentscm` or `agentscm-*` are removed, even ones quickstart didn't create; the confirmation list names them first. Nothing else there, and no directories, are touched.
+- Any `# agentscm`-marked `PATH` line quickstart added to a shell startup file (`~/.zshrc`, `~/.bashrc`, `~/.bash_profile`, `~/.config/fish/config.fish` or `~/.profile`) is removed while preserving all unrelated lines and permissions.
 - The local hub is stopped using its recorded runtime and identity. A native LaunchAgent is removed before its executable. Its data (or the Docker volume and setup files) are kept unless you choose deletion before the final confirmation, or pass `--remove-hub-data`. Changed service files are retained with their record for manual review. The GitHub App and installations remain on GitHub; delete them in GitHub Settings if no longer needed. Keeping hub data lets reinstall reuse the app. Native installs retain a private ownership receipt alongside that data. Uninstall refuses symlinked managed configuration roots; restore the recorded paths before retrying.
 - Finally `quickstart.json` is deleted (see above). If it doesn't exist, nothing was installed by quickstart and uninstall says so.
 - In the agents' files only AgentSCM's own entries are removed; anything you added there stays.

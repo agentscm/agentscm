@@ -27,6 +27,8 @@ mod launcher;
 mod login_item;
 pub(crate) mod manifest;
 pub(crate) mod process;
+#[cfg(unix)]
+pub(crate) mod shell_path;
 
 use crate::prompt::Ui;
 use detect::{Detected, Forge};
@@ -122,6 +124,10 @@ pub struct QuickstartArgs {
     /// Accepted for older scripts: the menu bar app was removed, so this opens nothing.
     #[arg(hide = true, long)]
     tray: bool,
+    /// Do not add ~/.agentscm/bin to your shell startup file.
+    #[cfg(unix)]
+    #[arg(long)]
+    no_modify_path: bool,
     /// Print every file and setting this would write, then stop without writing.
     #[arg(long)]
     dry_run: bool,
@@ -454,7 +460,8 @@ fn dry_run(args: &QuickstartArgs) -> Result<()> {
     let home = home_dir()?;
     let found = detect::detect(&std::env::current_dir()?);
     println!("Dry run: nothing is written. Quickstart would:");
-    match program_plan(&home) {
+    let plan = program_plan(&home);
+    match &plan {
         Some((binary::Program::Copy, _)) => println!(
             "  copy this program to {}",
             binary::bin_dir(&home).join(binary::LINK).display()
@@ -463,6 +470,42 @@ fn dry_run(args: &QuickstartArgs) -> Result<()> {
             println!("  keep using {} (the install directory)", link.display());
         }
         _ => println!("  keep using this program as it is"),
+    }
+    #[cfg(unix)]
+    if matches!(
+        plan,
+        Some((binary::Program::Copy | binary::Program::InstallDir(_), _))
+    ) {
+        let bin_dir = binary::bin_dir(&home);
+        if args.no_modify_path {
+            println!("  leave shell PATH unchanged (--no-modify-path)");
+        } else if shell_path::is_on_path(&bin_dir, std::env::var_os("PATH").as_deref()) {
+            println!(
+                "  leave shell PATH unchanged ({} is already on PATH)",
+                shown(&bin_dir, &home)
+            );
+        } else {
+            let target = shell_path::detect(&home);
+            if shell_path::rc_has_agentscm_path(&target.rc_file) {
+                println!(
+                    "  leave shell PATH unchanged ({} already configures {})",
+                    shown(&target.rc_file, &home),
+                    shown(&bin_dir, &home)
+                );
+            } else if args.yes {
+                println!(
+                    "  add {} to PATH in {} (unless already present)",
+                    shown(&bin_dir, &home),
+                    shown(&target.rc_file, &home)
+                );
+            } else {
+                println!(
+                    "  ask whether to add {} to PATH in {}",
+                    shown(&bin_dir, &home),
+                    shown(&target.rc_file, &home)
+                );
+            }
+        }
     }
     let hub = if args.local || matches!(args.hub, Some(HubChoice::Local)) {
         "start a managed local hub (service files under ~/.agentscm/hub)".to_owned()
@@ -632,6 +675,7 @@ pub async fn run(mut args: QuickstartArgs) -> Result<u8> {
     agents_stage(&mut cx).await;
     let resident_changed = resident_stage(&mut cx).await;
     init_stage(&mut cx);
+    let (path_outcome, path_changed) = path_stage(&mut cx);
     // The menu bar app was removed: take away the launcher an earlier setup wrote.
     #[cfg(target_os = "macos")]
     let launcher_removed = match launcher::remove(&launcher::app(&cx.home)) {
@@ -666,8 +710,9 @@ pub async fn run(mut args: QuickstartArgs) -> Result<u8> {
         || sessions_file.as_deref().map(file_hash) != original_sessions
         || !cx.init_written.is_empty()
         || launcher_removed
-        || resident_changed;
-    summary(&cx, changed, &command);
+        || resident_changed
+        || path_changed;
+    summary(&cx, changed, &command, &path_outcome);
     println!("{}", cx.live.line(&command));
     #[cfg(unix)]
     if let Some(mut out) = json_out {
@@ -1489,8 +1534,105 @@ pub fn retired_tray() -> Result<()> {
     Ok(())
 }
 
+enum PathOutcome {
+    NotNeeded,
+    #[cfg(unix)]
+    NeedsCurrentShell {
+        target: shell_path::ShellTarget,
+        rc_configured: bool,
+    },
+}
+
+#[cfg(unix)]
+fn path_stage(cx: &mut Cx<'_>) -> (PathOutcome, bool) {
+    let Some(bin_dir) = cx.manifest.bin_dir.clone() else {
+        return (PathOutcome::NotNeeded, false);
+    };
+    if shell_path::is_on_path(&bin_dir, std::env::var_os("PATH").as_deref()) {
+        return (PathOutcome::NotNeeded, false);
+    }
+    let target = shell_path::detect(&cx.home);
+    if cx.args.no_modify_path {
+        let rc_configured = shell_path::rc_has_agentscm_path(&target.rc_file);
+        return (
+            PathOutcome::NeedsCurrentShell {
+                target,
+                rc_configured,
+            },
+            false,
+        );
+    }
+    if shell_path::rc_has_agentscm_path(&target.rc_file) {
+        return (
+            PathOutcome::NeedsCurrentShell {
+                target,
+                rc_configured: true,
+            },
+            false,
+        );
+    }
+    let prompt = format!(
+        "Add {} to PATH in {}?",
+        shown(&bin_dir, &cx.home),
+        shown(&target.rc_file, &cx.home)
+    );
+    if !cx.ui.confirm(&prompt, true) {
+        return (
+            PathOutcome::NeedsCurrentShell {
+                target,
+                rc_configured: false,
+            },
+            false,
+        );
+    }
+    match shell_path::add_to_rc(&target) {
+        Ok(true) => {
+            if !cx.manifest.shell_rc_files.contains(&target.rc_file) {
+                cx.manifest.shell_rc_files.push(target.rc_file.clone());
+            }
+            println!(
+                "Added {} to PATH in {}.",
+                shown(&bin_dir, &cx.home),
+                shown(&target.rc_file, &cx.home)
+            );
+            (
+                PathOutcome::NeedsCurrentShell {
+                    target,
+                    rc_configured: true,
+                },
+                true,
+            )
+        }
+        Ok(false) => (
+            PathOutcome::NeedsCurrentShell {
+                target,
+                rc_configured: true,
+            },
+            false,
+        ),
+        Err(error) => {
+            println!(
+                "Couldn't update {}: {error}.",
+                shown(&target.rc_file, &cx.home)
+            );
+            (
+                PathOutcome::NeedsCurrentShell {
+                    target,
+                    rc_configured: false,
+                },
+                false,
+            )
+        }
+    }
+}
+
+#[cfg(not(unix))]
+fn path_stage(_cx: &mut Cx<'_>) -> (PathOutcome, bool) {
+    (PathOutcome::NotNeeded, false)
+}
+
 /// The closing lines: what is set up, what the person does next, and how to undo it.
-fn summary(cx: &Cx<'_>, changed: bool, command: &str) {
+fn summary(cx: &Cx<'_>, changed: bool, command: &str, path_outcome: &PathOutcome) {
     if !changed {
         println!("\nNo changes made.");
     }
@@ -1529,6 +1671,28 @@ fn summary(cx: &Cx<'_>, changed: bool, command: &str) {
                 .join(", ")
         );
     }
+    #[cfg(unix)]
+    if let PathOutcome::NeedsCurrentShell {
+        target,
+        rc_configured,
+    } = path_outcome
+    {
+        if *rc_configured {
+            let shown_rc = shown(&target.rc_file, &cx.home);
+            println!(
+                "PATH: run `{}` (or `{}`) to use `agentscm` in this terminal.",
+                target.immediate_command(),
+                target.source_command(&shown_rc)
+            );
+        } else {
+            println!(
+                "PATH: run `{}` to use `agentscm` in this terminal.",
+                target.immediate_command()
+            );
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = path_outcome;
     if !cx.manifest.is_empty() {
         println!("Undo: {command} uninstall");
     }
@@ -1601,6 +1765,13 @@ pub async fn uninstall(args: UninstallArgs) -> Result<()> {
         #[cfg(target_os = "macos")]
         println!(
             "  - remove the Start at Login entry an earlier version's menu bar app left, if there is one"
+        );
+    }
+    #[cfg(unix)]
+    for rc in &m.shell_rc_files {
+        println!(
+            "  - remove the AgentSCM PATH entry from {}",
+            shown(rc, &home)
         );
     }
     if let Some(l) = &m.local_hub {
@@ -1694,6 +1865,7 @@ pub async fn uninstall(args: UninstallArgs) -> Result<()> {
             left.native_hub = m.native_hub.take();
             left.bin_dir = programs.as_ref().map(|(dir, _)| dir.clone());
             left.bin_parent_created = m.bin_parent_created;
+            left.shell_rc_files = m.shell_rc_files.clone();
             left.save()?;
             println!(
                 "\nSome things were left in place, and quickstart.json still lists them. To finish by hand:"
@@ -1812,6 +1984,32 @@ pub async fn uninstall(args: UninstallArgs) -> Result<()> {
             );
         }
     }
+    #[cfg(unix)]
+    if !m.shell_rc_files.is_empty() {
+        if retain_program || login_cleanup_failed {
+            left.shell_rc_files = m.shell_rc_files.clone();
+        } else {
+            for rc in &m.shell_rc_files {
+                match shell_path::remove_from_rc(rc) {
+                    Ok(true) => {
+                        println!("Removed the AgentSCM PATH entry from {}.", shown(rc, &home))
+                    }
+                    Ok(false) => {}
+                    Err(error) => {
+                        println!(
+                            "Couldn't remove the AgentSCM PATH entry from {}: {error}.",
+                            shown(rc, &home)
+                        );
+                        manual.push(format!(
+                            "remove the `# agentscm` line from {}",
+                            shown(rc, &home)
+                        ));
+                        left.shell_rc_files.push(rc.clone());
+                    }
+                }
+            }
+        }
+    }
     drop(_client_lifecycle);
     if let Some(local) = &m.local_hub
         && let Err(command) = undo_local_hub(remove_hub_data, local, &home)
@@ -1900,7 +2098,17 @@ mod tests {
             .collect();
         shown.sort_unstable();
         #[cfg(unix)]
-        assert_eq!(shown, ["dry-run", "hub-url", "json", "only", "yes"]);
+        assert_eq!(
+            shown,
+            [
+                "dry-run",
+                "hub-url",
+                "json",
+                "no-modify-path",
+                "only",
+                "yes"
+            ]
+        );
         #[cfg(not(unix))]
         assert_eq!(shown, ["dry-run", "hub-url", "json", "yes"]);
         // The agent flags exist only on Unix.
@@ -2022,6 +2230,8 @@ mod tests {
             no_collisions: false,
             init: false,
             tray: false,
+            #[cfg(unix)]
+            no_modify_path: false,
             dry_run: false,
             json: false,
         };
