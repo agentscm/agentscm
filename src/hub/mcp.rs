@@ -30,7 +30,7 @@ use super::coordination::{
     CoordinationStatus, CoordinationWithdraw, RequestedPathsHold,
 };
 use super::error_envelope::{self, ErrorCode, FieldProblem, InputProblem};
-use super::http::{ApiError, Reader, blocking};
+use super::http::{ApiError, blocking};
 use super::insights::{InsightQuery, MAX_USAGE_PAGE, UsageRecord, UsageReportQuery};
 use super::promise::{
     DEFAULT_PROMISE_PAGE, MAX_PROMISE_PAGE, PromiseConstraintV1, PromiseCriterionV1,
@@ -423,11 +423,14 @@ fn completion(
 async fn mcp(
     State(state): State<HubState>,
     super::onboarding::Epoch(epoch): super::onboarding::Epoch,
-    Reader(principal): Reader,
     headers: HeaderMap,
     query: std::result::Result<Query<McpQuery>, QueryRejection>,
     body: Bytes,
 ) -> std::result::Result<Response, ApiError> {
+    let auth = match super::mcp_oauth::authenticate(&state, &headers).await {
+        Ok(auth) => auth,
+        Err(response) => return Ok(response),
+    };
     let Query(query) = query.map_err(|_| ApiError::invalid())?;
     let all_tools = query.tools.as_deref() == Some("all");
     let Ok(message) = serde_json::from_slice::<Value>(&body) else {
@@ -452,41 +455,53 @@ async fn mcp(
         return Ok(failure(id, INVALID_REQUEST));
     };
     let params = message.get("params");
-    if principal.read_only && !read_only_call(method, params) {
-        return Err(ApiError::read_only());
-    }
+    let multi_repo = auth.is_multi_repo();
+    let connected_app = auth.is_connected_app();
+    let mut response_session_id: Option<String> = None;
     let outcome = match method {
         "initialize" => Ok({
-            super::agent_messages::note_initialize(
-                &principal.token_id,
-                super::onboarding::client(&headers),
-                params,
-            );
-            initialize(params, principal.read_only, all_tools)
+            if let super::mcp_oauth::McpAuth::Token(principal) = &auth {
+                super::agent_messages::note_initialize(
+                    &principal.token_id,
+                    super::onboarding::client(&headers),
+                    params,
+                );
+            }
+            response_session_id = Some(super::mcp_oauth::ensure_session_id(&headers)?);
+            initialize(params, auth.read_only_default(), all_tools)
         }),
         "ping" => Ok(json!({})),
         "tools/list" => {
-            super::agent_messages::note_mcp_seen(
-                &principal.token_id,
-                super::onboarding::client(&headers),
-                unix_now(),
-            );
-            // The skill tools matter only where the repository adopted skills. A failed read
-            // lists them: listing is advice, and must not cost an agent its tools.
-            let skills = all_tools || principal.read_only || {
-                match super::store::scope_of(&state, &principal).await {
-                    Ok(scope) => {
-                        let store = state.store.clone();
-                        blocking(&state, move || store.skill_adoption(&scope))
-                            .await
-                            .map_or(true, |adoption| adoption.is_some())
+            let read_only = auth.read_only_default();
+            let skills = match &auth {
+                super::mcp_oauth::McpAuth::Token(principal) => {
+                    super::agent_messages::note_mcp_seen(
+                        &principal.token_id,
+                        super::onboarding::client(&headers),
+                        unix_now(),
+                    );
+                    // The skill tools matter only where the repository adopted skills. A failed read
+                    // lists them: listing is advice, and must not cost an agent its tools.
+                    all_tools || read_only || {
+                        match super::store::scope_of(&state, principal).await {
+                            Ok(scope) => {
+                                let store = state.store.clone();
+                                blocking(&state, move || store.skill_adoption(&scope))
+                                    .await
+                                    .map_or(true, |adoption| adoption.is_some())
+                            }
+                            Err(_) => true,
+                        }
                     }
-                    Err(_) => true,
                 }
+                super::mcp_oauth::McpAuth::Device(_) => true,
             };
-            Ok(json!({"tools": tools(principal.read_only, all_tools, skills)}))
+            Ok(json!({"tools": tools_for(read_only, all_tools, skills, multi_repo)}))
         }
         "tools/call" => {
+            let session_id = super::mcp_oauth::session_id_from_headers(&headers);
+            let defaulted_params = super::mcp_oauth::apply_default_session(params, session_id);
+            let params = defaulted_params.as_ref().or(params);
             let name = params.and_then(|p| p["name"].as_str());
             let observed = state.mcp_tool_observer.as_ref().and_then(|observer| {
                 let canonical = ANALYTICS_TOOL_NAMES.get(name?)?;
@@ -497,56 +512,119 @@ async fn mcp(
                     Instant::now(),
                 ))
             });
-            let foreign = query
-                .repo
-                .as_deref()
-                .is_some_and(|repo| repo != principal.repository);
-            let outcome = if name == Some("agentscm_setup_status") {
-                if foreign {
-                    Ok(refused("wrong_repository"))
-                } else {
-                    // Say which argument is wrong (e.g. "missing field `agent`"), as other tools do.
-                    match try_args::<super::onboarding::SetupCall>(
-                        params.and_then(|p| p.get("arguments")),
-                    ) {
-                        Ok(call) => Ok(
-                            match super::onboarding::mcp(
-                                &state,
-                                &principal,
-                                super::onboarding::client(&headers),
-                                call,
-                                epoch,
-                            )
-                            .await
+            let resolved = match auth {
+                super::mcp_oauth::McpAuth::Token(principal) => {
+                    let arg_repo = params
+                        .and_then(|p| p.pointer("/arguments/repo"))
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty());
+                    let header_repo = headers
+                        .get(super::mcp_oauth::REPO_HEADER)
+                        .and_then(|v| v.to_str().ok())
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty());
+                    let foreign = query
+                        .repo
+                        .as_deref()
+                        .is_some_and(|repo| repo != principal.repository)
+                        || header_repo.is_some_and(|repo| repo != principal.repository)
+                        || arg_repo.is_some_and(|repo| repo != principal.repository);
+                    Ok(Some((principal, foreign)))
+                }
+                super::mcp_oauth::McpAuth::Device(device) => {
+                    let target =
+                        super::mcp_oauth::requested_repo(params, &headers, query.repo.as_deref());
+                    if name == Some("agentscm_work_repositories") && target.is_none() {
+                        let overview = super::mcp_oauth::device_overview_principal(&device);
+                        let outcome = Ok(
+                            match super::login::devices::agent_repositories(&state, &overview).await
                             {
-                                Ok(status) => result(
-                                    &serde_json::to_string(&status).unwrap_or_default(),
-                                    false,
-                                ),
-                                Err(error) => fixed_failure(
-                                    &error,
-                                    error_envelope::RecoveryAction::StartSession,
-                                ),
+                                Ok(value) => structured(&value),
+                                Err(error) => error.envelope().clone().mcp(),
                             },
-                        ),
-                        Err(detail) => Ok(invalid_args("agentscm_setup_status", &detail)),
+                        );
+                        if let Some((observer, name, started_at, start)) = observed {
+                            let _ =
+                                observer.try_send(completion(name, started_at, start, &outcome));
+                        }
+                        Err(outcome)
+                    } else if let Some(repo) = target {
+                        if super::store::validate_repository(&repo).is_err() {
+                            Err(Ok(super::mcp_oauth::invalid_repo_error()))
+                        } else {
+                            match super::mcp_oauth::resolve_device_principal(&state, &device, &repo)
+                                .await
+                            {
+                                Ok(principal) => Ok(Some((principal, false))),
+                                Err(error) => {
+                                    return Ok(super::mcp_oauth::map_mcp_error(&state, error));
+                                }
+                            }
+                        }
+                    } else {
+                        Err(Ok(super::mcp_oauth::missing_repo_error()))
                     }
                 }
-            } else {
-                call(
-                    &state,
-                    &principal,
-                    &headers,
-                    foreign,
-                    !foreign && super::insights::completion_enabled(&headers),
-                    params,
-                )
-                .await
             };
-            if let Some((observer, name, started_at, start)) = observed {
-                let _ = observer.try_send(completion(name, started_at, start, &outcome));
+            match resolved {
+                Err(early) => early,
+                Ok(Some((principal, foreign))) => {
+                    if connected_app && name == Some("agentscm_work_catchup_ack") {
+                        return Err(ApiError::read_only());
+                    }
+                    if principal.read_only && !read_only_call(method, params) {
+                        return Err(ApiError::read_only());
+                    }
+                    let outcome = if name == Some("agentscm_setup_status") {
+                        if foreign {
+                            Ok(refused("wrong_repository"))
+                        } else {
+                            // Say which argument is wrong (e.g. "missing field `agent`"), as other tools do.
+                            match try_args::<super::onboarding::SetupCall>(
+                                params.and_then(|p| p.get("arguments")),
+                            ) {
+                                Ok(call) => Ok(
+                                    match super::onboarding::mcp(
+                                        &state,
+                                        &principal,
+                                        super::onboarding::client(&headers),
+                                        call,
+                                        epoch,
+                                    )
+                                    .await
+                                    {
+                                        Ok(status) => result(
+                                            &serde_json::to_string(&status).unwrap_or_default(),
+                                            false,
+                                        ),
+                                        Err(error) => fixed_failure(
+                                            &error,
+                                            error_envelope::RecoveryAction::StartSession,
+                                        ),
+                                    },
+                                ),
+                                Err(detail) => Ok(invalid_args("agentscm_setup_status", &detail)),
+                            }
+                        }
+                    } else {
+                        call(
+                            &state,
+                            &principal,
+                            &headers,
+                            foreign,
+                            !foreign && super::insights::completion_enabled(&headers),
+                            params,
+                        )
+                        .await
+                    };
+                    if let Some((observer, name, started_at, start)) = observed {
+                        let _ = observer.try_send(completion(name, started_at, start, &outcome));
+                    }
+                    outcome
+                }
+                Ok(None) => unreachable!(),
             }
-            outcome
         }
         _ => Err(NO_METHOD),
     };
@@ -563,6 +641,9 @@ async fn mcp(
                     "x-agentscm-correlation-id",
                     reference.parse().expect("Hub correlation header"),
                 );
+            }
+            if let Some(session_id) = response_session_id {
+                super::mcp_oauth::set_session_id_header(&mut response, &session_id);
             }
             response
         }
@@ -700,6 +781,11 @@ pub fn session_agent_tools() -> Value {
 /// Agents are told to pass `session` on every call, so every tool lists it; `try_args` drops it
 /// where the tool's arguments have no use for it.
 fn tools(read_only: bool, all: bool, skills: bool) -> Value {
+    tools_for(read_only, all, skills, false)
+}
+
+/// Like [`tools`], adding optional `repo` to each tool schema when `multi_repo` is true.
+fn tools_for(read_only: bool, all: bool, skills: bool, multi_repo: bool) -> Value {
     let mut listed = tool_list(read_only, all, skills);
     for tool in listed.as_array_mut().into_iter().flatten() {
         if let Some(properties) = tool
@@ -709,6 +795,14 @@ fn tools(read_only: bool, all: bool, skills: bool) -> Value {
             properties
                 .entry("session")
                 .or_insert_with(|| json!({"type": "string"}));
+            if multi_repo {
+                properties.entry("repo").or_insert_with(|| {
+                    json!({
+                        "type": "string",
+                        "description": "Target connected repository as owner/name (optional if X-AgentSCM-Repo header is set)."
+                    })
+                });
+            }
         }
     }
     listed
@@ -1480,21 +1574,34 @@ fn structured_enrichment(name: &str) -> bool {
 pub(super) fn try_args<T: DeserializeOwned>(
     arguments: Option<&Value>,
 ) -> std::result::Result<T, String> {
-    let arguments = match arguments {
+    let mut arguments = match arguments {
         None | Some(Value::Null) => json!({}),
         Some(other) => other.clone(),
     };
-    let decoded = match T::deserialize(&arguments) {
-        // Every tool lists `session` (see `tools`); one whose arguments do not take it ignores it.
-        // Only that exact refusal retries, so a tool that takes `session` decodes it as before.
-        Err(error) if error.to_string().starts_with("unknown field `session`") => {
-            let mut arguments = arguments;
-            if let Some(map) = arguments.as_object_mut() {
-                map.remove("session");
+    let decoded = loop {
+        match T::deserialize(&arguments) {
+            // Every tool lists `session` (and multi-repo credentials list `repo`); one whose
+            // arguments do not take them ignores them. Only those exact refusals retry, so tools
+            // that take `session` or `repo` decode them as before.
+            Err(error) => {
+                let message = error.to_string();
+                let drop = if message.starts_with("unknown field `session`") {
+                    Some("session")
+                } else if message.starts_with("unknown field `repo`") {
+                    Some("repo")
+                } else {
+                    None
+                };
+                if let Some(field) = drop
+                    && let Some(map) = arguments.as_object_mut()
+                    && map.remove(field).is_some()
+                {
+                    continue;
+                }
+                break Err(error);
             }
-            T::deserialize(&arguments)
+            decoded => break decoded,
         }
-        decoded => decoded,
     };
     decoded.map_err(|error| safe_detail(&error.to_string()))
 }

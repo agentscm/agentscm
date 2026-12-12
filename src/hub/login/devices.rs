@@ -99,10 +99,13 @@ fn refused_about(kind: &'static str, repository: &str, forge: &str) -> ApiError 
     ApiError::new(status, kind).with_message(message)
 }
 
-/// A live credential from `Authorization: Bearer <secret>`: a computer's, or a connected app's
-/// whose app is still registered.
-async fn credential(parts: &Parts, state: &HubState) -> ApiResult<DevicePrincipal> {
-    let digest = device_digest(bearer(parts)?).map_err(|_| refused("sign_in_required"))?;
+/// A live credential from a raw bearer secret: a computer's, or a connected app's whose app is
+/// still registered.
+pub(in crate::hub) async fn credential_from_bearer(
+    raw: &str,
+    state: &HubState,
+) -> ApiResult<DevicePrincipal> {
+    let digest = device_digest(raw).map_err(|_| refused("sign_in_required"))?;
     let store = state.store.clone();
     let found = blocking(state, move || {
         store.authenticate_device(&digest, unix_now())
@@ -122,6 +125,12 @@ async fn credential(parts: &Parts, state: &HubState) -> ApiResult<DevicePrincipa
         Some(device) if device.owner.disabled => Err(refused("user_disabled")),
         Some(device) => Ok(device),
     }
+}
+
+/// A live credential from `Authorization: Bearer <secret>`: a computer's, or a connected app's
+/// whose app is still registered.
+async fn credential(parts: &Parts, state: &HubState) -> ApiResult<DevicePrincipal> {
+    credential_from_bearer(bearer(parts)?, state).await
 }
 
 /// A live computer credential. A connected app's is refused (403 `app_not_allowed`).
@@ -617,7 +626,7 @@ pub(in crate::hub) async fn read_check(
 
 /// The connected repository `repository` and what `owner` may do on it now (see
 /// [`repository_access`]).
-async fn mint_level(
+pub(in crate::hub) async fn mint_level(
     state: &HubState,
     owner: &User,
     repository: &str,

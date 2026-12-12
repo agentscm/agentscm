@@ -567,6 +567,12 @@ impl Login {
         self.config.apps.iter().find(|app| app.id == id)
     }
 
+    /// The Hub's configured public URL, if sign-in is enabled.
+    pub(super) fn public_url(&self) -> Option<&str> {
+        let url = self.config.public_url.trim_end_matches('/');
+        (!url.is_empty()).then_some(url)
+    }
+
     /// The client ids of every registered connected app.
     pub(super) fn app_ids(&self) -> Vec<String> {
         self.config.apps.iter().map(|app| app.id.clone()).collect()
@@ -575,11 +581,6 @@ impl Login {
     fn provider(&self, name: &str) -> Option<(&Provider, &Forge)> {
         let provider = self.config.providers.iter().find(|p| p.name == name)?;
         Some((provider, self.forge.as_ref()?))
-    }
-
-    pub(super) fn public_url(&self) -> Option<&str> {
-        let url = self.config.public_url.trim_end_matches('/');
-        (!url.is_empty()).then_some(url)
     }
 
     fn redirect_uri(&self, provider: &str) -> String {
@@ -797,8 +798,7 @@ pub fn routes() -> Router<HubState> {
         .route("/v1/hub/token", delete(revoke_presented_token))
         .route("/v1/hub/session", get(session).delete(logout))
         .route("/v1/hub/users", get(list_users))
-        .route("/v1/hub/users/{id}/disable", post(disable))
-        .route("/v1/hub/users/{id}/enable", post(enable))
+        .route("/v1/hub/users/{id}/{action}", post(user_action))
         .merge(devices::routes())
         .merge(apps::routes())
 }
@@ -1983,20 +1983,17 @@ async fn set_disabled(
     Ok(StatusCode::NO_CONTENT)
 }
 
-async fn disable(
+async fn user_action(
     State(state): State<HubState>,
     human: HumanSession,
-    Path(user): Path<String>,
+    Path((user, action)): Path<(String, String)>,
 ) -> ApiResult<StatusCode> {
-    set_disabled(state, human, user, true).await
-}
-
-async fn enable(
-    State(state): State<HubState>,
-    human: HumanSession,
-    Path(user): Path<String>,
-) -> ApiResult<StatusCode> {
-    set_disabled(state, human, user, false).await
+    let disabled = match action.as_str() {
+        "disable" => true,
+        "enable" => false,
+        _ => return Err(not_found()),
+    };
+    set_disabled(state, human, user, disabled).await
 }
 
 #[cfg(test)]

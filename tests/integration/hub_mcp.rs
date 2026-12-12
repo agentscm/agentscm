@@ -1219,7 +1219,13 @@ async fn protocol_basics() {
     ] {
         let reply = hub.rpc_at("/mcp?tools=all", &key, &init(asked)).await;
         assert_eq!(reply.status, 200);
-        assert!(reply.headers.get("mcp-session-id").is_none());
+        assert!(
+            reply
+                .headers
+                .get("mcp-session-id")
+                .and_then(|v| v.to_str().ok())
+                .is_some_and(|s| s.starts_with("mcp_"))
+        );
         let body = reply.json();
         assert_eq!(body["id"], "a");
         assert_eq!(body["result"]["protocolVersion"], answered);

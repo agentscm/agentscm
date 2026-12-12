@@ -507,6 +507,8 @@ struct TokenRequest {
     client_id: String,
     client_secret: String,
     code_verifier: String,
+    #[serde(default)]
+    resource: Option<String>,
 }
 
 fn oauth(code: &'static str) -> ApiError {
@@ -547,6 +549,13 @@ async fn token(State(state): State<HubState>, request: Request) -> ApiResult<Res
     let body = body
         .filter(|body| body.grant_type == "authorization_code")
         .ok_or_else(|| oauth("invalid_request"))?;
+    if let Some(resource) = body.resource.as_deref() {
+        let base = state.login.public_url().unwrap_or("").trim_end_matches('/');
+        let normalized = resource.trim_end_matches('/');
+        if base.is_empty() || (normalized != base && normalized != format!("{base}/mcp")) {
+            return Err(oauth("invalid_target"));
+        }
+    }
     let app = state
         .login
         .app(&body.client_id)
@@ -580,10 +589,15 @@ async fn token(State(state): State<HubState>, request: Request) -> ApiResult<Res
             _ => error,
         })?;
     let identity = &code.user.identity;
-    let reply = json!({"credential": issued["secret"],
+    let reply = json!({
+        "access_token": issued["secret"],
+        "token_type": "Bearer",
+        "expires_in": super::super::device::DEVICE_IDLE_SECONDS,
+        "credential": issued["secret"],
         "device": {"id": issued["id"], "name": issued["name"]},
         "owner": {"provider": identity.provider, "host": identity.host,
-            "user_id": identity.user_id, "login": code.user.login}});
+            "user_id": identity.user_id, "login": code.user.login}
+    });
     let mut response = Json(reply).into_response();
     response
         .headers_mut()

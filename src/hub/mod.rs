@@ -41,6 +41,7 @@ pub mod local_ci_devices;
 pub mod local_page;
 pub mod login;
 pub mod mcp;
+mod mcp_oauth;
 pub mod memory;
 pub mod merged_holds;
 pub mod narrative;
@@ -644,6 +645,7 @@ pub fn router_with(state: HubState, extra: Router<HubState>) -> Router {
         .merge(login::routes())
         .merge(local_ci_devices::routes())
         .merge(mcp::routes())
+        .merge(mcp_oauth::routes())
         .merge(publish::routes())
         .merge(sync::routes())
         .merge(landing::routes())

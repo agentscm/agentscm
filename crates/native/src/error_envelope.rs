@@ -138,6 +138,7 @@ error_codes! {
     // The OAuth token endpoint's own codes (RFC 6749 section 5.2).
     InvalidClient => ("invalid_client", 400, false, ContactOperator, "The app's client ID or secret was not accepted; check what the Hub operator registered for it."),
     InvalidGrant => ("invalid_grant", 400, false, SignIn, "The authorization code is invalid, expired or already used; connect the app again."),
+    InvalidTarget => ("invalid_target", 400, false, ProvideField, "The requested OAuth resource does not match this Hub."),
     PromiseConflict => ("promise_conflict", 409, false, InspectWork, "The promise changed; read its current version before sending a new request."),
     TooManyPublications => ("too_many_publications", 429, false, ContactOperator, "The publication limit was reached; ask the Hub operator to inspect retained publications."),
     AlreadyConnected => ("already_connected", 409, false, None, "This repository is already connected; use the existing connection."),

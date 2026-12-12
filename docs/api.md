@@ -805,6 +805,7 @@ An incomplete catch-up continuation returns `catchup_continuation_incomplete`. S
 | `app_cannot_answer` | 403 | no | `none` |
 | `invalid_client` | 400 | no | `contact_operator` |
 | `invalid_grant` | 400 | no | `sign_in` |
+| `invalid_target` | 400 | no | `provide_field` |
 | `promise_conflict` | 409 | no | `inspect_work` |
 | `too_many_publications` | 429 | no | `contact_operator` |
 | `already_connected` | 409 | no | `none` |
