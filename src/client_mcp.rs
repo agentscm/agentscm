@@ -126,12 +126,23 @@ fn current_token(
 }
 
 fn endpoint(connection: &Connection) -> Result<reqwest::Url> {
+    let tools_env = std::env::var("AGENTSCM_MCP_TOOLS").ok();
+    endpoint_for(connection, tools_env.as_deref())
+}
+
+fn endpoint_for(connection: &Connection, tools_env: Option<&str>) -> Result<reqwest::Url> {
     let mut url = reqwest::Url::parse(&format!("{}/mcp", connection.hub))
         .map_err(|_| invalid("saved Hub URL is invalid"))?;
     url.query_pairs_mut().append_pair("repo", &connection.repo);
-    // The Hub lists only core tools by default; this asks it for the full set.
-    if std::env::var("AGENTSCM_MCP_TOOLS").as_deref() == Ok("all") {
-        url.query_pairs_mut().append_pair("tools", "all");
+    // The Hub lists the default set unless `all` (full set) or `core` (slim <=8-tool set) is requested.
+    match tools_env {
+        Some("all") => {
+            url.query_pairs_mut().append_pair("tools", "all");
+        }
+        Some("core") => {
+            url.query_pairs_mut().append_pair("tools", "core");
+        }
+        _ => {}
     }
     Ok(url)
 }
@@ -1442,7 +1453,11 @@ fn local_result(message: &Value, why: &str) -> Option<Value> {
             "instructions": format!("{} {why}", agentscm::hub::agent_rules::mcp_instructions(false, false)),
         })),
         "tools/list" => {
-            let mut tools = agentscm::hub::mcp::agent_tools();
+            let mut tools = if std::env::var("AGENTSCM_MCP_TOOLS").as_deref() == Ok("core") {
+                agentscm::hub::mcp::core_agent_tools()
+            } else {
+                agentscm::hub::mcp::agent_tools()
+            };
             with_root(&mut tools);
             Some(json!({"tools": tools}))
         }
@@ -3505,5 +3520,22 @@ mod tests {
         let replies = replies(output);
         assert_eq!(replies.len(), 1);
         assert_eq!(replies[0]["method"], "notifications/tools/list_changed");
+    }
+
+    #[test]
+    fn endpoint_for_appends_core_or_all_query_param() {
+        let conn = saved("https://hub.example.test".into(), "/unused", "acme/widgets");
+        assert_eq!(
+            endpoint_for(&conn, Some("core")).unwrap().as_str(),
+            "https://hub.example.test/mcp?repo=acme%2Fwidgets&tools=core"
+        );
+        assert_eq!(
+            endpoint_for(&conn, Some("all")).unwrap().as_str(),
+            "https://hub.example.test/mcp?repo=acme%2Fwidgets&tools=all"
+        );
+        assert_eq!(
+            endpoint_for(&conn, None).unwrap().as_str(),
+            "https://hub.example.test/mcp?repo=acme%2Fwidgets"
+        );
     }
 }

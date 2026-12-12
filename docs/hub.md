@@ -1083,10 +1083,14 @@ also lists the rarely needed tools, and its instructions describe them: `agentsc
 `agentscm_workflow_runs_list`, the five promise tools, `agentscm_contribution_receipt`,
 `agentscm_receipt_settings`, `agentscm_work_declarations(_set)`, `agentscm_work_pr_link(_set)`,
 `agentscm_work_reconciliation(_apply)`, `agentscm_work_transitions` and
-`agentscm_work_usage_reports`. `agentscm client mcp`
-asks for the full set when `AGENTSCM_MCP_TOOLS=all` is in its environment. Every tool stays
-callable by name either way. A read-only token's list is unchanged: it always lists every read
-tool it may call.
+`agentscm_work_usage_reports`. `POST /mcp?tools=core` narrows the list to the slim 8-tool core
+coordination set (`agentscm_start`, `agentscm_status`, `agentscm_check`, `agentscm_done`,
+`agentscm_ask`, `agentscm_handoff`, `agentscm_work_checkpoint`, `agentscm_hub_message`) to reduce
+turn-1 schema overhead. `agentscm client mcp` asks for the full set when `AGENTSCM_MCP_TOOLS=all`
+is set, or the slim core set when `AGENTSCM_MCP_TOOLS=core` is set. Every tool stays callable by
+name either way. A read-only token lists every read tool it may call by default and with
+`?tools=all`, or the 3 core read tools (`agentscm_work_status`, `agentscm_work_overview`,
+`agentscm_work_preflight`) with `?tools=core`.
 
 Tools:
 

@@ -6284,3 +6284,87 @@ async fn read_status_mcp_calls_deliver_pending_hub_messages_without_guessing() {
     agent_messages::note_hook(hook_token, "claude-hook", "hook:claude", true, true, now);
     assert_eq!(agent_messages::sole_mcp_session(hook_token, now), None);
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn tools_core_query_lists_slim_set_for_rw_and_ro_while_keeping_non_core_callable() {
+    let hub = Hub::start().await;
+    let rw_key = hub.secret(1, "alice");
+    let reader_owner = hub
+        .store
+        .upsert_user(
+            &ForgeIdentity {
+                provider: "github".into(),
+                host: "github.com".into(),
+                user_id: 2,
+            },
+            "viewer",
+        )
+        .unwrap();
+    let (_, ro_key, _) =
+        mint_bound_agent_token(&*hub.store, &reader_owner.id, "viewer", REPO, 1, 600, true)
+            .unwrap();
+    let list_req = json!({"jsonrpc": "2.0", "id": 1, "method": "tools/list"});
+
+    let rw_core = hub.rpc_at("/mcp?tools=core", &rw_key, &list_req).await;
+    assert_eq!(rw_core.status, 200, "{}", rw_core.text);
+    let rw_json = rw_core.json();
+    let mut rw_names: Vec<&str> = rw_json["result"]["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|t| t["name"].as_str().unwrap())
+        .collect();
+    rw_names.sort_unstable();
+    assert_eq!(
+        rw_names,
+        vec![
+            "agentscm_ask",
+            "agentscm_check",
+            "agentscm_done",
+            "agentscm_handoff",
+            "agentscm_hub_message",
+            "agentscm_start",
+            "agentscm_status",
+            "agentscm_work_checkpoint",
+        ]
+    );
+
+    // Non-core tools remain callable by name even when connected to /mcp?tools=core.
+    let call_non_core = hub
+        .rpc_at(
+            "/mcp?tools=core",
+            &rw_key,
+            &json!({
+                "jsonrpc": "2.0",
+                "id": 2,
+                "method": "tools/call",
+                "params": {"name": "agentscm_work_status", "arguments": {}}
+            }),
+        )
+        .await;
+    assert_eq!(call_non_core.status, 200, "{}", call_non_core.text);
+    let call_json = call_non_core.json();
+    assert_eq!(call_json["result"]["isError"], false, "{call_json}");
+
+    // Read-only token with ?tools=core lists only the 3 core read tools.
+    let ro_core = hub
+        .rpc_at("/mcp?tools=core", ro_key.expose(), &list_req)
+        .await;
+    assert_eq!(ro_core.status, 200, "{}", ro_core.text);
+    let ro_json = ro_core.json();
+    let mut ro_names: Vec<&str> = ro_json["result"]["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|t| t["name"].as_str().unwrap())
+        .collect();
+    ro_names.sort_unstable();
+    assert_eq!(
+        ro_names,
+        vec![
+            "agentscm_work_overview",
+            "agentscm_work_preflight",
+            "agentscm_work_status",
+        ]
+    );
+}
