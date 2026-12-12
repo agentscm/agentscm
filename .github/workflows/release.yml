@@ -455,7 +455,7 @@ jobs:
         env:
           ISSUE_REPO: ${{ secrets.RELEASE_ISSUE_REPO }}
         run: |
-          [ -n "$ISSUE_REPO" ] || { echo "::error::The Actions secret RELEASE_ISSUE_REPO (the development repository's name, without the owner) is not set, so the tracking issue cannot be closed; see docs/releasing.md, step 1"; exit 1; }
+          [[ "$ISSUE_REPO" =~ ^[A-Za-z0-9._-]+$ ]] || { echo "::error::The Actions secret RELEASE_ISSUE_REPO must be the development repository's bare name, without the owner (letters, digits, '.', '_' or '-'); it is unset or malformed, so the tracking issue cannot be closed; see docs/releasing.md, step 1"; exit 1; }
       - name: Create tracking-issue token
         id: token
         uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0

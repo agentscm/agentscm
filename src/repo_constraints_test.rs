@@ -106,19 +106,19 @@ fn reads_from_nested_subdirectory_of_git_repo() {
 }
 
 #[test]
-fn monorepo_constraints_file_is_valid_and_crisp() {
+fn dev_repo_constraints_file_is_valid_and_crisp() {
     let manifest_dir = Path::new(env!("CARGO_MANIFEST_DIR"));
-    // The public export of engine/ has the test but not this monorepo-root file.
+    // The public export of engine/ has the test but not this development-repository root file.
     let root =
         crate::intent_cli::repo_root(manifest_dir).unwrap_or_else(|| manifest_dir.to_path_buf());
     if !root.join(".agentscm").join("constraints.txt").exists() {
         return;
     }
     let digest = read_digest_from_dir(manifest_dir)
-        .expect("monorepo .agentscm/constraints.txt should parse");
+        .expect("development repository .agentscm/constraints.txt should parse");
     assert!(
         digest.chars().count() <= 240,
-        "monorepo digest should be <= 240 chars, got {}",
+        "development repository digest should be <= 240 chars, got {}",
         digest.chars().count()
     );
     assert!(digest.contains("hub_surface.py"));

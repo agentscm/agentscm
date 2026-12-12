@@ -4,7 +4,7 @@ nextest-version = { required = "0.9.148", recommended = "0.9.148" }
 fail-fast = false
 retries = 0
 # Slow tests that never failed in 265 hosted runs, moved out of pull request and gate runs; the nightly profile runs
-# them. The list and its evidence are slice 4a of monorepo issue 960.
+# them. The list and its evidence are slice 4a of development repository issue 960.
 # Names match in every binary. Run one locally with --profile nightly or --ignore-default-filter.
 default-filter = '''not (
     test(=git_reconcile::incoming_delta_across_batches_preserves_deletion_and_one_direct_baseline_parent) |
