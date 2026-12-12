@@ -795,6 +795,30 @@ pub fn note_initialize(token: &str, install: Option<&str>, params: Option<&Value
     bounded(&mut map, |(_, _, at)| *at);
 }
 
+pub fn note_initialize_session(owner_id: &str, mcp_session: &str, params: Option<&Value>) {
+    if label(params.and_then(|p| p["clientInfo"]["name"].as_str())).is_some() {
+        let o = format!("owner:{owner_id}");
+        note_initialize(&o, Some(&format!("mcp-session:{mcp_session}")), params);
+    }
+}
+pub fn initialized_client_name(
+    owner: &str,
+    tok: &str,
+    inst: Option<&str>,
+    sess: Option<&str>,
+    now: i64,
+) -> Option<String> {
+    let map = INITIALIZED.lock().unwrap_or_else(PoisonError::into_inner);
+    let fresh = |a: String, b: String| {
+        map.get(&(a, b))
+            .filter(|(n, _, at)| !n.is_empty() && now.saturating_sub(*at) <= SAVED_FOR_SECS)
+            .map(|(n, _, _)| n.clone())
+    };
+    sess.and_then(|id| fresh(format!("owner:{owner}"), format!("mcp-session:{id}")))
+        .or_else(|| fresh(tok.into(), inst.unwrap_or_default().into()))
+        .or_else(|| inst.and_then(|_| fresh(tok.into(), String::new())))
+}
+
 /// Record that this token/install made an MCP request (such as `tools/list` or a succeeded tool
 /// call), preserving any `clientInfo` recorded at `initialize`.
 pub fn note_mcp_seen(token: &str, install: Option<&str>, now: i64) {

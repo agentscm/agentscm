@@ -875,6 +875,172 @@ async fn oauth_token_exchange_returns_standard_fields_and_validates_resource() {
     assert_eq!(issued["owner"]["login"], "alice");
 }
 
+#[tokio::test]
+async fn initialize_client_info_sets_session_agent_kind_without_hooks() {
+    let fixture = Fixture::new(true);
+
+    let (status, headers, init) = fixture
+        .mcp_post(
+            Some(&fixture.device_secret),
+            &[],
+            json!({
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "initialize",
+                "params": {
+                    "protocolVersion": "2025-11-25",
+                    "clientInfo": {"name": "antigravity", "version": "1.0"}
+                }
+            }),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{init}");
+    let session_id = headers["mcp-session-id"].to_str().unwrap().to_owned();
+
+    let (status, _, started) = fixture
+        .mcp_post(
+            Some(&fixture.device_secret),
+            &[("mcp-session-id", &session_id)],
+            json!({
+                "jsonrpc": "2.0",
+                "id": 2,
+                "method": "tools/call",
+                "params": {
+                    "name": "agentscm_start",
+                    "arguments": {
+                        "repo": "acme/alpha",
+                        "task": "antigravity cloud task",
+                        "paths": ["src/cloud.rs"]
+                    }
+                }
+            }),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{started}");
+    assert_ne!(started["result"]["isError"], true, "{started}");
+
+    let (status, _, activity) = fixture
+        .send(
+            Request::builder()
+                .uri("/v1/hub/repos/acme%2Falpha/activity")
+                .header(
+                    header::AUTHORIZATION,
+                    format!("Bearer {}", fixture.agent_token_secret),
+                )
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{activity}");
+    let sessions = activity["sessions"].as_array().unwrap();
+    let row = sessions
+        .iter()
+        .find(|s| s["session"] == session_id)
+        .expect("started session should appear in activity");
+    assert_eq!(row["via"], json!(["mcp:antigravity"]), "{row}");
+
+    let (status, _, work) = fixture
+        .send(
+            Request::builder()
+                .uri("/v1/hub/repos/acme%2Falpha/work")
+                .header(
+                    header::AUTHORIZATION,
+                    format!("Bearer {}", fixture.agent_token_secret),
+                )
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{work}");
+    let intents = work["intents"].as_array().unwrap();
+    let intent = intents
+        .iter()
+        .find(|i| i["task"] == "antigravity cloud task")
+        .expect("started intent should appear in work");
+    assert_eq!(intent["session"]["kind"], json!("Antigravity"), "{intent}");
+}
+
+#[tokio::test]
+async fn client_name_header_filters_invalid_values_and_falls_back_to_initialized() {
+    let fixture = Fixture::new(true);
+
+    let init_session = |id: u64| {
+        fixture.mcp_post(
+            Some(&fixture.device_secret),
+            &[],
+            json!({
+                "jsonrpc": "2.0",
+                "id": id,
+                "method": "initialize",
+                "params": {
+                    "protocolVersion": "2025-11-25",
+                    "clientInfo": {"name": "antigravity", "version": "1.0"}
+                }
+            }),
+        )
+    };
+
+    let cases = [
+        (" cursor ", "mcp:cursor", "src/valid_hdr.rs"),
+        ("   ", "mcp:antigravity", "src/empty_hdr.rs"),
+        ("bad\tname", "mcp:antigravity", "src/ctrl_hdr.rs"),
+    ];
+
+    let mut expected = Vec::new();
+    for (idx, (hdr, via, path)) in cases.iter().enumerate() {
+        let (status, headers, init) = init_session((idx as u64) * 2 + 1).await;
+        assert_eq!(status, StatusCode::OK, "{init}");
+        let session_id = headers["mcp-session-id"].to_str().unwrap().to_owned();
+        let (status, _, started) = fixture
+            .mcp_post(
+                Some(&fixture.device_secret),
+                &[
+                    ("mcp-session-id", &session_id),
+                    ("x-agentscm-client-name", hdr),
+                ],
+                json!({
+                    "jsonrpc": "2.0",
+                    "id": (idx as u64) * 2 + 2,
+                    "method": "tools/call",
+                    "params": {
+                        "name": "agentscm_start",
+                        "arguments": {
+                            "repo": "acme/alpha",
+                            "task": format!("header case {idx}"),
+                            "paths": [path]
+                        }
+                    }
+                }),
+            )
+            .await;
+        assert_eq!(status, StatusCode::OK, "{started}");
+        assert_ne!(started["result"]["isError"], true, "{started}");
+        expected.push((session_id, *via));
+    }
+
+    let (status, _, activity) = fixture
+        .send(
+            Request::builder()
+                .uri("/v1/hub/repos/acme%2Falpha/activity")
+                .header(
+                    header::AUTHORIZATION,
+                    format!("Bearer {}", fixture.agent_token_secret),
+                )
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{activity}");
+    let sessions = activity["sessions"].as_array().unwrap();
+    for (session_id, via) in expected {
+        let row = sessions
+            .iter()
+            .find(|s| s["session"] == session_id)
+            .expect("started session should appear in activity");
+        assert_eq!(row["via"], json!([via]), "{row}");
+    }
+}
+
 #[cfg(unix)]
 trait RouterCallExt {
     async fn oneshot_or_call(self, request: Request<Body>) -> axum::response::Response;

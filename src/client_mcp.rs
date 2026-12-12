@@ -227,6 +227,7 @@ fn request_timeout(body: &[u8]) -> Duration {
 struct CallMetadata<'a> {
     native: Option<&'a NativeMetadata>,
     checkout_id: Option<&'a str>,
+    client_name: Option<&'a str>,
 }
 
 async fn forward(
@@ -245,6 +246,14 @@ async fn forward(
         .header(agentscm::hub::onboarding::CLIENT_HEADER, client_id)
         .header(CONTENT_TYPE, "application/json")
         .body(body);
+    let request =
+        if let Some(client_name) = metadata.client_name.map(str::trim).filter(|s| {
+            !s.is_empty() && s.len() <= 64 && s.bytes().all(|b| (0x20..=0x7e).contains(&b))
+        }) {
+            request.header(agentscm::hub::mcp::CLIENT_NAME_HEADER, client_name)
+        } else {
+            request
+        };
     let request = if let Some(checkout_id) = metadata.checkout_id {
         request.header(agentscm::hub::work::CHECKOUT_HEADER, checkout_id)
     } else {
@@ -1172,6 +1181,7 @@ impl Client {
             CallMetadata {
                 native: native.as_ref(),
                 checkout_id,
+                client_name: self.name.as_deref(),
             },
         )
         .await

@@ -73,10 +73,12 @@ fn short_key(key: &str) -> Option<String> {
     (key.len() == 8 && key.bytes().all(|b| b.is_ascii_hexdigit())).then_some(key)
 }
 
-/// The brand of the first `hook:<agent>` in a session's sorted `via`, `None` without a hook.
+/// The brand of the first `hook:<agent>` in a session's sorted `via`, falling back to
+/// `mcp:<agent>` when no hook adapter sets one.
 pub(super) fn session_kind(via: &[String]) -> Option<String> {
     via.iter()
         .find_map(|v| v.strip_prefix("hook:"))
+        .or_else(|| via.iter().find_map(|v| v.strip_prefix("mcp:")))
         .map(agent_name)
 }
 
@@ -711,16 +713,24 @@ pub(super) fn ascii(text: &str, max: usize) -> String {
 /// as named, filtered like advice text. A stored legacy label that carries a host name shows as
 /// `Agent <hex>`.
 pub fn agent_name(agent: &str) -> String {
-    let brand = match agent.to_ascii_lowercase().as_str() {
+    let lower = agent.to_ascii_lowercase();
+    let brand = match lower.as_str() {
         "claude" | "claude-code" => Some("Claude Code"),
         "codex" => Some("Codex"),
         "cursor" => Some("Cursor"),
         "copilot" => Some("Copilot"),
         "gemini" => Some("Gemini"),
         "grok" => Some("Grok"),
+        "windsurf" => Some("Windsurf"),
+        "cline" => Some("Cline"),
+        "opencode" => Some("OpenCode"),
+        "amp" => Some("Amp"),
+        "kiro" => Some("Kiro"),
+        "goose" => Some("Goose"),
+        "roocode" | "roo-code" => Some("Roo Code"),
         _ => None,
     };
-    if let Some(brand) = brand.or_else(|| crate::clients::find(agent).map(|client| client.label)) {
+    if let Some(brand) = brand.or_else(|| crate::clients::find(&lower).map(|client| client.label)) {
         return brand.into();
     }
     if let Some(rest) = agent

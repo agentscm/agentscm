@@ -170,16 +170,42 @@ pub(super) fn check_name(name: &str) -> Result<()> {
     Ok(())
 }
 
+pub(super) fn mcp_via(client_name: Option<&str>) -> String {
+    let raw = client_name
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && !s.chars().any(char::is_control));
+    let Some(raw) = raw else { return "mcp".into() };
+    let words: Vec<String> = raw
+        .split(|c: char| !c.is_ascii_alphanumeric())
+        .filter(|w| !w.is_empty())
+        .map(str::to_ascii_lowercase)
+        .collect();
+    let Some(_) = words.first() else {
+        return "mcp".into();
+    };
+    let known = words.iter().find_map(|w| match w.as_str() {
+        "agy" | "jetski" => Some("antigravity"),
+        other => "antigravity claude codex cursor copilot gemini grok droid qwen junie crush windsurf cline opencode amp kiro goose roocode".split(' ').find(|k| *k == other),
+    });
+    let j = words.join("-");
+    let slug = known.unwrap_or_else(|| j[..j.len().min(MAX_VIA_AGENT_BYTES)].trim_end_matches('-'));
+    format!("mcp:{slug}")
+}
+
 pub(super) fn check(call: &SessionCall) -> Result<Checked> {
+    let via_agent = call
+        .via
+        .strip_prefix("hook:")
+        .or_else(|| call.via.strip_prefix("mcp:"));
     let via_ok = call.via == "mcp"
-        || call.via.strip_prefix("hook:").is_some_and(|agent| {
+        || via_agent.is_some_and(|agent| {
             (1..=MAX_VIA_AGENT_BYTES).contains(&agent.len())
                 && agent
                     .bytes()
                     .all(|b| matches!(b, b'a'..=b'z' | b'0'..=b'9' | b'-'))
         });
     if !via_ok {
-        return Err(invalid("via must be mcp or hook:<agent>"));
+        return Err(invalid("via must be mcp, mcp:<agent> or hook:<agent>"));
     }
     if let Some(session) = &call.session {
         check_name(session)?;
@@ -373,7 +399,7 @@ fn only_added(overlaps: Vec<Overlap>, added: &[String]) -> Vec<Overlap> {
 }
 
 fn mcp_only(via: &[String]) -> bool {
-    via.len() == 1 && via[0] == "mcp"
+    !via.is_empty() && via.iter().all(|v| v == "mcp" || v.starts_with("mcp:"))
 }
 
 /// An MCP-only session has no session id (Claude Code gives MCP servers none), so one of the
