@@ -28,6 +28,7 @@ use super::coordination::{
     CoordinationInboxQuery, CoordinationRequest, CoordinationStatus, PickupState,
     RequestedPathsHold, response_kind_name,
 };
+use super::device::DEVICE_AGENT_TOKEN_TTL_SECONDS;
 use super::error_envelope::{self, ErrorCode, ErrorEnvelope};
 use super::http::{ApiError, blocking};
 use super::intent::spec_key;
@@ -36,10 +37,14 @@ use super::session::{
     done_pausing_native, others_for, record_hook_ms,
 };
 use super::session_waiting::{QuestionSnapshot, WaitReason, Waiting, holder};
-use super::store::{Principal, Store, agent_token_digest, unix_now};
+use super::store::{
+    NewAgentToken, Principal, Store, agent_token_digest, device_digest, unix_now,
+    validate_repository,
+};
 use super::work::{Briefing, WorkItem, WorkOverview, WorkOverviewQuery, WorkState};
 use super::work_lifecycle::{EDIT_UNLINKED, WORK_UNDECLARED};
 use super::{HubError, HubState};
+use crate::team::auth::generate_secret;
 use crate::third_party::{THIRD_PARTY_REPORT, THIRD_PARTY_TEXT, ThirdPartyText};
 
 /// Write payloads carry file contents.
@@ -57,6 +62,8 @@ const MAX_TASK_BYTES: usize = 500;
 const MAX_AGENT_BYTES: usize = 32;
 const ROOT_HEADER: &str = "x-agentscm-root";
 const MAX_ROOT_BYTES: usize = 1024;
+/// Repository (`owner/name`) supplied by zero-binary HTTP hooks using a user-scoped credential.
+pub const REPO_HEADER: &str = "x-agentscm-repo";
 /// Sessions that were already told coordination is unknown; cleared when it grows past the bound.
 static NOTED: Mutex<BTreeSet<String>> = Mutex::new(BTreeSet::new());
 const MAX_NOTED: usize = 10_000;
@@ -415,16 +422,26 @@ async fn hook(
 ) -> Result<Response, ApiError> {
     let onboarding_epoch = state.onboarding.epoch();
     let agent = Agent::from_name(&name).ok_or_else(ApiError::not_found)?;
-    let repo = query.ok().and_then(|Query(mut query)| query.remove("repo"));
+    let query_repo = query.ok().and_then(|Query(mut query)| query.remove("repo"));
     let (parts, body) = request.into_parts();
+    let header_repo = repo_header(&parts.headers);
+    let repo_conflict = query_repo
+        .as_deref()
+        .zip(header_repo.as_deref())
+        .is_some_and(|(query_repo, header_repo)| !query_repo.eq_ignore_ascii_case(header_repo));
+    let repo = query_repo.or(header_repo);
     let token = super::http::bearer(&parts).ok().map(str::to_owned);
     let measured = (token.clone(), repo.clone());
     let started = Instant::now();
     let deadline = started + BUDGET;
-    let mut call = match timeout_at(deadline, to_bytes(body, HOOK_BODY_BYTES)).await {
-        Ok(Ok(bytes)) => Call::parse(agent, &bytes, root_header(&parts.headers)),
-        Ok(Err(_)) => Call::failed(agent, "hook payload too large"),
-        Err(_) => Call::failed(agent, "hub timed out"),
+    let mut call = if repo_conflict {
+        Call::failed(agent, "repository header does not match query")
+    } else {
+        match timeout_at(deadline, to_bytes(body, HOOK_BODY_BYTES)).await {
+            Ok(Ok(bytes)) => Call::parse(agent, &bytes, root_header(&parts.headers)),
+            Ok(Err(_)) => Call::failed(agent, "hook payload too large"),
+            Err(_) => Call::failed(agent, "hub timed out"),
+        }
     };
     // Only a hash of the token is kept, to tell its sessions apart.
     let who = token.as_deref().map_or_else(
@@ -1169,6 +1186,11 @@ fn root_header(headers: &HeaderMap) -> Option<&str> {
         .then_some(root)
 }
 
+fn repo_header(headers: &HeaderMap) -> Option<String> {
+    let repo = headers.get(REPO_HEADER)?.to_str().ok()?.trim();
+    (!repo.is_empty() && !repo.chars().any(char::is_control)).then(|| repo.to_owned())
+}
+
 fn reason(error: HubError) -> ErrorEnvelope {
     error_envelope::from_hub_error(&error)
 }
@@ -1372,25 +1394,113 @@ async fn authenticate(
     token: Option<String>,
     repo: Option<String>,
 ) -> Result<Principal, ErrorEnvelope> {
-    let digest = agent_token_digest(
-        &token.ok_or_else(|| error_envelope::from_code(ErrorCode::Unauthorized))?,
-    )
-    .map_err(|_| error_envelope::from_code(ErrorCode::Unauthorized))?;
+    let raw = token.ok_or_else(|| error_envelope::from_code(ErrorCode::Unauthorized))?;
+    let digest =
+        agent_token_digest(&raw).map_err(|_| error_envelope::from_code(ErrorCode::Unauthorized))?;
     let store = state.store.clone();
-    let principal = blocking(state, move || store.authenticate(&digest, unix_now()))
+    let found = blocking(state, move || store.authenticate(&digest, unix_now()))
         .await
-        .map_err(reason)?
-        .ok_or_else(|| error_envelope::from_code(ErrorCode::Unauthorized))?;
-    // The embedder's grant applies here as on every other token route.
-    let principal = super::access::token(state, principal)
-        .await
-        .map_err(reason)?
-        .filter(|principal| !principal.read_only) // a read-only token is as good as an unknown one
-        .ok_or_else(|| error_envelope::from_code(ErrorCode::Unauthorized))?;
-    if repo.is_some_and(|repo| repo != principal.repository) {
-        return Err(error_envelope::from_code(ErrorCode::WrongRepository));
+        .map_err(reason)?;
+    if let Some(principal) = found {
+        // The embedder's grant applies here as on every other token route.
+        let principal = super::access::token(state, principal)
+            .await
+            .map_err(reason)?
+            .filter(|principal| !principal.read_only) // a read-only token is as good as an unknown one
+            .ok_or_else(|| error_envelope::from_code(ErrorCode::Unauthorized))?;
+        if repo.is_some_and(|repo| repo != principal.repository) {
+            return Err(error_envelope::from_code(ErrorCode::WrongRepository));
+        }
+        return Ok(principal);
     }
-    Ok(principal)
+    authenticate_device_hook(state, &raw, repo).await
+}
+
+/// Zero-binary HTTP hooks may authenticate with a user-scoped computer/cloud credential when
+/// `X-AgentSCM-Repo: owner/name` (or `?repo=`) identifies the connected repository.
+async fn authenticate_device_hook(
+    state: &HubState,
+    raw: &str,
+    repo: Option<String>,
+) -> Result<Principal, ErrorEnvelope> {
+    let digest =
+        device_digest(raw).map_err(|_| error_envelope::from_code(ErrorCode::Unauthorized))?;
+    let store = state.store.clone();
+    let device = blocking(state, move || {
+        store.authenticate_device(&digest, unix_now())
+    })
+    .await
+    .map_err(reason)?
+    .filter(|device| device.app_id.is_none() && !device.owner.disabled)
+    .ok_or_else(|| error_envelope::from_code(ErrorCode::Unauthorized))?;
+    let repo_name = repo.ok_or_else(|| error_envelope::from_code(ErrorCode::WrongRepository))?;
+    validate_repository(&repo_name)
+        .map_err(|_| error_envelope::from_code(ErrorCode::WrongRepository))?;
+    let connected = super::login::devices::contribute_check_cached(
+        state,
+        &device.owner,
+        &repo_name,
+        "hook_device",
+    )
+    .await
+    .map_err(|error| match error.code() {
+        "not_connected" => error_envelope::from_code(ErrorCode::WrongRepository),
+        "permission_unavailable" => error_envelope::from_code(ErrorCode::Unavailable),
+        _ => error_envelope::from_code(ErrorCode::Unauthorized),
+    })?;
+    let owner = device.owner.clone();
+    let device_id = device.device_id.clone();
+    let token_name: String = format!("cloud-hook-{device_id}").chars().take(64).collect();
+    let store = state.store.clone();
+    let full_name = connected.full_name.clone();
+    let repository_id = connected.repository_id;
+    let (token_id, expires_at) = blocking(state, move || {
+        let now = unix_now();
+        if let Some(existing) = store
+            .list_agent_tokens(&owner.id)?
+            .into_iter()
+            .find(|token| {
+                !token.revoked
+                    && !token.read_only
+                    && token.expires_at > now + 60
+                    && token.name == token_name
+                    && (token.repository_id == Some(repository_id)
+                        || (token.repository_id.is_none()
+                            && token.repository.eq_ignore_ascii_case(&full_name)))
+            })
+        {
+            return Ok((existing.id, existing.expires_at));
+        }
+        let secret =
+            generate_secret().map_err(|_| HubError::Unavailable("random source".into()))?;
+        let expires_at = now + DEVICE_AGENT_TOKEN_TTL_SECONDS;
+        let new_token = NewAgentToken {
+            owner: owner.id.clone(),
+            name: token_name,
+            repository: full_name,
+            digest: agent_token_digest(secret.expose())?,
+            expires_at,
+            repository_id: Some(repository_id),
+            read_only: false,
+        };
+        let id = store.insert_device_token(&new_token, &device_id, true)?;
+        Ok((id, expires_at))
+    })
+    .await
+    .map_err(reason)?;
+    let name: String = format!("cloud-hook-{}", device.device_id)
+        .chars()
+        .take(64)
+        .collect();
+    Ok(Principal {
+        token_id,
+        name,
+        repository: connected.full_name,
+        repository_id: Some(connected.repository_id),
+        expires_at,
+        read_only: false,
+        owner: device.owner,
+    })
 }
 
 impl Call {
@@ -5727,3 +5837,7 @@ mod tests {
         assert!(first_note("k".into()) && !first_note("k".into()) && first_note("j".into()));
     }
 }
+
+#[cfg(test)]
+#[path = "hook_cloud_test.rs"]
+mod cloud_test;

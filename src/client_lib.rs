@@ -21,6 +21,7 @@ mod client_session;
 mod client_setup;
 mod client_status;
 mod client_update;
+pub mod cloud_cli;
 #[cfg(unix)]
 mod continuity_cli;
 #[cfg(unix)]
@@ -132,6 +133,11 @@ pub enum ClientCommand {
         #[command(subcommand)]
         command: client_cli::ClientCommand,
     },
+    /// Headless cloud environment setup and zero-binary HTTP hook helpers.
+    Cloud {
+        #[command(subcommand)]
+        command: cloud_cli::CloudCommand,
+    },
     /// Create a local branded Codex plugin marketplace for this installed executable.
     #[cfg(unix)]
     ClientPlugin(client_plugin::PluginArgs),
@@ -198,6 +204,7 @@ pub async fn run(command: ClientCommand, no_telemetry: bool) -> Result<i32> {
         ClientCommand::Feedback(args) => client_feedback::run(args),
         ClientCommand::InitRepo(args) => init_cli::run(args)?,
         ClientCommand::Client { command } => client_cli::run(command).await?,
+        ClientCommand::Cloud { command } => cloud_cli::run(command).await?,
         #[cfg(unix)]
         ClientCommand::ClientPlugin(args) => client_plugin::run(args)?,
         ClientCommand::Intent(args) => intent_cli::run(args).await?,

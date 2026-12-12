@@ -624,6 +624,44 @@ pub(in crate::hub) async fn read_check(
     Ok(repo)
 }
 
+/// [`mint_check`] at [`Level::Contribute`] for zero-binary HTTP hooks using a computer/cloud
+/// credential: a role answer kept within [`ROLE_CHECK_TTL_SECONDS`] stands in for asking the
+/// forge again, while the allow list and any embedder [`access::Access`] are checked on every call.
+pub(in crate::hub) async fn contribute_check_cached(
+    state: &HubState,
+    owner: &User,
+    repository: &str,
+    via: &'static str,
+) -> ApiResult<ConnectedRepository> {
+    let decision = access::decide(state, owner).await?;
+    let rules = matches!(decision, Decision::HubRules);
+    if rules {
+        let (store, host, named) = (
+            state.store.clone(),
+            owner.identity.host.clone(),
+            repository.to_owned(),
+        );
+        if let Some(repo) = blocking(state, move || store.repository_named(&host, &named)).await?
+            && cached_role(&state.login, &owner.id, &repo, unix_now()) == Some(true)
+        {
+            admitted(state, owner, &decision, via).await?;
+            return Ok(repo);
+        }
+    }
+    let (repo, level) = decided_level(state, owner, &decision, repository, via).await?;
+    if level < Level::Contribute {
+        record_refusal(state, owner, "read_only", via).await;
+        return Err(ApiError::read_only().with_message(format!(
+            "You can read {} but not change anything in it",
+            repo.full_name
+        )));
+    }
+    if rules {
+        remember_role(&state.login, &owner.id, &repo, true, unix_now());
+    }
+    Ok(repo)
+}
+
 /// The connected repository `repository` and what `owner` may do on it now (see
 /// [`repository_access`]).
 pub(in crate::hub) async fn mint_level(

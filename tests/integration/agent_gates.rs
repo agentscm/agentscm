@@ -471,6 +471,24 @@ const REGISTER: &[Gate] = &[
         reason: "not wired yet: workspace-client install has adapters for these five only \
                  (docs/workspace-timeline.md); the src/clients.rs table agents have none",
     },
+    Gate {
+        file: "src/cloud_cli.rs",
+        item: "enum CloudEnv",
+        agents: "antigravity",
+        reason: "not wired yet: cloud environment detection names known cloud hosts only",
+    },
+    Gate {
+        file: "src/cloud_cli.rs",
+        item: "enum SnippetAgent",
+        agents: "claude codex",
+        reason: "not wired yet: zero-binary HTTP hook snippets target claude, codex, or generic",
+    },
+    Gate {
+        file: "src/cloud_cli.rs",
+        item: "to_snippet_agent",
+        agents: "claude codex",
+        reason: "not wired yet: zero-binary HTTP hook snippets target claude, codex, or generic",
+    },
 ];
 
 #[test]
