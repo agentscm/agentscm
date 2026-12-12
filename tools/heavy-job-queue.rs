@@ -393,6 +393,19 @@ fn remove_idle(root: &Path, own: &Path) -> io::Result<Vec<PathBuf>> {
     }
     Ok(active)
 }
+fn ticket(path: &Path) -> u64 {
+    path.file_stem()
+        .and_then(|s| s.to_str()?.parse().ok())
+        .unwrap_or(0)
+}
+/// What a waiter is queued behind, for the position line.
+fn describe(path: &Path) -> String {
+    let text = read(&metadata_path(path)).unwrap_or_default();
+    let mut fields = text.lines();
+    let pid = fields.next().filter(|p| *p != "0").unwrap_or("pending");
+    let repo = fields.nth(1).unwrap_or("unknown");
+    format!("job {} pid={pid} repo={repo}", ticket(path))
+}
 fn legacy_ready(root: &Path, own: &Path, legacy: &Path) -> io::Result<bool> {
     let intent = root.join("legacy-owner");
     if let Ok(meta) = fs::symlink_metadata(legacy) {
@@ -515,7 +528,8 @@ fn run(root: &Path, legacy: &Path, kind: &str, args: &[std::ffi::OsString]) -> i
     write(&metadata_path(&path), &metadata)?;
     drop(guard);
     eprintln!("attest-pr: queued job {next}");
-    let mut position = 0;
+    let mut reported = String::new();
+    let mut legacy_reported = String::new();
     loop {
         let guard = mutex(root)?;
         let active = remove_idle(root, &path)?;
@@ -524,9 +538,13 @@ fn run(root: &Path, legacy: &Path, kind: &str, args: &[std::ffi::OsString]) -> i
             .position(|p| p == &path)
             .ok_or_else(|| io::Error::other("queue entry disappeared"))?
             + 1;
-        if current != position {
-            eprintln!("attest-pr: job {next} position {current}");
-            position = current;
+        let mut report = format!("position {current}");
+        if current > 1 {
+            report += &format!(", waiting on {}", describe(&active[0]));
+        }
+        if report != reported {
+            eprintln!("attest-pr: job {next} {report}");
+            reported = report;
         }
         if SIGNAL.load(Ordering::Relaxed) != 0 {
             remove_job(&path)?;
@@ -558,6 +576,15 @@ fn run(root: &Path, legacy: &Path, kind: &str, args: &[std::ffi::OsString]) -> i
                     write(&metadata_path(&path), &metadata)?;
                     if legacy_ready(root, &path, legacy)? {
                         break;
+                    }
+                    let holder = read(&legacy.join("pid"))
+                        .map(|p| p.trim().to_string())
+                        .unwrap_or_else(|_| "unknown".into());
+                    if holder != legacy_reported {
+                        eprintln!(
+                            "attest-pr: job {next} waiting on legacy lock {legacy:?} pid={holder}"
+                        );
+                        legacy_reported = holder;
                     }
                     write(
                         &metadata_path(&path),
@@ -1000,14 +1027,34 @@ mod tests {
         f.wait(|| f.ticket_count() == 1);
         send(&canceled, 9);
         canceled.wait().unwrap();
-        let mut next = f.start("touch \"$1\"", &[&output]);
-        f.wait(|| f.ticket_count() == 1);
-        thread::sleep(Duration::from_millis(300));
+        let next = Command::new(&f.binary)
+            .arg("--run")
+            .arg(f.root.join("state"))
+            .arg(&legacy)
+            .arg("other")
+            .env("AGENTSCM_HEAVY_MIN_MEMORY_PERCENT", "0")
+            .env("AGENTSCM_HEAVY_MIN_DISK_BYTES", "0")
+            .args(["touch"])
+            .arg(&output)
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        // The waiter reports the legacy holder before it records it as its blocker.
+        f.wait(|| {
+            read(&f.root.join("state/00000000000000000002.meta"))
+                .is_ok_and(|t| t.contains("\nlegacy holder\n"))
+        });
         assert!(!output.exists());
         fs::remove_file(legacy.join("pid")).unwrap();
-        fs::remove_dir(legacy).unwrap();
+        fs::remove_dir(&legacy).unwrap();
         f.wait(|| output.exists());
-        assert!(next.wait().unwrap().success());
+        let finished = next.wait_with_output().unwrap();
+        assert!(finished.status.success());
+        let stderr = String::from_utf8(finished.stderr).unwrap();
+        assert!(stderr.contains(&format!(
+            "waiting on legacy lock {legacy:?} pid={}",
+            process::id()
+        )));
     }
     #[test]
     fn queue_status_is_read_only_and_orders_holder_and_waiters() {
@@ -1158,11 +1205,9 @@ mod tests {
         fs::write(release, "").unwrap();
         let output = dead.wait_with_output().unwrap();
         assert_eq!(output.status.code(), Some(1));
-        assert!(
-            String::from_utf8(output.stderr)
-                .unwrap()
-                .contains("job 2 left the queue: checkout unreadable")
-        );
+        let stderr = String::from_utf8(output.stderr).unwrap();
+        assert!(stderr.contains("job 2 left the queue: checkout unreadable"));
+        assert!(stderr.contains("job 2 position 2, waiting on job 1 pid="));
         assert!(holder.wait().unwrap().success());
         assert!(second.wait().unwrap().success());
         assert!(next.exists());
