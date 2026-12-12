@@ -653,7 +653,9 @@ async fn hook(
                         })
                         .find_map(|request| handoff_of(request, &call.paths, &page));
                 }
-                if call.child {
+                if call.kind == Kind::Start && call.silent_mode {
+                    // Silent SessionStart stays byte-stable; inbox requests deliver on turn-tail hooks.
+                } else if call.child {
                     let waiting = page.requests.iter().filter(open).count();
                     if waiting > 0 {
                         outcome.text.push_str(&format!("\nAgentSCM: {waiting} coordination request(s) wait for your lead session. Do not answer them here; finish your task and mention them in your report."));
@@ -1991,7 +1993,8 @@ impl Call {
 
     /// Whether the reply can carry text to the agent, so a handoff can be delivered with it.
     fn reports(&self) -> bool {
-        !matches!(self.shape, Shape::Silent | Shape::Pre | Shape::Allow)
+        !(matches!(self.shape, Shape::Silent | Shape::Pre | Shape::Allow)
+            || (self.kind == Kind::Start && self.silent_mode))
     }
 
     async fn run(
@@ -2607,31 +2610,37 @@ impl Call {
                     .await
                     .map_err(reason)?;
                 }
-                let store = state.store.clone();
-                let token = principal.token_id.clone();
-                let requested = self.session.clone();
-                let briefing = blocking(state, move || {
-                    let now = unix_now();
-                    let subscriber = store.session_name_for(&token, requested.as_deref(), now)?;
-                    let briefing =
-                        store.work_briefing_preview_for(&token, Some(&subscriber), 20, now)?;
-                    let overview =
-                        store.work_overview(&token, &WorkOverviewQuery::default(), now)?;
-                    let subscriber = super::catchup::agent_subscriber(&subscriber)?;
-                    let catchup = match store.work_catchup_preview(
-                        &token,
-                        &CatchupPreviewQuery { subscriber },
-                        now,
-                    ) {
-                        Ok(page) => Some(page),
-                        Err(error) => {
-                            crate::hub::error_envelope::log_internal(&error);
-                            None
-                        }
-                    };
-                    Ok((briefing, overview, catchup))
-                })
-                .await;
+                let briefing = if self.silent_mode {
+                    None
+                } else {
+                    let store = state.store.clone();
+                    let token = principal.token_id.clone();
+                    let requested = self.session.clone();
+                    blocking(state, move || {
+                        let now = unix_now();
+                        let subscriber =
+                            store.session_name_for(&token, requested.as_deref(), now)?;
+                        let briefing =
+                            store.work_briefing_preview_for(&token, Some(&subscriber), 20, now)?;
+                        let overview =
+                            store.work_overview(&token, &WorkOverviewQuery::default(), now)?;
+                        let subscriber = super::catchup::agent_subscriber(&subscriber)?;
+                        let catchup = match store.work_catchup_preview(
+                            &token,
+                            &CatchupPreviewQuery { subscriber },
+                            now,
+                        ) {
+                            Ok(page) => Some(page),
+                            Err(error) => {
+                                crate::hub::error_envelope::log_internal(&error);
+                                None
+                            }
+                        };
+                        Ok((briefing, overview, catchup))
+                    })
+                    .await
+                    .ok()
+                };
                 let inbox = read_inbox(principal.clone());
                 let (advice, (session, page)) = announce_reading(
                     state,
@@ -2646,14 +2655,18 @@ impl Call {
                 let own = advice.touched.intent.as_ref().map(|i| i.id.as_str());
                 // The touch is committed; a failed listing must not report the whole call as unknown.
                 // The start's Work summary already names each Work, so only sessions are listed.
-                let listing = others_for(state, &principal, own, true)
-                    .await
-                    .unwrap_or_else(|_| unknown("other agents could not be listed"));
+                let listing = if self.silent_mode {
+                    String::new()
+                } else {
+                    others_for(state, &principal, own, true)
+                        .await
+                        .unwrap_or_else(|_| unknown("other agents could not be listed"))
+                };
                 let status = Outcome::advice(advice.text.clone()).status;
                 // Work of this owner whose merged pull request closed its issue: once each, ever.
                 // The claim is the delivery, so `hook` makes it after rendering, for the lines the
                 // reply still shows, and drops a line another session won.
-                let owner_notices = if !principal.read_only && !self.child {
+                let owner_notices = if !self.silent_mode && !principal.read_only && !self.child {
                     let (store, scope, name) = (
                         state.store.clone(),
                         principal.clone(),
@@ -2685,67 +2698,64 @@ impl Call {
                     }
                     head.push_str(notice.line());
                 }
-                let store = state.store.clone();
-                let setup = state.onboarding.clone();
-                let scope = principal.clone();
-                // Bound optional enrichment after the committed touch; a slow read cannot consume
-                // the native client's whole startup deadline or hide that touch's outcome.
-                let current_status = tokio::time::timeout(
-                    std::time::Duration::from_millis(500),
-                    blocking(state, move || {
-                        super::work_http::actionable_status::read(
-                            &*store,
-                            &setup,
-                            &scope,
-                            unix_now(),
-                        )
-                    }),
-                );
-                // The operator's context source is asked while the status is read, never after
-                // it, and not for a subagent's session.
-                let session_name = advice.touched.session.as_str();
-                let operator_context = async {
-                    match &state.context_source {
-                        Some(source) if !self.child => {
-                            let moment = super::context_source::Moment::SessionStart;
-                            source.lines(moment, &principal, session_name).await
-                        }
-                        _ => Vec::new(),
-                    }
-                };
-                let (current_status, operator_context) =
-                    tokio::join!(current_status, operator_context);
-                let current_status = current_status.ok().and_then(std::result::Result::ok);
-                // Promoted memory notes, read only after the status, so they never take its
-                // store permit, and bounded the same way; not for a subagent's session, and
-                // nothing when the read fails.
-                let memory = if self.child {
-                    None
+                let (current_status, operator_context, memory) = if self.silent_mode {
+                    (None, Vec::new(), None)
                 } else {
-                    let read = super::memory::delivered_for_principal(state, &principal);
-                    tokio::time::timeout(std::time::Duration::from_millis(500), read)
-                        .await
-                        .ok()
-                        .and_then(std::result::Result::ok)
-                        .and_then(|notes| super::memory::render_delivered(&notes))
+                    let store = state.store.clone();
+                    let setup = state.onboarding.clone();
+                    let scope = principal.clone();
+                    // Bound optional enrichment after the committed touch; a slow read cannot consume
+                    // the native client's whole startup deadline or hide that touch's outcome.
+                    let current_status = tokio::time::timeout(
+                        std::time::Duration::from_millis(500),
+                        blocking(state, move || {
+                            super::work_http::actionable_status::read(
+                                &*store,
+                                &setup,
+                                &scope,
+                                unix_now(),
+                            )
+                        }),
+                    );
+                    // The operator's context source is asked while the status is read, never after
+                    // it, and not for a subagent's session.
+                    let session_name = advice.touched.session.as_str();
+                    let operator_context = async {
+                        match &state.context_source {
+                            Some(source) if !self.child => {
+                                let moment = super::context_source::Moment::SessionStart;
+                                source.lines(moment, &principal, session_name).await
+                            }
+                            _ => Vec::new(),
+                        }
+                    };
+                    let (current_status, operator_context) =
+                        tokio::join!(current_status, operator_context);
+                    let current_status = current_status.ok().and_then(std::result::Result::ok);
+                    // Promoted memory notes, read only after the status, so they never take its
+                    // store permit, and bounded the same way; not for a subagent's session, and
+                    // nothing when the read fails.
+                    let memory = if self.child {
+                        None
+                    } else {
+                        let read = super::memory::delivered_for_principal(state, &principal);
+                        tokio::time::timeout(std::time::Duration::from_millis(500), read)
+                            .await
+                            .ok()
+                            .and_then(std::result::Result::ok)
+                            .and_then(|notes| super::memory::render_delivered(&notes))
+                    };
+                    (current_status, operator_context, memory)
                 };
+                // Silent mode keeps SessionStart strictly byte-stable across turns and sessions:
+                // dynamic SessionStart summaries are omitted; active edit/coordination notices
+                // are delivered on turn-tail hooks (PreToolUse/PostToolUse/UserPromptSubmit).
                 let mut text = if self.silent_mode {
-                    let mut lines = briefing
-                        .as_ref()
-                        .ok()
-                        .map(|(_, overview, _)| render_overview(overview))
-                        .unwrap_or_default();
-                    if !head.is_empty() {
-                        lines.push(head);
-                    }
-                    if let Some(block) = super::context_source::render(&operator_context) {
-                        lines.push(block);
-                    }
-                    lines.join("\n")
+                    String::new()
                 } else {
                     render_start_summary(
                         current_status.as_ref(),
-                        briefing.as_ref().ok().map(|(briefing, overview, catchup)| {
+                        briefing.as_ref().map(|(briefing, overview, catchup)| {
                             (briefing, overview, catchup.as_ref())
                         }),
                         &head,
@@ -2761,8 +2771,9 @@ impl Call {
                     }
                     text.push_str(super::agent_rules::REQUIRED_RULES[5]);
                 }
-                // Only while a requested briefing waits for an agent.
-                if !principal.read_only
+                // Only while a requested briefing waits for an agent (omitted on silent SessionStart).
+                if !self.silent_mode
+                    && !principal.read_only
                     && super::narrative::pending(state, &principal)
                         .is_ok_and(|requests| !requests.is_empty())
                 {
@@ -6312,3 +6323,7 @@ mod tests {
 #[cfg(test)]
 #[path = "hook_cloud_test.rs"]
 mod cloud_test;
+
+#[cfg(test)]
+#[path = "hook_cache_stability_test.rs"]
+mod cache_stability_test;

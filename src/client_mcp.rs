@@ -689,8 +689,9 @@ struct Client {
     /// The tools that take `session`, from the last `tools/list`.
     session_tools: HashSet<String>,
     /// The server answered `initialize` or `tools/list` itself because the Hub did not; the
-    /// next Hub reply announces the tools changed so the host lists the Hub's own.
+    /// next Hub reply announces the tools changed unless the Hub's tool list matches byte-for-byte.
     answered_locally: bool,
+    local_tools_served: Option<Value>,
     prompted_sign_in: bool,
     #[cfg(unix)]
     capture_tasks: std::collections::HashMap<String, tokio::task::JoinHandle<()>>,
@@ -711,6 +712,7 @@ impl Client {
             // Opt-in tools are unlisted by default but still callable by name, so they get a session too.
             session_tools: session_tools(&agentscm::hub::mcp::session_agent_tools()),
             answered_locally: false,
+            local_tools_served: None,
             prompted_sign_in: false,
             #[cfg(unix)]
             capture_tasks: std::collections::HashMap::new(),
@@ -1080,6 +1082,9 @@ impl Client {
             if method == "initialize" {
                 append_constraints_to_initialize(&mut result, &self.start);
             }
+            if method == "tools/list" {
+                self.local_tools_served = result.get("tools").cloned();
+            }
             self.answered_locally = true;
             return write_json(writer, &json!({"jsonrpc":"2.0", "id":id, "result":result}));
         } else {
@@ -1107,7 +1112,7 @@ impl Client {
             }
         }
         // A reply from another repository's Hub says nothing about this one's.
-        let announce = elsewhere.is_none() && std::mem::take(&mut self.answered_locally);
+        let mut announce = elsewhere.is_none() && std::mem::take(&mut self.answered_locally);
         if method == "initialize"
             && let Some(result) = reply.get_mut("result")
         {
@@ -1118,6 +1123,16 @@ impl Client {
         {
             self.session_tools.extend(session_tools(tools));
             with_root(tools);
+            if elsewhere.is_none()
+                && self
+                    .local_tools_served
+                    .take()
+                    .is_some_and(|served| served == *tools)
+            {
+                announce = false;
+            }
+        } else if elsewhere.is_none() {
+            self.local_tools_served = None;
         }
         if method == "tools/call"
             && message.pointer("/params/name").and_then(Value::as_str) == Some("agentscm_start")
@@ -1936,7 +1951,7 @@ mod tests {
         assert!(error["data"]["recovery"]["action"].is_string());
     }
 
-    fn saved(hub: String, root: &str, repo: &str) -> Connection {
+    pub(super) fn saved(hub: String, root: &str, repo: &str) -> Connection {
         Connection {
             root: PathBuf::from(root),
             origin_host: "github.com".into(),
@@ -1955,7 +1970,7 @@ mod tests {
     }
 
     /// Answers one connection per reply, in order.
-    fn servers(replies: &[(u16, &str, &str)]) -> (String, mpsc::Receiver<String>) {
+    pub(super) fn servers(replies: &[(u16, &str, &str)]) -> (String, mpsc::Receiver<String>) {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let address = listener.local_addr().unwrap();
         let (sender, receiver) = mpsc::channel();
@@ -2022,7 +2037,7 @@ mod tests {
         String::from_utf8(output).unwrap()
     }
 
-    async fn proxied(input: &str, connection: &Connection, token: &str) -> String {
+    pub(super) async fn proxied(input: &str, connection: &Connection, token: &str) -> String {
         let mut client = client(Path::new("/checkout"));
         proxied_as(input, connection, token, &mut client).await
     }
@@ -3556,3 +3571,7 @@ mod tests {
         );
     }
 }
+
+#[cfg(test)]
+#[path = "client_mcp_cache_stability_test.rs"]
+mod cache_stability_test;

@@ -6569,3 +6569,7 @@ mod tests {
         );
     }
 }
+
+#[cfg(test)]
+#[path = "mcp_cache_stability_test.rs"]
+mod cache_stability_test;

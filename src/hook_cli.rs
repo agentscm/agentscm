@@ -1544,7 +1544,13 @@ fn branch_advisory_at(
             Err(_) => return Some("AgentSCM branch advisory: local branch coverage unknown; session-start scan unavailable. Edits remain allowed.".into()),
         };
         if !write_branch_cache(&cache, &snapshot) {
+            if silent_hook_mode() {
+                return None;
+            }
             return Some("AgentSCM branch advisory: local branch coverage unknown; observation could not be retained. Edits remain allowed.".into());
+        }
+        if silent_hook_mode() {
+            return None;
         }
         let mut lines = vec![format!(
             "AgentSCM branch advisory: observed {} peer branches/dirty worktrees at Unix {} (HEAD {}, base {} {}). {} Historical local paths only; later changes and other clones are unknown; squash/rebase merges may appear. First edits receive same-file advice; a conflict is named only where Git's merge check found one.",
