@@ -286,6 +286,10 @@ pub(crate) enum Scope {
 }
 
 impl Agent {
+    pub(crate) fn from_name(name: &str) -> Option<Self> {
+        <Self as ValueEnum>::from_str(name, false).ok()
+    }
+
     fn client(self) -> &'static agentscm::clients::Client {
         &agentscm::clients::CLIENTS[self as usize]
     }
@@ -742,7 +746,7 @@ fn add_hooks(value: &mut Value, agent: Agent, program: &Path) -> Result<()> {
     Ok(())
 }
 
-fn local_path(root: &Path, relative: &str) -> Result<PathBuf> {
+pub(crate) fn local_path(root: &Path, relative: &str) -> Result<PathBuf> {
     let path = root.join(relative);
     let mut ancestor = path.as_path();
     loop {
@@ -1050,38 +1054,139 @@ fn check_table_hooks(table: &CommandHooks, folder: &Path) -> Result<()> {
     Ok(())
 }
 
+/// Refuses a checkout-scope JSON MCP file when it holds a foreign or remote `agentscm` entry.
+pub(crate) fn check_checkout_mcp_file(root: &Path, relative: &str, key: &str) -> Result<()> {
+    let path = local_path(root, relative)?;
+    let Some(text) = read(&path)?.filter(|t| !t.trim().is_empty()) else {
+        return Ok(());
+    };
+    let value: Value = serde_json::from_str(&text).map_err(|_| {
+        invalid(&format!(
+            "{}: workspace MCP configuration is not strict JSON; review it before setup",
+            path.display()
+        ))
+    })?;
+    if let Some(existing) = value[key].get("agentscm") {
+        check_mcp_entry(existing, &mcp_args(root)?).map_err(|error| {
+            invalid(&format!(
+                "{}: {error}{}",
+                path.display(),
+                team_note(root, relative)
+            ))
+        })?;
+    }
+    Ok(())
+}
+
+/// Refuses a user-scope MCP file when it holds any `agentscm` entry during `--checkout-only` setup.
+fn check_user_mcp_for_checkout_setup(
+    agent: Agent,
+    home: &Path,
+    codex_home: &Path,
+    copilot_home: &Path,
+) -> Result<()> {
+    let Some(path) = user_mcp_path(agent, home, Some(codex_home), Some(copilot_home)) else {
+        return Ok(());
+    };
+    let Some(text) = read(&path)?.filter(|t| !t.trim().is_empty()) else {
+        return Ok(());
+    };
+    let has_entry = if path.extension().and_then(|e| e.to_str()) == Some("toml") {
+        text.parse::<toml_edit::DocumentMut>()
+            .map_err(|_| {
+                invalid(&format!(
+                    "{} is not valid TOML; review it before setup",
+                    path.display()
+                ))
+            })?
+            .get("mcp_servers")
+            .and_then(|s| s.get("agentscm"))
+            .is_some()
+    } else {
+        let value: Value = serde_json::from_str(&text).map_err(|_| {
+            invalid(&format!(
+                "{}: native configuration is not strict JSON; review it before setup",
+                path.display()
+            ))
+        })?;
+        user_form(agent, &path)
+            .mcp_keys
+            .iter()
+            .any(|k| value[*k].get("agentscm").is_some())
+    };
+    if has_entry {
+        return Err(invalid(&format!(
+            "{} already has an `agentscm` MCP entry, so a checkout-only setup would run it twice; remove only that entry or rerun without --checkout-only",
+            path.display()
+        )));
+    }
+    Ok(())
+}
+
 fn check_other_hooks(agent: Agent, root: &Path, scope: Scope) -> Result<()> {
+    let home = home()?;
+    let codex_dir = codex_home()?;
+    let copilot_dir = copilot_home()?;
+    check_other_hooks_in(agent, root, scope, &home, &codex_dir, &copilot_dir)
+}
+
+pub(crate) fn check_other_hooks_in(
+    agent: Agent,
+    root: &Path,
+    scope: Scope,
+    home: &Path,
+    codex_dir: &Path,
+    copilot_home: &Path,
+) -> Result<()> {
     if let Some(table) = agent.table() {
         if scope == Scope::Checkout {
             return Err(checkout_only_refused(agent));
         }
         return check_table_hooks(table, &folder(table)?);
     }
-    if scope == Scope::Checkout && agent != Agent::Claude && user_scope_installed(agent, root) {
-        return Err(invalid(&format!(
-            "AgentSCM is installed for {} in all your projects, so a checkout-only setup would run its hooks twice; rerun without --checkout-only",
-            agent.name()
-        )));
+    if scope == Scope::Checkout && agent != Agent::Claude {
+        if user_scope_installed_in(agent, home, codex_dir, copilot_home) {
+            return Err(invalid(&format!(
+                "AgentSCM is installed for {} in all your projects, so a checkout-only setup would run its hooks twice; rerun without --checkout-only",
+                agent.name()
+            )));
+        }
+        check_user_mcp_for_checkout_setup(agent, home, codex_dir, copilot_home)?;
     }
-    if agent == Agent::Copilot
-        && let Some(text) = read(&local_path(root, ".mcp.json")?)?
-        && !text.trim().is_empty()
-    {
-        let value: Value = serde_json::from_str(&text).map_err(|_| {
-            invalid("workspace MCP configuration is not strict JSON; review it before setup")
-        })?;
-        if let Some(existing) = value["mcpServers"].get("agentscm") {
-            // Copilot loads both this Claude-compatible file and .github/mcp.json.
-            check_mcp_entry(existing, &mcp_args(root)?).map_err(|error| {
-                invalid(&format!(
-                    ".mcp.json: {error}{}",
-                    team_note(root, ".mcp.json")
-                ))
-            })?;
+    if agent == Agent::Copilot {
+        // Copilot loads both this Claude-compatible file and .github/mcp.json.
+        check_checkout_mcp_file(root, ".mcp.json", "mcpServers")?;
+    }
+    let user = scope == Scope::User;
+    if user {
+        match agent {
+            Agent::Codex => {
+                let path = local_path(root, ".codex/config.toml")?;
+                if let Some(text) = read(&path)?.filter(|t| !t.trim().is_empty()) {
+                    codex_block(
+                        &text,
+                        &path.display().to_string(),
+                        &user_mcp_args(Agent::Codex),
+                        Path::new("/agentscm"),
+                    )
+                    .map_err(|e| {
+                        invalid(&format!("{e}{}", team_note(root, ".codex/config.toml")))
+                    })?;
+                }
+            }
+            Agent::Cursor => check_checkout_mcp_file(root, ".cursor/mcp.json", "mcpServers")?,
+            Agent::Gemini => check_checkout_mcp_file(root, ".gemini/settings.json", "mcpServers")?,
+            Agent::Copilot => {
+                for (rel, key) in [
+                    (".github/mcp.json", "mcpServers"),
+                    (".vscode/mcp.json", "servers"),
+                ] {
+                    check_checkout_mcp_file(root, rel, key)?;
+                }
+            }
+            _ => {}
         }
     }
-    let home = home()?;
-    let user = scope == Scope::User;
     // The other scope's file: ours there is a duplicate, unless a user-scope setup is about to
     // take this checkout's copy out.
     let other = |checkout: &str, user_file: PathBuf| {
@@ -1099,7 +1204,6 @@ fn check_other_hooks(agent: Agent, root: &Path, scope: Scope) -> Result<()> {
             home.join(".gemini/settings.json"),
         )],
         Agent::Copilot => {
-            let copilot_home = copilot_home()?;
             let mut paths = vec![
                 root.join(".claude/settings.json"),
                 root.join(".claude/settings.local.json"),
@@ -1417,11 +1521,10 @@ pub(crate) fn user_scope_installed(agent: Agent, root: &Path) -> bool {
     if agent == Agent::Claude {
         return crate::client_plugin::claude_plugin_installed(root);
     }
-    let Ok(Some(path)) = user_files(agent).map(|files| files.into_iter().next()) else {
+    let (Ok(h), Ok(codex), Ok(copilot)) = (home(), codex_home(), copilot_home()) else {
         return false;
     };
-    let form = user_form(agent, &path);
-    matches!(read(&path), Ok(Some(text)) if matches!(without_setup(&path.to_string_lossy(), &text, &user_mcp_args(agent), form), Ok(Some(_))))
+    user_scope_installed_in(agent, &h, &codex, &copilot)
 }
 
 pub(crate) fn preflight(agent: Agent, root: &Path, program: &Path, scope: Scope) -> Result<()> {
@@ -3267,3 +3370,199 @@ mod tests {
         );
     }
 }
+
+/// Extracts the first shell token from a command string produced by `shell_quote`.
+pub(crate) fn shell_unquote_first(command: &str) -> Option<String> {
+    let trimmed = command.trim_start();
+    let Some(rest) = trimmed.strip_prefix('\'') else {
+        let token = trimmed.split_whitespace().next()?;
+        return (!token.is_empty()).then(|| token.to_owned());
+    };
+    let (mut out, mut chars) = (String::new(), rest.chars().peekable());
+    while let Some(c) = chars.next() {
+        if c == '\'' {
+            let mut look = chars.clone();
+            if look.next() == Some('\\') && look.next() == Some('\'') && look.next() == Some('\'') {
+                chars.nth(2);
+                out.push('\'');
+                continue;
+            }
+            return (!out.is_empty()).then_some(out);
+        }
+        out.push(c);
+    }
+    None
+}
+
+/// True when `path` is a regular executable file on disk.
+fn is_executable_file(path: &Path) -> bool {
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::metadata(path).is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
+}
+
+fn mcp_command_for(agent: Agent, path: &Path, keys: &[&str]) -> Option<PathBuf> {
+    let text = read(path).ok().flatten()?;
+    if path.extension().and_then(|e| e.to_str()) == Some("toml") {
+        return text
+            .parse::<toml_edit::DocumentMut>()
+            .ok()?
+            .get("mcp_servers")?
+            .get("agentscm")?
+            .get("command")?
+            .as_str()
+            .map(PathBuf::from);
+    }
+    let value: Value = serde_json::from_str(&text).ok()?;
+    let keys = if keys.is_empty() {
+        user_form(agent, path).mcp_keys
+    } else {
+        keys
+    };
+    keys.iter()
+        .find_map(|k| value[*k]["agentscm"]["command"].as_str())
+        .map(PathBuf::from)
+}
+
+fn user_mcp_path(
+    agent: Agent,
+    home: &Path,
+    codex_dir: Option<&Path>,
+    copilot_dir: Option<&Path>,
+) -> Option<PathBuf> {
+    match agent.table() {
+        Some(t) => Some(t.folder(home, |n| std::env::var_os(n)).join(t.mcp_file)),
+        None => match agent {
+            Agent::Codex => Some(codex_dir.map_or_else(
+                || home.join(".codex/config.toml"),
+                |d| d.join("config.toml"),
+            )),
+            Agent::Cursor => Some(home.join(".cursor/mcp.json")),
+            Agent::Gemini => Some(home.join(".gemini/settings.json")),
+            Agent::Copilot => Some(copilot_dir.map_or_else(
+                || home.join(".copilot/mcp-config.json"),
+                |d| d.join("mcp-config.json"),
+            )),
+            _ => None,
+        },
+    }
+}
+
+fn user_scope_installed_in(
+    agent: Agent,
+    home: &Path,
+    codex_dir: &Path,
+    copilot_dir: &Path,
+) -> bool {
+    let Some(path) = user_mcp_path(agent, home, Some(codex_dir), Some(copilot_dir)) else {
+        return false;
+    };
+    let form = user_form(agent, &path);
+    matches!(read(&path), Ok(Some(text)) if matches!(without_setup(&path.to_string_lossy(), &text, &user_mcp_args(agent), form), Ok(Some(_))))
+}
+
+/// Returns human-readable diagnostics for missing/non-executable helper binaries and stale plugin bundles.
+/// `dirs` is `[home, config, claude_dir, codex_dir, copilot_dir]`.
+pub(crate) fn helper_diagnostics_in(
+    agent: Agent,
+    root: &Path,
+    dirs: [Option<&Path>; 5],
+) -> Vec<String> {
+    let [home, config, claude_dir, codex_dir, copilot_dir] = dirs;
+    let (mut programs, mut issues) = (Vec::new(), Vec::new());
+    match agent {
+        Agent::Claude => {
+            if let Some(dir) = claude_dir {
+                match crate::client_plugin::claude_plugin_wired_program_in(dir, config) {
+                    Ok(Some(pair)) => programs.push(pair),
+                    Ok(None) => {}
+                    Err(err) => issues.push(err.to_string()),
+                }
+            }
+        }
+        Agent::Codex => {
+            for path in codex_dir
+                .map(|dir| dir.join("config.toml"))
+                .into_iter()
+                .chain(local_path(root, ".codex/config.toml").ok())
+            {
+                if let Some(prog) = mcp_command_for(agent, &path, &[]) {
+                    programs.push((path, prog));
+                }
+            }
+            if let Some(pair) = config.and_then(crate::client_plugin::codex_plugin_wired_program) {
+                programs.push(pair);
+            }
+        }
+        _ => {
+            if let Some(mcp_path) =
+                home.and_then(|h| user_mcp_path(agent, h, codex_dir, copilot_dir))
+                && let Some(prog) = mcp_command_for(agent, &mcp_path, &[])
+            {
+                programs.push((mcp_path, prog));
+            }
+            for path in written_files(agent)
+                .iter()
+                .filter(|r| r.ends_with(".json"))
+                .filter_map(|r| local_path(root, r).ok())
+            {
+                if let Some(prog) = mcp_command_for(agent, &path, FORM.mcp_keys) {
+                    programs.push((path, prog));
+                }
+            }
+        }
+    }
+    for (config_path, program) in programs {
+        let (shown, missing) = if program.components().count() == 1 {
+            match crate::quickstart::detect::which(&program.to_string_lossy()) {
+                Some(r) => (r, None),
+                None => (program, Some("was not found on PATH")),
+            }
+        } else {
+            let msg = (!program.exists()).then_some("does not exist on disk");
+            (program, msg)
+        };
+        if let Some(problem) =
+            missing.or_else(|| (!is_executable_file(&shown)).then_some("is not an executable file"))
+        {
+            let clean_prog = shown
+                .to_string_lossy()
+                .replace(char::is_control, "\u{FFFD}");
+            issues.push(format!(
+                "wired helper binary {clean_prog} (in {}) {problem}; reinstall or run `agentscm client setup --agent {}`",
+                config_path.display(),
+                agent.name()
+            ));
+        }
+    }
+    if agent == Agent::Claude
+        && claude_dir.and_then(crate::client_plugin::claude_plugin_is_older_in) == Some(true)
+    {
+        issues.push(format!("Claude Code plugin bundle is older than agentscm {}; run `agentscm client setup --agent claude` to refresh it", env!("CARGO_PKG_VERSION")));
+    }
+    if agent == Agent::Codex
+        && config.and_then(crate::client_plugin::codex_plugin_is_older_in) == Some(true)
+    {
+        issues.push(format!("Codex plugin bundle is older than agentscm {}; run `agentscm client setup --agent codex` to refresh it", env!("CARGO_PKG_VERSION")));
+    }
+    issues
+}
+
+pub(crate) fn helper_diagnostics(agent: Agent, root: &Path) -> Vec<String> {
+    helper_diagnostics_in(
+        agent,
+        root,
+        [
+            std::env::var_os("HOME").map(PathBuf::from).as_deref(),
+            crate::hub_cli::config_dir().ok().as_deref(),
+            crate::client_plugin::claude_config_dir(root)
+                .ok()
+                .as_deref(),
+            codex_home().ok().as_deref(),
+            copilot_home().ok().as_deref(),
+        ],
+    )
+}
+
+#[cfg(test)]
+#[path = "client_setup_migration_test.rs"]
+mod migration_test;

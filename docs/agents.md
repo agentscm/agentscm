@@ -28,7 +28,7 @@ An edit that resolves a Git conflict is not checked. When a merge, rebase, cherr
 ## What each agent gets
 
 What one session of each agent gets once `agentscm client setup` has wired it, the host has
-loaded the hooks and the Hub answers. The first ten rows are the agents `client setup` wires;
+loaded the hooks and the Hub answers. The first eleven rows are the agents `client setup` wires;
 the last is any client that has only the Hub's MCP server.
 
 | Agent | Rules at session start | Edit check | An edit can be refused | Session end reported | Waiting for you reported | Subagents under the parent's session | Messages from the Hub |
@@ -64,8 +64,8 @@ What the columns mean:
   `EDIT_UNLINKED`, or a checkout conflict. Where it cannot, the same text arrives
   as a note. Another agent's live or stale hold ([warn once](hub.md#warn-once)) and a waiter's
   pending coordination request are always delivered as non-blocking notes and never refuse an edit.
-- **Session end reported.** Setup installs a session-end hook for all nine wired agents
-  (`SessionEnd`; `sessionEnd` for Cursor and Copilot). When it runs, the Hub releases the
+- **Session end reported.** Setup installs a session-end hook for ten of the eleven wired agents
+  (`SessionEnd`; `sessionEnd` for Cursor and Copilot; Antigravity has no session-end event). When it runs, the Hub releases the
   session's file intents. It records the session's Work as finished only when that Work's pull
   request merged (below). Active Work stays active: some clients end the session after every turn,
   so the end may be only the gap between two turns. Explicit `agentscm_done` pauses active Work and
@@ -151,6 +151,13 @@ less than fully:
   not reported.
 
 ## Support tiers
+
+| Participation path | What it needs | What it provides |
+|---|---|---|
+| **PR reviewer** | Nothing (browser on GitHub) | Hub commit statuses and compact PR summary comments (experimental, GitHub-only; [hub local validation](advanced/hub-local-validation.md), [local validation](advanced/local-validation.md)). |
+| **Zero-binary remote MCP** | `POST /mcp` with OAuth 2.1 (or Hub UI Bearer token) and `?repo=owner/name` / `X-AgentSCM-Repo` | Advisory MCP coordination tools only; no local edit hooks. |
+| **Guided local hooks** | `npx agentscm` / `agentscm client setup` | Local helper, native hooks/plugins, local MCP proxy, pre-edit overlap notes, and `WORK_UNDECLARED`/`EDIT_UNLINKED` guardrails. |
+| **Trusted check runner** | `agentscm local-validation` (Unix) | Canonical signed PR check runner (experimental, GitHub-only: `run` / `submit`, [hub local validation](advanced/hub-local-validation.md), [local validation](advanced/local-validation.md); `local-ci device` is experimental/unconsumed). |
 
 | Tier | Agents | How |
 | --- | --- | --- |
@@ -487,7 +494,7 @@ An agent token belongs to one repository, and every other coordination read is a
 
 These are not generated and not tested here. The shape is always the same:
 
-1. Add `https://<hub>/mcp` as a remote (streamable HTTP) MCP server with the header `Authorization: Bearer <agent token>`. Where the agent's config supports it, read the token from an environment variable instead of writing it into a checked-in file.
+1. Add `https://<hub>/mcp?repo=owner/name` as a remote (streamable HTTP) MCP server (`POST /mcp`). Authenticate with **OAuth 2.1** (primary for OAuth-capable clients) or a scoped Hub UI token via `Authorization: Bearer <agent token>` (prefer an environment variable over writing a token into a checked-in file), and route repositories with `?repo=owner/name` or `X-AgentSCM-Repo: owner/name`. If you later switch to `agentscm client setup`, remove this remote `agentscm` entry first (`client setup` refuses duplicate `agentscm` entries with the exact file path).
 2. Make sure the agent reads `AGENTS.md` (or paste the snippet from it into the agent's own instructions file).
 3. If the agent can run a command before edits and wants a JSON answer, `agentscm hook generic` accepts `{"agent", "session", "event", "tool", "paths", "task"}` on standard input. `{"event": "waiting", "reason": "permission"|"question"|"idle"}` reports that the session waits for its person (see [Waiting for you in its session](#waiting-for-you-in-its-session)).
 

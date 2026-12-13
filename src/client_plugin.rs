@@ -700,38 +700,158 @@ fn read_bounded_no_symlink(base: &Path, parts: &[&str], max_bytes: usize) -> Opt
     Some(bytes)
 }
 
-pub(crate) fn active_codex_hooks_sha256_in(config: &Path) -> Option<String> {
+/// Reads a file from the active plugin directory inside `config/agentscm/<market>` without
+/// following symlinks on any path component from `config` down.
+fn read_marketplace_file(
+    config: &Path,
+    market: &str,
+    file_parts: &[&str],
+    require_versioned: bool,
+    max_bytes: usize,
+) -> Option<(PathBuf, Vec<u8>)> {
     let marketplace_bytes = read_bounded_no_symlink(
         config,
-        &[
-            "agentscm",
-            "codex-marketplace",
-            ".claude-plugin",
-            "marketplace.json",
-        ],
+        &["agentscm", market, ".claude-plugin", "marketplace.json"],
         16 * 1024,
     )?;
     let value: Value = serde_json::from_slice(&marketplace_bytes).ok()?;
-    let source = value["plugins"][0]["source"].as_str()?;
-    let digest = source
-        .strip_prefix("./versions/")
-        .and_then(|rest| rest.strip_suffix("/agentscm"))
-        .filter(|d| {
-            d.len() == 64
-                && d.bytes()
-                    .all(|b| b.is_ascii_digit() || matches!(b, b'a'..=b'f'))
-        })?;
-    let hooks_bytes = read_bounded_no_symlink(
+    let rel = value["plugins"][0]["source"].as_str()?.strip_prefix("./")?;
+    let mut parts = vec!["agentscm", market];
+    if rel == "agentscm" && !require_versioned {
+        parts.push("agentscm");
+    } else {
+        let digest = rel
+            .strip_prefix("versions/")
+            .and_then(|rest| rest.strip_suffix("/agentscm"))
+            .filter(|d| {
+                d.len() == 64
+                    && d.bytes()
+                        .all(|b| b.is_ascii_digit() || matches!(b, b'a'..=b'f'))
+            })?;
+        parts.extend(["versions", digest, "agentscm"]);
+    }
+    parts.extend_from_slice(file_parts);
+    let bytes = read_bounded_no_symlink(config, &parts, max_bytes)?;
+    let full_path = parts
+        .iter()
+        .fold(config.to_path_buf(), |p, part| p.join(part));
+    Some((full_path, bytes))
+}
+
+fn is_older_version(installed: &str) -> Option<bool> {
+    let installed = semver::Version::parse(installed).ok()?;
+    let running = semver::Version::parse(env!("CARGO_PKG_VERSION")).ok()?;
+    Some(installed.cmp_precedence(&running).is_lt())
+}
+
+/// True when the Codex plugin bundle under `config` is strictly older than the running binary.
+pub(crate) fn codex_plugin_is_older_in(config: &Path) -> Option<bool> {
+    let (_, bytes) = read_marketplace_file(
         config,
-        &[
-            "agentscm",
-            "codex-marketplace",
-            "versions",
-            digest,
-            "agentscm",
-            "hooks",
-            "hooks.json",
-        ],
+        "codex-marketplace",
+        &[".codex-plugin", "plugin.json"],
+        false,
+        64 * 1024,
+    )?;
+    is_older_version(serde_json::from_slice::<Value>(&bytes).ok()?["version"].as_str()?)
+}
+
+/// Returns `(source_file, program_path)` wired in the active Codex plugin bundle under `config`.
+pub(crate) fn codex_plugin_wired_program(config: &Path) -> Option<(PathBuf, PathBuf)> {
+    let (path, bytes) = read_marketplace_file(
+        config,
+        "codex-marketplace",
+        &["hooks", "hooks.json"],
+        false,
+        64 * 1024,
+    )?;
+    let value: Value = serde_json::from_slice(&bytes).ok()?;
+    let cmd = value["hooks"]["SessionStart"][0]["hooks"][0]["command"].as_str()?;
+    let prog = crate::client_setup::shell_unquote_first(cmd)?;
+    Some((path, PathBuf::from(prog)))
+}
+
+/// Reads a regular, non-symlink file up to `max_bytes`; returns `Ok(None)` when missing.
+fn read_regular_no_symlink(path: &Path, max_bytes: u64) -> Result<Option<Vec<u8>>> {
+    use std::{io::Read, os::unix::fs::OpenOptionsExt};
+    let file = match std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(path)
+    {
+        Ok(f) => f,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e.into()),
+    };
+    if !file.metadata()?.is_file() || file.metadata()?.len() > max_bytes {
+        return Err(invalid(&format!(
+            "{} is not a bounded regular file; inspect it before continuing",
+            path.display()
+        )));
+    }
+    let mut bytes = Vec::new();
+    file.take(max_bytes + 1).read_to_end(&mut bytes)?;
+    (bytes.len() as u64 <= max_bytes)
+        .then_some(Some(bytes))
+        .ok_or_else(|| {
+            invalid(&format!(
+                "{} exceeds the maximum inspected size; inspect it before continuing",
+                path.display()
+            ))
+        })
+}
+
+/// Returns `(source_file, program_path)` wired in the installed Claude Code plugin bundle.
+pub(crate) fn claude_plugin_wired_program_in(
+    claude_dir: &Path,
+    config: Option<&Path>,
+) -> Result<Option<(PathBuf, PathBuf)>> {
+    const MAX_MCP_BYTES: u64 = 64 * 1024;
+    if let Some(entry) = read_claude_installed_entry(claude_dir)
+        && let Some(install_path) = entry["installPath"].as_str()
+    {
+        let mcp_path = PathBuf::from(install_path).join(".mcp.json");
+        let Some(mcp_bytes) = read_regular_no_symlink(&mcp_path, MAX_MCP_BYTES)? else {
+            return Err(invalid(&format!(
+                "Claude Code plugin cache at {} is missing; run `agentscm client setup --agent claude` to repair it",
+                mcp_path.display()
+            )));
+        };
+        let mcp: Value = serde_json::from_slice(&mcp_bytes).map_err(|_| {
+            invalid(&format!(
+                "{} is not valid JSON; run `agentscm client setup --agent claude` to repair it",
+                mcp_path.display()
+            ))
+        })?;
+        return Ok(mcp["mcpServers"]["agentscm"]["command"]
+            .as_str()
+            .map(|c| (mcp_path, PathBuf::from(c))));
+    }
+    let Some((path, bytes)) = config.and_then(|c| {
+        read_marketplace_file(
+            c,
+            "claude-marketplace",
+            &[".mcp.json"],
+            false,
+            MAX_MCP_BYTES as usize,
+        )
+    }) else {
+        return Ok(None);
+    };
+    let Ok(mcp) = serde_json::from_slice::<Value>(&bytes) else {
+        return Ok(None);
+    };
+    Ok(mcp["mcpServers"]["agentscm"]["command"]
+        .as_str()
+        .map(|c| (path, PathBuf::from(c))))
+}
+
+pub(crate) fn active_codex_hooks_sha256_in(config: &Path) -> Option<String> {
+    let (_, hooks_bytes) = read_marketplace_file(
+        config,
+        "codex-marketplace",
+        &["hooks", "hooks.json"],
+        true,
         64 * 1024,
     )?;
     Some(crate::quickstart::manifest::sha_hex(&hooks_bytes))
@@ -886,55 +1006,37 @@ pub(crate) fn claude_config_dir(root: &Path) -> Result<PathBuf> {
     })
 }
 
-fn read_claude_installed_plugin_version(root: &Path) -> Option<String> {
-    use std::io::Read;
-    use std::os::unix::fs::OpenOptionsExt;
-
-    const MAX_REGISTRY_BYTES: u64 = 1024 * 1024;
-    let registry = claude_config_dir(root)
-        .ok()?
-        .join("plugins/installed_plugins.json");
-    let file = std::fs::OpenOptions::new()
-        .read(true)
-        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
-        .open(registry)
-        .ok()?;
-    let metadata = file.metadata().ok()?;
-    if !metadata.is_file() || metadata.len() > MAX_REGISTRY_BYTES {
-        return None;
-    }
-    let mut bytes = Vec::new();
-    file.take(MAX_REGISTRY_BYTES + 1)
-        .read_to_end(&mut bytes)
-        .ok()?;
-    if bytes.len() as u64 > MAX_REGISTRY_BYTES {
-        return None;
-    }
+fn read_claude_installed_entry(claude_dir: &Path) -> Option<Value> {
+    let bytes = read_regular_no_symlink(
+        &claude_dir.join("plugins/installed_plugins.json"),
+        1024 * 1024,
+    )
+    .ok()
+    .flatten()?;
     let registry: Value = serde_json::from_slice(&bytes).ok()?;
-    if registry["version"] != 2 {
-        return None;
-    }
-    let [installed] = registry["plugins"][CLAUDE_PLUGIN_ID].as_array()?.as_slice() else {
+    let [installed] = (registry["version"] == 2)
+        .then(|| registry["plugins"][CLAUDE_PLUGIN_ID].as_array())??
+        .as_slice()
+    else {
         return None;
     };
-    if installed["scope"] != "user" {
-        return None;
-    }
-    installed["version"].as_str().map(str::to_owned)
+    (installed["scope"] == "user").then(|| installed.clone())
 }
 
 /// Whether our user-scope Claude Code plugin appears in `installed_plugins.json`.
 pub(crate) fn claude_plugin_registered_in_file(root: &Path) -> bool {
-    read_claude_installed_plugin_version(root).is_some()
+    claude_config_dir(root)
+        .ok()
+        .and_then(|d| read_claude_installed_entry(&d))
+        .is_some()
 }
 
-/// The installed Claude bundle's release is strictly older than the executing binary's release.
-/// An absent or unfamiliar registry does not establish which bundle is installed.
+pub(crate) fn claude_plugin_is_older_in(claude_dir: &Path) -> Option<bool> {
+    is_older_version(read_claude_installed_entry(claude_dir)?["version"].as_str()?)
+}
+
 pub(crate) fn claude_plugin_is_older(root: &Path) -> Option<bool> {
-    let installed = read_claude_installed_plugin_version(root)?;
-    let installed = semver::Version::parse(&installed).ok()?;
-    let running = semver::Version::parse(env!("CARGO_PKG_VERSION")).ok()?;
-    Some(installed.cmp_precedence(&running).is_lt())
+    claude_plugin_is_older_in(&claude_config_dir(root).ok()?)
 }
 
 fn check_existing_claude_hooks(root: &Path) -> Result<()> {
@@ -1299,8 +1401,51 @@ pub(crate) fn preflight_for_root(root: &Path) -> Result<()> {
     check_installed_plugins()
 }
 
+pub(crate) fn check_existing_claude_mcp_in(root: &Path, home: Option<&Path>) -> Result<()> {
+    if let Some(home) = home {
+        let claude_json = home.join(".claude.json");
+        if let Some(bytes) = read_regular_no_symlink(&claude_json, 8 * 1024 * 1024)?
+            && !bytes.iter().all(u8::is_ascii_whitespace)
+        {
+            let value: Value = serde_json::from_slice(&bytes).map_err(|_| {
+                invalid(&format!(
+                    "{}: configuration is not strict JSON; review it before setup",
+                    claude_json.display()
+                ))
+            })?;
+            let project_entry = value["projects"].as_object().and_then(|projects| {
+                projects
+                    .iter()
+                    .find(|(_, proj)| proj["mcpServers"].get("agentscm").is_some())
+                    .map(|(proj_path, _)| proj_path.as_str())
+            });
+            if value["mcpServers"].get("agentscm").is_some() || project_entry.is_some() {
+                let scope_note = project_entry
+                    .map(|p| format!(" (for project {p})"))
+                    .unwrap_or_default();
+                return Err(invalid(&format!(
+                    "{} already has an `agentscm` MCP server entry{scope_note} that would duplicate the Claude Code plugin; remove it with `claude mcp remove agentscm` (or remove the `agentscm` entry from {}) before rerunning client setup",
+                    claude_json.display(),
+                    claude_json.display()
+                )));
+            }
+        }
+    }
+    if home.is_some_and(|h| h == root) {
+        return Ok(());
+    }
+    let canon_root = std::fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
+    crate::client_setup::check_checkout_mcp_file(&canon_root, ".mcp.json", "mcpServers")
+}
+
+fn check_existing_claude_mcp(root: &Path) -> Result<()> {
+    let home = std::env::var_os("HOME").map(PathBuf::from);
+    check_existing_claude_mcp_in(root, home.as_deref())
+}
+
 pub(crate) fn preflight_claude_for_root(root: &Path) -> Result<()> {
     check_existing_claude_hooks(root)?;
+    check_existing_claude_mcp(root)?;
     check_installed_claude_plugins(root)
 }
 

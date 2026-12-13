@@ -29,6 +29,38 @@ gives you enough of a role, sign-in itself is refused (`not_allowed`) with the s
 This candidate setup runs on macOS and Linux with local coding-agent clients. It does not configure
 Windows, hosted cloud agents or general browser and desktop chats.
 
+## Four ways to participate
+
+| Path | Who it is for | What to install | How it works |
+|---|---|---|---|
+| **PR reviewer** | Reviewers inspecting pull requests | Nothing | Read Hub commit statuses and the compact PR summary comment directly on GitHub (experimental, GitHub-only; [hub local validation](advanced/hub-local-validation.md), [local validation](advanced/local-validation.md)). |
+| **Zero-binary remote MCP** | Teammates or cloud clients without a local binary | Nothing | Connect directly to `POST /mcp` on the Hub (see [below](#zero-binary-remote-mcp)). Advice only; no local edit hooks. |
+| **Guided local hooks** | Developers authoring locally with supported agents | `npx agentscm --hub-url ...` | Installs the local helper, native hooks/plugins, and local MCP proxy ([Join with one command](#join-with-one-command)). |
+| **Trusted check runner** | Unix machines running and signing PR checks | `agentscm local-validation` | Canonical path (experimental, GitHub-only): `local-validation run` / `submit` ([hub local validation](advanced/hub-local-validation.md), [local validation](advanced/local-validation.md)); `local-ci device` ([local-ci devices](advanced/local-ci-devices.md)) is experimental/unconsumed. |
+
+## Zero-binary remote MCP
+
+If you cannot or do not want to install the local binary yet, connect any MCP-capable client
+directly to the Hub's remote endpoint at `https://<hub>/mcp` (`POST /mcp`):
+
+- **Authentication:** Use the Hub's **OAuth 2.1** discovery flow as the primary method for MCP
+  clients that support OAuth. For clients that only take a static header, mint a scoped token in the
+  Hub UI (**More → Repositories and access**) and send `Authorization: Bearer <token>` (prefer an environment
+  variable over writing a token into a checked-in file).
+- **Repository routing:** Pass `?repo=owner/name` on the `POST /mcp` URL or set the
+  `X-AgentSCM-Repo: owner/name` header (add `?tools=core` or `?tools=all` if needed).
+- **Zero-binary HTTP hooks:** For hosts that support HTTP hooks without a local binary, generate the
+  hook configuration from any machine with Node/CLI via
+  `npx agentscm cloud hook-snippet --hub https://<hub> --repo owner/name` (or
+  `agentscm cloud init --print-http-hook`).
+- **Switching to guided local hooks later:** Before running `npx agentscm` or
+  `agentscm client setup` on a host where you previously added a remote `agentscm` MCP entry,
+  remove that remote entry first (for example `claude mcp remove agentscm`, or remove `agentscm`
+  from `~/.claude.json`, `.mcp.json`, `.codex/config.toml`, `.cursor/mcp.json`, or
+  `.vscode/mcp.json`). `client setup` refuses preflight with the exact file path if a remote
+  `agentscm` entry is still present so you never end up with duplicate MCP servers. After
+  switching, run `agentscm client doctor` to verify the helper binary and plugin bundle.
+
 ## Join with one command
 
 From the repository clone, run:
@@ -188,9 +220,9 @@ Rules for the whole task:
 What the prompt relies on, checked against the help output of `agentscm client setup`,
 `agentscm client status` and `agentscm client check`:
 
-- `client setup` takes `--agent` (one of `claude`, `codex`, `cursor`, `copilot`, `gemini`),
-  `--hub` and `--root`. It is safe to run again: it reuses a current connection for the same
-  clone and Hub.
+- `client setup` takes `--agent` (any of the 11 wired agents: `claude`, `codex`, `cursor`,
+  `copilot`, `gemini`, `droid`, `qwen`, `junie`, `crush`, `grok`, `antigravity`), `--hub` and
+  `--root`. It is safe to run again: it reuses a current connection for the same clone and Hub.
 - Run without a terminal, as an agent runs it, `client setup` reports shared instruction files
   that are missing or outdated and changes none of them.
 - `client status --check` asks the Hub and prints one block for every connected checkout on this
@@ -205,8 +237,9 @@ What the prompt relies on, checked against the help output of `agentscm client s
   even when this computer is signed in to several.
 - The edit in step 6 must use the agent's own file-edit tool: a shell write runs no edit hook.
   Cursor's hook reports the edit just after it is made.
-- A client with no hooks (anything but the nine agents above) cannot pass step 6. Connect it
-  with the [recipe](agents.md#recipes-for-other-agents) instead; it gets advice over MCP only.
+- A client with no hooks (anything outside the eleven wired agents above) cannot pass step 6.
+  Connect it with the [recipe](agents.md#recipes-for-other-agents) instead; it gets advice over
+  MCP only.
 
 ## Stay signed in
 

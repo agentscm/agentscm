@@ -8,7 +8,8 @@ title: "Install"
 
 One command sets up this computer, once, for all your projects. It runs a coordination Hub for you
 and your agents, signs you in, and connects every coding agent it finds: Claude Code, Codex,
-Cursor, GitHub Copilot, Gemini CLI, Factory Droid, Qwen Code, Junie CLI, Crush and Grok Build's terminal app. It writes nothing to your repositories.
+Cursor, GitHub Copilot, Gemini CLI, Factory Droid, Qwen Code, Junie CLI, Crush, Grok Build's
+terminal app and Antigravity. It writes nothing to your repositories.
 
 ```sh
 npx agentscm
@@ -17,6 +18,15 @@ npx agentscm
 You need macOS or Linux, Node.js 18 or newer, and Git. On [Windows](#windows) the CLI runs but does
 not set up agents yet. Want to look first? [See it in action](scripted-demo.md): one command, no
 account and nothing to set up.
+
+## Choose your path
+
+| Path | Who it is for | What to install | How it works |
+|---|---|---|---|
+| **PR reviewer** | Reviewers and maintainers inspecting pull requests | Nothing (zero-install) | Read the Hub's commit statuses and compact summary comment directly on the GitHub PR (experimental, GitHub-only; [hub local validation](advanced/hub-local-validation.md), [local validation](advanced/local-validation.md)). |
+| **Zero-binary remote MCP** | Teammates or cloud clients without a local helper | Nothing (zero-binary) | Point the MCP client at `POST /mcp` on the Hub with OAuth 2.1 (or a Hub UI Bearer token fallback) and `?repo=owner/name`. Advice only; see [member onboarding](team-member-onboarding.md#zero-binary-remote-mcp). |
+| **Guided local hooks** | Developers authoring locally with supported agents | `npx agentscm` / `agentscm client setup` | Installs the local helper, native hooks/plugins, and local MCP proxy for automatic pre-edit overlap notes and guardrails. |
+| **Trusted check runner** | Unix machines running and signing local PR checks | `agentscm local-validation` | Canonical path (experimental, GitHub-only): `agentscm local-validation run` / `submit` signs and posts check attestations ([hub local validation](advanced/hub-local-validation.md), [local validation](advanced/local-validation.md)); `local-ci device` ([local-ci devices](advanced/local-ci-devices.md)) is experimental/unconsumed. |
 
 ## Let your coding agent set it up
 

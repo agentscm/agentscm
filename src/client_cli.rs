@@ -413,6 +413,19 @@ async fn status(args: StatusArgs) -> Result<()> {
         return Ok(());
     }
     println!("Native resident: {}", serde_json::to_string(&resident)?);
+    if let Some(proxies) = resident["stale_mcp_proxies"].as_array() {
+        let current_ver = resident["installed_version"]
+            .as_str()
+            .unwrap_or(env!("CARGO_PKG_VERSION"));
+        for proxy in proxies {
+            let pid = proxy["pid"].as_u64().unwrap_or(0);
+            let version = proxy["running_version"].as_str().unwrap_or("unknown");
+            println!(
+                "  stale MCP proxy: {}; restart that agent session to use the current binary",
+                format_stale_proxy(pid, proxy["session"].as_str(), version, current_ver)
+            );
+        }
+    }
     println!(
         "Native cooperation: {}",
         serde_json::to_string(&cooperation)?
@@ -452,6 +465,9 @@ async fn status(args: StatusArgs) -> Result<()> {
         );
         if !connection.agents.is_empty() {
             println!("  configured agents: {}", connection.agents.join(", "));
+        }
+        for issue in &connection.helper_issues {
+            println!("  helper: {issue}");
         }
         for activity in connection.recent_participation {
             println!(
@@ -2054,6 +2070,14 @@ fn session_lines(reply: &Value) -> Vec<String> {
         .collect()
 }
 
+fn format_stale_proxy(pid: u64, session: Option<&str>, running: &str, current: &str) -> String {
+    let session_note = session
+        .filter(|s| !s.is_empty() && s.len() <= 128 && !s.chars().any(char::is_control))
+        .map(|s| format!(" (session {s})"))
+        .unwrap_or_default();
+    format!("pid {pid}{session_note} is running agentscm {running} (current is {current})")
+}
+
 async fn doctor(args: DoctorArgs) -> Result<()> {
     use agentscm::hub::onboarding::{Agent, Blocker, CLIENT_HEADER};
     let session = args
@@ -2177,7 +2201,40 @@ async fn doctor(args: DoctorArgs) -> Result<()> {
             stale.join("; ")
         ),
     }
-    if reply.as_array().is_some_and(Vec::is_empty) && matches!(checked, Some(Ok(_))) {
+    #[cfg(unix)]
+    let helper_issues = crate::client_setup::Agent::from_name(name)
+        .map(|setup_agent| crate::client_setup::helper_diagnostics(setup_agent, &root))
+        .unwrap_or_default();
+    #[cfg(not(unix))]
+    let helper_issues: Vec<String> = Vec::new();
+    for issue in &helper_issues {
+        println!("Helper needs attention: {issue}.");
+    }
+    if let (Some(home), Ok(config)) = (std::env::var_os("HOME"), crate::hub_cli::config_dir())
+        && let Some(installed) =
+            crate::client_service::installed_version_in(std::path::Path::new(&home))
+        && let Some(proxies) = crate::client_session::stale_mcp_proxies(
+            std::path::Path::new(&home),
+            &config,
+            &installed,
+        )
+    {
+        for proxy in proxies {
+            println!(
+                "Stale MCP proxy: {}; restart that agent session to pick up the current binary.",
+                format_stale_proxy(
+                    proxy.pid as u64,
+                    proxy.session.as_deref(),
+                    &proxy.running_version,
+                    &installed
+                )
+            );
+        }
+    }
+    if helper_issues.is_empty()
+        && reply.as_array().is_some_and(Vec::is_empty)
+        && matches!(checked, Some(Ok(_)))
+    {
         println!(
             "No {} session has reported to the Hub yet. That is expected when none is running; start one in this checkout to see it here.",
             name

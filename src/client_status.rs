@@ -55,6 +55,9 @@ pub(crate) struct ConnectionStatus {
     /// what the checkout is connected to now. Sharing can then only be turned off.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) capture_mismatch: Option<CaptureMismatch>,
+    /// Local helper binary or plugin bundle issues detected on disk for this checkout's agents.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(crate) helper_issues: Vec<String>,
 }
 
 /// Change capture is Unix-only, so only Unix code builds one.
@@ -466,6 +469,7 @@ fn unresolved_status(connection: Connection, now: i64) -> ConnectionStatus {
         recent_participation: Vec::new(),
         capture_mode,
         capture_mismatch,
+        helper_issues: Vec::new(),
     }
 }
 
@@ -502,6 +506,15 @@ async fn connection_status(connection: Connection, check: bool, now: i64) -> Con
         now,
     );
     let coverage = coverage(&hub_check, &recent_participation);
+    #[cfg(unix)]
+    let helper_issues = connection
+        .agents
+        .iter()
+        .filter_map(|name| crate::client_setup::Agent::from_name(name))
+        .flat_map(|agent| crate::client_setup::helper_diagnostics(agent, &connection.root))
+        .collect();
+    #[cfg(not(unix))]
+    let helper_issues = Vec::new();
     ConnectionStatus {
         root: connection.root,
         repository: connection.repo,
@@ -522,6 +535,7 @@ async fn connection_status(connection: Connection, check: bool, now: i64) -> Con
         recent_participation,
         capture_mode,
         capture_mismatch,
+        helper_issues,
     }
 }
 
