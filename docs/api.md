@@ -875,6 +875,7 @@ An incomplete catch-up continuation returns `catchup_continuation_incomplete`. S
 | `owner_wrong_forge` | 409 | no | `provide_field` |
 | `repository_renamed` | 409 | no | `inspect_work` |
 | `forge_permission_missing` | 403 | no | `ask_owner` |
+| `client_upgrade_required` | 426 | no | `update_client` |
 
 ## HTTP boundaries
 

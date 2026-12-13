@@ -482,33 +482,20 @@ async fn hook(
     );
     let mut delivered = None;
     let mut handoff = None;
-    let (mut outcome, mut failure) = match timeout_at(
-        deadline,
-        call.run(
-            &state,
-            token.clone(),
-            repo.clone(),
-            &parts.headers,
-            onboarding_epoch,
-            &mut delivered,
-        ),
-    )
-    .await
-    {
-        Ok(Ok(outcome)) => (outcome, None),
-        Ok(Err(error)) => (
-            Outcome {
-                text: error.hook_note(),
-                status: "unknown",
-                deny: None,
-                owner_notices: Vec::new(),
-                memory: None,
-            },
-            Some(error),
-        ),
-        Err(_) => {
-            let error = error_envelope::from_code(ErrorCode::Unavailable);
-            (
+    let version_refusal = if matches!(call.kind, Kind::Fail(_)) {
+        None
+    } else {
+        super::onboarding::check_client_version(&state, &parts.headers).err()
+    };
+    let (mut outcome, mut failure) = if let Some(refusal) = version_refusal {
+        match timeout_at(
+            deadline,
+            authenticate_with_mint(&state, token.clone(), repo.clone(), false),
+        )
+        .await
+        {
+            Ok(Ok(_principal)) => return Err(refusal),
+            Ok(Err(error)) => (
                 Outcome {
                     text: error.hook_note(),
                     status: "unknown",
@@ -517,7 +504,59 @@ async fn hook(
                     memory: None,
                 },
                 Some(error),
-            )
+            ),
+            Err(_) => {
+                let error = error_envelope::from_code(ErrorCode::Unavailable);
+                (
+                    Outcome {
+                        text: error.hook_note(),
+                        status: "unknown",
+                        deny: None,
+                        owner_notices: Vec::new(),
+                        memory: None,
+                    },
+                    Some(error),
+                )
+            }
+        }
+    } else {
+        match timeout_at(
+            deadline,
+            call.run(
+                &state,
+                token.clone(),
+                repo.clone(),
+                &parts.headers,
+                onboarding_epoch,
+                &mut delivered,
+            ),
+        )
+        .await
+        {
+            Ok(Ok(outcome)) => (outcome, None),
+            Ok(Err(error)) => (
+                Outcome {
+                    text: error.hook_note(),
+                    status: "unknown",
+                    deny: None,
+                    owner_notices: Vec::new(),
+                    memory: None,
+                },
+                Some(error),
+            ),
+            Err(_) => {
+                let error = error_envelope::from_code(ErrorCode::Unavailable);
+                (
+                    Outcome {
+                        text: error.hook_note(),
+                        status: "unknown",
+                        deny: None,
+                        owner_notices: Vec::new(),
+                        memory: None,
+                    },
+                    Some(error),
+                )
+            }
         }
     };
     // Ordinary activity authenticates only when there is a known wait. An explicit clear
@@ -1436,6 +1475,15 @@ async fn authenticate(
     token: Option<String>,
     repo: Option<String>,
 ) -> Result<Principal, ErrorEnvelope> {
+    authenticate_with_mint(state, token, repo, true).await
+}
+
+async fn authenticate_with_mint(
+    state: &HubState,
+    token: Option<String>,
+    repo: Option<String>,
+    mint_device_token: bool,
+) -> Result<Principal, ErrorEnvelope> {
     let raw = token.ok_or_else(|| error_envelope::from_code(ErrorCode::Unauthorized))?;
     let digest =
         agent_token_digest(&raw).map_err(|_| error_envelope::from_code(ErrorCode::Unauthorized))?;
@@ -1455,7 +1503,7 @@ async fn authenticate(
         }
         return Ok(principal);
     }
-    authenticate_device_hook(state, &raw, repo).await
+    authenticate_device_hook(state, &raw, repo, mint_device_token).await
 }
 
 /// Zero-binary HTTP hooks may authenticate with a user-scoped computer/cloud credential when
@@ -1464,12 +1512,13 @@ async fn authenticate_device_hook(
     state: &HubState,
     raw: &str,
     repo: Option<String>,
+    mint_device_token: bool,
 ) -> Result<Principal, ErrorEnvelope> {
     let digest =
         device_digest(raw).map_err(|_| error_envelope::from_code(ErrorCode::Unauthorized))?;
     let store = state.store.clone();
     let device = blocking(state, move || {
-        store.authenticate_device(&digest, unix_now())
+        store.authenticate_device(&digest, unix_now(), mint_device_token)
     })
     .await
     .map_err(reason)?
@@ -1490,6 +1539,17 @@ async fn authenticate_device_hook(
         "permission_unavailable" => error_envelope::from_code(ErrorCode::Unavailable),
         _ => error_envelope::from_code(ErrorCode::Unauthorized),
     })?;
+    if !mint_device_token {
+        return Ok(Principal {
+            token_id: String::new(),
+            name: String::new(),
+            repository: connected.full_name,
+            repository_id: Some(connected.repository_id),
+            expires_at: unix_now() + DEVICE_AGENT_TOKEN_TTL_SECONDS,
+            read_only: false,
+            owner: device.owner,
+        });
+    }
     let owner = device.owner.clone();
     let device_id = device.device_id.clone();
     let token_name: String = format!("cloud-hook-{device_id}").chars().take(64).collect();

@@ -377,8 +377,9 @@ impl Store for PgStore {
         &self,
         digest: &TokenDigest,
         now: i64,
+        touch: bool,
     ) -> Result<Option<DevicePrincipal>> {
-        PgStore::authenticate_device(self, digest, now)
+        PgStore::authenticate_device(self, digest, now, touch)
     }
 
     fn devices(&self, owner: Option<&str>, now: i64) -> Result<Vec<Device>> {

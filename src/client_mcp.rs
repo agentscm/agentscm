@@ -1770,6 +1770,25 @@ fn unavailable_reason(
                 "This computer is signed out of the AgentSCM Hub at {hub} (`agentscm hub login`). The tools are listed, and each call tries the Hub again; until it answers, a call says why it cannot run."
             )
         }
+        Ok((status, true, reply))
+            if *status == 426 || reply["error"].as_str() == Some("client_upgrade_required") =>
+        {
+            let envelope = agentscm::hub::error_envelope::decode(*status, reply);
+            let detail: String = envelope
+                .message
+                .trim_end_matches('.')
+                .chars()
+                .take(200)
+                .collect();
+            let fix = if detail.contains("agentscm update") {
+                ""
+            } else {
+                "; run `agentscm update` and restart your agent session"
+            };
+            format!(
+                "The AgentSCM Hub at {hub} requires a newer AgentSCM client ({detail}{fix}). The tools are listed, and each call tries the Hub again; until it answers, a call says why it cannot run."
+            )
+        }
         Ok((_, _, _)) if local_recovery_failed => format!(
             "The AgentSCM Hub at {hub} could not be reached for token recovery when this session started. The tools are listed, and each call tries the Hub again; until it answers, a call says why it cannot run."
         ),

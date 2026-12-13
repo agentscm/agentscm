@@ -42,6 +42,7 @@ impl RecoveryAction {
                 Self::SignIn => Some("agentscm hub login".into()),
                 Self::RenewCredential => Some("agentscm client renew".into()),
                 Self::Reconnect => Some("agentscm client doctor".into()),
+                Self::UpdateClient => Some("agentscm update".into()),
                 _ => None,
             },
         }
@@ -208,6 +209,7 @@ error_codes! {
     OwnerWrongForge => ("owner_wrong_forge", 409, false, ProvideField, "The owner belongs to another forge; select an owner on this repository's forge."),
     RepositoryRenamed => ("repository_renamed", 409, false, InspectWork, "The repository identity changed; refresh it before enrolling."),
     ForgePermissionMissing => ("forge_permission_missing", 403, false, AskOwner, "The Hub's forge app may not do this on the repository; ask a forge owner to grant the permission the message names. Nothing was recorded."),
+    ClientUpgradeRequired => ("client_upgrade_required", 426, false, UpdateClient, "This AgentSCM client is older than this Hub allows; run `agentscm update` and restart your agent session."),
 }
 
 impl ErrorCode {
@@ -221,6 +223,7 @@ impl ErrorCode {
             410 => Self::Gone,
             413 => Self::RequestTooLarge,
             415 => Self::ExpectedJson,
+            426 => Self::ClientUpgradeRequired,
             429 => Self::RateLimited,
             500..=599 => Self::Unavailable,
             _ => Self::InvalidRequest,

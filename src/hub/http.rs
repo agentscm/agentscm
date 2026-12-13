@@ -158,6 +158,11 @@ pub async fn serve_with(
         "memory delivery: {}",
         if state.memory_delivery { "on" } else { "off" }
     );
+    state.min_client_version =
+        super::onboarding::min_client_version_from_os(&|name| std::env::var_os(name))?;
+    if let Some(ref min) = state.min_client_version {
+        eprintln!("min client version: {min}");
+    }
     // The waits sessions reported to the previous process: the list it left when it was stopped,
     // or, when it left none, not known. Their subagents are not known either way.
     let restoring = state.clone();

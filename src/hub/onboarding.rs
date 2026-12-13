@@ -21,6 +21,8 @@ use super::{HubError, HubState, Result};
 
 pub const CLIENT_HEADER: &str = "x-agentscm-client";
 pub const CLI_VERSION_HEADER: &str = "x-agentscm-cli-version";
+pub const MIN_CLIENT_VERSION_ENV: &str = "AGENTSCM_MIN_CLIENT_VERSION";
+pub const MAX_CLI_VERSION_BYTES: usize = 256;
 pub const TTL: i64 = 15 * 60;
 const MAX_ROWS: usize = 256;
 const MAX_TOKEN_ROWS: usize = 16;
@@ -983,6 +985,84 @@ impl Observations {
             unix_now(),
         )
     }
+}
+
+pub fn min_client_version_from(
+    lookup: &impl Fn(&str) -> Option<String>,
+) -> Result<Option<semver::Version>> {
+    let Some(raw) = lookup(MIN_CLIENT_VERSION_ENV) else {
+        return Ok(None);
+    };
+    parse_min_client_version(&raw)
+}
+
+pub fn min_client_version_from_os(
+    lookup: &impl Fn(&str) -> Option<std::ffi::OsString>,
+) -> Result<Option<semver::Version>> {
+    let Some(raw) = lookup(MIN_CLIENT_VERSION_ENV) else {
+        return Ok(None);
+    };
+    let Ok(text) = raw.into_string() else {
+        return Err(HubError::Invalid(
+            "AGENTSCM_MIN_CLIENT_VERSION must be a plain MAJOR.MINOR.PATCH version".into(),
+        ));
+    };
+    parse_min_client_version(&text)
+}
+
+fn parse_min_client_version(raw: &str) -> Result<Option<semver::Version>> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Ok(None);
+    }
+    match semver::Version::parse(trimmed) {
+        Ok(version) if version.pre.is_empty() && version.build.is_empty() => Ok(Some(version)),
+        _ => Err(HubError::Invalid(
+            "AGENTSCM_MIN_CLIENT_VERSION must be a plain MAJOR.MINOR.PATCH version".into(),
+        )),
+    }
+}
+
+fn client_upgrade_error(message: String) -> ApiError {
+    let mut envelope =
+        super::error_envelope::from_code(super::error_envelope::ErrorCode::ClientUpgradeRequired);
+    envelope.message = message.clone();
+    ApiError::from(HubError::from(Box::new(envelope))).with_message(message)
+}
+
+pub fn check_client_version(
+    state: &HubState,
+    headers: &HeaderMap,
+) -> std::result::Result<(), ApiError> {
+    let Some(min) = &state.min_client_version else {
+        return Ok(());
+    };
+    let mut values = headers.get_all(CLI_VERSION_HEADER).iter();
+    let Some(raw) = values.next() else {
+        return Ok(());
+    };
+    let invalid = || {
+        client_upgrade_error(
+            "This AgentSCM client sent an invalid version header; run `agentscm update` and restart your agent session."
+                .into(),
+        )
+    };
+    if values.next().is_some() || raw.as_bytes().len() > MAX_CLI_VERSION_BYTES {
+        return Err(invalid());
+    }
+    let Ok(text) = raw.to_str() else {
+        return Err(invalid());
+    };
+    let Ok(mut parsed) = semver::Version::parse(text.trim()) else {
+        return Err(invalid());
+    };
+    parsed.build = semver::BuildMetadata::EMPTY;
+    if parsed >= *min {
+        return Ok(());
+    }
+    Err(client_upgrade_error(format!(
+        "This AgentSCM client is older than the minimum version ({min}) this Hub allows; run `agentscm update` and restart your agent session."
+    )))
 }
 
 #[cfg(test)]

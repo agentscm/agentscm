@@ -2242,3 +2242,173 @@ fn session_start_warns_when_hub_is_newer_even_in_silent_mode_and_strips_version(
     assert_eq!(same, json!({}));
     server.join().unwrap();
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn hook_fails_open_with_unredacted_update_note_when_hub_refuses_below_min_client_version() {
+    use std::sync::Arc;
+
+    use agentscm::backend::LocalBackend;
+    use agentscm::hub::HubState;
+    use agentscm::hub::store::{
+        self, ForgeIdentity, agent_token_digest, mint_agent_token, unix_now,
+    };
+
+    let hub_dir = TempDir::new().unwrap();
+    let db = hub_dir.path().join("hub.sqlite");
+    let store = store::open(&format!("sqlite://{}", db.display())).unwrap();
+    let objects = Arc::new(LocalBackend::open(hub_dir.path().join("objects")).unwrap());
+    let owner = store
+        .upsert_user(
+            &ForgeIdentity {
+                provider: "github".into(),
+                host: "github.com".into(),
+                user_id: 77,
+            },
+            "alice",
+        )
+        .unwrap();
+    let (_token_id, secret) =
+        mint_agent_token(&*store, &owner.id, "hook-agent", "acme/widgets", 3600).unwrap();
+    let bearer = secret.expose().to_owned();
+    let digest = agent_token_digest(&bearer).unwrap();
+    let principal = store.authenticate(&digest, unix_now()).unwrap().unwrap();
+    let state =
+        HubState::new(store, objects).with_min_client_version(semver::Version::new(999, 0, 0));
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let hub_url = format!("http://{}", listener.local_addr().unwrap());
+    let (stop_tx, stop_rx) = tokio::sync::oneshot::channel::<()>();
+    let server = tokio::spawn(agentscm::http_listener::serve(
+        listener,
+        agentscm::hub::router(state.clone()),
+        async move {
+            let _ = stop_rx.await;
+        },
+    ));
+
+    let dir = home();
+    #[cfg(unix)]
+    let checkout_root = {
+        use std::os::unix::fs::PermissionsExt;
+        let root = connected_checkout(&dir, &hub_url);
+        let token_path = dir.path().join("client.token");
+        std::fs::write(&token_path, format!("{bearer}\n")).unwrap();
+        std::fs::set_permissions(&token_path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        root
+    };
+    #[cfg(not(unix))]
+    let checkout_root = dir.path().to_path_buf();
+
+    let run_hook = |args: &[&str], extra_env: &[(&str, &str)], payload: Value| -> Value {
+        let path_env = std::env::var("PATH").unwrap_or_default();
+        let mut all_env = vec![
+            ("PATH", path_env.as_str()),
+            ("AGENTSCM_HOOK_MODE", "verbose"),
+        ];
+        all_env.extend_from_slice(extra_env);
+        let run = run_with(args, &all_env, &dir, payload.to_string().as_bytes());
+        assert_eq!(run.code, Some(0), "hook must exit 0: {}", run.stdout);
+        assert!(
+            !run.stdout.contains("coordinating on"),
+            "must omit 'coordinating on' on 426 refusal: {}",
+            run.stdout
+        );
+        assert!(
+            !run.stdout.contains("[redacted]"),
+            "refusal note must not be redacted: {}",
+            run.stdout
+        );
+        let reply = run.json();
+        for pointer in [
+            "/hookSpecificOutput/permissionDecision",
+            "/permissionDecision",
+            "/permission",
+            "/decision",
+        ] {
+            assert_ne!(
+                reply.pointer(pointer).and_then(Value::as_str),
+                Some("deny"),
+                "hook must fail open and never deny edits: {reply}"
+            );
+            assert_ne!(
+                reply.pointer(pointer).and_then(Value::as_str),
+                Some("block"),
+                "hook must fail open and never block edits: {reply}"
+            );
+        }
+        let context = reply["hookSpecificOutput"]["additionalContext"]
+            .as_str()
+            .unwrap_or("");
+        assert!(
+            context.contains("agentscm update"),
+            "expected 'agentscm update' in fail-open note: {reply}"
+        );
+        assert!(
+            context.contains("999.0.0"),
+            "expected minimum version 999.0.0 in fail-open note: {reply}"
+        );
+        reply
+    };
+
+    // Direct destination mode (cross-platform: Unix and Windows).
+    let flag_args = ["claude", "--hub-url", &hub_url, "--repo", "acme/widgets"];
+    let token_env = [("AGENTSCM_HUB_TOKEN", bearer.as_str())];
+    run_hook(
+        &flag_args,
+        &token_env,
+        json!({
+            "hook_event_name": "SessionStart",
+            "session_id": "min-ver-flag-s1",
+            "cwd": checkout_root
+        }),
+    );
+    run_hook(
+        &flag_args,
+        &token_env,
+        json!({
+            "hook_event_name": "PreToolUse",
+            "session_id": "min-ver-flag-s2",
+            "cwd": checkout_root,
+            "tool_name": "Edit",
+            "tool_input": { "file_path": checkout_root.join("src/lib.rs") }
+        }),
+    );
+
+    // Client-connection mode (verifies connected checkout SessionStart omits "coordinating on ...").
+    #[cfg(unix)]
+    {
+        let client_args = ["claude", "--client-connection"];
+        run_hook(
+            &client_args,
+            &[],
+            json!({
+                "hook_event_name": "SessionStart",
+                "session_id": "min-ver-client-s1",
+                "cwd": checkout_root
+            }),
+        );
+        run_hook(
+            &client_args,
+            &[],
+            json!({
+                "hook_event_name": "PreToolUse",
+                "session_id": "min-ver-client-s2",
+                "cwd": checkout_root,
+                "tool_name": "Edit",
+                "tool_input": { "file_path": checkout_root.join("src/lib.rs") }
+            }),
+        );
+    }
+
+    assert!(
+        state
+            .store
+            .live_sessions(&principal, unix_now(), 16)
+            .unwrap()
+            .is_empty(),
+        "refused hook calls must not create Hub sessions"
+    );
+
+    let _ = stop_tx.send(());
+    let _ = server.await;
+}

@@ -476,6 +476,7 @@ async fn mcp(
         Ok(auth) => auth,
         Err(response) => return Ok(response),
     };
+    super::onboarding::check_client_version(&state, &headers)?;
     let Query(query) = query.map_err(|_| ApiError::invalid())?;
     let tool_set = ToolSet::from_query(query.tools.as_deref());
     let all_tools = tool_set == ToolSet::All;

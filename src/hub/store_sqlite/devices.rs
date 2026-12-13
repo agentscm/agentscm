@@ -309,6 +309,7 @@ impl SqliteStore {
         &self,
         digest: &TokenDigest,
         now: i64,
+        touch: bool,
     ) -> Result<Option<DevicePrincipal>> {
         let conn = self.conn();
         let found = conn
@@ -341,7 +342,8 @@ impl SqliteStore {
                 },
             )
             .optional()?;
-        if let Some(device) = found.as_ref()
+        if touch
+            && let Some(device) = found.as_ref()
             && device
                 .last_used_at
                 .is_none_or(|at| at <= now - DEVICE_TOUCH_SECONDS)

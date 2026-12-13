@@ -384,8 +384,9 @@ impl Store for SqliteStore {
         &self,
         digest: &TokenDigest,
         now: i64,
+        touch: bool,
     ) -> Result<Option<DevicePrincipal>> {
-        SqliteStore::authenticate_device(self, digest, now)
+        SqliteStore::authenticate_device(self, digest, now, touch)
     }
 
     fn devices(&self, owner: Option<&str>, now: i64) -> Result<Vec<Device>> {

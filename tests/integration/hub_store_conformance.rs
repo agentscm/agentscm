@@ -817,13 +817,37 @@ fn devices_and_refusals(db: &Db) {
     let bob = store.upsert_user(&identity(8), "bob").unwrap();
     let now = unix_now();
     let laptop = device_digest(&"1".repeat(64)).unwrap();
+    let created_at = now - 2 * 60 * 60;
     let first = store
-        .insert_device(&alice.id, "alice's MacBook Pro", &laptop, None, None, now)
+        .insert_device(
+            &alice.id,
+            "alice's MacBook Pro",
+            &laptop,
+            None,
+            None,
+            created_at,
+        )
         .unwrap();
     assert_id(&first, "dev_");
     // A credential digest is never an agent token, and the reverse.
     assert_eq!(store.authenticate(&laptop, now).unwrap(), None);
-    let principal = store.authenticate_device(&laptop, now).unwrap().unwrap();
+    let untouched = store
+        .authenticate_device(&laptop, now, false)
+        .unwrap()
+        .unwrap();
+    assert_eq!(untouched.last_used_at, Some(created_at));
+    assert_eq!(
+        store.devices(Some(&alice.id), now).unwrap()[0].last_used_at,
+        Some(created_at)
+    );
+    let principal = store
+        .authenticate_device(&laptop, now, true)
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        store.devices(Some(&alice.id), now).unwrap()[0].last_used_at,
+        Some(now)
+    );
     assert_eq!(
         (principal.device_id.as_str(), &principal.owner),
         (first.as_str(), &alice)
@@ -838,7 +862,10 @@ fn devices_and_refusals(db: &Db) {
     // Minting through a computer records it; an agent token is never a computer credential.
     let (token, old_digest) = device_token(&alice.id, REPO);
     store.insert_device_token(&token, &first, true).unwrap();
-    assert_eq!(store.authenticate_device(&old_digest, now).unwrap(), None);
+    assert_eq!(
+        store.authenticate_device(&old_digest, now, true).unwrap(),
+        None
+    );
     let (token, new_digest) = device_token(&alice.id, REPO);
     store.insert_device_token(&token, &first, false).unwrap();
     assert!(store.authenticate(&old_digest, now).unwrap().is_some());
@@ -879,14 +906,14 @@ fn devices_and_refusals(db: &Db) {
     // Idle past the limit, disabled owner and revocation all stop the credential.
     assert_eq!(
         store
-            .authenticate_device(&laptop, now + DEVICE_IDLE_SECONDS + 1)
+            .authenticate_device(&laptop, now + DEVICE_IDLE_SECONDS + 1, true)
             .unwrap(),
         None
     );
     store.set_user_disabled(&alice.id, true).unwrap();
     assert!(
         store
-            .authenticate_device(&laptop, now)
+            .authenticate_device(&laptop, now, true)
             .unwrap()
             .unwrap()
             .owner
@@ -909,7 +936,7 @@ fn devices_and_refusals(db: &Db) {
             .unwrap()
     );
     assert!(!store.revoke_device(&first, None, &alice.id, now).unwrap());
-    assert_eq!(store.authenticate_device(&laptop, now).unwrap(), None);
+    assert_eq!(store.authenticate_device(&laptop, now, true).unwrap(), None);
     assert_eq!(store.authenticate(&new_digest, now).unwrap(), None);
     assert!(
         store.devices(Some(&alice.id), now).unwrap()[0]
@@ -982,7 +1009,7 @@ fn devices_and_refusals(db: &Db) {
     let reopened = db.open();
     assert!(
         reopened
-            .authenticate_device(&second, now)
+            .authenticate_device(&second, now, true)
             .unwrap()
             .is_some()
     );
@@ -1000,7 +1027,7 @@ fn devices_and_refusals(db: &Db) {
         )
         .unwrap();
     let principal = reopened
-        .authenticate_device(&app_digest, now)
+        .authenticate_device(&app_digest, now, true)
         .unwrap()
         .unwrap();
     assert_eq!(principal.app_id.as_deref(), Some("example-app"));
@@ -1038,17 +1065,22 @@ fn devices_and_refusals(db: &Db) {
         .unwrap();
     assert!(
         reopened
-            .authenticate_device(&app_digest, now)
+            .authenticate_device(&app_digest, now, true)
             .unwrap()
             .is_none()
     );
     assert!(
         reopened
-            .authenticate_device(&other_digest, now)
+            .authenticate_device(&other_digest, now, true)
             .unwrap()
             .is_some()
     );
-    assert!(reopened.authenticate_device(&again, now).unwrap().is_some());
+    assert!(
+        reopened
+            .authenticate_device(&again, now, true)
+            .unwrap()
+            .is_some()
+    );
     // An app left out of the registered list loses its credentials.
     assert_eq!(
         reopened
@@ -1058,11 +1090,16 @@ fn devices_and_refusals(db: &Db) {
     );
     assert!(
         reopened
-            .authenticate_device(&other_digest, now)
+            .authenticate_device(&other_digest, now, true)
             .unwrap()
             .is_none()
     );
-    assert!(reopened.authenticate_device(&again, now).unwrap().is_some());
+    assert!(
+        reopened
+            .authenticate_device(&again, now, true)
+            .unwrap()
+            .is_some()
+    );
     assert!(
         reopened
             .revoke_device(&app2, Some(&carol.id), &carol.id, now)
@@ -1094,7 +1131,12 @@ fn devices_and_refusals(db: &Db) {
     let raced: Vec<_> = racers.into_iter().map(|r| r.join().unwrap()).collect();
     let live = raced
         .iter()
-        .filter(|d| reopened.authenticate_device(d, now).unwrap().is_some())
+        .filter(|d| {
+            reopened
+                .authenticate_device(d, now, true)
+                .unwrap()
+                .is_some()
+        })
         .count();
     assert_eq!(live, 1);
 }

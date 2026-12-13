@@ -50,6 +50,8 @@ mod mcp_compact_test;
 mod mcp_oauth;
 pub mod memory;
 pub mod merged_holds;
+#[cfg(test)]
+mod min_client_version_test;
 pub mod narrative;
 pub mod notices;
 pub mod onboarding;
@@ -361,6 +363,9 @@ pub struct HubState {
     /// Whether promoted repository memory notes reach session-start context: on by default.
     /// `hub serve` sets it from `memory::DELIVERY_ENV`; an embedding program sets it itself.
     pub memory_delivery: bool,
+    /// Optional minimum client version (`X-AgentSCM-Cli-Version`) required on authenticated MCP
+    /// and hook requests.
+    pub min_client_version: Option<semver::Version>,
     /// Set by an embedding program to decide who may use the Hub; `None` keeps the Hub's rules.
     access: Option<Arc<dyn access::Access>>,
     /// Set by an embedding program: seconds of stand-up history each repository keeps.
@@ -391,6 +396,7 @@ impl HubState {
             slack: None,
             context_source: None,
             memory_delivery: true,
+            min_client_version: None,
             access: None,
             work_history: None,
             workspace: None,
@@ -515,6 +521,11 @@ impl HubState {
 
     pub fn with_skill_workflows(mut self, registry: skill_workflow::SkillWorkflowRegistry) -> Self {
         self.skill_workflows = Arc::new(registry);
+        self
+    }
+
+    pub fn with_min_client_version(mut self, version: semver::Version) -> Self {
+        self.min_client_version = Some(version);
         self
     }
 

@@ -35,6 +35,15 @@ GitHub. To warn agents from Claude Code, see [work intents](intents.md).
 - `AGENTSCM_GITHUB_EXTERNAL_RUNS`: comma-separated `owner/name` GitHub repositories whose
   external CI and deployment outcomes are read for merged publications (off when unset). See
   [External CI and deployment outcomes](#external-ci-and-deployment-outcomes).
+- `AGENTSCM_MIN_CLIENT_VERSION`: optional plain `MAJOR.MINOR.PATCH` SemVer floor (unset or empty
+  disables enforcement; pre-release, build-metadata, non-UTF-8 or malformed values refuse startup).
+  When set, authenticated `POST /mcp` and `POST /v1/hub/hook/{agent}` requests carrying an
+  `X-AgentSCM-Cli-Version` header below that version (including pre-releases of that version,
+  values over 256 bytes, malformed values or duplicate headers; build metadata at or above the floor
+  is ignored per SemVer 2.0) are refused with HTTP 426 `client_upgrade_required` (`agentscm update`)
+  before mutating Hub state. Unauthenticated requests keep their usual `unauthorized` reply, and
+  requests that omit `X-AgentSCM-Cli-Version` (such as remote MCP clients or direct HTTP hooks)
+  are allowed.
 - `--poll-seconds N` (default 300, at least 10): how often connections are polled.
 - `--activity-days N` (default 14, 1 to 365): how far back a branch's tip commit
   counts as recent. It also sets the merge catch-up window: closed proposals

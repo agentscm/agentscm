@@ -356,12 +356,13 @@ pub trait Store: Send + Sync + std::any::Any {
         now: i64,
     ) -> Result<String>;
     /// None if unknown, revoked or idle past `DEVICE_IDLE_SECONDS`. A disabled owner is returned
-    /// with `owner.disabled` set, so the caller can say so. Records use at most once per
-    /// `DEVICE_TOUCH_SECONDS`.
+    /// with `owner.disabled` set, so the caller can say so. When `touch` is true, records use at
+    /// most once per `DEVICE_TOUCH_SECONDS`.
     fn authenticate_device(
         &self,
         digest: &TokenDigest,
         now: i64,
+        touch: bool,
     ) -> Result<Option<DevicePrincipal>>;
     /// `owner`'s computers, or everyone's for None: live ones first, then those revoked within
     /// the last 30 days; newest first, at most `MAX_DEVICES`.

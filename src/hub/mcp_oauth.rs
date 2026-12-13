@@ -131,7 +131,8 @@ pub(super) async fn authenticate(
             };
         }
     }
-    match devices::credential_from_bearer(raw, state).await {
+    let touch_device = super::onboarding::check_client_version(state, headers).is_ok();
+    match devices::credential_from_bearer_with_touch(raw, state, touch_device).await {
         Ok(device) => Ok(McpAuth::Device(device)),
         Err(error) if error.code() == "sign_in_required" => Err(unauthorized_response(state)),
         Err(error) => Err(error.into_response()),

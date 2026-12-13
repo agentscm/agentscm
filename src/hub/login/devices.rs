@@ -105,10 +105,18 @@ pub(in crate::hub) async fn credential_from_bearer(
     raw: &str,
     state: &HubState,
 ) -> ApiResult<DevicePrincipal> {
+    credential_from_bearer_with_touch(raw, state, true).await
+}
+
+pub(in crate::hub) async fn credential_from_bearer_with_touch(
+    raw: &str,
+    state: &HubState,
+    touch: bool,
+) -> ApiResult<DevicePrincipal> {
     let digest = device_digest(raw).map_err(|_| refused("sign_in_required"))?;
     let store = state.store.clone();
     let found = blocking(state, move || {
-        store.authenticate_device(&digest, unix_now())
+        store.authenticate_device(&digest, unix_now(), touch)
     })
     .await?;
     match found {
@@ -267,7 +275,7 @@ pub(super) async fn issue(
         // A credential that is not this person's live computer replaces nothing.
         let replaced = match replaces.as_deref().map(device_digest) {
             Some(Ok(old)) => store
-                .authenticate_device(&old, now)?
+                .authenticate_device(&old, now, true)?
                 .filter(|device| device.owner.id == owner && device.app_id.is_none())
                 .map(|device| device.device_id),
             _ => None,

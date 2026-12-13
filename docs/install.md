@@ -196,6 +196,13 @@ The full quickstart agent setup runs on macOS and Linux. The Windows CLI is an e
 not configure agent integrations. A managed Hub runs natively only on Apple Silicon macOS; other
 hosts need Docker or a Hub that already runs. See the [platform details](#platforms).
 
+A Hub configured with `AGENTSCM_MIN_CLIENT_VERSION` refuses authenticated MCP and hook requests
+from older `agentscm` builds with HTTP 426 `client_upgrade_required` and directs the session to
+run `agentscm update` and restart. Edit hooks still fail open—they exit `0` without blocking
+edits—while surfacing the `agentscm update` upgrade note, and `agentscm client mcp` answers
+`initialize` and `tools/list` locally while returning the upgrade refusal on `tools/call` until
+the updated binary is loaded.
+
 ## Ways to get the program
 
 The first two download the release binary, check it, keep it in `~/.agentscm/bin` (`%USERPROFILE%\.agentscm\bin` on Windows) and start the setup (`agentscm quickstart`). `install.sh` passes the same flags: `curl -fsSL .../install.sh | sh -s -- --hub-url URL`.
