@@ -1066,6 +1066,7 @@ mod engine {
         latest_semver: &semver::Version,
         include_equal: bool,
     ) -> Result<bool> {
+        #[cfg(unix)]
         let exceeds = |version: &str| {
             parse_plain_stable_semver(version).is_none_or(|linked| {
                 if include_equal {
