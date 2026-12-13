@@ -11,7 +11,7 @@ use axum::Router;
 use axum::extract::{ConnectInfo, FromRequestParts, Path, RawQuery, State};
 use axum::http::request::Parts;
 use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
-use axum::response::{Html, IntoResponse, Json, Response};
+use axum::response::{IntoResponse, Json, Response};
 use axum::routing::{delete, get, post};
 use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
@@ -475,37 +475,37 @@ fn generate_user_code() -> Result<String> {
     Ok(out)
 }
 
+#[derive(Clone, Copy, Debug)]
+enum DevicePageKind {
+    Ok,
+    Err,
+    Confirm,
+}
+
+const DEVICE_STYLE: &str = "\
+.confirm .mark{background:var(--brand-bg);color:var(--brand)}\
+p+p{margin-top:.75rem}\
+code{font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;font-size:.9em;color:var(--ink)}\
+code.code{\
+display:inline-block;margin:.25rem 0;padding:.5rem .875rem;border-radius:10px;\
+border:1px solid var(--line);background:var(--bg);color:var(--ink);\
+font-size:1.5rem;font-weight:600;letter-spacing:.14em\
+}\
+a.button{\
+display:inline-block;margin-top:.375rem;padding:.65rem 1.25rem;border-radius:10px;\
+background:var(--brand);color:#fff;font-weight:600;text-decoration:none\
+}\
+a.button:focus-visible{outline:2px solid var(--brand);outline-offset:2px}\
+@media(prefers-color-scheme:dark){a.button{color:#111119}}";
+
 /// Hardened server-rendered HTML page for Hub-native device sign-in confirmation and results.
-fn device_page(status: StatusCode, title: &str, body: &str) -> Response {
-    let html = format!(
-        "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\">\
-         <meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">\
-         <title>{}</title><style>body{{font:16px/1.5 system-ui,sans-serif;max-width:34rem;\
-         margin:2rem auto;padding:0 1rem;color:#222;background:#fff}}code.code{{font-size:1.5rem;\
-         letter-spacing:.12em;padding:.25rem .6rem;background:#f4f4f6;border-radius:6px;\
-         display:inline-block}}a.button{{display:inline-block;font:inherit;padding:.55rem 1.1rem;\
-         background:#111;color:#fff;text-decoration:none;border-radius:6px}}</style></head>\
-         <body><main>{body}</main></body></html>",
-        escape(title)
-    );
-    let mut response = (status, Html(html)).into_response();
-    let headers = response.headers_mut();
-    headers.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
-    headers.insert(
-        header::REFERRER_POLICY,
-        HeaderValue::from_static("no-referrer"),
-    );
-    headers.insert(
-        header::X_CONTENT_TYPE_OPTIONS,
-        HeaderValue::from_static("nosniff"),
-    );
-    headers.insert(
-        header::CONTENT_SECURITY_POLICY,
-        HeaderValue::from_static(
-            "default-src 'none'; style-src 'unsafe-inline'; base-uri 'none'; frame-ancestors 'none'",
-        ),
-    );
-    response
+fn device_page(status: StatusCode, kind: DevicePageKind, title: &str, body: &str) -> Response {
+    let (state, mark) = match kind {
+        DevicePageKind::Ok => ("ok", "&#x2713;"),
+        DevicePageKind::Err => ("err", "!"),
+        DevicePageKind::Confirm => ("confirm", "&#x2192;"),
+    };
+    super::landing::card_page(status, state, mark, &escape(title), DEVICE_STYLE, body)
 }
 
 struct Handoff {
@@ -1014,6 +1014,7 @@ async fn browser_start(
         let Some(handle) = matched else {
             return Ok(device_page(
                 StatusCode::BAD_REQUEST,
+                DevicePageKind::Err,
                 "Sign-in code expired",
                 "<h1>Sign-in code expired</h1>\
                  <p>This sign-in code is invalid or expired. Start <code>agentscm hub login</code> again in your terminal.</p>",
@@ -1039,7 +1040,12 @@ async fn browser_start(
                 escape(&code),
                 forge_name(&name),
             );
-            let mut response = device_page(StatusCode::OK, "Confirm terminal sign-in", &body);
+            let mut response = device_page(
+                StatusCode::OK,
+                DevicePageKind::Confirm,
+                "Confirm terminal sign-in",
+                &body,
+            );
             let cookie = HeaderValue::from_str(&device_confirm_cookie_attributes(
                 &nonce,
                 BROWSER_LOGIN_SECONDS as u32,
@@ -1186,7 +1192,12 @@ fn refused_page(state: &HubState, pending: &BrowserLogin, error: ApiError) -> Ap
             "<h1>Sign-in refused</h1><p>{}</p><p>You can close this tab and return to your terminal.</p>",
             escape(message)
         );
-        return Ok(device_page(StatusCode::FORBIDDEN, "Sign-in refused", &body));
+        return Ok(device_page(
+            StatusCode::FORBIDDEN,
+            DevicePageKind::Err,
+            "Sign-in refused",
+            &body,
+        ));
     }
     if pending.workspace {
         return Err(error);
@@ -1300,6 +1311,7 @@ async fn callback_inner(
         if !approved {
             return Ok(device_page(
                 StatusCode::BAD_REQUEST,
+                DevicePageKind::Err,
                 "Sign-in code expired",
                 "<h1>Sign-in code expired</h1>\
                  <p>This sign-in code expired before sign-in finished. Start <code>agentscm hub login</code> again in your terminal.</p>",
@@ -1307,6 +1319,7 @@ async fn callback_inner(
         }
         return Ok(device_page(
             StatusCode::OK,
+            DevicePageKind::Ok,
             "Signed in",
             "<h1>Signed in</h1><p>You can close this tab and return to your terminal.</p>",
         ));
@@ -2538,3 +2551,7 @@ mod tests {
         }
     }
 }
+
+#[cfg(test)]
+#[path = "login_device_page_test.rs"]
+mod device_page_tests;

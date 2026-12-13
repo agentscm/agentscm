@@ -431,6 +431,12 @@ pub async fn not_found() -> ApiError {
 #[derive(Clone)]
 struct EnvelopedResponse;
 
+/// Keeps an intentional Hub-rendered HTML page (such as 400/403 sign-in results) from being
+/// overwritten by the JSON error envelope middleware.
+pub(super) fn preserve_html_page(response: &mut Response) {
+    response.extensions_mut().insert(EnvelopedResponse);
+}
+
 pub async fn envelope_response(response: Response) -> Response {
     if (response.status().is_client_error() || response.status().is_server_error())
         && !response.headers().contains_key("x-agentscm-correlation-id")

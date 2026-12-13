@@ -34,17 +34,19 @@ fn refusal_sentence(code: &str) -> &'static str {
     }
 }
 
-const STYLE: &str = "\
+pub(super) const STYLE: &str = "\
 :root{\
 --bg:#fafafc;--card:#fff;--ink:#1d1c28;--muted:#4f4e63;--line:#dddce6;\
---brand:#5947cc;--ok:#127a52;--ok-bg:#e7f6ef;--err:#c0391f;--err-bg:#fdeee9;\
+--brand:#5947cc;--brand-bg:rgba(89,71,204,.10);\
+--ok:#127a52;--ok-bg:#e7f6ef;--err:#c0391f;--err-bg:#fdeee9;\
 --shadow:0 1px 2px rgba(29,28,40,.04),0 20px 40px -30px rgba(70,55,160,.24);\
 color-scheme:light dark\
 }\
 @media(prefers-color-scheme:dark){\
 :root{\
 --bg:#111119;--card:#17171f;--ink:#ededf4;--muted:#babacb;--line:rgba(255,255,255,.12);\
---brand:#c6bbff;--ok:#6fdba6;--ok-bg:rgba(80,200,140,.14);--err:#ff9c84;--err-bg:rgba(255,122,92,.14);\
+--brand:#c6bbff;--brand-bg:rgba(198,187,255,.14);\
+--ok:#6fdba6;--ok-bg:rgba(80,200,140,.14);--err:#ff9c84;--err-bg:rgba(255,122,92,.14);\
 --shadow:0 0 0 1px rgba(255,255,255,.06),0 24px 48px -32px rgba(0,0,0,.9)\
 }}\
 *{box-sizing:border-box}\
@@ -69,8 +71,49 @@ margin-bottom:1.125rem;font-size:1.25rem;font-weight:700;line-height:1\
 h1{margin:0 0 .625rem;font-size:1.375rem;font-weight:600;letter-spacing:-.02em;line-height:1.25}\
 p{margin:0;color:var(--muted)}";
 
-const CSP: &str =
+pub(super) const CSP: &str =
     "default-src 'none'; style-src 'unsafe-inline'; base-uri 'none'; frame-ancestors 'none'";
+
+fn card_html(state: &str, mark: &str, title: &str, extra_style: &str, body: &str) -> String {
+    format!(
+        "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\">\
+         <meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">\
+         <meta name=\"color-scheme\" content=\"light dark\">\
+         <title>{title}</title><style>{STYLE}{extra_style}</style></head>\
+         <body><main class=\"{state}\"><div class=\"brand\">AgentSCM</div>\
+         <div class=\"mark\" aria-hidden=\"true\">{mark}</div>{body}</main></body></html>"
+    )
+}
+
+pub(super) fn card_page(
+    status: axum::http::StatusCode,
+    state: &str,
+    mark: &str,
+    title: &str,
+    extra_style: &str,
+    body: &str,
+) -> axum::response::Response {
+    use axum::http::HeaderValue;
+    use axum::response::{Html, IntoResponse};
+    let html = card_html(state, mark, title, extra_style, body);
+    let mut response = (status, Html(html)).into_response();
+    let headers = response.headers_mut();
+    headers.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    headers.insert(
+        header::CONTENT_SECURITY_POLICY,
+        HeaderValue::from_static(CSP),
+    );
+    headers.insert(
+        header::X_CONTENT_TYPE_OPTIONS,
+        HeaderValue::from_static("nosniff"),
+    );
+    headers.insert(
+        header::REFERRER_POLICY,
+        HeaderValue::from_static("no-referrer"),
+    );
+    super::http::preserve_html_page(&mut response);
+    response
+}
 
 fn page(params: &HashMap<String, String>) -> String {
     let (state, mark, heading, body) = if params.get("status").map(String::as_str)
@@ -86,14 +129,12 @@ fn page(params: &HashMap<String, String>) -> String {
             "Return to your terminal or application for the sign-in result. You can close this window.",
         )
     };
-    format!(
-        "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\">\
-         <meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">\
-         <meta name=\"color-scheme\" content=\"light dark\">\
-         <title>AgentSCM sign-in</title><style>{STYLE}</style></head>\
-         <body><main class=\"{state}\"><div class=\"brand\">AgentSCM</div>\
-         <div class=\"mark\" aria-hidden=\"true\">{mark}</div>\
-         <h1>{heading}</h1><p>{body}</p></main></body></html>"
+    card_html(
+        state,
+        mark,
+        "AgentSCM sign-in",
+        "",
+        &format!("<h1>{heading}</h1><p>{body}</p>"),
     )
 }
 
