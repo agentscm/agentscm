@@ -107,13 +107,21 @@ unknown recovery state. On macOS, while the resident runs, it checks every 6 hou
 stable release, verifies `SHA256SUMS.sig` with Ed25519 against the compiled-in release public key
 plus the binary SHA-256 checksum, installs into `~/.agentscm/bin/`, prunes older auto-managed
 binaries beyond the current and previous versions, and triggers a detached one-shot launchd handoff
-(`start --handoff`) that respects an explicit `stop`. Manual/dev binaries and any executable pinned
-by `client_service`, `~/.agentscm/bin/agentscm`, or `quickstart.json` are never pruned. Disable or
-re-enable automatic updates with `agentscm client service auto-update off|on`. `SessionStart`
-also notes those stale MCP proxies in startup context until affected agents are reopened.
-`client status` also reports pending/stalled journal coverage. Installing a package version changes
-the installed binary; only the next setup/quickstart run (or automatic resident release update on
-macOS) hands the resident over to that version.
+(`start --handoff`) that respects an explicit `stop` and records the handoff outcome
+(`handoff_complete` or `handoff_rolled_back` in `auto_update.last_result`). Auto-update skips moving
+`~/.agentscm/bin/agentscm` backwards or off a newer/dev symlink (`link_ahead`), and pruning never
+removes manual/dev binaries or any executable pinned by `client_service`, `~/.agentscm/bin/agentscm`,
+`quickstart.json`, or a live `client mcp` proxy process. Once the new resident starts from
+`~/.agentscm/bin/agentscm`, it non-interactively refreshes installed user-scope agent integrations
+once per version (`auto_update.refreshed_version`) and records any step still needing a person—such
+as running `/hooks` in Codex when plugin `hooks.json` changes, or resolving a CLI setup failure—in
+`auto_update.manual_attention`, which surfaces in `client service status` and
+`agentscm_setup_status`. Disable or re-enable automatic updates with
+`agentscm client service auto-update off|on`. `SessionStart` also notes those stale MCP proxies in
+startup context until affected agents are reopened. `client status` also reports pending/stalled
+journal coverage. Installing a package version changes the installed binary; only the next
+setup/quickstart run (or automatic resident release update on macOS) hands the resident over to that
+version.
 
 An observed exit that the Hub cannot qualify is parked locally without ending the Hub session or
 changing its Work. Pending reports remain eligible for recovery; the session's holds still end on the

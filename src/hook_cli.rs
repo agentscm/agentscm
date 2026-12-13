@@ -300,6 +300,27 @@ fn with_decision(mut reply: Value) -> Value {
     reply
 }
 
+#[cfg(unix)]
+fn claude_plugin_warning_note(root: &Path, config: Option<&Path>) -> Option<String> {
+    if let Some(config) = config
+        && let Ok(state) = crate::client_update::load_state(config)
+        && let Some(attn) = state
+            .manual_attention
+            .iter()
+            .find(|item| item.agent == "claude")
+    {
+        return Some(format!(
+            "AgentSCM: automatic Claude Code plugin refresh failed ({}). {}",
+            attn.summary, attn.action
+        ));
+    }
+    if crate::client_plugin::claude_plugin_is_older(root) == Some(true) {
+        Some("AgentSCM: the installed Claude Code plugin is older than this binary. Run `agentscm client setup --agent claude`, then restart Claude Code. This version also holds an agent to the steps of the workflow a repository adopted.".into())
+    } else {
+        None
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn answer(
     agent: &str,
@@ -395,7 +416,10 @@ async fn answer(
     let plugin_check =
         (agent == "claude" && client_connection && session_start && !destination_args).then(|| {
             let root = cwd_of(&payload);
-            tokio::task::spawn_blocking(move || crate::client_plugin::claude_plugin_is_older(&root))
+            let config = config_dir().ok();
+            tokio::task::spawn_blocking(move || {
+                claude_plugin_warning_note(&root, config.as_deref())
+            })
         });
     let host_session = host_session(agent, &payload, budget);
     #[cfg(unix)]
@@ -481,16 +505,12 @@ async fn answer(
     let reply = {
         let mut reply = reply;
         if let Some(check) = plugin_check
-            && matches!(
-                tokio::time::timeout_at(budget.into(), check).await,
-                Ok(Ok(Some(true)))
-            )
+            && let Ok(Ok(Some(note))) = tokio::time::timeout_at(budget.into(), check).await
             && let Some(fields) = reply.as_object_mut()
         {
-            let note = "AgentSCM: the installed Claude Code plugin is older than this binary. Run `agentscm client setup --agent claude`, then restart Claude Code. This version also holds an agent to the steps of the workflow a repository adopted.";
             let message = match fields.get("systemMessage").and_then(Value::as_str) {
                 Some(existing) if !existing.is_empty() => format!("{note}\n\n{existing}"),
-                _ => note.to_owned(),
+                _ => note,
             };
             let fitted =
                 agentscm::hub::hook::fit_context(&message, agentscm::hub::hook::CONTEXT_LIMIT);

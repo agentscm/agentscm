@@ -787,3 +787,552 @@ fn corrupt_quickstart_manifest_blocks_pruning_conservatively() {
     assert!(err.to_string().contains("corrupt"), "{err}");
     assert!(bin_dir.join(installed_file_name("0.11.0")).exists());
 }
+
+#[tokio::test]
+async fn non_versioned_or_external_install_links_are_treated_as_link_ahead() {
+    use std::sync::atomic::Ordering;
+
+    for target_link in [
+        "target/release/agentscm",
+        "../dev/agentscm-0.13.0",
+        "dangling-custom-binary",
+        "/custom/agentscm-0.13.0",
+    ] {
+        let temp = tempfile::tempdir().unwrap();
+        let home = temp.path().join("home");
+        let config = temp.path().join("config");
+        let bin_dir = binary::bin_dir(&home);
+        ensure_bin_dir(&bin_dir).unwrap();
+        std::fs::create_dir_all(&config).unwrap();
+        std::os::unix::fs::symlink(target_link, bin_dir.join(binary::LINK)).unwrap();
+
+        let key = test_signing_key(31);
+        let (base, seen, stop) = spawn_test_server(|path| match path {
+            "/releases/latest" => (
+                302,
+                vec![("Location".into(), "/releases/tag/v0.14.0".into())],
+                Vec::new(),
+            ),
+            _ => (500, Vec::new(), b"must not fetch SHA256SUMS".to_vec()),
+        });
+        let source = Source {
+            base_url: &base,
+            verifying_key: key.verifying_key(),
+            current_version: "0.13.0",
+            target: Some("aarch64-apple-darwin"),
+            allow_http_loopback: true,
+        };
+        let outcome = check_and_install_with(
+            &home,
+            &config,
+            &source,
+            1_800_000_000,
+            &BTreeSet::new(),
+            false,
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            outcome,
+            CheckOutcome::UpToDate {
+                version: "0.14.0".into()
+            },
+            "{target_link}"
+        );
+        assert_eq!(
+            std::fs::read_link(bin_dir.join(binary::LINK)).unwrap(),
+            Path::new(target_link),
+            "{target_link}"
+        );
+        assert_eq!(
+            load_state(&config).unwrap().last_result.as_deref(),
+            Some("link_ahead"),
+            "{target_link}"
+        );
+        assert!(
+            !seen
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|r| r.contains("SHA256SUMS")),
+            "{target_link}"
+        );
+        stop.store(true, Ordering::Relaxed);
+    }
+}
+
+#[tokio::test]
+async fn rechecks_install_link_under_lease_before_persisting_download_or_swapping_link() {
+    use std::sync::atomic::Ordering;
+
+    let temp = tempfile::tempdir().unwrap();
+    let home = temp.path().join("home");
+    let config = temp.path().join("config");
+    let bin_dir = binary::bin_dir(&home);
+    ensure_bin_dir(&bin_dir).unwrap();
+    std::fs::create_dir_all(&config).unwrap();
+    std::fs::write(bin_dir.join(installed_file_name("0.13.0")), b"v0.13.0").unwrap();
+    std::os::unix::fs::symlink(installed_file_name("0.13.0"), bin_dir.join(binary::LINK)).unwrap();
+
+    let key = test_signing_key(32);
+    let binary_bytes = b"#!/bin/sh\necho v0.14.0\n".to_vec();
+    let asset = asset_name("aarch64-apple-darwin");
+    let digest = sha_hex(&binary_bytes);
+    let sums = format!("{digest}  {asset}\n").into_bytes();
+    let sig = sign_sums(&key, "0.14.0", &sums);
+
+    let bin_dir_for_server = bin_dir.clone();
+    let asset_cloned = asset.clone();
+    let (base, _seen, stop) = spawn_test_server(move |path| match path {
+        "/releases/latest" => (
+            302,
+            vec![("Location".into(), "/releases/tag/v0.14.0".into())],
+            Vec::new(),
+        ),
+        "/releases/download/v0.14.0/SHA256SUMS" => (200, Vec::new(), sums.clone()),
+        "/releases/download/v0.14.0/SHA256SUMS.sig" => (200, Vec::new(), sig.clone()),
+        p if p == format!("/releases/download/v0.14.0/{asset_cloned}") => {
+            // Simulate concurrent user/dev re-linking bin/agentscm mid-download.
+            let link = bin_dir_for_server.join(binary::LINK);
+            let _ = std::fs::remove_file(&link);
+            std::os::unix::fs::symlink("target/release/agentscm", &link).unwrap();
+            (200, Vec::new(), binary_bytes.clone())
+        }
+        _ => (404, Vec::new(), Vec::new()),
+    });
+
+    let source = Source {
+        base_url: &base,
+        verifying_key: key.verifying_key(),
+        current_version: "0.13.0",
+        target: Some("aarch64-apple-darwin"),
+        allow_http_loopback: true,
+    };
+    let outcome = check_and_install_with(
+        &home,
+        &config,
+        &source,
+        1_800_000_000,
+        &BTreeSet::new(),
+        false,
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        outcome,
+        CheckOutcome::UpToDate {
+            version: "0.14.0".into()
+        }
+    );
+    assert_eq!(
+        std::fs::read_link(bin_dir.join(binary::LINK)).unwrap(),
+        Path::new("target/release/agentscm")
+    );
+    assert!(!bin_dir.join(installed_file_name("0.14.0")).exists());
+    let mut entries: Vec<_> = std::fs::read_dir(&bin_dir)
+        .unwrap()
+        .map(|e| e.unwrap().file_name().into_string().unwrap())
+        .collect();
+    entries.sort();
+    assert_eq!(
+        entries,
+        vec![binary::LINK.to_owned(), installed_file_name("0.13.0")]
+    );
+    let view = load_state(&config).unwrap();
+    assert_eq!(view.last_result.as_deref(), Some("link_ahead"));
+    assert!(view.managed_versions.is_empty());
+    assert!(view.managed_sha256.is_empty());
+    stop.store(true, Ordering::Relaxed);
+}
+
+#[tokio::test]
+async fn https_only_mode_rejects_plain_http_before_connecting() {
+    use std::sync::atomic::Ordering;
+
+    let temp = tempfile::tempdir().unwrap();
+    let home = temp.path().join("home");
+    let config = temp.path().join("config");
+    std::fs::create_dir_all(&home).unwrap();
+    std::fs::create_dir_all(&config).unwrap();
+
+    let key = test_signing_key(33);
+    let (base, seen, stop) = spawn_test_server(|_| (200, Vec::new(), Vec::new()));
+    let source = Source {
+        base_url: &base,
+        verifying_key: key.verifying_key(),
+        current_version: "0.13.0",
+        target: Some("aarch64-apple-darwin"),
+        allow_http_loopback: false,
+    };
+    let err = check_and_install_with(
+        &home,
+        &config,
+        &source,
+        1_800_000_000,
+        &BTreeSet::new(),
+        false,
+    )
+    .await
+    .unwrap_err();
+    assert!(err.to_string().contains("release request failed"), "{err}");
+    assert!(seen.lock().unwrap().is_empty());
+    let view = load_state(&config).unwrap();
+    assert_eq!(view.last_result.as_deref(), Some("error"));
+    stop.store(true, Ordering::Relaxed);
+}
+
+#[test]
+fn prune_protects_live_mcp_proxies_fails_closed_without_table_and_preserves_modified_binaries() {
+    let temp = tempfile::tempdir().unwrap();
+    let home = temp.path().join("home");
+    let config = temp.path().join("config");
+    let bin_dir = binary::bin_dir(&home);
+    ensure_bin_dir(&bin_dir).unwrap();
+    std::fs::create_dir_all(&config).unwrap();
+
+    let mut managed_sha256 = std::collections::BTreeMap::new();
+    for v in ["0.10.0", "0.11.0", "0.12.0", "0.13.0", "0.14.0"] {
+        let bytes = format!("binary-{v}");
+        managed_sha256.insert(v.to_owned(), sha_hex(bytes.as_bytes()));
+        std::fs::write(bin_dir.join(installed_file_name(v)), bytes.as_bytes()).unwrap();
+    }
+    // User modifies 0.10.0 on disk after install -> digest disagrees with managed_sha256.
+    std::fs::write(bin_dir.join(installed_file_name("0.10.0")), b"user-edited").unwrap();
+    std::os::unix::fs::symlink(installed_file_name("0.14.0"), bin_dir.join(binary::LINK)).unwrap();
+
+    save_state(
+        &config,
+        &State {
+            managed_versions: vec![
+                "0.10.0".into(),
+                "0.11.0".into(),
+                "0.12.0".into(),
+                "0.13.0".into(),
+                "0.14.0".into(),
+            ],
+            managed_sha256,
+            ..State::default()
+        },
+    )
+    .unwrap();
+
+    // Unavailable process table -> conservative error without deleting anything.
+    let err =
+        prune_managed_binaries_with_live_scan(&home, &config, &BTreeSet::new(), false, |_| None)
+            .unwrap_err();
+    assert!(
+        err.to_string().contains("process table is unavailable"),
+        "{err}"
+    );
+    assert!(bin_dir.join(installed_file_name("0.12.0")).exists());
+
+    // Live `client mcp` proxy running 0.11.0 -> 0.11.0 is preserved, 0.12.0 is deleted,
+    // and modified 0.10.0 is left untouched on disk while dropped from the ledger.
+    let live_exe = bin_dir.join(installed_file_name("0.11.0"));
+    let removed =
+        prune_managed_binaries_with_live_scan(&home, &config, &BTreeSet::new(), false, |_| {
+            Some(BTreeSet::from([live_exe]))
+        })
+        .unwrap();
+    assert_eq!(removed, vec!["0.12.0"]);
+    assert!(!bin_dir.join(installed_file_name("0.12.0")).exists());
+    assert!(bin_dir.join(installed_file_name("0.11.0")).exists());
+    assert_eq!(
+        std::fs::read(bin_dir.join(installed_file_name("0.10.0"))).unwrap(),
+        b"user-edited"
+    );
+
+    let updated = load_state(&config).unwrap();
+    assert_eq!(updated.managed_versions, vec!["0.11.0", "0.13.0", "0.14.0"]);
+    assert_eq!(
+        updated.managed_sha256.keys().cloned().collect::<Vec<_>>(),
+        vec![
+            "0.11.0".to_owned(),
+            "0.13.0".to_owned(),
+            "0.14.0".to_owned()
+        ]
+    );
+}
+
+fn in_isolated_user_env(body: impl FnOnce(&Path, &Path)) {
+    const CHILD: &str = "AGENTSCM_TEST_REFRESH_ENV_CHILD";
+    if let Some(base) = std::env::var_os(CHILD) {
+        let base = Path::new(&base);
+        body(&base.join("home"), &base.join("config"));
+        return;
+    }
+    let name = std::any::type_name_of_val(&body)
+        .trim_end_matches("::{{closure}}")
+        .split_once("::")
+        .map(|(_, test)| test.to_owned())
+        .expect("test path");
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path().join("home");
+    let config = dir.path().join("config");
+    let isolated_bin = dir.path().join("bin");
+    std::fs::create_dir_all(&home).unwrap();
+    std::fs::create_dir_all(&config).unwrap();
+    std::fs::create_dir_all(&isolated_bin).unwrap();
+    let path_var = std::env::join_paths([
+        isolated_bin.as_path(),
+        Path::new("/usr/bin"),
+        Path::new("/bin"),
+    ])
+    .unwrap();
+    let output = std::process::Command::new(std::env::current_exe().unwrap())
+        .args([name.as_str(), "--exact", "--test-threads=1", "--nocapture"])
+        .env(CHILD, dir.path())
+        .env("HOME", &home)
+        .env("XDG_CONFIG_HOME", &config)
+        .env("CODEX_HOME", home.join(".codex"))
+        .env("COPILOT_HOME", home.join(".copilot"))
+        .env("CLAUDE_CONFIG_DIR", home.join(".claude"))
+        .env("PATH", path_var)
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success() && String::from_utf8_lossy(&output.stdout).contains("1 passed"),
+        "{name} failed in isolated user env:\n{}{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+fn write_fake_codex_marketplace(config: &Path, digest: &str, hooks_json: &[u8]) {
+    let market_root = config.join("agentscm/codex-marketplace");
+    let hooks_dir = market_root
+        .join("versions")
+        .join(digest)
+        .join("agentscm/hooks");
+    std::fs::create_dir_all(&hooks_dir).unwrap();
+    std::fs::write(hooks_dir.join("hooks.json"), hooks_json).unwrap();
+    std::fs::create_dir_all(market_root.join(".claude-plugin")).unwrap();
+    let manifest = serde_json::json!({
+        "plugins": [{
+            "name": "agentscm",
+            "source": format!("./versions/{digest}/agentscm")
+        }]
+    });
+    std::fs::write(
+        market_root.join(".claude-plugin/marketplace.json"),
+        serde_json::to_vec_pretty(&manifest).unwrap(),
+    )
+    .unwrap();
+}
+
+#[test]
+fn refresh_integrations_unions_manifest_and_user_scope_passes_link_and_is_idempotent() {
+    in_isolated_user_env(|home, config| {
+        let link = binary::bin_dir(home).join(binary::LINK);
+        std::fs::create_dir_all(config.join("agentscm")).unwrap();
+        std::fs::write(
+            config.join("agentscm/quickstart.json"),
+            r#"{"agents":["claude"]}"#,
+        )
+        .unwrap();
+
+        // Install Cursor user-scope config outside quickstart.json so union picks up both Claude + Cursor.
+        std::fs::create_dir_all(home.join(".cursor")).unwrap();
+        std::fs::write(
+            home.join(".cursor/mcp.json"),
+            serde_json::json!({
+                "mcpServers": {
+                    "agentscm": {
+                        "type": "stdio",
+                        "command": link,
+                        "args": ["--no-telemetry", "client", "mcp", "--root", "${workspaceFolder}"]
+                    }
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        let mut seen = Vec::new();
+        let ran = refresh_integrations_with(home, config, &link, "0.15.0", |agent, program| {
+            seen.push((agent.name().to_owned(), program.to_path_buf()));
+            Ok(())
+        })
+        .unwrap();
+        assert!(ran);
+        assert_eq!(
+            seen,
+            vec![
+                ("claude".to_owned(), link.clone()),
+                ("cursor".to_owned(), link.clone())
+            ]
+        );
+        assert_eq!(
+            load_state(config).unwrap().refreshed_version.as_deref(),
+            Some("0.15.0")
+        );
+
+        // Calling again with the same version is a lock-free no-op.
+        let mut called_again = false;
+        let second = refresh_integrations_with(home, config, &link, "0.15.0", |_, _| {
+            called_again = true;
+            Ok(())
+        })
+        .unwrap();
+        assert!(!second);
+        assert!(!called_again);
+    });
+}
+
+#[test]
+fn refresh_integrations_tracks_codex_hooks_digest_preserves_across_versions_and_isolates_errors() {
+    in_isolated_user_env(|home, config| {
+        let link = binary::bin_dir(home).join(binary::LINK);
+        std::fs::create_dir_all(config.join("agentscm")).unwrap();
+        std::fs::write(
+            config.join("agentscm/quickstart.json"),
+            r#"{"agents":["claude","codex"]}"#,
+        )
+        .unwrap();
+
+        let d1 = "1".repeat(64);
+        let d2 = "2".repeat(64);
+        let hooks_v1 = br#"{"hooks":{"SessionStart":[]}}"#;
+        let hooks_v2 = br#"{"hooks":{"SessionStart":[],"PreToolUse":[]}}"#;
+        write_fake_codex_marketplace(config, &d1, hooks_v1);
+
+        // Version 0.15.0: Claude fails, Codex succeeds and mutates hooks.json from v1 -> v2.
+        let ran =
+            refresh_integrations_with(home, config, &link, "0.15.0", |agent, _| match agent {
+                crate::client_setup::Agent::Claude => {
+                    Err(Error::Invalid("claude CLI failed\nretry".into()))
+                }
+                crate::client_setup::Agent::Codex => {
+                    write_fake_codex_marketplace(config, &d2, hooks_v2);
+                    Ok(())
+                }
+                _ => Ok(()),
+            })
+            .unwrap();
+        assert!(ran);
+
+        let state = load_state(config).unwrap();
+        assert_eq!(state.refreshed_version.as_deref(), Some("0.15.0"));
+        assert_eq!(
+            state.codex_hooks_sha256.as_deref(),
+            Some(sha_hex(hooks_v2).as_str())
+        );
+        assert_eq!(state.manual_attention.len(), 2);
+        assert!(state.manual_attention.iter().any(|item| {
+            item.agent == "claude"
+                && item.kind == "refresh_failed"
+                && item.summary.contains("claude CLI failed retry")
+                && item.action.contains("agentscm client setup --agent claude")
+        }));
+        assert!(state.manual_attention.iter().any(|item| {
+            item.agent == "codex"
+                && item.kind == "codex_hooks_changed"
+                && item.action.contains("/hooks")
+        }));
+
+        // Version 0.15.1: Claude succeeds and Codex hooks.json stays unchanged ->
+        // stale refresh_failed is cleared, unacknowledged codex_hooks_changed is preserved!
+        let ran_next =
+            refresh_integrations_with(home, config, &link, "0.15.1", |_, _| Ok(())).unwrap();
+        assert!(ran_next);
+        let next_state = load_state(config).unwrap();
+        assert_eq!(next_state.refreshed_version.as_deref(), Some("0.15.1"));
+        assert_eq!(next_state.manual_attention.len(), 1);
+        assert_eq!(next_state.manual_attention[0].agent, "codex");
+        assert_eq!(next_state.manual_attention[0].kind, "codex_hooks_changed");
+
+        // Calling clear_codex_hooks_changed_if_verified removes codex_hooks_changed once observed_at >= recorded_at.
+        let recorded = next_state.manual_attention[0].recorded_at.unwrap();
+        clear_codex_hooks_changed_if_verified(config, recorded - 1);
+        assert_eq!(load_state(config).unwrap().manual_attention.len(), 1);
+        clear_codex_hooks_changed_if_verified(config, recorded);
+        assert!(load_state(config).unwrap().manual_attention.is_empty());
+    });
+}
+
+#[test]
+fn refresh_integrations_waits_for_quickstart_lock_discovers_claude_registry_and_keeps_codex_baseline_on_error()
+ {
+    in_isolated_user_env(|home, config| {
+        let link = binary::bin_dir(home).join(binary::LINK);
+
+        // No quickstart.json agents and claude CLI missing on PATH: installed_plugins.json still discovers Claude.
+        let plugins_dir = home.join(".claude/plugins");
+        std::fs::create_dir_all(&plugins_dir).unwrap();
+        std::fs::write(
+            plugins_dir.join("installed_plugins.json"),
+            serde_json::json!({
+                "version": 2,
+                "plugins": {
+                    "agentscm@agentscm-claude-client": [{"scope": "user", "version": "0.12.0"}]
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        // Also seed Codex via quickstart.json + marketplace v1 hooks.json.
+        std::fs::create_dir_all(config.join("agentscm")).unwrap();
+        std::fs::write(
+            config.join("agentscm/quickstart.json"),
+            r#"{"agents":["codex"]}"#,
+        )
+        .unwrap();
+        let d1 = "1".repeat(64);
+        let d2 = "2".repeat(64);
+        let hooks_v1 = br#"{"hooks":{"SessionStart":[]}}"#;
+        let hooks_v2 = br#"{"hooks":{"SessionStart":[],"PreToolUse":[]}}"#;
+        write_fake_codex_marketplace(config, &d1, hooks_v1);
+
+        // Hold quickstart.lock for 250ms while refresh_integrations_with runs -> waits & succeeds,
+        // AND Codex mutates marketplace to v2 before failing `codex plugin add`: v1 baseline survives!
+        let lease = acquire_lease_in(config).unwrap();
+        let holder = std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(250));
+            drop(lease);
+        });
+        let mut seen_agents = Vec::new();
+        let ran = refresh_integrations_with(home, config, &link, "0.15.0", |agent, _| {
+            seen_agents.push(agent.name().to_owned());
+            if agent == crate::client_setup::Agent::Codex {
+                write_fake_codex_marketplace(config, &d2, hooks_v2);
+                return Err(Error::Invalid("codex plugin add failed".into()));
+            }
+            Ok(())
+        })
+        .unwrap();
+        holder.join().unwrap();
+        assert!(ran);
+        assert_eq!(seen_agents, vec!["claude".to_owned(), "codex".to_owned()]);
+
+        let after_failure = load_state(config).unwrap();
+        assert_eq!(
+            after_failure.codex_hooks_sha256.as_deref(),
+            Some(sha_hex(hooks_v1).as_str()),
+            "pre-failure v1 baseline must survive partial prepare()+CLI error"
+        );
+        assert!(
+            after_failure
+                .manual_attention
+                .iter()
+                .any(|item| { item.agent == "codex" && item.kind == "refresh_failed" })
+        );
+
+        // On the next release where Codex CLI succeeds (marketplace still has v2), baseline v1 != v2
+        // triggers codex_hooks_changed!
+        let ran_next =
+            refresh_integrations_with(home, config, &link, "0.15.1", |_, _| Ok(())).unwrap();
+        assert!(ran_next);
+        let recovered = load_state(config).unwrap();
+        assert_eq!(
+            recovered.codex_hooks_sha256.as_deref(),
+            Some(sha_hex(hooks_v2).as_str())
+        );
+        assert!(
+            recovered
+                .manual_attention
+                .iter()
+                .any(|item| { item.agent == "codex" && item.kind == "codex_hooks_changed" })
+        );
+    });
+}

@@ -151,13 +151,13 @@ These docs follow the `main` branch, so a command described here may not be in a
 yet. Use the documentation at the matching release tag, or
 [build from source](../CONTRIBUTING.md#set-up) to try unreleased features.
 
-Replacing the AgentSCM executable alone leaves installed plugins and agent configuration in place. A full quickstart refreshes the integrations it sets up. To refresh one agent on macOS or Linux, run `agentscm client setup --agent AGENT` in a connected checkout, using one of these names:
+Replacing the AgentSCM executable alone leaves installed plugins and agent configuration in place. On macOS, when the managed resident updates itself and completes handoff, it refreshes installed user-scope agent integrations automatically (recording `refreshed_version` and any `manual_attention` items such as Codex `/hooks` trust changes or CLI errors). A full quickstart also refreshes the integrations it sets up. For checkout-scoped setups, hosts without the macOS resident, or any `manual_attention` item, refresh one agent on macOS or Linux with `agentscm client setup --agent AGENT` in a connected checkout, using one of these names:
 
 - Claude Code (`claude`), Codex (`codex`), Cursor (`cursor`)
 - GitHub Copilot (`copilot`), Gemini CLI (`gemini`), Factory Droid (`droid`)
 - Qwen Code (`qwen`), Junie CLI (`junie`), Crush (`crush`), Grok Build's terminal app (`grok`), Antigravity (`antigravity`)
 
-Fully quit and reopen the agent after setup and follow any host trust prompts. On macOS and Linux, the Claude Code startup hook can detect an older user-scope AgentSCM plugin in Claude Code's local registry and display the setup command as a warning.
+Fully quit and reopen the agent after setup and follow any host trust prompts; running `agentscm client mcp` proxy processes keep the executable version they launched with until the agent session reopens. On macOS and Linux, the Claude Code startup hook warns when automatic refresh recorded an error or has not yet refreshed an older user-scope AgentSCM plugin.
 
 The installed `agentscm client mcp` proxy hosts a local hook relay with its own HTTPS pool,
 without another daemon or setup step. Restart agent MCP sessions after upgrading to regain

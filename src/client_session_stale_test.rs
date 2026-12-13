@@ -183,3 +183,52 @@ fn stale_mcp_proxies_returns_none_when_uninstalled_or_invalid_semver() {
         None
     );
 }
+
+#[cfg(unix)]
+#[test]
+fn live_mcp_proxy_executables_with_collects_only_other_proxies_in_bin_dir() {
+    let temp = tempfile::tempdir().unwrap();
+    let home = temp.path().join("home");
+
+    let table = complete_table(
+        "100 1 Thu Dec 10 09:00:00 2026 /home/u/.agentscm/bin/agentscm client mcp\n\
+         101 1 Thu Dec 10 09:01:00 2026 /home/u/.agentscm/bin/agentscm-0.11.0 --no-telemetry client mcp --root /repo\n\
+         102 1 Thu Dec 10 09:02:00 2026 /home/u/.agentscm/bin/agentscm client mcp\n\
+         103 1 Thu Dec 10 09:03:00 2026 /home/u/.agentscm/bin/agentscm --no-telemetry client run\n\
+         104 1 Thu Dec 10 09:04:00 2026 /opt/custom/agentscm client mcp\n",
+    )
+    .unwrap();
+
+    // No install bin dir yet -> empty set.
+    assert!(
+        live_mcp_proxy_executables_with(&home, 102, &table, |_| None).is_empty(),
+        "missing bin dir should return empty set"
+    );
+
+    let bin_dir = crate::quickstart::binary::bin_dir(&home);
+    std::fs::create_dir_all(&bin_dir).unwrap();
+    let current_exe = bin_dir.join("agentscm-0.14.0");
+    let older_exe = bin_dir.join("agentscm-0.11.0");
+    let self_exe = bin_dir.join("agentscm-0.13.0");
+    let outside_dir = temp.path().join("outside");
+    std::fs::create_dir_all(&outside_dir).unwrap();
+    let outside_exe = outside_dir.join("agentscm-0.12.0");
+    for file in [&current_exe, &older_exe, &self_exe, &outside_exe] {
+        std::fs::write(file, b"bin").unwrap();
+    }
+
+    let live = live_mcp_proxy_executables_with(&home, 102, &table, |pid| match pid {
+        100 => Some(current_exe.clone()),
+        101 => Some(older_exe.clone()),
+        102 => Some(self_exe.clone()),
+        103 => Some(current_exe.clone()),
+        104 => Some(outside_exe.clone()),
+        _ => None,
+    });
+
+    let expected = std::collections::BTreeSet::from([
+        current_exe.canonicalize().unwrap(),
+        older_exe.canonicalize().unwrap(),
+    ]);
+    assert_eq!(live, expected);
+}

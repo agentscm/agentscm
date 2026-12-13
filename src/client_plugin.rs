@@ -527,18 +527,250 @@ fn verify_marketplace(output: &Path) -> Result<()> {
     verify_marketplace_for(Engine::Codex, output)
 }
 
+const SYSTEM_CLI_FALLBACK_DIRS: &[&str] = &[
+    "/opt/homebrew/bin",
+    "/usr/local/bin",
+    "/Applications/Codex.app/Contents/Resources",
+];
+
+pub(crate) fn is_minimal_system_path(path_env: Option<&std::ffi::OsStr>) -> bool {
+    let Some(raw) = path_env.filter(|raw| !raw.is_empty()) else {
+        return true;
+    };
+    std::env::split_paths(raw).all(|entry| {
+        matches!(
+            entry.to_str(),
+            Some("/usr/bin" | "/bin" | "/usr/sbin" | "/sbin")
+        )
+    })
+}
+
+fn is_safe_fallback_dir(dir: &Path, euid: u32) -> bool {
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+
+    if dir.as_os_str().as_encoded_bytes().contains(&b':') {
+        return false;
+    }
+    let Ok(meta) = std::fs::metadata(dir) else {
+        return false;
+    };
+    meta.is_dir()
+        && (meta.uid() == 0 || meta.uid() == euid)
+        && (meta.permissions().mode() & 0o022 == 0)
+}
+
+fn collect_nvm_bin_dirs(home: &Path) -> Vec<PathBuf> {
+    let Ok(entries) = std::fs::read_dir(home.join(".nvm/versions/node")) else {
+        return Vec::new();
+    };
+    let mut versions: Vec<(Option<semver::Version>, String, PathBuf)> = entries
+        .filter_map(std::result::Result::ok)
+        .filter_map(|entry| {
+            let name = entry.file_name().into_string().ok()?;
+            let parsed = semver::Version::parse(name.strip_prefix('v').unwrap_or(&name)).ok();
+            Some((parsed, name, entry.path().join("bin")))
+        })
+        .collect();
+    versions.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| b.1.cmp(&a.1)));
+    versions
+        .into_iter()
+        .take(32)
+        .map(|(_, _, path)| path)
+        .collect()
+}
+
+pub(crate) fn resolve_cli_command_with(
+    name: &str,
+    path_env: Option<&std::ffi::OsStr>,
+    home: Option<&Path>,
+    extra_dirs: &[PathBuf],
+) -> (PathBuf, Option<std::ffi::OsString>) {
+    use std::os::unix::fs::PermissionsExt;
+
+    let bare_name =
+        !name.is_empty() && !name.contains('/') && Path::new(name).components().nth(1).is_none();
+    if !bare_name {
+        return (PathBuf::from(name), None);
+    }
+
+    let base_dirs: Vec<PathBuf> = path_env
+        .filter(|raw| !raw.is_empty())
+        .map(|raw| std::env::split_paths(raw).collect())
+        .unwrap_or_default();
+    let minimal = is_minimal_system_path(path_env);
+    let mut safe_fallbacks = Vec::new();
+    if minimal {
+        let mut candidates = Vec::new();
+        if let Some(home) = home.filter(|home| home.is_absolute()) {
+            for rel in [
+                ".local/bin",
+                ".claude/local",
+                ".npm-global/bin",
+                ".volta/bin",
+                ".asdf/shims",
+                ".mise/shims",
+                ".local/share/mise/shims",
+                ".bun/bin",
+            ] {
+                candidates.push(home.join(rel));
+            }
+            candidates.extend(collect_nvm_bin_dirs(home));
+        }
+        candidates.extend(extra_dirs.iter().cloned());
+        // SAFETY: geteuid has no preconditions.
+        let euid = unsafe { libc::geteuid() };
+        for dir in candidates {
+            if !base_dirs.contains(&dir)
+                && !safe_fallbacks.contains(&dir)
+                && is_safe_fallback_dir(&dir, euid)
+            {
+                safe_fallbacks.push(dir);
+            }
+        }
+    }
+
+    let resolved = base_dirs
+        .iter()
+        .chain(safe_fallbacks.iter())
+        .map(|dir| dir.join(name))
+        .find(|candidate| {
+            std::fs::metadata(candidate)
+                .is_ok_and(|meta| meta.is_file() && (meta.permissions().mode() & 0o111 != 0))
+        })
+        .unwrap_or_else(|| PathBuf::from(name));
+
+    let augmented_path = if minimal && !safe_fallbacks.is_empty() {
+        Some(
+            std::env::join_paths(base_dirs.iter().chain(safe_fallbacks.iter())).unwrap_or_default(),
+        )
+    } else {
+        None
+    };
+
+    (resolved, augmented_path)
+}
+
+fn cli_command(name: &str) -> std::process::Command {
+    let path_env = std::env::var_os("PATH");
+    let home = std::env::var_os("HOME").map(PathBuf::from);
+    let extra: Vec<PathBuf> = SYSTEM_CLI_FALLBACK_DIRS.iter().map(PathBuf::from).collect();
+    let (program, augmented_path) =
+        resolve_cli_command_with(name, path_env.as_deref(), home.as_deref(), &extra);
+    let mut command = std::process::Command::new(program);
+    if let Some(path) = augmented_path {
+        command.env("PATH", path);
+    }
+    command
+}
+
+fn read_bounded_no_symlink(base: &Path, parts: &[&str], max_bytes: usize) -> Option<Vec<u8>> {
+    use std::io::Read;
+    use std::os::unix::fs::OpenOptionsExt;
+
+    let mut cursor = base.to_path_buf();
+    let (last, parents) = parts.split_last()?;
+    for part in parents {
+        cursor.push(part);
+        let meta = cursor.symlink_metadata().ok()?;
+        if !meta.is_dir() || meta.file_type().is_symlink() {
+            return None;
+        }
+    }
+    cursor.push(last);
+    let meta = cursor.symlink_metadata().ok()?;
+    if !meta.is_file() || meta.file_type().is_symlink() || meta.len() > max_bytes as u64 {
+        return None;
+    }
+    let file = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC)
+        .open(&cursor)
+        .ok()?;
+    let file_meta = file.metadata().ok()?;
+    if !file_meta.is_file() || file_meta.len() > max_bytes as u64 {
+        return None;
+    }
+    let mut bytes = Vec::new();
+    file.take(max_bytes as u64 + 1)
+        .read_to_end(&mut bytes)
+        .ok()?;
+    if bytes.len() > max_bytes {
+        return None;
+    }
+    Some(bytes)
+}
+
+pub(crate) fn active_codex_hooks_sha256_in(config: &Path) -> Option<String> {
+    let marketplace_bytes = read_bounded_no_symlink(
+        config,
+        &[
+            "agentscm",
+            "codex-marketplace",
+            ".claude-plugin",
+            "marketplace.json",
+        ],
+        16 * 1024,
+    )?;
+    let value: Value = serde_json::from_slice(&marketplace_bytes).ok()?;
+    let source = value["plugins"][0]["source"].as_str()?;
+    let digest = source
+        .strip_prefix("./versions/")
+        .and_then(|rest| rest.strip_suffix("/agentscm"))
+        .filter(|d| {
+            d.len() == 64
+                && d.bytes()
+                    .all(|b| b.is_ascii_digit() || matches!(b, b'a'..=b'f'))
+        })?;
+    let hooks_bytes = read_bounded_no_symlink(
+        config,
+        &[
+            "agentscm",
+            "codex-marketplace",
+            "versions",
+            digest,
+            "agentscm",
+            "hooks",
+            "hooks.json",
+        ],
+        64 * 1024,
+    )?;
+    Some(crate::quickstart::manifest::sha_hex(&hooks_bytes))
+}
+
+const PLUGIN_CLI_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
+
+fn run_plugin_cli_with(
+    mut command: std::process::Command,
+    timeout: std::time::Duration,
+    spawn_failure: &str,
+    cli_failure: &str,
+) -> Result<crate::quickstart::process::Output> {
+    let output = crate::quickstart::process::run_io(&mut command, timeout)
+        .map_err(|_| invalid(spawn_failure))?;
+    if output.timed_out || output.truncated || output.incomplete || !output.stdout_valid_utf8 {
+        return Err(invalid(&format!(
+            "{cli_failure}: {}",
+            crate::quickstart::process::diagnostic(&output)
+        )));
+    }
+    Ok(output)
+}
+
 fn check_installed_plugins() -> Result<()> {
-    let listed = std::process::Command::new("codex")
-        .args(["plugin", "list", "--json"])
-        .stdin(std::process::Stdio::null())
-        .output()
-        .map_err(|_| invalid("could not run codex; install Codex CLI and rerun client setup"))?;
-    if !listed.status.success() {
+    let mut command = cli_command("codex");
+    command.args(["plugin", "list", "--json"]);
+    let listed = run_plugin_cli_with(
+        command,
+        PLUGIN_CLI_TIMEOUT,
+        "could not run codex; install Codex CLI and rerun client setup",
+        "could not inspect installed Codex plugins; resolve the CLI error and rerun client setup",
+    )?;
+    if !listed.success {
         return Err(invalid(
             "could not inspect installed Codex plugins; resolve the CLI error and rerun client setup",
         ));
     }
-    let listed: Value = serde_json::from_slice(&listed.stdout)
+    let listed: Value = serde_json::from_str(&listed.stdout)
         .map_err(|_| invalid("Codex returned an unsupported plugin list"))?;
     if another_agentscm_plugin(&listed)? {
         return Err(invalid(
@@ -561,19 +793,22 @@ fn install(path: &Path, announce: bool, cli_output: bool) -> Result<()> {
         ],
         vec!["plugin", "add", "agentscm@agentscm-client"],
     ] {
-        let mut command = std::process::Command::new("codex");
-        command.args(args).stdin(std::process::Stdio::null());
+        let mut command = cli_command("codex");
+        command.args(args);
+        let output = run_plugin_cli_with(
+            command,
+            PLUGIN_CLI_TIMEOUT,
+            "could not run codex; install Codex CLI and rerun client setup",
+            "Codex plugin installation failed; resolve the CLI error and rerun setup. Use client check to inspect any saved checkout binding",
+        )?;
         // In setup AgentSCM says what was installed; the CLI's own output is only worth its errors.
-        if !cli_output {
-            command.stdout(std::process::Stdio::null());
+        if cli_output && !output.stdout.is_empty() {
+            println!("{}", output.stdout);
         }
-        if !announce {
-            command.stderr(std::process::Stdio::null());
+        if announce && !output.stderr.is_empty() {
+            eprintln!("{}", output.stderr);
         }
-        let status = command.status().map_err(|_| {
-            invalid("could not run codex; install Codex CLI and rerun client setup")
-        })?;
-        if !status.success() {
+        if !output.success {
             return Err(invalid(
                 "Codex plugin installation failed; resolve the CLI error and rerun setup. Use client check to inspect any saved checkout binding",
             ));
@@ -651,9 +886,7 @@ pub(crate) fn claude_config_dir(root: &Path) -> Result<PathBuf> {
     })
 }
 
-/// The installed Claude bundle's release is strictly older than the executing binary's release.
-/// An absent or unfamiliar registry does not establish which bundle is installed.
-pub(crate) fn claude_plugin_is_older(root: &Path) -> Option<bool> {
+fn read_claude_installed_plugin_version(root: &Path) -> Option<String> {
     use std::io::Read;
     use std::os::unix::fs::OpenOptionsExt;
 
@@ -687,7 +920,19 @@ pub(crate) fn claude_plugin_is_older(root: &Path) -> Option<bool> {
     if installed["scope"] != "user" {
         return None;
     }
-    let installed = semver::Version::parse(installed["version"].as_str()?).ok()?;
+    installed["version"].as_str().map(str::to_owned)
+}
+
+/// Whether our user-scope Claude Code plugin appears in `installed_plugins.json`.
+pub(crate) fn claude_plugin_registered_in_file(root: &Path) -> bool {
+    read_claude_installed_plugin_version(root).is_some()
+}
+
+/// The installed Claude bundle's release is strictly older than the executing binary's release.
+/// An absent or unfamiliar registry does not establish which bundle is installed.
+pub(crate) fn claude_plugin_is_older(root: &Path) -> Option<bool> {
+    let installed = read_claude_installed_plugin_version(root)?;
+    let installed = semver::Version::parse(&installed).ok()?;
     let running = semver::Version::parse(env!("CARGO_PKG_VERSION")).ok()?;
     Some(installed.cmp_precedence(&running).is_lt())
 }
@@ -709,14 +954,20 @@ fn check_existing_claude_hooks(root: &Path) -> Result<()> {
     Ok(())
 }
 
-fn claude_output(root: &Path, args: &[&str], failure: &str) -> Result<std::process::Output> {
-    let output = std::process::Command::new("claude")
-        .args(args)
-        .current_dir(root)
-        .stdin(std::process::Stdio::null())
-        .output()
-        .map_err(|_| invalid("could not run claude; install Claude Code and rerun client setup"))?;
-    if !output.status.success() {
+fn claude_output(
+    root: &Path,
+    args: &[&str],
+    failure: &str,
+) -> Result<crate::quickstart::process::Output> {
+    let mut command = cli_command("claude");
+    command.args(args).current_dir(root);
+    let output = run_plugin_cli_with(
+        command,
+        PLUGIN_CLI_TIMEOUT,
+        "could not run claude; install Claude Code and rerun client setup",
+        failure,
+    )?;
+    if !output.success {
         return Err(invalid(failure));
     }
     Ok(output)
@@ -724,7 +975,7 @@ fn claude_output(root: &Path, args: &[&str], failure: &str) -> Result<std::proce
 
 fn claude_json(root: &Path, args: &[&str], failure: &str) -> Result<Value> {
     let output = claude_output(root, args, failure)?;
-    serde_json::from_slice(&output.stdout)
+    serde_json::from_str(&output.stdout)
         .map_err(|_| invalid("Claude Code returned unsupported plugin state"))
 }
 
@@ -862,14 +1113,13 @@ fn claude_marketplaces(root: &Path) -> Result<Vec<Value>> {
     .ok_or_else(|| invalid("Claude Code returned unsupported marketplace state"))
 }
 
-fn claude_mutation_result(stdout: &[u8]) -> Result<Value> {
+fn claude_mutation_result(stdout: &str) -> Result<Value> {
     let line = stdout
-        .split(|byte| *byte == b'\n')
+        .lines()
         .rev()
-        .find(|line| !line.iter().all(u8::is_ascii_whitespace))
+        .find(|line| !line.trim().is_empty())
         .ok_or_else(|| invalid("Claude Code returned unsupported plugin state"))?;
-    serde_json::from_slice(line)
-        .map_err(|_| invalid("Claude Code returned unsupported plugin state"))
+    serde_json::from_str(line).map_err(|_| invalid("Claude Code returned unsupported plugin state"))
 }
 
 fn run_claude(root: &Path, args: &[&str], failure: &str) -> Result<()> {
@@ -1066,17 +1316,29 @@ pub(crate) fn install_claude_for_root(root: &Path, program: &Path) -> Result<()>
 
 /// Runs a plugin CLI for removal from a directory that always exists; `None` when the CLI is
 /// gone, since it then has no plugin left to remove.
-fn removal_output(program: &str, args: &[&str]) -> Result<Option<std::process::Output>> {
+fn removal_output(
+    program: &str,
+    args: &[&str],
+) -> Result<Option<crate::quickstart::process::Output>> {
     let home = std::env::var_os("HOME")
         .map(PathBuf::from)
         .ok_or_else(|| invalid("HOME is not set"))?;
-    match std::process::Command::new(program)
-        .args(args)
-        .current_dir(home)
-        .stdin(std::process::Stdio::null())
-        .output()
-    {
-        Ok(output) => Ok(Some(output)),
+    let mut command = cli_command(program);
+    command.args(args).current_dir(home);
+    match crate::quickstart::process::run_io(&mut command, PLUGIN_CLI_TIMEOUT) {
+        Ok(output) => {
+            if output.timed_out
+                || output.truncated
+                || output.incomplete
+                || !output.stdout_valid_utf8
+            {
+                return Err(invalid(&format!(
+                    "plugin CLI failed during removal: {}",
+                    crate::quickstart::process::diagnostic(&output)
+                )));
+            }
+            Ok(Some(output))
+        }
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
         Err(error) => Err(error.into()),
     }
@@ -1084,7 +1346,7 @@ fn removal_output(program: &str, args: &[&str]) -> Result<Option<std::process::O
 
 fn removed(program: &str, args: &[&str], failure: &str) -> Result<()> {
     match removal_output(program, args)? {
-        Some(output) if !output.status.success() => Err(invalid(failure)),
+        Some(output) if !output.success => Err(invalid(failure)),
         _ => Ok(()),
     }
 }
@@ -1106,7 +1368,7 @@ pub(crate) fn remove(claude: bool) -> Result<()> {
         println!("{program} is not installed, so there is no AgentSCM plugin to remove from it.");
         return Ok(());
     };
-    let listed: Value = serde_json::from_slice(&listed.stdout).unwrap_or(Value::Null);
+    let listed: Value = serde_json::from_str(&listed.stdout).unwrap_or(Value::Null);
     let plugins = if claude {
         &listed
     } else {
@@ -1137,7 +1399,7 @@ pub(crate) fn remove(claude: bool) -> Result<()> {
     };
     let registered = !claude
         || marketplaces
-            .and_then(|output| serde_json::from_slice::<Value>(&output.stdout).ok())
+            .and_then(|output| serde_json::from_str::<Value>(&output.stdout).ok())
             .and_then(|value| value.as_array().cloned())
             .is_some_and(|list| {
                 list.iter()
@@ -1516,9 +1778,9 @@ mod tests {
 
     #[test]
     fn claude_mutations_use_the_documented_last_json_line() {
-        let output = b"Validating local marketplace\n{\"command\":\"marketplace-update\",\"outcome\":\"ok\"}\n";
+        let output = "Validating local marketplace\n{\"command\":\"marketplace-update\",\"outcome\":\"ok\"}\n";
         assert_eq!(claude_mutation_result(output).unwrap()["outcome"], "ok");
-        assert!(claude_mutation_result(b"progress only\n").is_err());
+        assert!(claude_mutation_result("progress only\n").is_err());
     }
 
     #[test]
@@ -1841,3 +2103,7 @@ mod tests {
         }
     }
 }
+
+#[cfg(all(test, unix))]
+#[path = "client_plugin_test.rs"]
+mod plugin_refresh_tests;

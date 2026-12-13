@@ -1150,6 +1150,13 @@ impl Client {
                 .map_or(self.start.as_path(), |(_, root)| root.as_path());
             append_constraints_to_start_reply(&mut reply, checkout);
         }
+        if method == "tools/call"
+            && message.pointer("/params/name").and_then(Value::as_str)
+                == Some("agentscm_setup_status")
+            && let Ok(config) = crate::hub_cli::config_dir()
+        {
+            append_setup_attention_to_reply(&mut reply, &message, &config);
+        }
         // A call that left the default repository says so: a later call about the same Work
         // names no path, and needs `root` to follow it.
         if let Some((connection, checkout)) = &elsewhere
@@ -1413,10 +1420,15 @@ fn unconnected_in<T>(
                     continue;
                 }
             };
-            write_json(
-                writer,
-                &json!({"jsonrpc": "2.0", "id": id, "result": result}),
-            )?;
+            let mut reply = json!({"jsonrpc": "2.0", "id": id, "result": result});
+            if message["method"].as_str() == Some("tools/call")
+                && message.pointer("/params/name").and_then(Value::as_str)
+                    == Some("agentscm_setup_status")
+                && let Ok(config) = crate::hub_cli::config_dir()
+            {
+                append_setup_attention_to_reply(&mut reply, &message, &config);
+            }
+            write_json(writer, &reply)?;
         }
     })
 }
@@ -1452,6 +1464,63 @@ pub(crate) fn append_constraints_to_start_reply(reply: &mut Value, checkout: &Pa
     let Some(note) = crate::repo_constraints::read_note_from_dir(checkout) else {
         return;
     };
+    let Some(content) = reply
+        .pointer_mut("/result/content")
+        .and_then(Value::as_array_mut)
+    else {
+        return;
+    };
+    if content
+        .iter()
+        .any(|item| item.get("text").and_then(Value::as_str) == Some(note.as_str()))
+    {
+        return;
+    }
+    content.push(json!({"type": "text", "text": note}));
+}
+
+pub(crate) fn append_setup_attention_to_reply(reply: &mut Value, message: &Value, config: &Path) {
+    let requested_agent = message
+        .pointer("/params/arguments/agent")
+        .and_then(Value::as_str);
+    if requested_agent == Some("codex")
+        && reply.pointer("/result/isError") == Some(&Value::Bool(false))
+        && let Some(text) = reply
+            .pointer("/result/content/0/text")
+            .and_then(Value::as_str)
+        && let Ok(parsed) = serde_json::from_str::<Value>(text)
+        && parsed["agent"].as_str() == Some("codex")
+        && parsed["native_verified"].as_bool() == Some(true)
+        && let Some(expires_at) = parsed["expires_at"].as_i64()
+    {
+        let observed_at = expires_at.saturating_sub(agentscm::hub::onboarding::TTL);
+        crate::client_update::clear_codex_hooks_changed_if_verified(config, observed_at);
+    }
+    let Ok(state) = crate::client_update::load_state(config) else {
+        return;
+    };
+    if state.manual_attention.is_empty() {
+        return;
+    }
+    let mut lines = Vec::with_capacity(state.manual_attention.len() + 1);
+    lines.push("AgentSCM local integration refresh needs manual attention:".to_owned());
+    for item in state
+        .manual_attention
+        .iter()
+        .filter(|item| Some(item.agent.as_str()) == requested_agent)
+        .chain(
+            state
+                .manual_attention
+                .iter()
+                .filter(|item| Some(item.agent.as_str()) != requested_agent),
+        )
+    {
+        lines.push(format!(
+            "- {} ({}): {} {}",
+            item.agent, item.kind, item.summary, item.action
+        ));
+    }
+    let note = lines.join("\n");
     let Some(content) = reply
         .pointer_mut("/result/content")
         .and_then(Value::as_array_mut)
@@ -3588,3 +3657,7 @@ mod tests {
 #[cfg(test)]
 #[path = "client_mcp_cache_stability_test.rs"]
 mod cache_stability_test;
+
+#[cfg(test)]
+#[path = "client_mcp_setup_status_test.rs"]
+mod setup_status_tests;

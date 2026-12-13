@@ -446,11 +446,18 @@ fn remove_file_if_present(path: &Path) -> Result<()> {
 }
 
 fn cleanup_handoff_agent(paths: &Paths) -> Result<()> {
+    cleanup_handoff_agent_with(paths, &manager)
+}
+
+fn cleanup_handoff_agent_with(
+    paths: &Paths,
+    run_manager: &dyn Fn(&[&str]) -> Result<crate::quickstart::process::Output>,
+) -> Result<()> {
     if paths.handoff_plist.symlink_metadata().is_ok() {
         let _ = private_file(&paths.handoff_plist, false)?
             .ok_or_else(|| invalid("resident handoff plist is missing"))?;
     }
-    let output = manager(&["print", &target(&paths.handoff_label)?])?;
+    let output = run_manager(&["print", &target(&paths.handoff_label)?])?;
     if output.timed_out || output.truncated || output.incomplete || !output.stdout_valid_utf8 {
         return Err(invalid(
             "resident handoff service status is incomplete; no service was altered",
@@ -467,7 +474,7 @@ fn cleanup_handoff_agent(paths: &Paths) -> Result<()> {
                 "loaded handoff service identity differs; refusing to unload",
             ));
         }
-        let _ = manager(&["bootout", &target(&paths.handoff_label)?])?;
+        let _ = run_manager(&["bootout", &target(&paths.handoff_label)?])?;
     } else if output.code != Some(113)
         || !output.stderr.contains(&format!(
             "Could not find service \"{}\"",
@@ -490,14 +497,24 @@ fn cleanup_handoff_agent(paths: &Paths) -> Result<()> {
 /// Only schedules when an installed, desired-running resident receipt is present and no handoff is pending.
 #[cfg(target_os = "macos")]
 pub(crate) fn schedule_self_handoff(new_executable: &Path, expected_sha256: &str) -> Result<bool> {
-    let _lease = acquire_lease()?;
     let paths = Paths::new()?;
+    schedule_self_handoff_in(&paths, new_executable, expected_sha256, &manager)
+}
+
+#[cfg(any(target_os = "macos", all(test, unix)))]
+fn schedule_self_handoff_in(
+    paths: &Paths,
+    new_executable: &Path,
+    expected_sha256: &str,
+    run_manager: &dyn Fn(&[&str]) -> Result<crate::quickstart::process::Output>,
+) -> Result<bool> {
+    let _lease = crate::quickstart::manifest::acquire_lease_in(&paths.config)?;
     if paths.pending().try_exists()? {
         return Err(invalid(
             "resident handoff already pending; skipping update handoff",
         ));
     }
-    let Some(saved) = receipt(&paths)? else {
+    let Some(saved) = receipt(paths)? else {
         return Ok(false);
     };
     if !saved.installed || !saved.desired_running {
@@ -512,7 +529,7 @@ pub(crate) fn schedule_self_handoff(new_executable: &Path, expected_sha256: &str
             "updated resident executable checksum changed before handoff",
         ));
     }
-    cleanup_handoff_agent(&paths)?;
+    cleanup_handoff_agent_with(paths, run_manager)?;
     directory(
         paths
             .handoff_plist
@@ -520,8 +537,9 @@ pub(crate) fn schedule_self_handoff(new_executable: &Path, expected_sha256: &str
             .ok_or_else(|| invalid("LaunchAgents parent missing"))?,
         false,
     )?;
-    crate::hub_cli::write_private(&paths.handoff_plist, &handoff_plist_xml(&paths, &candidate))?;
-    start_loaded(&paths.handoff_label, &paths.handoff_plist)?;
+    crate::hub_cli::write_private(&paths.handoff_plist, &handoff_plist_xml(paths, &candidate))?;
+    start_loaded_with(&paths.handoff_label, &paths.handoff_plist, run_manager)?;
+    crate::client_update::record_result_locked(&paths.config, "handoff_scheduled", None);
     Ok(true)
 }
 
@@ -567,7 +585,16 @@ fn target(label: &str) -> Result<String> {
 }
 
 fn loaded(label: &str, plist_path: &Path, allowed: &[&Receipt]) -> Result<bool> {
-    let output = manager(&["print", &target(label)?])?;
+    loaded_with(label, plist_path, allowed, &manager)
+}
+
+fn loaded_with(
+    label: &str,
+    plist_path: &Path,
+    allowed: &[&Receipt],
+    run_manager: &dyn Fn(&[&str]) -> Result<crate::quickstart::process::Output>,
+) -> Result<bool> {
+    let output = run_manager(&["print", &target(label)?])?;
     if output.timed_out || output.truncated || output.incomplete || !output.stdout_valid_utf8 {
         return Err(invalid(
             "resident service manager status is incomplete; no service was altered",
@@ -615,9 +642,18 @@ fn refuse_unknown_loaded(label: &str, plist_path: &Path) -> Result<()> {
 }
 
 fn stop_loaded(label: &str, plist_path: &Path, allowed: &[&Receipt]) -> Result<()> {
-    if loaded(label, plist_path, allowed)? {
-        let _ = manager(&["bootout", &target(label)?])?;
-        if loaded(label, plist_path, allowed)? {
+    stop_loaded_with(label, plist_path, allowed, &manager)
+}
+
+fn stop_loaded_with(
+    label: &str,
+    plist_path: &Path,
+    allowed: &[&Receipt],
+    run_manager: &dyn Fn(&[&str]) -> Result<crate::quickstart::process::Output>,
+) -> Result<()> {
+    if loaded_with(label, plist_path, allowed, run_manager)? {
+        let _ = run_manager(&["bootout", &target(label)?])?;
+        if loaded_with(label, plist_path, allowed, run_manager)? {
             return Err(invalid(
                 "resident did not stop; recovery receipt was retained",
             ));
@@ -627,12 +663,20 @@ fn stop_loaded(label: &str, plist_path: &Path, allowed: &[&Receipt]) -> Result<(
 }
 
 fn start_loaded(label: &str, plist_path: &Path) -> Result<()> {
+    start_loaded_with(label, plist_path, &manager)
+}
+
+fn start_loaded_with(
+    label: &str,
+    plist_path: &Path,
+    run_manager: &dyn Fn(&[&str]) -> Result<crate::quickstart::process::Output>,
+) -> Result<()> {
     let domain = target(label)?
         .rsplit_once('/')
         .ok_or_else(|| invalid("bad resident service target"))?
         .0
         .to_owned();
-    if !manager(&["bootstrap", &domain, &plist_path.display().to_string()])?.success {
+    if !run_manager(&["bootstrap", &domain, &plist_path.display().to_string()])?.success {
         return Err(invalid(
             "resident startup failed; recovery receipt was retained",
         ));
@@ -1071,6 +1115,26 @@ pub(crate) fn status() -> Result<Status> {
     })
 }
 
+fn record_handoff_finish(config: &Path, finish: &Result<Option<SetupOutcome>>) {
+    match finish {
+        Ok(Some(outcome)) if outcome.changed && outcome.running => {
+            crate::client_update::record_result_locked(config, "handoff_complete", None);
+        }
+        Ok(_) => {
+            crate::client_update::record_result_locked(config, "handoff_skipped", None);
+        }
+        Err(err) => {
+            let detail = error_detail(err);
+            let label = if detail.contains("previous resident state restored") {
+                "handoff_rolled_back"
+            } else {
+                "handoff_failed"
+            };
+            crate::client_update::record_result_locked(config, label, Some(&detail));
+        }
+    }
+}
+
 pub(crate) async fn run(command: ServiceCommand) -> Result<()> {
     match command {
         ServiceCommand::Status => {
@@ -1091,21 +1155,25 @@ pub(crate) async fn run(command: ServiceCommand) -> Result<()> {
             "managed resident startup is supported only on macOS; on Unix run `agentscm client run` in the foreground",
         ));
     }
-    let _installer = acquire_lease()?;
+    let _installer = if matches!(command, ServiceCommand::Start { handoff: true }) {
+        crate::quickstart::manifest::acquire_lease_with_timeout(START_WAIT).await?
+    } else {
+        acquire_lease()?
+    };
     match command {
         ServiceCommand::Start { handoff } => {
             if handoff {
                 let paths = Paths::new()?;
-                let finish = async {
+                let finish: Result<Option<SetupOutcome>> = async {
                     recover(&paths).await?;
                     let Some(saved) = receipt(&paths)? else {
-                        return Ok(());
+                        return Ok(None);
                     };
                     if !saved.installed || !saved.desired_running {
-                        return Ok(());
+                        return Ok(None);
                     }
-                    setup_inner(&std::env::current_exe()?, None, false).await?;
-                    Ok::<(), Error>(())
+                    let outcome = setup_inner(&std::env::current_exe()?, None, false).await?;
+                    Ok(Some(outcome))
                 }
                 .await;
                 if paths.handoff_plist.symlink_metadata().is_ok()
@@ -1116,6 +1184,7 @@ pub(crate) async fn run(command: ServiceCommand) -> Result<()> {
                 {
                     let _ = remove_file_if_present(&paths.handoff_plist);
                 }
+                record_handoff_finish(&paths.config, &finish);
                 finish?;
             } else {
                 setup_inner(&std::env::current_exe()?, Some(true), true).await?;
@@ -1173,20 +1242,31 @@ pub(crate) async fn run(command: ServiceCommand) -> Result<()> {
 /// Caller holds quickstart's lease; retain the stopped preference and all journal/data records.
 pub(crate) async fn uninstall() -> Result<()> {
     if !cfg!(target_os = "macos") {
+        if let Ok(config) = crate::hub_cli::config_dir() {
+            crate::client_update::clear_managed_versions_locked(&config)?;
+        }
         return Ok(());
     }
     let paths = Paths::new()?;
-    recover(&paths).await?;
-    let Some(mut saved) = receipt(&paths)? else {
+    uninstall_with(&paths, &manager).await
+}
+
+async fn uninstall_with(
+    paths: &Paths,
+    run_manager: &dyn Fn(&[&str]) -> Result<crate::quickstart::process::Output>,
+) -> Result<()> {
+    recover(paths).await?;
+    let Some(mut saved) = receipt(paths)? else {
         if paths.handoff_plist.symlink_metadata().is_ok() {
-            cleanup_handoff_agent(&paths)?;
+            cleanup_handoff_agent_with(paths, run_manager)?;
         }
+        crate::client_update::clear_managed_versions_locked(&paths.config)?;
         return Ok(());
     };
     if !saved.installed {
         if saved.plist.try_exists()? {
             check_plist(&saved)?;
-            if loaded(&saved.label, &saved.plist, &[&saved])? {
+            if loaded_with(&saved.label, &saved.plist, &[&saved], run_manager)? {
                 return Err(invalid(
                     "an uninstalled resident is still loaded; recovery evidence retained",
                 ));
@@ -1194,18 +1274,20 @@ pub(crate) async fn uninstall() -> Result<()> {
             std::fs::remove_file(&saved.plist)?;
         }
         if paths.handoff_plist.symlink_metadata().is_ok() {
-            cleanup_handoff_agent(&paths)?;
+            cleanup_handoff_agent_with(paths, run_manager)?;
         }
+        crate::client_update::clear_managed_versions_locked(&paths.config)?;
         return Ok(());
     }
-    check_files(&paths, &saved)?;
-    let _ = cleanup_handoff_agent(&paths); // best effort, see Stop
+    check_files(paths, &saved)?;
+    let _ = cleanup_handoff_agent_with(paths, run_manager); // best effort, see Stop
     saved.desired_running = false;
     write(&paths.receipt(), &saved)?;
-    stop_loaded(&saved.label, &saved.plist, &[&saved])?;
+    stop_loaded_with(&saved.label, &saved.plist, &[&saved], run_manager)?;
     saved.installed = false;
     write(&paths.receipt(), &saved)?;
     std::fs::remove_file(&saved.plist)?;
+    crate::client_update::clear_managed_versions_locked(&paths.config)?;
     // The sidecar remains as an explicit stopped choice, independent of legacy manifest writers.
     Ok(())
 }

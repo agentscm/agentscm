@@ -468,10 +468,11 @@ agentscm client run
 and setup/update; only an explicit `start` enables it again. `status` separates invoked, installed
 and running versions, lists running `client mcp` proxies older than the installed binary
 (`stale_mcp_proxies`, or `null` when no installed binary exists or process inspection is
-unavailable, such as on Windows), reports `auto_update` state, and reports retained handoff
-recovery. `auto-update <on|off>` persists opt-out in the client-service `auto-update.json` state
-file; on non-macOS hosts the preference is stored and reported, and background release updates stay
-inactive. The ordinary client
+unavailable, such as on Windows), reports `auto_update` state (including `refreshed_version` and
+`manual_attention` items from post-handoff user-scope integration refresh), and reports retained
+handoff recovery. `auto-update <on|off>` persists opt-out in the client-service `auto-update.json`
+state file; on non-macOS hosts the preference is stored and reported, and background release updates
+stay inactive. The ordinary client
 status adds bounded pending/stalled journal coverage. `run` is the explicit Unix foreground
 maintenance loop; it runs no model, starts no agent and exposes no listener. Linux managed startup
 is not implemented; Windows retains next-call hooks/MCP behavior. Native hook waiters remain the

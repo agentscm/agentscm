@@ -57,6 +57,23 @@ pub(crate) fn path() -> Result<PathBuf> {
     Ok(config_dir()?.join("agentscm").join("quickstart.json"))
 }
 
+const BUSY_LEASE_MESSAGE: &str =
+    "another agentscm quickstart or uninstall is running; wait for it to finish, then retry";
+
+enum LeaseAttempt {
+    Acquired(Lease),
+    Busy,
+}
+
+fn prepare_lock_path(config: &Path) -> Result<PathBuf> {
+    let lock = config.join("agentscm").join("quickstart.lock");
+    let directory = lock
+        .parent()
+        .ok_or_else(|| Error::Invalid("quickstart lock has no parent directory".into()))?;
+    super::private_dir(directory)?;
+    Ok(lock)
+}
+
 /// A process-wide quickstart/uninstall lease. The stable lock file is deliberately outside every
 /// recorded install target and survives uninstall, so concurrent processes always lock one inode.
 pub(crate) fn acquire_lease() -> Result<Lease> {
@@ -64,15 +81,60 @@ pub(crate) fn acquire_lease() -> Result<Lease> {
 }
 
 pub(crate) fn acquire_lease_in(config: &Path) -> Result<Lease> {
-    let lock = config.join("agentscm").join("quickstart.lock");
-    let directory = lock
-        .parent()
-        .ok_or_else(|| Error::Invalid("quickstart lock has no parent directory".into()))?;
-    super::private_dir(directory)?;
-    acquire_lease_at(&lock)
+    acquire_lease_at(&prepare_lock_path(config)?)
+}
+
+pub(crate) async fn acquire_lease_with_timeout(timeout: std::time::Duration) -> Result<Lease> {
+    acquire_lease_in_with_timeout(&config_dir()?, timeout).await
+}
+
+pub(crate) async fn acquire_lease_in_with_timeout(
+    config: &Path,
+    timeout: std::time::Duration,
+) -> Result<Lease> {
+    let lock = prepare_lock_path(config)?;
+    let deadline = tokio::time::Instant::now() + timeout;
+    loop {
+        match try_acquire_lease_at(&lock)? {
+            LeaseAttempt::Acquired(lease) => return Ok(lease),
+            LeaseAttempt::Busy if tokio::time::Instant::now() >= deadline => {
+                return Err(Error::Invalid(BUSY_LEASE_MESSAGE.into()));
+            }
+            LeaseAttempt::Busy => {
+                tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+            }
+        }
+    }
+}
+
+#[cfg(unix)]
+pub(crate) fn acquire_lease_in_with_timeout_blocking(
+    config: &Path,
+    timeout: std::time::Duration,
+) -> Result<Lease> {
+    let lock = prepare_lock_path(config)?;
+    let deadline = std::time::Instant::now() + timeout;
+    loop {
+        match try_acquire_lease_at(&lock)? {
+            LeaseAttempt::Acquired(lease) => return Ok(lease),
+            LeaseAttempt::Busy if std::time::Instant::now() >= deadline => {
+                return Err(Error::Invalid(BUSY_LEASE_MESSAGE.into()));
+            }
+            LeaseAttempt::Busy => {
+                std::thread::sleep(std::time::Duration::from_millis(100));
+            }
+        }
+    }
 }
 
 fn acquire_lease_at(lock: &Path) -> Result<Lease> {
+    match try_acquire_lease_at(lock)? {
+        LeaseAttempt::Acquired(lease) => Ok(lease),
+        LeaseAttempt::Busy => Err(Error::Invalid(BUSY_LEASE_MESSAGE.into())),
+    }
+}
+
+fn try_acquire_lease_at(lock: &Path) -> Result<LeaseAttempt> {
     if let Ok(metadata) = lock.symlink_metadata()
         && (!metadata.is_file() || metadata.file_type().is_symlink())
     {
@@ -111,22 +173,14 @@ fn acquire_lease_at(lock: &Path) -> Result<Lease> {
                 ))
             })?;
     }
-    let lease = match Lease::try_exclusive(file) {
-        Ok(lease) => lease,
-        Err(TryLockError::WouldBlock) => {
-            return Err(Error::Invalid(
-                "another agentscm quickstart or uninstall is running; wait for it to finish, then retry"
-                    .into(),
-            ));
-        }
-        Err(TryLockError::Error(error)) => {
-            return Err(Error::Invalid(format!(
-                "cannot lock {}: {error}",
-                lock.display()
-            )));
-        }
-    };
-    Ok(lease)
+    match Lease::try_exclusive(file) {
+        Ok(lease) => Ok(LeaseAttempt::Acquired(lease)),
+        Err(TryLockError::WouldBlock) => Ok(LeaseAttempt::Busy),
+        Err(TryLockError::Error(error)) => Err(Error::Invalid(format!(
+            "cannot lock {}: {error}",
+            lock.display()
+        ))),
+    }
 }
 
 pub(crate) fn sha_hex(bytes: &[u8]) -> String {

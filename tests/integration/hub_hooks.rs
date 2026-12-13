@@ -257,6 +257,140 @@ fn claude_startup_warns_about_an_older_plugin_without_a_hub_connection() {
     }
 }
 
+#[cfg(unix)]
+#[test]
+fn claude_startup_suppresses_stale_plugin_warning_after_auto_refresh_and_reports_refresh_failure() {
+    use std::os::unix::fs::PermissionsExt;
+    use std::process::{Command, Stdio};
+
+    let dir = TempDir::new().unwrap();
+    let plugins = dir.path().join("claude-config/plugins");
+    fs::create_dir_all(&plugins).unwrap();
+    let write_registry = |version: &str| {
+        fs::write(
+            plugins.join("installed_plugins.json"),
+            json!({
+                "version": 2,
+                "plugins": {
+                    "agentscm@agentscm-claude-client": [{"scope": "user", "version": version}]
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+    };
+    let release = env!("CARGO_PKG_VERSION").split('+').next().unwrap();
+    let current_bundle = format!("{release}+agentscm.0123456789abcdef");
+
+    // Discover the exact compiled AGENTSCM_INSTALL_VERSION of the binary under test.
+    let status_out = Command::new(env!("CARGO_BIN_EXE_agentscm"))
+        .args(["--no-telemetry", "client", "service", "status"])
+        .env_clear()
+        .env("HOME", dir.path())
+        .output()
+        .unwrap();
+    assert!(status_out.status.success(), "{status_out:?}");
+    let status_json: Value = serde_json::from_slice(&status_out.stdout).unwrap();
+    let invoked_version = status_json["invoked_version"].as_str().unwrap().to_owned();
+
+    let service_dir = dir.path().join(".config/agentscm/client-service");
+    fs::create_dir_all(&service_dir).unwrap();
+    fs::set_permissions(&service_dir, fs::Permissions::from_mode(0o700)).unwrap();
+    let auto_update_path = service_dir.join("auto-update.json");
+    let write_auto_update = |value: Value| {
+        fs::write(
+            &auto_update_path,
+            serde_json::to_vec_pretty(&value).unwrap(),
+        )
+        .unwrap();
+        fs::set_permissions(&auto_update_path, fs::Permissions::from_mode(0o600)).unwrap();
+    };
+    let run_session_start = || {
+        let mut child = Command::new(env!("CARGO_BIN_EXE_agentscm"))
+            .args(["--no-telemetry", "hook", "claude", "--client-connection"])
+            .env_clear()
+            .env("HOME", dir.path())
+            .env("CLAUDE_CONFIG_DIR", "claude-config")
+            .env("CLAUDE_PROJECT_DIR", dir.path())
+            .current_dir(dir.path())
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let payload = json!({
+            "hook_event_name": "SessionStart",
+            "session_id": "synthetic-session",
+            "cwd": dir.path(),
+        });
+        child
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(payload.to_string().as_bytes())
+            .unwrap();
+        let output = child.wait_with_output().unwrap();
+        assert!(output.status.success(), "{output:?}");
+        serde_json::from_slice::<Value>(&output.stdout).unwrap()
+    };
+
+    // 1. When auto-refresh updated installed_plugins.json to the current version and recorded no Claude error,
+    // no stale-plugin systemMessage is emitted.
+    write_registry(&current_bundle);
+    write_auto_update(json!({
+        "schema": 1,
+        "enabled": true,
+        "last_checked_at": null,
+        "last_result": "handoff_complete",
+        "last_error": null,
+        "latest_seen_version": null,
+        "managed_versions": [],
+        "refreshed_version": invoked_version,
+        "manual_attention": []
+    }));
+    let refreshed_output = run_session_start();
+    assert!(
+        refreshed_output.get("systemMessage").is_none(),
+        "{refreshed_output}"
+    );
+
+    // 2. Even if auto-update.json records refreshed_version == current binary version, an older
+    // installed_plugins.json (e.g. a custom CLAUDE_CONFIG_DIR missed by launchd) still warns!
+    write_registry("0.0.0");
+    let unrefreshed_dir_output = run_session_start();
+    assert!(
+        unrefreshed_dir_output["systemMessage"]
+            .as_str()
+            .is_some_and(|msg| msg.contains("agentscm client setup --agent claude")),
+        "{unrefreshed_dir_output}"
+    );
+
+    // 3. When auto-update.json carries a Claude manual_attention entry, SessionStart surfaces the failure summary and action.
+    write_auto_update(json!({
+        "schema": 1,
+        "enabled": true,
+        "last_checked_at": null,
+        "last_result": "handoff_complete",
+        "last_error": null,
+        "latest_seen_version": null,
+        "managed_versions": [],
+        "refreshed_version": invoked_version,
+        "manual_attention": [{
+            "agent": "claude",
+            "kind": "refresh_failed",
+            "summary": "Claude CLI returned exit status 1",
+            "action": "Run `agentscm client setup --agent claude` in a terminal, then restart Claude Code."
+        }]
+    }));
+    let attention_output = run_session_start();
+    let msg = attention_output["systemMessage"].as_str().unwrap();
+    assert!(
+        msg.contains("Claude CLI returned exit status 1")
+            && msg.contains("agentscm client setup --agent claude"),
+        "{attention_output}"
+    );
+}
+
 // #295 root cause: a SessionStart from a later session, after another hook session had
 // adopted the durable `default` Work, got `Invalid("durable default work is already bound to
 // another hook session")`, which the hook route reported as "invalid hook payload". #344 removed

@@ -187,6 +187,10 @@ fn wait_with_cleanup(child: &mut Child, deadline: Duration) -> io::Result<(ExitS
 }
 
 pub(crate) fn run(command: &mut Command, deadline: Duration) -> Result<Output, String> {
+    run_io(command, deadline).map_err(|error| error.to_string())
+}
+
+pub(crate) fn run_io(command: &mut Command, deadline: Duration) -> io::Result<Output> {
     #[cfg(unix)]
     {
         use std::os::unix::process::CommandExt;
@@ -196,10 +200,15 @@ pub(crate) fn run(command: &mut Command, deadline: Duration) -> Result<Output, S
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
-        .spawn()
-        .map_err(|error| error.to_string())?;
-    let stdout = child.stdout.take().ok_or("cannot capture command stdout")?;
-    let stderr = child.stderr.take().ok_or("cannot capture command stderr")?;
+        .spawn()?;
+    let stdout = child
+        .stdout
+        .take()
+        .ok_or_else(|| io::Error::other("cannot capture command stdout"))?;
+    let stderr = child
+        .stderr
+        .take()
+        .ok_or_else(|| io::Error::other("cannot capture command stderr"))?;
     let (stdout_tx, stdout_rx) = mpsc::sync_channel(1);
     let (stderr_tx, stderr_rx) = mpsc::sync_channel(1);
     thread::spawn(move || {
@@ -208,8 +217,7 @@ pub(crate) fn run(command: &mut Command, deadline: Duration) -> Result<Output, S
     thread::spawn(move || {
         let _ = stderr_tx.send(drain(stderr));
     });
-    let (status, timed_out) =
-        wait_with_cleanup(&mut child, deadline).map_err(|error| error.to_string())?;
+    let (status, timed_out) = wait_with_cleanup(&mut child, deadline)?;
     let drain_end = Instant::now() + Duration::from_secs(1);
     let receive = |receiver: mpsc::Receiver<CapturedStream>| {
         receiver

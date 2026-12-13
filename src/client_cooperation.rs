@@ -844,21 +844,54 @@ pub(crate) async fn run() -> Result<()> {
         return Ok(());
     };
     let config = crate::hub_cli::config_dir()?;
-    crate::client_update::prune_on_startup();
-    while guard.is_current()? {
-        crate::client_update::maybe_check_and_update().await;
-        if !guard.is_current()? {
-            break;
+    let mut pruned_once = crate::client_update::try_prune_when_settled();
+    let mut refresh_settled = false;
+    let mut refresh_task: Option<tokio::task::JoinHandle<bool>> = Some(
+        tokio::task::spawn_blocking(crate::client_update::refresh_integrations_settled),
+    );
+    let mut update_task: Option<tokio::task::JoinHandle<()>> = None;
+    let result: Result<()> = async {
+        while guard.is_current()? {
+            if !pruned_once {
+                pruned_once = crate::client_update::try_prune_when_settled();
+            }
+            if !refresh_settled {
+                if let Some(task) = refresh_task.take() {
+                    if task.is_finished() {
+                        refresh_settled = task.await.unwrap_or(false);
+                    } else {
+                        refresh_task = Some(task);
+                    }
+                }
+                if !refresh_settled && refresh_task.is_none() {
+                    refresh_task = Some(tokio::task::spawn_blocking(
+                        crate::client_update::refresh_integrations_settled,
+                    ));
+                }
+            }
+            if update_task
+                .as_ref()
+                .is_none_or(tokio::task::JoinHandle::is_finished)
+            {
+                update_task = Some(tokio::spawn(crate::client_update::maybe_check_and_update()));
+            }
+            if cycle(&config).await.is_err() {
+                eprintln!(
+                    "AgentSCM: local cooperation coverage is unknown; pending reports retained."
+                );
+            }
+            if !guard.is_current()? {
+                break;
+            }
+            tokio::select! {_=tokio::time::sleep(Duration::from_secs(30))=>{},_=tokio::signal::ctrl_c()=>break,}
         }
-        if cycle(&config).await.is_err() {
-            eprintln!("AgentSCM: local cooperation coverage is unknown; pending reports retained.");
-        }
-        if !guard.is_current()? {
-            break;
-        }
-        tokio::select! {_=tokio::time::sleep(Duration::from_secs(30))=>{},_=tokio::signal::ctrl_c()=>break,}
+        Ok(())
     }
-    Ok(())
+    .await;
+    if let Some(task) = update_task {
+        task.abort();
+    }
+    result
 }
 
 #[cfg(all(test, unix))]

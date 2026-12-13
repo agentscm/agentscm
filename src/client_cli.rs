@@ -568,6 +568,15 @@ fn install_setup(setup: &SetupInstallation<'_>, root: &Path, connection_root: &P
     for (agent, scope) in setup.agents {
         record_agent(connection_root, *agent)?;
         crate::client_setup::install(*agent, root, setup.program, *scope, setup.diff)?;
+        if (*scope == crate::client_setup::Scope::User
+            || matches!(
+                *agent,
+                crate::client_setup::Agent::Claude | crate::client_setup::Agent::Codex
+            ))
+            && let Ok(config) = crate::hub_cli::config_dir()
+        {
+            crate::client_update::clear_agent_attention(&config, agent.name());
+        }
     }
     Ok(())
 }

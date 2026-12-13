@@ -20,7 +20,7 @@ use super::store::{Principal, Store, unix_now};
 use super::{HubError, HubState, Result};
 
 pub const CLIENT_HEADER: &str = "x-agentscm-client";
-const TTL: i64 = 15 * 60;
+pub const TTL: i64 = 15 * 60;
 const MAX_ROWS: usize = 256;
 const MAX_TOKEN_ROWS: usize = 16;
 const MAX_REPO_ROWS: usize = 64;

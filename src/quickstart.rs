@@ -1372,6 +1372,11 @@ async fn agents_stage(cx: &mut Cx<'_>) {
             ),
         }
     }
+    if let Ok(config) = hub_cli::config_dir() {
+        for agent in &cx.live.installed {
+            crate::client_update::clear_agent_attention_locked(&config, agent.name());
+        }
+    }
     let _ = cx.manifest.save();
     // Some agents set up is a success; the summary names each one that failed and why.
     if cx.live.installed.is_empty() && !cx.live.failed.is_empty() {

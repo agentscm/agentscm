@@ -189,6 +189,13 @@ const REGISTER: &[Gate] = &[
         reason: "not wired yet: named capture harnesses cover these five clients",
     },
     Gate {
+        file: "src/client_cli.rs",
+        item: "install_setup",
+        agents: "claude codex",
+        reason: "host limit: Claude Code and Codex install user-scope plugins even during \
+                 checkout setup, so setup clears user-scope refresh attention for them",
+    },
+    Gate {
         file: "src/client_session.rs",
         item: "agent_host",
         agents: "claude codex copilot cursor",
@@ -215,6 +222,28 @@ const REGISTER: &[Gate] = &[
         agents: "claude codex",
         reason: "not wired yet: native process qualification recognizes Claude Code and Codex CLI \
                  executables; other hosts retain ordinary hook and MCP delivery",
+    },
+    Gate {
+        file: "src/client_update.rs",
+        item: "apply_clear_agent_attention",
+        agents: "codex",
+        reason: "host limit: Codex requires interactive /hooks trust review when plugin hooks.json \
+                 changes, so setup refreshes its tracked hooks.json SHA-256",
+    },
+    Gate {
+        file: "src/client_update.rs",
+        item: "clear_codex_hooks_changed_if_verified",
+        agents: "codex",
+        reason: "host limit: Codex requires interactive /hooks trust review when plugin hooks.json \
+                 changes, so codex_hooks_changed clears once native edit verification succeeds",
+    },
+    Gate {
+        file: "src/client_update.rs",
+        item: "refresh_integrations_with",
+        agents: "claude codex",
+        reason: "host limit: Codex requires interactive /hooks trust review when plugin hooks.json \
+                 changes, and Claude records user-scope plugin registrations in \
+                 installed_plugins.json so automatic refresh discovers and updates both",
     },
     Gate {
         file: "src/continuation.rs",
@@ -281,6 +310,14 @@ const REGISTER: &[Gate] = &[
         agents: "codex copilot cursor gemini",
         reason: "host limit: each native adapter has its own events needed only for capture rather \
                  than coordination",
+    },
+    Gate {
+        file: "src/hook_cli.rs",
+        item: "claude_plugin_warning_note",
+        agents: "claude",
+        reason: "host limit: Claude Code records installed user-scope plugin versions in \
+                 installed_plugins.json, so SessionStart can warn on older plugins or Claude \
+                 refresh errors",
     },
     Gate {
         file: "src/hook_cli.rs",
@@ -618,7 +655,7 @@ fn rust_files(directory: &Path, out: &mut Vec<std::path::PathBuf>) {
 
 /// Files that only `#[cfg(test)]` modules include.
 fn is_test_file(file: &str) -> bool {
-    file.ends_with("/tests.rs") || file.contains("/tests/")
+    file.ends_with("/tests.rs") || file.contains("/tests/") || file.ends_with("_test.rs")
 }
 
 fn ident(byte: u8) -> bool {

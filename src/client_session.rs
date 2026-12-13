@@ -1716,6 +1716,48 @@ fn process_executable(pid: u32) -> Option<PathBuf> {
     }
 }
 
+#[cfg(unix)]
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+pub(crate) fn live_mcp_proxy_executables_with(
+    home: &Path,
+    self_pid: u32,
+    table: &HashMap<u32, (u32, Process)>,
+    mut exe_of: impl FnMut(u32) -> Option<PathBuf>,
+) -> std::collections::BTreeSet<PathBuf> {
+    let mut found = std::collections::BTreeSet::new();
+    let Ok(bin_dir) = crate::quickstart::binary::bin_dir(home).canonicalize() else {
+        return found;
+    };
+    for (&pid, (_, process)) in table {
+        if pid == self_pid || !is_client_mcp_command(&process.name) {
+            continue;
+        }
+        let Some(exe) = exe_of(pid) else {
+            continue;
+        };
+        let canon_exe = exe.canonicalize().unwrap_or_else(|_| exe.clone());
+        if exe.parent() == Some(bin_dir.as_path()) || canon_exe.parent() == Some(bin_dir.as_path())
+        {
+            found.insert(canon_exe);
+        }
+    }
+    found
+}
+
+#[cfg(unix)]
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+pub(crate) fn live_mcp_proxy_executables(
+    home: &Path,
+) -> Option<std::collections::BTreeSet<PathBuf>> {
+    let table = command_table()?;
+    Some(live_mcp_proxy_executables_with(
+        home,
+        std::process::id(),
+        &table,
+        process_executable,
+    ))
+}
+
 /// Discover running `client mcp` processes from `<home>/.agentscm/bin` older than `installed_version`.
 /// Returns `None` when process inspection or installed metadata is unavailable.
 #[cfg(unix)]

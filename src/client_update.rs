@@ -6,6 +6,8 @@ use agentscm::{Error, Result};
 use serde::{Deserialize, Serialize};
 
 use crate::quickstart::manifest::acquire_lease_in;
+#[cfg(unix)]
+use crate::quickstart::manifest::{Manifest, acquire_lease_in_with_timeout_blocking};
 
 /// Compiled-in 32-byte Ed25519 public key (lowercase hex) corresponding to `RELEASE_SIGNING_KEY`.
 #[cfg(any(target_os = "macos", all(test, unix)))]
@@ -13,6 +15,17 @@ pub(crate) const RELEASE_PUBLIC_KEY_HEX: &str =
     "d4ce8533ca88d963cd0c74096c7a95ba1dbb14b1d06723f75af4b66f58b1f4e7";
 const SCHEMA: u8 = 1;
 const STATE_LIMIT_BYTES: u64 = 32 * 1024;
+const LAST_ERROR_CHARS: usize = 256;
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct ManualAttention {
+    pub(crate) agent: String,
+    pub(crate) kind: String,
+    pub(crate) summary: String,
+    pub(crate) action: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) recorded_at: Option<i64>,
+}
 
 /// The client-service `auto-update.json` state; unknown fields (such as a retired
 /// `last_attempt_at`) are ignored so older files still load.
@@ -25,6 +38,14 @@ pub(crate) struct State {
     pub(crate) last_error: Option<String>,
     pub(crate) latest_seen_version: Option<String>,
     pub(crate) managed_versions: Vec<String>,
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub(crate) managed_sha256: std::collections::BTreeMap<String, String>,
+    #[serde(default)]
+    pub(crate) refreshed_version: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) codex_hooks_sha256: Option<String>,
+    #[serde(default)]
+    pub(crate) manual_attention: Vec<ManualAttention>,
 }
 
 impl Default for State {
@@ -37,8 +58,29 @@ impl Default for State {
             last_error: None,
             latest_seen_version: None,
             managed_versions: Vec::new(),
+            managed_sha256: std::collections::BTreeMap::new(),
+            refreshed_version: None,
+            codex_hooks_sha256: None,
+            manual_attention: Vec::new(),
         }
     }
+}
+
+/// Canonical `MAJOR.MINOR.PATCH` stable version with no pre-release or build metadata.
+/// Dev and commit builds (`+…`, `-dev`) are not, so they never auto-update.
+pub(crate) fn parse_plain_stable_semver(version: &str) -> Option<semver::Version> {
+    let parsed = semver::Version::parse(version).ok()?;
+    (parsed.pre.is_empty() && parsed.build.is_empty() && parsed.to_string() == version)
+        .then_some(parsed)
+}
+
+fn sanitize_error(text: &str) -> String {
+    let cleaned: String = text
+        .chars()
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .take(LAST_ERROR_CHARS)
+        .collect();
+    cleaned.trim().to_owned()
 }
 
 fn invalid(message: impl Into<String>) -> Error {
@@ -87,6 +129,282 @@ pub(crate) fn set_enabled(config: &Path, enabled: bool) -> Result<State> {
     })
 }
 
+pub(crate) fn record_result_locked(config: &Path, result: &str, error: Option<&str>) {
+    let Ok(mut state) = load_state(config) else {
+        return;
+    };
+    state.last_result = Some(result.to_owned());
+    state.last_error = error.map(sanitize_error);
+    let _ = save_state(config, &state);
+}
+
+pub(crate) fn clear_managed_versions_locked(config: &Path) -> Result<()> {
+    if !state_path(config).try_exists()? {
+        return Ok(());
+    }
+    let mut state = load_state(config)?;
+    if !state.managed_versions.is_empty()
+        || !state.managed_sha256.is_empty()
+        || state.refreshed_version.is_some()
+        || state.codex_hooks_sha256.is_some()
+        || !state.manual_attention.is_empty()
+    {
+        state.managed_versions.clear();
+        state.managed_sha256.clear();
+        state.refreshed_version = None;
+        state.codex_hooks_sha256 = None;
+        state.manual_attention.clear();
+        save_state(config, &state)?;
+    }
+    Ok(())
+}
+
+fn active_codex_hooks_sha256(config: &Path) -> Option<String> {
+    #[cfg(unix)]
+    {
+        crate::client_plugin::active_codex_hooks_sha256_in(config)
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = config;
+        None
+    }
+}
+
+fn apply_clear_agent_attention(state: &mut State, config: &Path, agent: &str) -> bool {
+    let before_len = state.manual_attention.len();
+    state.manual_attention.retain(|item| item.agent != agent);
+    let mut changed = state.manual_attention.len() != before_len;
+    if agent == "codex"
+        && let Some(hooks_sha) = active_codex_hooks_sha256(config)
+        && state.codex_hooks_sha256.as_deref() != Some(hooks_sha.as_str())
+    {
+        state.codex_hooks_sha256 = Some(hooks_sha);
+        changed = true;
+    }
+    changed
+}
+
+pub(crate) fn clear_agent_attention_locked(config: &Path, agent: &str) {
+    if !state_path(config).try_exists().unwrap_or(false) {
+        return;
+    }
+    let Ok(mut state) = load_state(config) else {
+        return;
+    };
+    if apply_clear_agent_attention(&mut state, config, agent) {
+        let _ = save_state(config, &state);
+    }
+}
+
+pub(crate) fn clear_agent_attention(config: &Path, agent: &str) {
+    if !state_path(config).try_exists().unwrap_or(false) {
+        return;
+    }
+    let Ok(_lease) = acquire_lease_in(config) else {
+        return;
+    };
+    clear_agent_attention_locked(config, agent);
+}
+
+pub(crate) fn clear_codex_hooks_changed_if_verified(config: &Path, observed_at: i64) {
+    let matches = |item: &ManualAttention| {
+        item.agent == "codex"
+            && item.kind == "codex_hooks_changed"
+            && item.recorded_at.is_none_or(|at| observed_at >= at)
+    };
+    let Ok(initial) = load_state(config) else {
+        return;
+    };
+    if !initial.manual_attention.iter().any(matches) {
+        return;
+    }
+    let Ok(_lease) = acquire_lease_in(config) else {
+        return;
+    };
+    let Ok(mut state) = load_state(config) else {
+        return;
+    };
+    let before_len = state.manual_attention.len();
+    state.manual_attention.retain(|item| !matches(item));
+    if state.manual_attention.len() != before_len {
+        let _ = save_state(config, &state);
+    }
+}
+
+#[cfg(unix)]
+fn read_manifest_if_present(config: &Path) -> Result<Option<Manifest>> {
+    use std::io::Read;
+    use std::os::unix::fs::OpenOptionsExt;
+
+    const MANIFEST_LIMIT: u64 = 256 * 1024;
+    let path = config.join("agentscm/quickstart.json");
+    let file = match std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC)
+        .open(&path)
+    {
+        Ok(file) => file,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error.into()),
+    };
+    let meta = file.metadata()?;
+    if !meta.is_file() || meta.len() > MANIFEST_LIMIT {
+        return Err(invalid(
+            "quickstart manifest is not a bounded regular file; skipping prune",
+        ));
+    }
+    let mut bytes = Vec::new();
+    file.take(MANIFEST_LIMIT + 1).read_to_end(&mut bytes)?;
+    if bytes.len() as u64 > MANIFEST_LIMIT {
+        return Err(invalid(
+            "quickstart manifest exceeds size limit; skipping prune",
+        ));
+    }
+    let manifest = serde_json::from_slice::<Manifest>(&bytes)
+        .map_err(|_| invalid("quickstart manifest is corrupt; skipping prune"))?;
+    Ok(Some(manifest))
+}
+
+#[cfg(unix)]
+pub(crate) fn refresh_integrations_with(
+    home: &Path,
+    config: &Path,
+    program: &Path,
+    current_version: &str,
+    mut installer: impl FnMut(crate::client_setup::Agent, &Path) -> Result<()>,
+) -> Result<bool> {
+    use crate::client_setup::Agent;
+    use clap::ValueEnum;
+
+    if load_state(config)?.refreshed_version.as_deref() == Some(current_version) {
+        return Ok(false);
+    }
+    let _lease =
+        acquire_lease_in_with_timeout_blocking(config, std::time::Duration::from_secs(10))?;
+    let mut state = load_state(config)?;
+    if state.refreshed_version.as_deref() == Some(current_version) {
+        return Ok(false);
+    }
+    let manifest = read_manifest_if_present(config)?;
+    let agents: Vec<Agent> = <Agent as ValueEnum>::value_variants()
+        .iter()
+        .copied()
+        .filter(|agent| {
+            manifest
+                .as_ref()
+                .is_some_and(|m| m.agents.iter().any(|name| name == agent.name()))
+                || crate::client_setup::user_scope_installed(*agent, home)
+                || (*agent == Agent::Claude
+                    && crate::client_plugin::claude_plugin_registered_in_file(home))
+        })
+        .collect();
+    let has_codex = agents.contains(&Agent::Codex);
+    state
+        .manual_attention
+        .retain(|item| has_codex && item.agent == "codex" && item.kind == "codex_hooks_changed");
+    let now = agentscm::hub::store::unix_now();
+    for agent in agents {
+        let before_hooks = if agent == Agent::Codex {
+            let before = state
+                .codex_hooks_sha256
+                .clone()
+                .or_else(|| crate::client_plugin::active_codex_hooks_sha256_in(config));
+            if state.codex_hooks_sha256.is_none() {
+                state.codex_hooks_sha256 = before.clone();
+            }
+            before
+        } else {
+            None
+        };
+        match installer(agent, program) {
+            Ok(()) => {
+                if agent == Agent::Codex {
+                    let after_hooks = crate::client_plugin::active_codex_hooks_sha256_in(config);
+                    if let Some(after) = &after_hooks {
+                        state.codex_hooks_sha256 = Some(after.clone());
+                    }
+                    if let (Some(before), Some(after)) =
+                        (before_hooks.as_deref(), after_hooks.as_deref())
+                        && before != after
+                        && !state
+                            .manual_attention
+                            .iter()
+                            .any(|item| item.agent == "codex" && item.kind == "codex_hooks_changed")
+                    {
+                        state.manual_attention.push(ManualAttention {
+                            agent: "codex".into(),
+                            kind: "codex_hooks_changed".into(),
+                            summary: "Codex plugin hooks changed during automatic refresh."
+                                .into(),
+                            action: "In Codex, run `/hooks` once to review and trust the updated AgentSCM hooks, then restart Codex sessions.".into(),
+                            recorded_at: Some(now),
+                        });
+                    }
+                }
+            }
+            Err(err) => {
+                state.manual_attention.push(ManualAttention {
+                    agent: agent.name().to_owned(),
+                    kind: "refresh_failed".into(),
+                    summary: sanitize_error(&err.to_string()),
+                    action: format!(
+                        "Run `agentscm client setup --agent {}` in a terminal, then restart {}.",
+                        agent.name(),
+                        agent.label()
+                    ),
+                    recorded_at: Some(now),
+                });
+            }
+        }
+    }
+    state.refreshed_version = Some(current_version.to_owned());
+    save_state(config, &state)?;
+    Ok(true)
+}
+
+#[cfg(unix)]
+pub(crate) fn refresh_integrations() -> Result<bool> {
+    if parse_plain_stable_semver(env!("AGENTSCM_INSTALL_VERSION")).is_none() {
+        return Ok(false);
+    }
+    let Some(home) = std::env::var_os("HOME")
+        .map(PathBuf::from)
+        .filter(|home| home.is_absolute())
+    else {
+        return Ok(false);
+    };
+    let config = crate::hub_cli::config_dir()?;
+    let link = crate::quickstart::binary::bin_dir(&home).join(crate::quickstart::binary::LINK);
+    let (Some(canon_link), Some(canon_exe)) = (
+        link.canonicalize().ok(),
+        std::env::current_exe()
+            .ok()
+            .and_then(|path| path.canonicalize().ok()),
+    ) else {
+        return Ok(false);
+    };
+    if canon_link != canon_exe {
+        return Ok(false);
+    }
+    refresh_integrations_with(
+        &home,
+        &config,
+        &link,
+        env!("AGENTSCM_INSTALL_VERSION"),
+        crate::client_setup::install_user,
+    )
+}
+
+#[cfg(not(unix))]
+pub(crate) fn refresh_integrations() -> Result<bool> {
+    Ok(false)
+}
+
+pub(crate) fn refresh_integrations_settled() -> bool {
+    refresh_integrations().is_ok()
+}
+
 #[cfg(any(target_os = "macos", all(test, unix)))]
 mod engine {
     use std::collections::BTreeSet;
@@ -98,11 +416,11 @@ mod engine {
     use ed25519_dalek::{Signature, VerifyingKey};
     use sha2::{Digest, Sha256};
 
-    use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
+    use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt};
 
     use super::*;
     use crate::quickstart::binary;
-    use crate::quickstart::manifest::{Manifest, acquire_lease_in};
+    use crate::quickstart::manifest::acquire_lease_in;
 
     pub(super) const RELEASE_BASE_URL: &str = "https://github.com/agentscm/agentscm";
     pub(super) const SIGNATURE_DOMAIN: &[u8] = b"agentscm.release-sha256sums/v1\n";
@@ -114,7 +432,6 @@ mod engine {
     const REQUEST_TIMEOUT: Duration = Duration::from_secs(15);
     const DOWNLOAD_TIMEOUT: Duration = Duration::from_secs(300);
     const RETAIN_MANAGED_COUNT: usize = 2;
-    const LAST_ERROR_CHARS: usize = 256;
     // Bare client identifier only: never include version, OS, architecture, install ID or telemetry.
     const USER_AGENT: &str = "agentscm";
 
@@ -177,14 +494,6 @@ mod engine {
             return Err(invalid("auto-update verifying key is weak"));
         }
         Ok(key)
-    }
-
-    /// Canonical `MAJOR.MINOR.PATCH` stable version with no pre-release or build metadata.
-    /// Dev and commit builds (`+…`, `-dev`) are not, so they never auto-update.
-    pub(crate) fn parse_plain_stable_semver(version: &str) -> Option<semver::Version> {
-        let parsed = semver::Version::parse(version).ok()?;
-        (parsed.pre.is_empty() && parsed.build.is_empty() && parsed.to_string() == version)
-            .then_some(parsed)
     }
 
     pub(crate) fn release_target() -> Option<&'static str> {
@@ -285,15 +594,6 @@ mod engine {
             && core
                 .bytes()
                 .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_' || b == b'-')
-    }
-
-    fn sanitize_error(text: &str) -> String {
-        let cleaned: String = text
-            .chars()
-            .map(|c| if c.is_control() { ' ' } else { c })
-            .take(LAST_ERROR_CHARS)
-            .collect();
-        cleaned.trim().to_owned()
     }
 
     /// Follows at most 5 redirects, HTTPS only (tests may use plain HTTP), without a Referer.
@@ -426,6 +726,44 @@ mod engine {
         Ok(())
     }
 
+    pub(crate) fn install_link_is_ahead(
+        home: &Path,
+        latest_semver: &semver::Version,
+    ) -> Result<bool> {
+        let bin_dir = binary::bin_dir(home);
+        let link = bin_dir.join(binary::LINK);
+        match std::fs::symlink_metadata(&link) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+            Err(e) => return Err(e.into()),
+            Ok(meta) if !meta.file_type().is_symlink() => {
+                return Err(invalid(format!(
+                    "{} exists and is not a symlink; refusing to replace",
+                    link.display()
+                )));
+            }
+            Ok(_) => {}
+        }
+        let Ok(target) = std::fs::read_link(&link) else {
+            return Ok(true);
+        };
+        let stays_in_bin_dir = if target.is_absolute() {
+            target.parent() == Some(bin_dir.as_path())
+        } else {
+            target.components().count() == 1
+                && matches!(
+                    target.components().next(),
+                    Some(std::path::Component::Normal(_))
+                )
+        };
+        if !stays_in_bin_dir {
+            return Ok(true);
+        }
+        let Some(version) = crate::client_service::version_from_binary_name(&target) else {
+            return Ok(true);
+        };
+        Ok(parse_plain_stable_semver(&version).is_none_or(|linked| linked > *latest_semver))
+    }
+
     fn swap_install_link(dir: &Path, versioned_name: &str) -> Result<()> {
         let link = dir.join(binary::LINK);
         if link
@@ -459,37 +797,6 @@ mod engine {
         if let Ok(canon) = path.canonicalize() {
             set.insert(canon);
         }
-    }
-
-    fn read_manifest_if_present(config: &Path) -> Result<Option<Manifest>> {
-        use std::io::Read;
-        const MANIFEST_LIMIT: u64 = 256 * 1024;
-        let path = config.join("agentscm/quickstart.json");
-        let file = match std::fs::OpenOptions::new()
-            .read(true)
-            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC)
-            .open(&path)
-        {
-            Ok(file) => file,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-            Err(error) => return Err(error.into()),
-        };
-        let meta = file.metadata()?;
-        if !meta.is_file() || meta.len() > MANIFEST_LIMIT {
-            return Err(invalid(
-                "quickstart manifest is not a bounded regular file; skipping prune",
-            ));
-        }
-        let mut bytes = Vec::new();
-        file.take(MANIFEST_LIMIT + 1).read_to_end(&mut bytes)?;
-        if bytes.len() as u64 > MANIFEST_LIMIT {
-            return Err(invalid(
-                "quickstart manifest exceeds size limit; skipping prune",
-            ));
-        }
-        let manifest = serde_json::from_slice::<Manifest>(&bytes)
-            .map_err(|_| invalid("quickstart manifest is corrupt; skipping prune"))?;
-        Ok(Some(manifest))
     }
 
     fn collect_protected_paths(
@@ -527,6 +834,22 @@ mod engine {
         extra_protected: &BTreeSet<PathBuf>,
         pending_exists: bool,
     ) -> Result<Vec<String>> {
+        prune_managed_binaries_with_live_scan(
+            home,
+            config,
+            extra_protected,
+            pending_exists,
+            crate::client_session::live_mcp_proxy_executables,
+        )
+    }
+
+    pub(crate) fn prune_managed_binaries_with_live_scan(
+        home: &Path,
+        config: &Path,
+        extra_protected: &BTreeSet<PathBuf>,
+        pending_exists: bool,
+        live_proxies: impl FnOnce(&Path) -> Option<BTreeSet<PathBuf>>,
+    ) -> Result<Vec<String>> {
         if pending_exists {
             return Ok(Vec::new());
         }
@@ -538,7 +861,13 @@ mod engine {
         let Ok(canon_dir) = binary::bin_dir(home).canonicalize() else {
             return Ok(Vec::new());
         };
-        let protected = collect_protected_paths(home, config, extra_protected)?;
+        let mut protected = collect_protected_paths(home, config, extra_protected)?;
+        let Some(live_paths) = live_proxies(home) else {
+            return Err(invalid("process table is unavailable; skipping prune"));
+        };
+        for path in &live_paths {
+            add_protected(&mut protected, path);
+        }
 
         let mut existing: Vec<(semver::Version, String, PathBuf)> = Vec::new();
         for version in &state.managed_versions {
@@ -563,6 +892,14 @@ mod engine {
                 kept_versions.push(version);
                 continue;
             }
+            if let Some(expected_sha) = state.managed_sha256.get(&version)
+                && crate::client_service::executable_hash(&candidate)
+                    .ok()
+                    .as_deref()
+                    != Some(expected_sha.as_str())
+            {
+                continue;
+            }
             match std::fs::remove_file(&candidate) {
                 Ok(()) => removed_versions.push(version),
                 Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
@@ -571,7 +908,11 @@ mod engine {
         }
         // Store oldest-to-newest order deterministically.
         kept_versions.reverse();
-        if state.managed_versions != kept_versions {
+        let old_sha = state.managed_sha256.clone();
+        state
+            .managed_sha256
+            .retain(|v, _| kept_versions.contains(v));
+        if state.managed_versions != kept_versions || state.managed_sha256 != old_sha {
             state.managed_versions = kept_versions;
             save_state(config, &state)?;
         }
@@ -592,10 +933,7 @@ mod engine {
         let Some(target) = source.target else {
             return Ok(CheckOutcome::UnsupportedPlatform);
         };
-        let initial = {
-            let _lease = acquire_lease_in(config)?;
-            load_state(config)?
-        };
+        let initial = load_state(config)?;
         if !initial.enabled {
             return Ok(CheckOutcome::Disabled);
         }
@@ -612,10 +950,7 @@ mod engine {
                 .ok_or_else(|| invalid("latest version is not plain stable SemVer"))?;
             // The install link can lead the resident (install without handoff, rolled-back
             // handoff, a hand-linked dev build). Never move it backwards or off a non-stable build.
-            let link_ahead =
-                crate::client_service::installed_version_in(home).is_some_and(|linked| {
-                    parse_plain_stable_semver(&linked).is_none_or(|linked| linked > latest_semver)
-                });
+            let link_ahead = install_link_is_ahead(home, &latest_semver)?;
             if latest_semver <= current_semver || link_ahead {
                 let result = if link_ahead {
                     "link_ahead"
@@ -678,9 +1013,14 @@ mod engine {
                 let url = format!("{tag_base}/{asset}");
                 Some(download_to_temp_verified(&client, &url, &bin_dir, &expected_sha256).await?)
             };
-            update_state(config, |state| {
+            let installed = update_state(config, |state| {
                 if !state.enabled {
                     return Err(invalid("auto-update disabled while installing"));
+                }
+                if install_link_is_ahead(home, &latest_semver)? {
+                    record_check(state, now, "link_ahead", None);
+                    state.latest_seen_version = Some(latest_version.clone());
+                    return Ok(false);
                 }
                 if let Some(staged) = staged {
                     staged
@@ -689,12 +1029,20 @@ mod engine {
                     if !state.managed_versions.contains(&latest_version) {
                         state.managed_versions.push(latest_version.clone());
                     }
+                    state
+                        .managed_sha256
+                        .insert(latest_version.clone(), expected_sha256.clone());
                 }
                 swap_install_link(&bin_dir, &name)?;
                 record_check(state, now, "updated", None);
                 state.latest_seen_version = Some(latest_version.clone());
-                Ok(())
+                Ok(true)
             })?;
+            if !installed {
+                return Ok(CheckOutcome::UpToDate {
+                    version: latest_version,
+                });
+            }
             let _ = prune_managed_binaries_with(home, config, extra_protected, pending_exists);
             Ok(CheckOutcome::Updated {
                 version: latest_version,
@@ -732,31 +1080,46 @@ mod engine {
 }
 
 #[cfg(target_os = "macos")]
-pub(crate) fn prune_on_startup() {
+pub(crate) fn try_prune_when_settled() -> bool {
     let Some(home) = std::env::var_os("HOME")
         .map(PathBuf::from)
         .filter(|home| home.is_absolute())
     else {
-        return;
+        return true;
     };
     let Ok((protected, pending_exists)) = crate::client_service::resident_protection() else {
-        return;
+        return false;
     };
+    if pending_exists {
+        return false;
+    }
     let Ok(config) = crate::hub_cli::config_dir() else {
-        return;
+        return true;
     };
-    let _ = engine::prune_managed_binaries_with(&home, &config, &protected, pending_exists);
+    match engine::prune_managed_binaries_with(&home, &config, &protected, false) {
+        Ok(_) => true,
+        Err(err)
+            if err
+                .to_string()
+                .contains("another agentscm quickstart or uninstall is running") =>
+        {
+            false
+        }
+        Err(_) => true,
+    }
 }
 
 #[cfg(not(target_os = "macos"))]
-pub(crate) fn prune_on_startup() {}
+pub(crate) fn try_prune_when_settled() -> bool {
+    true
+}
 
 #[cfg(target_os = "macos")]
 pub(crate) async fn maybe_check_and_update() {
     let Ok(source) = engine::production_source() else {
         return;
     };
-    if engine::parse_plain_stable_semver(source.current_version).is_none() {
+    if parse_plain_stable_semver(source.current_version).is_none() {
         return;
     }
     let Some(home) = std::env::var_os("HOME")
@@ -784,8 +1147,7 @@ pub(crate) async fn maybe_check_and_update() {
     .await
     {
         match crate::client_service::schedule_self_handoff(&executable, &sha256) {
-            Ok(true) => engine::record_result_in(&config, "handoff_scheduled", None),
-            Ok(false) => {}
+            Ok(true) | Ok(false) => {}
             Err(err) => engine::record_result_in(&config, "handoff_failed", Some(&err.to_string())),
         }
     }
