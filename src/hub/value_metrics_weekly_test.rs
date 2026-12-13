@@ -393,3 +393,176 @@ fn project_weekly_counts_overlap_rehearsals_resolutions_fix_cost_and_finish_chec
     assert_eq!(metrics.weekly_collisions.len(), 1);
     assert_eq!(metrics.weekly_collisions[0].rehearsals.text_conflict, 1);
 }
+
+#[test]
+fn project_weekly_projects_warm_bounce_finish_checks_and_warm_cold_tokens() {
+    let mon = week_start_utc(1_743_465_600); // Monday
+    let mut facts = empty_facts();
+    let make_fc = |seq: i64, at: i64, id: &str, state: &str, reason: &str| StoredValueObservation {
+        sequence: seq,
+        at,
+        observation: ValueObservation {
+            work_id: None,
+            generation: None,
+            identity: id.into(),
+            kind: "finish_check".into(),
+            state: state.into(),
+            branch: "feat/x".into(),
+            source: "s1".into(),
+            recipe: "fast-stop".into(),
+            policy: "warm_stop_bounce".into(),
+            gate: "fast-stop".into(),
+            evidence_id: None,
+            reason: reason.into(),
+        },
+    };
+    facts.observations = vec![
+        make_fc(
+            1,
+            mon + 10,
+            "fc-b1",
+            "bounced",
+            r#"{"check_id":"fast-stop","status":"fail","bounced":true,"turn_attempt":1,"hook_latency_ms":80,"reply_chars":200,"resolved_in_turns":null}"#,
+        ),
+        make_fc(
+            2,
+            mon + 20,
+            "fc-r1",
+            "held_then_passed",
+            r#"{"check_id":"fast-stop","status":"pass","bounced":false,"turn_attempt":2,"hook_latency_ms":40,"reply_chars":0,"resolved_in_turns":1}"#,
+        ),
+        make_fc(
+            3,
+            mon + 30,
+            "fc-b2",
+            "bounced",
+            r#"{"check_id":"fast-stop","status":"fail","bounced":true,"turn_attempt":1,"hook_latency_ms":120,"reply_chars":240,"resolved_in_turns":null}"#,
+        ),
+        make_fc(
+            4,
+            mon + 40,
+            "fc-l2",
+            "pushed_while_failing",
+            r#"{"check_id":"fast-stop","status":"fail","bounced":false,"turn_attempt":2,"hook_latency_ms":110,"reply_chars":0,"resolved_in_turns":null}"#,
+        ),
+        make_fc(
+            5,
+            mon + 50,
+            "fc-u1",
+            "suppressed_unknown_or_timeout",
+            r#"{"check_id":"fast-stop","status":"timeout","bounced":false,"turn_attempt":1,"hook_latency_ms":501,"reply_chars":0,"resolved_in_turns":null}"#,
+        ),
+        make_fc(
+            6,
+            mon + 60,
+            "fc-c1",
+            "clean_pass",
+            r#"{"check_id":"fast-stop","status":"pass","bounced":false,"turn_attempt":1,"hook_latency_ms":30,"reply_chars":0,"resolved_in_turns":null}"#,
+        ),
+        // Warm same-session collision + resolution + cold later-session resolution.
+        make_obs(
+            7,
+            mon + 100,
+            Some("wrk_aaaa1111bbbb2222aaaa1111bbbb2222"),
+            "reh-warm",
+            "rehearsal_result",
+            "text_conflict",
+            "same_tool",
+            Some("ev-warm"),
+        ),
+        make_obs(
+            8,
+            mon + 150,
+            Some("wrk_aaaa1111bbbb2222aaaa1111bbbb2222"),
+            "res-warm",
+            "collision_resolution",
+            "before_finish",
+            "same_tool",
+            Some("ev-warm"),
+        ),
+        make_obs(
+            9,
+            mon + 200,
+            Some("wrk_cccc3333dddd4444cccc3333dddd4444"),
+            "res-cold",
+            "collision_resolution",
+            "later_session",
+            "wrk_cccc3333dddd4444cccc3333dddd4444",
+            None,
+        ),
+    ];
+    for obs in &facts.observations {
+        assert!(
+            obs.observation.validate().is_ok(),
+            "observation {} ({}) must pass validate()",
+            obs.observation.identity,
+            obs.observation.state
+        );
+    }
+    facts.usage = vec![
+        make_usage(
+            "wrk_aaaa1111bbbb2222aaaa1111bbbb2222",
+            mon + 120,
+            "req-warm",
+            AttemptPhase::Other,
+            UsageMeasurementScope::Request,
+            1_900,
+            54_400,
+            0,
+            Some(960),
+        ),
+        make_usage(
+            "wrk_cccc3333dddd4444cccc3333dddd4444",
+            mon + 210,
+            "req-cold",
+            AttemptPhase::Repair,
+            UsageMeasurementScope::Request,
+            61_950,
+            500,
+            0,
+            Some(6_440),
+        ),
+    ];
+
+    let buckets = project_weekly(&facts, mon, mon + 1000, mon + 1000, None);
+    assert_eq!(buckets.len(), 1);
+    let b = &buckets[0];
+    let fc = &b.finish_checks;
+    assert_eq!(fc.held_then_passed, 1);
+    assert_eq!(fc.pushed_while_failing, 1);
+    assert_eq!(fc.warm_fixed_1_turn, 1);
+    assert_eq!(fc.warm_bounce_loops, 1);
+    assert_eq!(fc.suppressed_unknown_or_timeout, 1);
+    assert_eq!(fc.p95_hook_latency_ms, 501);
+    assert_eq!(fc.mean_reply_chars, 220);
+    // clean_pass must not pollute event_ids.
+    assert!(!fc.event_ids.iter().any(|id| id == "fc-c1"));
+    // Warm vs cold token split assertions.
+    assert_eq!(b.fix_cost.warm_repair_cache_read_tokens, 54_400);
+    assert_eq!(b.fix_cost.warm_repair_uncached_input_tokens, 1_900);
+    assert_eq!(b.fix_cost.cold_repair_cache_read_tokens, 500);
+    assert_eq!(b.fix_cost.cold_repair_uncached_input_tokens, 61_950);
+
+    // Multi-repo project_weekly_all weighted mean_reply_chars + summed warm/cold tokens.
+    let mut facts2 = empty_facts();
+    facts2.observations = vec![make_fc(
+        1,
+        mon + 15,
+        "fc-repo2",
+        "bounced",
+        r#"{"check_id":"fast-stop","status":"fail","bounced":true,"turn_attempt":1,"hook_latency_ms":60,"reply_chars":160,"resolved_in_turns":null}"#,
+    )];
+    let all = super::value_metrics_weekly::project_weekly_all(
+        &[facts, facts2],
+        mon,
+        mon + 1000,
+        mon + 1000,
+        None,
+    );
+    assert_eq!(all.len(), 1);
+    assert_eq!(all[0].fix_cost.warm_repair_cache_read_tokens, 54_400);
+    assert_eq!(all[0].fix_cost.cold_repair_uncached_input_tokens, 61_950);
+    // Weighted mean across 3 bounces: (200 + 240 + 160) / 3 = 200.
+    assert_eq!(all[0].finish_checks.mean_reply_chars, 200);
+    assert_eq!(all[0].finish_checks.p95_hook_latency_ms, 501);
+}

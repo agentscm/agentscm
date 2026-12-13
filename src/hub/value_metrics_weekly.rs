@@ -57,6 +57,14 @@ pub struct WeeklyFixCost {
     pub cache_read_input_tokens: u64,
     pub cache_creation_input_tokens: u64,
     pub output_tokens: u64,
+    #[serde(default)]
+    pub warm_repair_cache_read_tokens: u64,
+    #[serde(default)]
+    pub warm_repair_uncached_input_tokens: u64,
+    #[serde(default)]
+    pub cold_repair_cache_read_tokens: u64,
+    #[serde(default)]
+    pub cold_repair_uncached_input_tokens: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cost_micros_usd: Option<i64>,
 }
@@ -65,6 +73,16 @@ pub struct WeeklyFixCost {
 pub struct WeeklyFinishChecks {
     pub held_then_passed: usize,
     pub pushed_while_failing: usize,
+    #[serde(default)]
+    pub warm_fixed_1_turn: usize,
+    #[serde(default)]
+    pub warm_bounce_loops: usize,
+    #[serde(default)]
+    pub suppressed_unknown_or_timeout: usize,
+    #[serde(default)]
+    pub p95_hook_latency_ms: u64,
+    #[serde(default)]
+    pub mean_reply_chars: usize,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub event_ids: Vec<String>,
 }
@@ -184,7 +202,7 @@ fn deduplicate_usage(usage: &[ValueUsage]) -> Vec<DedupUsage<'_>> {
     by_req.into_values().collect()
 }
 
-fn add_usage(target: &mut WeeklyFixCost, u: &DedupUsage<'_>) {
+fn add_usage(target: &mut WeeklyFixCost, u: &DedupUsage<'_>, is_warm: bool) {
     target.uncached_input_tokens = target
         .uncached_input_tokens
         .saturating_add(u.uncached_input);
@@ -193,9 +211,47 @@ fn add_usage(target: &mut WeeklyFixCost, u: &DedupUsage<'_>) {
         .cache_creation_input_tokens
         .saturating_add(u.cache_creation);
     target.output_tokens = target.output_tokens.saturating_add(u.output);
+    if is_warm {
+        target.warm_repair_cache_read_tokens = target
+            .warm_repair_cache_read_tokens
+            .saturating_add(u.cache_read);
+        target.warm_repair_uncached_input_tokens = target
+            .warm_repair_uncached_input_tokens
+            .saturating_add(u.uncached_input);
+    } else {
+        target.cold_repair_cache_read_tokens = target
+            .cold_repair_cache_read_tokens
+            .saturating_add(u.cache_read);
+        target.cold_repair_uncached_input_tokens = target
+            .cold_repair_uncached_input_tokens
+            .saturating_add(u.uncached_input);
+    }
     if let Some(micros) = u.cost_micros_usd {
         target.cost_micros_usd = Some(target.cost_micros_usd.unwrap_or(0).saturating_add(micros));
     }
+}
+
+#[derive(Deserialize)]
+struct StopObsReason {
+    #[serde(default)]
+    bounced: bool,
+    #[serde(default)]
+    turn_attempt: u8,
+    #[serde(default)]
+    hook_latency_ms: Option<u64>,
+    #[serde(default)]
+    reply_chars: usize,
+    #[serde(default)]
+    resolved_in_turns: Option<u8>,
+}
+
+fn percentile_95(samples: &mut [u64]) -> u64 {
+    if samples.is_empty() {
+        return 0;
+    }
+    samples.sort_unstable();
+    let idx = ((samples.len() * 95).div_ceil(100)).saturating_sub(1);
+    samples[idx.min(samples.len() - 1)]
 }
 
 /// Project per-ISO-week collision, resolution, fix-cost, finish-check, and handoff counts
@@ -284,6 +340,8 @@ pub fn project_weekly(
 
     let dedup_usage = deduplicate_usage(&facts.usage);
     let mut attributed_usage_indices: BTreeSet<usize> = BTreeSet::new();
+    let mut latency_by_week: BTreeMap<i64, Vec<u64>> = BTreeMap::new();
+    let mut reply_chars_by_week: BTreeMap<i64, (usize, usize)> = BTreeMap::new();
 
     // 2. Observations inside `[since, until]`: rehearsal_result, collision_resolution, finish_check.
     for obs in latest_obs.values() {
@@ -299,6 +357,7 @@ pub fn project_weekly(
         ) {
             continue;
         }
+        let wk = week_start_utc(obs.at);
         let b = bucket_mut(&mut buckets, obs.at);
         match obs.observation.kind.as_str() {
             "rehearsal_result" => {
@@ -366,7 +425,7 @@ pub fn project_weekly(
                                 && (!has_repair_phase || u.phase == AttemptPhase::Repair)
                                 && attributed_usage_indices.insert(idx)
                             {
-                                add_usage(&mut b.fix_cost, u);
+                                add_usage(&mut b.fix_cost, u, false);
                                 matched_any = true;
                             }
                         }
@@ -397,7 +456,7 @@ pub fn project_weekly(
                             && u.at <= obs.at
                             && attributed_usage_indices.insert(idx)
                         {
-                            add_usage(&mut b.fix_cost, u);
+                            add_usage(&mut b.fix_cost, u, true);
                             matched_any = true;
                         }
                     }
@@ -407,17 +466,72 @@ pub fn project_weekly(
                 }
             }
             "finish_check" => {
-                match obs.observation.state.as_str() {
-                    "held_then_passed" => b.finish_checks.held_then_passed += 1,
-                    "pushed_while_failing" => b.finish_checks.pushed_while_failing += 1,
-                    _ => continue,
+                let state = obs.observation.state.as_str();
+                if !matches!(
+                    state,
+                    "held_then_passed"
+                        | "pushed_while_failing"
+                        | "suppressed_unknown_or_timeout"
+                        | "bounced"
+                        | "clean_pass"
+                ) {
+                    continue;
                 }
-                push_bounded(
-                    &mut b.finish_checks.event_ids,
-                    obs.observation.identity.clone(),
-                );
+                let parsed = serde_json::from_str::<StopObsReason>(&obs.observation.reason).ok();
+                if let Some(ref p) = parsed {
+                    if let Some(lat) = p.hook_latency_ms {
+                        latency_by_week.entry(wk).or_default().push(lat);
+                    }
+                    if p.bounced && p.reply_chars > 0 {
+                        let entry = reply_chars_by_week.entry(wk).or_insert((0, 0));
+                        entry.0 = entry.0.saturating_add(p.reply_chars);
+                        entry.1 = entry.1.saturating_add(1);
+                    }
+                }
+                match state {
+                    "held_then_passed" => {
+                        b.finish_checks.held_then_passed += 1;
+                        if let Some(ref p) = parsed {
+                            if p.resolved_in_turns == Some(1) {
+                                b.finish_checks.warm_fixed_1_turn += 1;
+                            } else if p.resolved_in_turns.is_some_and(|t| t > 1) {
+                                b.finish_checks.warm_bounce_loops += 1;
+                            }
+                        }
+                    }
+                    "pushed_while_failing" => {
+                        b.finish_checks.pushed_while_failing += 1;
+                        if parsed.as_ref().is_some_and(|p| p.turn_attempt >= 2) {
+                            b.finish_checks.warm_bounce_loops += 1;
+                        }
+                    }
+                    "suppressed_unknown_or_timeout" => {
+                        b.finish_checks.suppressed_unknown_or_timeout += 1;
+                    }
+                    "bounced" | "clean_pass" => {}
+                    _ => unreachable!(),
+                }
+                if state != "clean_pass" {
+                    push_bounded(
+                        &mut b.finish_checks.event_ids,
+                        obs.observation.identity.clone(),
+                    );
+                }
             }
             _ => {}
+        }
+    }
+
+    for (wk, mut samples) in latency_by_week {
+        if let Some(b) = buckets.get_mut(&wk) {
+            b.finish_checks.p95_hook_latency_ms = percentile_95(&mut samples);
+        }
+    }
+    for (wk, (total_chars, count)) in reply_chars_by_week {
+        if count > 0
+            && let Some(b) = buckets.get_mut(&wk)
+        {
+            b.finish_checks.mean_reply_chars = total_chars / count;
         }
     }
 
@@ -447,7 +561,52 @@ pub fn project_weekly_all(
     work_filter: Option<&str>,
 ) -> Vec<WeeklyCollisionBucket> {
     let mut merged: BTreeMap<i64, WeeklyCollisionBucket> = BTreeMap::new();
+    let mut pooled_latency: BTreeMap<i64, Vec<u64>> = BTreeMap::new();
+    let mut pooled_reply_chars: BTreeMap<i64, (usize, usize)> = BTreeMap::new();
     for f in facts {
+        let mut latest_fc: BTreeMap<&str, &StoredValueObservation> = BTreeMap::new();
+        for obs in &f.observations {
+            if obs.at > until || obs.observation.kind != "finish_check" {
+                continue;
+            }
+            latest_fc
+                .entry(obs.observation.identity.as_str())
+                .and_modify(|prev| {
+                    if obs.sequence >= prev.sequence {
+                        *prev = obs;
+                    }
+                })
+                .or_insert(obs);
+        }
+        for obs in latest_fc.into_values() {
+            if obs.at < since || obs.at > until {
+                continue;
+            }
+            if work_filter.is_some_and(|wf| obs.observation.work_id.as_deref() != Some(wf)) {
+                continue;
+            }
+            if !matches!(
+                obs.observation.state.as_str(),
+                "held_then_passed"
+                    | "pushed_while_failing"
+                    | "suppressed_unknown_or_timeout"
+                    | "bounced"
+                    | "clean_pass"
+            ) {
+                continue;
+            }
+            let wk = week_start_utc(obs.at);
+            if let Ok(p) = serde_json::from_str::<StopObsReason>(&obs.observation.reason) {
+                if let Some(lat) = p.hook_latency_ms {
+                    pooled_latency.entry(wk).or_default().push(lat);
+                }
+                if p.bounced && p.reply_chars > 0 {
+                    let acc = pooled_reply_chars.entry(wk).or_insert((0, 0));
+                    acc.0 = acc.0.saturating_add(p.reply_chars);
+                    acc.1 = acc.1.saturating_add(1);
+                }
+            }
+        }
         for b in project_weekly(f, since, until, now, work_filter) {
             let entry = merged
                 .entry(b.week_start)
@@ -496,6 +655,22 @@ pub fn project_weekly_all(
                 .fix_cost
                 .output_tokens
                 .saturating_add(b.fix_cost.output_tokens);
+            entry.fix_cost.warm_repair_cache_read_tokens = entry
+                .fix_cost
+                .warm_repair_cache_read_tokens
+                .saturating_add(b.fix_cost.warm_repair_cache_read_tokens);
+            entry.fix_cost.warm_repair_uncached_input_tokens = entry
+                .fix_cost
+                .warm_repair_uncached_input_tokens
+                .saturating_add(b.fix_cost.warm_repair_uncached_input_tokens);
+            entry.fix_cost.cold_repair_cache_read_tokens = entry
+                .fix_cost
+                .cold_repair_cache_read_tokens
+                .saturating_add(b.fix_cost.cold_repair_cache_read_tokens);
+            entry.fix_cost.cold_repair_uncached_input_tokens = entry
+                .fix_cost
+                .cold_repair_uncached_input_tokens
+                .saturating_add(b.fix_cost.cold_repair_uncached_input_tokens);
             if let Some(m) = b.fix_cost.cost_micros_usd {
                 entry.fix_cost.cost_micros_usd = Some(
                     entry
@@ -507,10 +682,26 @@ pub fn project_weekly_all(
             }
             entry.finish_checks.held_then_passed += b.finish_checks.held_then_passed;
             entry.finish_checks.pushed_while_failing += b.finish_checks.pushed_while_failing;
+            entry.finish_checks.warm_fixed_1_turn += b.finish_checks.warm_fixed_1_turn;
+            entry.finish_checks.warm_bounce_loops += b.finish_checks.warm_bounce_loops;
+            entry.finish_checks.suppressed_unknown_or_timeout +=
+                b.finish_checks.suppressed_unknown_or_timeout;
             for id in b.finish_checks.event_ids {
                 push_bounded(&mut entry.finish_checks.event_ids, id);
             }
             entry.handoffs_picked_up += b.handoffs_picked_up;
+        }
+    }
+    for (wk, mut samples) in pooled_latency {
+        if let Some(entry) = merged.get_mut(&wk) {
+            entry.finish_checks.p95_hook_latency_ms = percentile_95(&mut samples);
+        }
+    }
+    for (wk, (sum, cnt)) in pooled_reply_chars {
+        if cnt > 0
+            && let Some(entry) = merged.get_mut(&wk)
+        {
+            entry.finish_checks.mean_reply_chars = sum / cnt;
         }
     }
     merged.into_values().collect()
