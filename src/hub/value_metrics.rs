@@ -266,7 +266,11 @@ impl ValueObservation {
             ),
             "finish_check" => matches!(
                 self.state.as_str(),
-                "held_then_passed" | "pushed_while_failing"
+                "held_then_passed"
+                    | "pushed_while_failing"
+                    | "clean_pass"
+                    | "bounced"
+                    | "suppressed_unknown_or_timeout"
             ),
             _ => false,
         };

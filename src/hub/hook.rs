@@ -240,6 +240,10 @@ struct Call {
     silent_mode: bool,
     /// Optional local Git branch reported by the hook client (`x-agentscm-branch`).
     branch: Option<String>,
+    /// True when the host is already re-running a Stop hook after a prior bounce.
+    stop_hook_active: bool,
+    /// Optional `<500ms` deterministic `fast-stop` check result attached to a `Stop` hook.
+    fast_stop: Option<super::stop_bounce::FastStopInput>,
 }
 
 /// At most this many paths in one observation; more set `truncated`. Defined here, not in the
@@ -1047,9 +1051,10 @@ async fn hook(
     record_hook_ms(u32::try_from(started.elapsed().as_millis()).unwrap_or(u32::MAX));
     // Shell observation and a conflict note are the only text an otherwise silent tool-activity
     // call carries; a finished turn is sent back only for a conflict note.
-    if (call.kind == Kind::Activity
+    if (((call.kind == Kind::Activity
         || (call.kind == Kind::Waiting(WaitReason::Finished) && told_conflict))
-        && outcome.status == "fyi"
+        && outcome.status == "fyi")
+        || (call.kind == Kind::Waiting(WaitReason::Finished) && outcome.status == "stop"))
         && let Some(shape) = call.notice
     {
         call.shape = shape;
@@ -1611,6 +1616,8 @@ impl Call {
             notice: None,
             silent_mode: false,
             branch: None,
+            stop_hook_active: false,
+            fast_stop: None,
         }
     }
 
@@ -2254,6 +2261,99 @@ impl Call {
                     // held up for it.
                     if !matches!(reason, WaitReason::Permission | WaitReason::Question) {
                         complete_led_merged(state, &principal, &native, incarnation.clone()).await;
+                    }
+                    if reason == WaitReason::Finished
+                        && let Some(fast_stop) = self.fast_stop.as_ref()
+                    {
+                        let now = unix_now();
+                        let can_block = self.notice == Some(Shape::Stop);
+                        let decision = state.stop_bounces.evaluate(
+                            super::stop_bounce::StopBounceContext {
+                                repo: &principal.repository,
+                                token_id: &principal.token_id,
+                                session: &native,
+                                stop_hook_active: self.stop_hook_active,
+                                can_block,
+                                now,
+                            },
+                            fast_stop,
+                        );
+                        if !principal.read_only {
+                            let store = state.store.clone();
+                            let token_id = principal.token_id.clone();
+                            let native_session = native.clone();
+                            let branch = super::stop_bounce::truncate_utf8_bytes(
+                                self.branch
+                                    .as_deref()
+                                    .map(str::trim)
+                                    .filter(|b| !b.is_empty())
+                                    .unwrap_or("detached"),
+                                255,
+                            );
+                            let source =
+                                super::stop_bounce::truncate_utf8_bytes(&native_session, 255);
+                            let check_id = fast_stop.check_id.clone();
+                            let finish_state = decision.finish_state.to_owned();
+                            let obs_json =
+                                serde_json::to_string(&decision.observation).unwrap_or_default();
+                            let reason_str =
+                                super::stop_bounce::truncate_utf8_bytes(&obs_json, 255);
+                            let attempt_str = decision.observation.turn_attempt.to_string();
+                            let now_str = now.to_string();
+                            let _ = blocking(state, move || {
+                                let session = store.session_name_for(
+                                    &token_id,
+                                    Some(&native_session),
+                                    now,
+                                )?;
+                                let coverage = store.work_scope_check_in_checkout(
+                                    &token_id,
+                                    &session,
+                                    &[],
+                                    None,
+                                    now,
+                                )?;
+                                let (work_id, generation) = coverage
+                                    .item
+                                    .map(|item| (Some(item.id), Some(item.generation)))
+                                    .unwrap_or((None, None));
+                                let observation = super::value_metrics::ValueObservation {
+                                    work_id,
+                                    generation,
+                                    identity: super::value_metrics::identity(&[
+                                        &native_session,
+                                        &check_id,
+                                        &finish_state,
+                                        &attempt_str,
+                                        &now_str,
+                                    ]),
+                                    kind: "finish_check".to_owned(),
+                                    state: finish_state,
+                                    branch,
+                                    source,
+                                    recipe: "fast-stop".to_owned(),
+                                    policy: "warm_stop_bounce".to_owned(),
+                                    gate: check_id,
+                                    evidence_id: None,
+                                    reason: reason_str,
+                                };
+                                super::value_metrics::observe(
+                                    store.as_ref(),
+                                    &token_id,
+                                    &observation,
+                                    now,
+                                );
+                                Ok(())
+                            })
+                            .await;
+                        }
+                        if let Some(block_reason) = decision.block_reason {
+                            return Ok(Outcome {
+                                status: "stop",
+                                text: block_reason,
+                                ..Outcome::clean()
+                            });
+                        }
                     }
                 }
                 Ok(Outcome::clean())
@@ -3522,6 +3622,10 @@ fn pascal(agent: Agent, v: &Value, scope: &Scope) -> Call {
                 if matches!(agent, Agent::Claude | Agent::Codex) && !call.child {
                     call.notice = Some(Shape::Stop);
                 }
+                call.stop_hook_active = v["stop_hook_active"].as_bool().unwrap_or(false);
+                call.fast_stop = v
+                    .get("fast_stop")
+                    .and_then(super::stop_bounce::FastStopInput::from_value);
                 call
             }
             reason => waiting(reason),

@@ -1083,6 +1083,136 @@ struct HubCallContext {
     end_contexts: Option<(Vec<crate::client_session::SessionContext>, bool)>,
 }
 
+/// Max bytes read from `fast-stop` stdout to prevent unbounded memory allocation.
+const MAX_FAST_STOP_STDOUT_BYTES: u64 = 16 * 1024;
+
+/// Run the repo's `<500ms` `fast-stop` check locally on `Stop` hooks (#982, #914).
+/// Returns `None` when neither `AGENTSCM_FAST_STOP_CMD` nor a `tools/local-validation/gate.sh`
+/// declaring `fast-stop)` is present (zero overhead for unconfigured repos). Never blocks longer
+/// than 500 ms and drains stdout concurrently with a 16 KiB cap to prevent pipe deadlocks.
+async fn run_local_fast_stop(root: Option<&Path>) -> Option<Value> {
+    let custom_cmd = std::env::var("AGENTSCM_FAST_STOP_CMD")
+        .ok()
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty());
+    let gate_path = root.map(|r| r.join("tools/local-validation/gate.sh"));
+    if custom_cmd.is_none() && gate_path.is_none() {
+        return None;
+    }
+    let dir = root.filter(|d| d.is_dir()).map(Path::to_path_buf);
+
+    tokio::task::spawn_blocking(move || {
+        let has_gate = gate_path.as_ref().is_some_and(|p| {
+            p.is_file()
+                && std::fs::read_to_string(p)
+                    .map(|src| src.contains("fast-stop)"))
+                    .unwrap_or(false)
+        });
+        if custom_cmd.is_none() && !has_gate {
+            return None;
+        }
+        let started = Instant::now();
+        let mut cmd = if let Some(ref script) = custom_cmd {
+            let mut c = std::process::Command::new("sh");
+            c.arg("-c").arg(script);
+            c
+        } else {
+            let mut c = std::process::Command::new("bash");
+            c.arg("tools/local-validation/gate.sh").arg("fast-stop");
+            c
+        };
+        if let Some(ref d) = dir {
+            cmd.current_dir(d);
+        }
+        cmd.stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::null());
+
+        let Ok(mut child) = cmd.spawn() else {
+            let ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+            return Some(json!({
+                "check_id": "fast-stop",
+                "status": "unknown",
+                "hook_latency_ms": ms,
+            }));
+        };
+
+        // Drain stdout concurrently with a 16 KiB cap so a noisy child can never fill the OS
+        // pipe buffer and deadlock before `try_wait()` observes exit.
+        let stdout_handle = child.stdout.take().map(|pipe| {
+            std::thread::spawn(move || {
+                let mut buf = Vec::new();
+                let _ = pipe.take(MAX_FAST_STOP_STDOUT_BYTES).read_to_end(&mut buf);
+                String::from_utf8_lossy(&buf).into_owned()
+            })
+        });
+
+        let budget = Duration::from_millis(agentscm::hub::stop_bounce::FAST_STOP_TIMEOUT_MS);
+        let status = loop {
+            match child.try_wait() {
+                Ok(Some(st)) => break Some(st),
+                Ok(None) => {
+                    if started.elapsed() >= budget {
+                        let _ = child.kill();
+                        let _ = child.wait();
+                        break None;
+                    }
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                Err(_) => {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    let ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+                    return Some(json!({
+                        "check_id": "fast-stop",
+                        "status": "unknown",
+                        "hook_latency_ms": ms,
+                    }));
+                }
+            }
+        };
+
+        let ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+        let Some(exit_status) = status else {
+            return Some(json!({
+                "check_id": "fast-stop",
+                "status": "timeout",
+                "hook_latency_ms": ms,
+            }));
+        };
+
+        if exit_status.success() {
+            return Some(json!({
+                "check_id": "fast-stop",
+                "status": "pass",
+                "hook_latency_ms": ms,
+            }));
+        }
+
+        let stdout = stdout_handle
+            .and_then(|h| h.join().ok())
+            .unwrap_or_default();
+        let digest = agentscm::hub::stop_bounce::clamp_bounce_digest(&stdout);
+        if digest.is_empty() {
+            Some(json!({
+                "check_id": "fast-stop",
+                "status": "unknown",
+                "hook_latency_ms": ms,
+            }))
+        } else {
+            Some(json!({
+                "check_id": "fast-stop",
+                "status": "fail",
+                "digest": digest,
+                "hook_latency_ms": ms,
+            }))
+        }
+    })
+    .await
+    .ok()
+    .flatten()
+}
+
 pub(crate) fn silent_hook_mode_for(agent: &str) -> bool {
     silent_hook_mode_with_env(agent, std::env::var("AGENTSCM_HOOK_MODE").ok().as_deref())
 }
@@ -1407,12 +1537,40 @@ async fn call_hub(
     if token.is_empty() {
         return Err("no token".into());
     }
-    let outbound_body = if plugin_route || agent == "codex" || generic_route(&agent) {
-        serde_json::to_vec(&outbound).map_err(|_| "payload unreadable")?
-    } else {
-        // Preserve the legacy transport contract, including original JSON bytes.
-        original_body
-    };
+    let mut outbound = outbound;
+    let mut fast_stop_attached = false;
+    let asked_nothing = outbound["asked_nothing"].as_bool().unwrap_or_else(|| {
+        payload["asked_nothing"].as_bool().unwrap_or_else(|| {
+            payload["last_assistant_message"]
+                .as_str()
+                .map(str::trim)
+                .filter(|m| !m.is_empty())
+                .is_some_and(agentscm::hub::session_waiting::turn_asked_nothing)
+        })
+    });
+    let is_finished_lead_stop = payload["hook_event_name"] == "Stop"
+        && payload.get("agent_id").is_none()
+        && !resumes_itself(&payload)
+        && asked_nothing;
+    if is_finished_lead_stop && outbound.get("fast_stop").is_none() {
+        let stop_root = branch_root.map(Path::to_path_buf).or_else(|| {
+            let cwd = cwd_of(&payload);
+            (!cwd.as_os_str().is_empty()).then_some(cwd)
+        });
+        if let Some(fs_result) = run_local_fast_stop(stop_root.as_deref()).await
+            && let Some(obj) = outbound.to_mut().as_object_mut()
+        {
+            obj.insert("fast_stop".into(), fs_result);
+            fast_stop_attached = true;
+        }
+    }
+    let outbound_body =
+        if plugin_route || agent == "codex" || generic_route(&agent) || fast_stop_attached {
+            serde_json::to_vec(&outbound).map_err(|_| "payload unreadable")?
+        } else {
+            // Preserve the legacy transport contract, including original JSON bytes.
+            original_body
+        };
     let native_context = match (&client_connection, &end_contexts) {
         (Some(connection), Some((contexts, complete))) => {
             crate::client_cooperation::end_transport_context(connection, contexts, *complete)
@@ -3002,6 +3160,11 @@ fn sanitized_codex(payload: &Value, normalized: Option<&[EditPath]>) -> Result<V
     // Whether the turn asked its person anything is judged here, where the whole last message
     // is: the excerpt above is only its end. Only the answer leaves, and none for a stop that
     // background work will resume.
+    if payload["hook_event_name"] == "Stop"
+        && let Some(active) = payload["stop_hook_active"].as_bool()
+    {
+        out.insert("stop_hook_active".into(), json!(active));
+    }
     if payload["hook_event_name"] == "Stop"
         && !resumes_itself(payload)
         && let Some(message) = payload["last_assistant_message"]

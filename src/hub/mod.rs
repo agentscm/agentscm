@@ -81,6 +81,7 @@ pub mod skill_workflow;
 pub mod skills;
 pub mod slack;
 pub mod slack_protocol;
+pub mod stop_bounce;
 pub mod store;
 mod store_pg;
 mod store_sql;
@@ -350,6 +351,7 @@ pub struct HubState {
     skill_workflows: Arc<skill_workflow::SkillWorkflowRegistry>,
     narratives: Arc<narrative::Narratives>,
     onboarding: Arc<onboarding::Observations>,
+    stop_bounces: Arc<stop_bounce::StopBounceTracker>,
     mcp_tool_observer: Option<tokio::sync::mpsc::Sender<mcp::ToolCompletion>>,
     /// Set by `agentscm demo`; health says so, for the status page.
     demo: bool,
@@ -385,6 +387,7 @@ impl HubState {
             skill_workflows: Arc::new(skill_workflow::SkillWorkflowRegistry::unconfigured()),
             narratives: Arc::new(narrative::Narratives::default()),
             onboarding: Arc::new(onboarding::Observations::default()),
+            stop_bounces: Arc::new(stop_bounce::StopBounceTracker::default()),
             mcp_tool_observer: None,
             demo: false,
             shared_conversation_retention_days: DEFAULT_SHARED_CONVERSATION_RETENTION_DAYS,
