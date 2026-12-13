@@ -1,8 +1,8 @@
 use std::collections::BTreeMap;
 
 use agentscm::context::{DependencyClaim, DependencyState};
+use agentscm::local_ci::GitValidationSubject;
 use agentscm::local_ci::*;
-use agentscm::local_validation::GitValidationSubject;
 
 fn source(commit: char) -> SourceIdentity {
     SourceIdentity::Git {
@@ -969,10 +969,7 @@ fn portable_evidence_mapping_commits_plan_without_promoting_legacy_assurance() {
     assert_eq!(subject.context_digest, original.digest().unwrap());
     assert_eq!(subject.recipe_sha256, original.requirements_sha256);
     assert_eq!(LOCAL_CI_CHECK_KIND, "command/v1");
-    assert_ne!(
-        LOCAL_CI_REQUIREMENT_ID,
-        agentscm::local_validation::REQUIREMENT_ID
-    );
+    assert_ne!(LOCAL_CI_REQUIREMENT_ID, "local-validation");
     let artifact = original.evidence_artifact().unwrap();
     assert_eq!(
         artifact.record.sha256,

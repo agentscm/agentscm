@@ -37,10 +37,6 @@ mod guided_cli;
 #[cfg(unix)]
 mod hosted_workflow_client;
 #[cfg(unix)]
-mod local_ci_cli;
-#[cfg(unix)]
-mod local_validation_cli;
-#[cfg(unix)]
 use agentscm_client::managed_work;
 #[cfg(unix)]
 mod operating_policy_cli;
@@ -80,7 +76,7 @@ use agentscm::{Error, Result};
 #[cfg(unix)]
 use agentscm_client::distribution;
 #[cfg(unix)]
-use agentscm_client::{client_cli, client_config, hub_cli, publish_cli};
+use agentscm_client::{client_config, hub_cli, publish_cli};
 use clap::Subcommand;
 use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
@@ -119,20 +115,6 @@ pub enum LabsCommand {
     AgentTask {
         #[command(subcommand)]
         command: agent_task_cli::AgentTaskCommand,
-    },
-    /// [experimental] Create trusted local CI device keys and enrollment requests.
-    #[command(hide = true)]
-    #[cfg(unix)]
-    LocalCi {
-        #[command(subcommand)]
-        command: local_ci_cli::LocalCiCommand,
-    },
-    /// [experimental] Produce, show and verify Git-bound local validation attestations.
-    #[command(hide = true)]
-    #[cfg(unix)]
-    LocalValidation {
-        #[command(subcommand)]
-        command: local_validation_cli::LocalValidationCommand,
     },
     /// [experimental] Browse, adopt and follow the supported skills (self-reported evidence).
     #[command(hide = true)]
@@ -516,17 +498,6 @@ pub async fn run(data_dir: &Path, command: LabsCommand) -> Result<i32> {
         #[cfg(unix)]
         LabsCommand::AgentTask { command } => {
             print_json(&agent_task_cli::run(data_dir, command).await?);
-        }
-        #[cfg(unix)]
-        LabsCommand::LocalCi { command } => {
-            print_json(&local_ci_cli::run(command)?);
-        }
-        #[cfg(unix)]
-        LabsCommand::LocalValidation { command } => {
-            let code = local_validation_cli::run(command).await?;
-            if code != 0 {
-                return Ok(code);
-            }
         }
         #[cfg(unix)]
         LabsCommand::Skill { command } => {

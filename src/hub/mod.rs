@@ -10,6 +10,7 @@ pub mod change_record;
 pub mod change_record_http;
 mod compact;
 pub mod connection;
+pub mod connection_transfer_http;
 pub mod context_source;
 pub mod continuity;
 pub mod conversation_sharing;
@@ -37,7 +38,6 @@ pub mod insights;
 pub mod intent;
 pub mod landing;
 mod lead_credential;
-pub mod local_ci_devices;
 pub mod local_page;
 pub mod login;
 pub mod mcp;
@@ -87,10 +87,6 @@ mod store_pg;
 mod store_sql;
 mod store_sqlite;
 pub mod sync;
-pub mod validation_evidence;
-pub mod validation_evidence_http;
-#[cfg(unix)]
-mod validation_summary;
 pub mod value_metrics;
 pub mod value_metrics_weekly;
 #[cfg(test)]
@@ -646,7 +642,7 @@ pub fn router_with(state: HubState, extra: Router<HubState>) -> Router {
         .merge(slack::routes())
         .merge(change_record_http::routes())
         .merge(digest_http::routes())
-        .merge(validation_evidence_http::routes())
+        .merge(connection_transfer_http::routes())
         .merge(pr_context::routes())
         .merge(retention::routes())
         .merge(continuity::routes())
@@ -657,7 +653,6 @@ pub fn router_with(state: HubState, extra: Router<HubState>) -> Router {
         .merge(intent::routes())
         .merge(hook::routes())
         .merge(login::routes())
-        .merge(local_ci_devices::routes())
         .merge(mcp::routes())
         .merge(mcp_oauth::routes())
         .merge(publish::routes())

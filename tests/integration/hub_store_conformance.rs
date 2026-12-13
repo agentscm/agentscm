@@ -1209,9 +1209,6 @@ fn events_of(store: &dyn Store, kind: &str) -> Vec<Value> {
 
 fn a_repository_transfer_is_a_compare_and_swap_that_resets_only_its_rows(db: &Db) {
     use agentscm::hub::connection::RepositoryTransfer;
-    use agentscm::hub::validation_evidence::{
-        PublicationPhase, ValidationPublication, ValidationSummaryConfig,
-    };
     let store = db.open();
     let old = store
         .insert_connection(&app("github.com"), "usr_admin")
@@ -1239,27 +1236,7 @@ fn a_repository_transfer_is_a_compare_and_swap_that_resets_only_its_rows(db: &Db
         up(&new.id, 3, "acme/gadgets"),
     );
     store.set_pulls_etag(&repo.id, Some("\"e\"")).unwrap();
-    store
-        .configure_validation_summary(&ValidationSummaryConfig {
-            repository: repo.id.clone(),
-            connection: old.id.clone(),
-            enabled: true,
-        })
-        .unwrap();
-    let state = |phase| {
-        serde_json::to_string(&ValidationPublication {
-            revision: 1,
-            evidence_generation: 0,
-            connection: old.id.clone(),
-            phase,
-            operation_id: "a".repeat(64),
-            body_sha256: "b".repeat(64),
-            source_sha256: "c".repeat(64),
-            comment_id: None,
-            status_slots: Vec::new(),
-        })
-        .unwrap()
-    };
+    let state = |phase: &str| serde_json::json!({ "phase": phase }).to_string();
     let check = NewForgeCheck {
         head_sha: "f".repeat(40),
         state: "pending".into(),
@@ -1284,7 +1261,7 @@ fn a_repository_transfer_is_a_compare_and_swap_that_resets_only_its_rows(db: &Db
              INSERT INTO hub_observations (repository, kind, key, data, observed_at)
                  VALUES ('{0}', 'branch', 'main', '{{}}', 1);",
             r.id,
-            state(PublicationPhase::Attempting)
+            state("attempting")
         ))
         .unwrap();
     }
@@ -1339,7 +1316,7 @@ fn a_repository_transfer_is_a_compare_and_swap_that_resets_only_its_rows(db: &Db
     }
     db.exec(&format!(
         "UPDATE hub_validation_publication SET state = '{}' WHERE repository = '{}'",
-        state(PublicationPhase::Idle),
+        state("idle"),
         repo.id
     ))
     .unwrap();
@@ -1407,14 +1384,6 @@ fn a_repository_transfer_is_a_compare_and_swap_that_resets_only_its_rows(db: &Db
             moved.pulls_etag
         ),
         (new.id.as_str(), Some(70), None)
-    );
-    assert_eq!(
-        store.validation_summary_config(&repo.id).unwrap(),
-        Some(ValidationSummaryConfig {
-            repository: repo.id.clone(),
-            connection: new.id.clone(),
-            enabled: false,
-        })
     );
     for table in [
         "hub_outbound",

@@ -31,8 +31,32 @@ use sha2::{Digest, Sha256};
 
 use crate::context::{DependencyClaim, DependencyState};
 use crate::evidence::{validate_identifier, validate_lower_hex};
-use crate::local_validation::GitValidationSubject;
 use crate::{Error, Result};
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct GitValidationSubject {
+    pub repository: String,
+    pub commit: String,
+    pub tree: String,
+}
+
+impl GitValidationSubject {
+    pub fn validate(&self) -> Result<()> {
+        fn oid(label: &str, value: &str) -> Result<()> {
+            match value.len() {
+                40 => validate_lower_hex(label, value, 20),
+                64 => validate_lower_hex(label, value, 32),
+                _ => Err(Error::Invalid(format!(
+                    "{label} must be 40 or 64 lowercase hex characters"
+                ))),
+            }
+        }
+        validate_identifier("repository", &self.repository)?;
+        oid("commit", &self.commit)?;
+        oid("tree", &self.tree)
+    }
+}
 
 pub const VERSION: u32 = 1;
 pub const MAX_DOCUMENT_BYTES: usize = 256 * 1024;

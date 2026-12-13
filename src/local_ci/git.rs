@@ -74,10 +74,7 @@ impl GitSourceReader {
         Ok(output.stdout)
     }
 
-    fn subject<'a>(
-        &self,
-        source: &'a SourceIdentity,
-    ) -> Result<&'a crate::local_validation::GitValidationSubject> {
+    fn subject<'a>(&self, source: &'a SourceIdentity) -> Result<&'a super::GitValidationSubject> {
         source.validate()?;
         let SourceIdentity::Git { subject } = source else {
             return Err(Error::Invalid(

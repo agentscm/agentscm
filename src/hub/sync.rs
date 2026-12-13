@@ -1508,11 +1508,7 @@ async fn read_repo(
     }
     #[cfg(unix)]
     {
-        let validation =
-            super::validation_summary::reconcile_repo(state, conn, repo, token, None).await;
-        let native = super::forge_check::reconcile_repo(state, conn, repo, token, None).await;
-        validation?;
-        native?;
+        super::forge_check::reconcile_repo(state, conn, repo, token, None).await?;
     }
     super::external_runs::reconcile_repo(state, conn, repo, token).await?;
     reconcile_provider_context(state, conn, repo, token).await?;
@@ -3015,21 +3011,6 @@ async fn webhook_work(
         let reads = async {
             match event {
                 "issue_comment" => {
-                    // Only an authenticated delivery's repository/PR identifiers are hints.
-                    // Reconciliation re-reads the head, inventory and owned comment body.
-                    #[cfg(unix)]
-                    if payload["issue"]["pull_request"].is_object()
-                        && let Some(number) = payload["issue"]["number"].as_i64().filter(|n| *n > 0)
-                    {
-                        super::validation_summary::reconcile_repo(
-                            state,
-                            conn,
-                            &repo,
-                            &token,
-                            Some(number),
-                        )
-                        .await?;
-                    }
                     return Ok(());
                 }
                 // A merge queue group is judged on its own commit; no pull request or branch
@@ -3073,13 +3054,7 @@ async fn webhook_work(
                     })
                     .flatten();
                 if event != "pull_request" || only.is_some() {
-                    let validation =
-                        super::validation_summary::reconcile_repo(state, conn, &repo, &token, only)
-                            .await;
-                    let native =
-                        super::forge_check::reconcile_repo(state, conn, &repo, &token, only).await;
-                    validation?;
-                    native?;
+                    super::forge_check::reconcile_repo(state, conn, &repo, &token, only).await?;
                 }
             }
             Ok(())

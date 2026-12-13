@@ -201,7 +201,6 @@ mod session_intents;
 mod session_lifecycle;
 mod settings;
 mod skills;
-mod validation_evidence;
 mod work_dependencies;
 mod work_intent;
 mod work_leases;

@@ -47,7 +47,6 @@ pub mod known_secrets;
 pub use agentscm_native::lease;
 pub mod local_ci;
 pub mod local_recovery;
-pub mod local_validation;
 pub mod merge;
 pub use agentscm_native::model;
 #[cfg(unix)]

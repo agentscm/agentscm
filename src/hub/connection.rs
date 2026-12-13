@@ -67,11 +67,11 @@ pub struct RepositoryTransfer {
     pub mid_write: i64,
 }
 
-/// A stored validation publication that may be sending: `attempting`, or unreadable.
+/// A stored publication state that may be sending: `attempting`, or unreadable.
 pub(super) fn publication_mid_write(state: &str) -> bool {
-    use super::validation_evidence::{PublicationPhase, ValidationPublication};
-    serde_json::from_str::<ValidationPublication>(state)
-        .map_or(true, |p| p.phase == PublicationPhase::Attempting)
+    serde_json::from_str::<serde_json::Value>(state).map_or(true, |v| {
+        v.get("phase").and_then(serde_json::Value::as_str) == Some("attempting")
+    })
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]

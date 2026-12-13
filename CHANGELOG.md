@@ -2,6 +2,12 @@
 
 All notable changes are listed here, newest first. The AgentSCM Community Edition is in public beta: any release may change the CLI, the HTTP API, storage and schemas without a migration.
 
+## [Unreleased]
+
+### Changed
+
+- Moved org-managed CI-skipping attestation & reconciliation to AgentSCM Hosted; Community Edition retains local `local-ci` execution.
+
 ## [0.15.0](https://github.com/agentscm/agentscm/compare/v0.14.0...v0.15.0) - 2026-12-12
 
 ### Added

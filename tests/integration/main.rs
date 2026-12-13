@@ -135,10 +135,6 @@ mod intent_review_host;
 mod license;
 mod local_ci;
 #[cfg(unix)]
-mod local_ci_device_cli;
-#[cfg(unix)]
-mod local_ci_devices;
-#[cfg(unix)]
 mod local_read_http;
 #[cfg(unix)]
 mod local_recovery;
@@ -148,16 +144,6 @@ mod local_recovery_git_reconcile;
 mod local_recovery_issue_workflow;
 #[cfg(unix)]
 mod local_token;
-#[cfg(unix)]
-mod local_validation;
-#[cfg(unix)]
-mod local_validation_cli;
-#[cfg(unix)]
-mod local_validation_fetch;
-#[cfg(unix)]
-mod local_validation_invalidate;
-#[cfg(unix)]
-mod local_validation_reconcile;
 #[cfg(unix)]
 mod merge;
 #[cfg(unix)]

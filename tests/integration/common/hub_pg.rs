@@ -3,6 +3,7 @@ use postgres::{Client, NoTls};
 /// A fresh database on the server named by AGENTSCM_TEST_DATABASE_URL, holding one fresh
 /// schema, dropped on drop. The store's advisory locks are database-wide, so a database per
 /// test keeps parallel tests from waiting on each other's locks.
+#[allow(dead_code)]
 pub struct PgSchema {
     /// Connects to the test database with the schema as search_path and a unique
     /// application_name.
@@ -12,6 +13,7 @@ pub struct PgSchema {
     base: String,
 }
 
+#[allow(dead_code)]
 impl PgSchema {
     /// None (after saying why) when no server is configured; panics under CI.
     pub fn create() -> Option<Self> {
