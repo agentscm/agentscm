@@ -709,32 +709,37 @@ fn service_status_reports_live_stale_mcp_proxies_hermetically() {
     let link = bin_dir.join("agentscm");
     symlink("agentscm-0.0.1", &link).unwrap();
 
-    let mut child = Command::new(&link)
-        .args(["--no-telemetry", "client", "mcp"])
-        .current_dir(temp.path())
-        .env_clear()
-        .env("XDG_CONFIG_HOME", temp.path())
-        .env("HOME", temp.path())
-        .env("PATH", std::env::var_os("PATH").unwrap_or_default())
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .spawn()
-        .unwrap();
-
-    let child_pid = child.id();
-    let mut stdin = child.stdin.take().unwrap();
-    let mut stdout = BufReader::new(child.stdout.take().unwrap());
-    let mut guard = ChildGuard(Some(child));
-
-    // Confirm the MCP child has entered its request loop before checking ps/proc_pidpath.
-    stdin
-        .write_all(b"{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"ping\"}\n")
-        .unwrap();
-    stdin.flush().unwrap();
-    let mut reply = String::new();
-    stdout.read_line(&mut reply).unwrap();
-    assert!(reply.contains("\"id\":1"), "{reply}");
+    // A proxy from before the shim (it serves in-process, as `--direct` does) never reloads, so
+    // it stays stale; the shim (#951) reloads its server from the new install between calls.
+    let proxy = |extra: &[&str]| {
+        let mut child = Command::new(&link)
+            .args(["--no-telemetry", "client", "mcp"])
+            .args(extra)
+            .current_dir(temp.path())
+            .env_clear()
+            .env("XDG_CONFIG_HOME", temp.path())
+            .env("HOME", temp.path())
+            .env("PATH", std::env::var_os("PATH").unwrap_or_default())
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        let pid = child.id();
+        let mut stdin = child.stdin.take().unwrap();
+        let mut stdout = BufReader::new(child.stdout.take().unwrap());
+        // Confirm the MCP child has entered its request loop before checking ps/proc_pidpath.
+        stdin
+            .write_all(b"{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"ping\"}\n")
+            .unwrap();
+        stdin.flush().unwrap();
+        let mut reply = String::new();
+        stdout.read_line(&mut reply).unwrap();
+        assert!(reply.contains("\"id\":1"), "{reply}");
+        (pid, stdin, ChildGuard(Some(child)))
+    };
+    let (legacy_pid, legacy_stdin, mut legacy) = proxy(&["--direct"]);
+    let (_, shim_stdin, mut shim) = proxy(&[]);
 
     let current = service_status();
     assert_eq!(current["installed_version"], "0.0.1");
@@ -747,16 +752,24 @@ fn service_status_reports_live_stale_mcp_proxies_hermetically() {
     symlink("agentscm-99.0.0", &tmp_link).unwrap();
     std::fs::rename(&tmp_link, &link).unwrap();
 
-    let stale = service_status();
-    assert_eq!(stale["installed_version"], "99.0.0");
-    assert_eq!(
-        stale["stale_mcp_proxies"],
-        serde_json::json!([{
-            "pid": child_pid,
-            "session": null,
-            "running_version": "0.0.1",
-        }])
-    );
+    let only_legacy = serde_json::json!([{
+        "pid": legacy_pid,
+        "session": null,
+        "running_version": "0.0.1",
+    }]);
+    let started = std::time::Instant::now();
+    let stale = loop {
+        let status = service_status();
+        assert_eq!(status["installed_version"], "99.0.0");
+        if status["stale_mcp_proxies"] == only_legacy {
+            break status;
+        }
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(10),
+            "only the proxy from before the shim stays stale: {status}"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(200));
+    };
 
     let full = run(temp.path(), None, false);
     assert!(full.status.success());
@@ -766,10 +779,12 @@ fn service_status_reports_live_stale_mcp_proxies_hermetically() {
         stale["stale_mcp_proxies"]
     );
 
-    drop(stdin);
-    if let Some(mut child) = guard.0.take() {
-        let _ = child.kill();
-        let _ = child.wait();
+    drop((legacy_stdin, shim_stdin));
+    for guard in [&mut legacy, &mut shim] {
+        if let Some(mut child) = guard.0.take() {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
     }
 
     let cleared = service_status();

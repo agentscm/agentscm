@@ -541,13 +541,20 @@ async fn a_real_hub_registers_and_ends_a_session_over_the_relay_pool() {
             .wait_with_output()
             .unwrap();
         assert!(output.status.success());
-        let mut seen = vec![fixture.received()];
-        while let Ok(more) = fixture.seen.recv_timeout(Duration::from_millis(200)) {
-            seen.push(more);
+        // Hooks fail open, so the hook may exit before its request lands: wait for that request
+        // itself (up to WAIT), then take whatever else has already arrived.
+        let hook_uri = "/v1/hub/hook/claude?repo=acme%2Fwidgets";
+        let mut seen = Vec::new();
+        loop {
+            let next = fixture.received();
+            let hook = next.uri == hook_uri;
+            seen.push(next);
+            if hook {
+                break;
+            }
         }
-        let (hooks, rest): (Vec<_>, Vec<_>) = seen
-            .into_iter()
-            .partition(|s| s.uri == "/v1/hub/hook/claude?repo=acme%2Fwidgets");
+        seen.extend(std::iter::from_fn(|| fixture.seen.try_recv().ok()));
+        let (hooks, rest): (Vec<_>, Vec<_>) = seen.into_iter().partition(|s| s.uri == hook_uri);
         assert_eq!(hooks.len(), 1);
         assert!(
             rest.iter().all(|s| matches!(
@@ -605,4 +612,397 @@ async fn a_real_hub_registers_and_ends_a_session_over_the_relay_pool() {
         peer, owner,
         "SessionEnd must reuse the relay's pooled connection"
     );
+}
+
+/// What an update does: point `~/.agentscm/bin/agentscm` at another version (a symlink on Unix,
+/// a byte-identical versioned copy on Windows). A running daemon's own image is only moved aside,
+/// never written: Windows refuses writes to a running executable.
+fn install_other_version(home: &Path) {
+    let bin = home.join(".agentscm").join("bin");
+    std::fs::create_dir_all(&bin).unwrap();
+    let suffix = std::env::consts::EXE_SUFFIX;
+    let link = bin.join(format!("agentscm{suffix}"));
+    if link.exists() {
+        std::fs::rename(&link, bin.join(format!("running{suffix}"))).unwrap();
+    }
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(format!("agentscm-0.0.1{suffix}"), &link).unwrap();
+    #[cfg(not(unix))]
+    for copy in [link, bin.join(format!("agentscm-0.0.1{suffix}"))] {
+        std::fs::copy(env!("CARGO_BIN_EXE_agentscm"), copy).unwrap();
+    }
+}
+
+/// #951: `client run --on-demand` hosts the relay without any MCP host, reports itself in
+/// `client service status`, and drains then exits once an update installs another version.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn on_demand_daemon_hosts_the_relay_reports_status_and_exits_when_superseded() {
+    let fixture = Fixture::new().await;
+    let binary = fixture.temp.path().join(if cfg!(windows) {
+        "daemon.exe"
+    } else {
+        "daemon"
+    });
+    std::fs::copy(env!("CARGO_BIN_EXE_agentscm"), &binary).unwrap();
+    let mut daemon = fixture
+        .command(&binary)
+        .args([
+            "--no-telemetry",
+            "client",
+            "run",
+            "--on-demand",
+            &fixture.hub,
+        ])
+        .stdin(Stdio::null())
+        .spawn()
+        .unwrap();
+    let hook = || {
+        fixture.hook("PreToolUse", true, |command| {
+            *command = fixture.command(&binary);
+            command.args(["hook", "claude", "--client-connection"]);
+        })
+    };
+    let started = Instant::now();
+    let mut previous = None;
+    let owner = loop {
+        hook().finish(true);
+        let peer = fixture.only_hook().peer;
+        if previous == Some(peer) {
+            break peer;
+        }
+        assert!(
+            started.elapsed() < WAIT,
+            "the daemon must start pooling hooks"
+        );
+        previous = Some(peer);
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    };
+    hook().finish(true);
+    assert_eq!(fixture.only_hook().peer, owner);
+    let status = loop {
+        let output = fixture
+            .command(&binary)
+            .args(["--no-telemetry", "client", "service", "status"])
+            .stdin(Stdio::null())
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let status: Value = serde_json::from_slice(&output.stdout).unwrap();
+        // The owning daemon takes the journal on its first owned tick (Windows keeps none).
+        if status["daemons"][0]["owns_journal"] == cfg!(unix) {
+            break status;
+        }
+        assert!(started.elapsed() < WAIT, "{status}");
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    };
+    assert_eq!(status["daemons"][0]["pid"], daemon.id());
+    assert!(status["daemons"][0]["uptime_secs"].is_u64());
+    install_other_version(fixture.temp.path());
+    let stopping = Instant::now();
+    let exited = loop {
+        if let Some(exit) = daemon.try_wait().unwrap() {
+            break exit;
+        }
+        assert!(stopping.elapsed() < WAIT, "a superseded daemon must exit");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    };
+    assert!(exited.success());
+    let output = fixture
+        .command(&binary)
+        .args(["--no-telemetry", "client", "service", "status"])
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    let status: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(
+        status["daemons"],
+        json!([]),
+        "a clean exit removes its record"
+    );
+    std::fs::remove_dir_all(fixture.temp.path().join(".agentscm")).unwrap();
+    hook().finish(true);
+    assert_ne!(
+        fixture.only_hook().peer,
+        owner,
+        "with the daemon gone the next hook goes direct"
+    );
+
+    // A killed daemon (no drain) also leaves the next hook working.
+    let mut daemon = fixture
+        .command(&binary)
+        .args([
+            "--no-telemetry",
+            "client",
+            "run",
+            "--on-demand",
+            &fixture.hub,
+        ])
+        .stdin(Stdio::null())
+        .spawn()
+        .unwrap();
+    let started = Instant::now();
+    let mut previous = None;
+    let owner = loop {
+        hook().finish(true);
+        let peer = fixture.only_hook().peer;
+        if previous == Some(peer) {
+            break peer;
+        }
+        assert!(
+            started.elapsed() < WAIT,
+            "the daemon must start pooling hooks"
+        );
+        previous = Some(peer);
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    };
+    daemon.kill().unwrap();
+    daemon.wait().unwrap();
+    hook().finish(true);
+    assert_ne!(fixture.only_hook().peer, owner);
+}
+
+/// #951: a hook from the managed install (`~/.agentscm/bin`) that finds no relay sends directly
+/// and spawns the detached daemon, which later hooks then reach.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_managed_install_hook_spawns_the_daemon_that_later_hooks_reach() {
+    let fixture = Fixture::new().await;
+    let bin = fixture.temp.path().join(".agentscm").join("bin");
+    std::fs::create_dir_all(&bin).unwrap();
+    let binary = bin.join(if cfg!(windows) {
+        "agentscm.exe"
+    } else {
+        "agentscm"
+    });
+    std::fs::copy(env!("CARGO_BIN_EXE_agentscm"), &binary).unwrap();
+    let hook = || {
+        fixture.hook("PreToolUse", true, |command| {
+            *command = fixture.command(&binary);
+            command.env("AGENTSCM_NO_AUTO_UPDATE", "1").args([
+                "hook",
+                "claude",
+                "--client-connection",
+            ]);
+        })
+    };
+    // Status only reads files; run it from the build binary, since the update below moves the
+    // managed copy aside.
+    let status = |phase: &str| -> Value {
+        let output = fixture
+            .command(Path::new(env!("CARGO_BIN_EXE_agentscm")))
+            .env("AGENTSCM_NO_AUTO_UPDATE", "1")
+            .args(["--no-telemetry", "client", "service", "status"])
+            .stdin(Stdio::null())
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{phase} {:?} {}{}",
+            output.status,
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        serde_json::from_slice(&output.stdout).unwrap()
+    };
+    hook().finish(true);
+    let direct = fixture.only_hook().peer;
+    let started = Instant::now();
+    let mut previous = None;
+    let owner = loop {
+        hook().finish(true);
+        let peer = fixture.only_hook().peer;
+        if previous == Some(peer) {
+            break peer;
+        }
+        assert!(
+            started.elapsed() < WAIT,
+            "the spawned daemon must pool hooks"
+        );
+        previous = Some(peer);
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    };
+    assert_ne!(owner, direct, "the first hook went direct");
+    let daemons = loop {
+        let daemons = status("running")["daemons"].clone();
+        if daemons.as_array().is_some_and(|daemons| daemons.len() == 1) {
+            break daemons;
+        }
+        assert!(started.elapsed() < WAIT, "{daemons}");
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    };
+    // Fixture hooks carry no native session header, so only the field's presence is checked here;
+    // `hook_relay_daemon_test` covers the count.
+    assert!(daemons[0]["connected_sessions"].is_u64());
+    // Supersede it (an update) so it drains, exits and frees the temporary directory.
+    install_other_version(fixture.temp.path());
+    let stopping = Instant::now();
+    while status("superseded")["daemons"] != json!([]) {
+        assert!(stopping.elapsed() < WAIT, "a superseded daemon must exit");
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+}
+
+/// Install the build as the managed binary: a versioned file and its link on Unix; on Windows,
+/// as an update does, copy the new one beside it, move the running copy aside and rename the new
+/// one in, so a shim never reads a half-copied file.
+fn install_managed(bin: &Path, version: &str) {
+    std::fs::create_dir_all(bin).unwrap();
+    let suffix = std::env::consts::EXE_SUFFIX;
+    let link = bin.join(format!("agentscm{suffix}"));
+    #[cfg(unix)]
+    {
+        let versioned = format!("agentscm-{version}");
+        std::fs::copy(env!("CARGO_BIN_EXE_agentscm"), bin.join(&versioned)).unwrap();
+        let next = bin.join("agentscm.next");
+        std::os::unix::fs::symlink(&versioned, &next).unwrap();
+        std::fs::rename(next, link).unwrap();
+    }
+    #[cfg(not(unix))]
+    {
+        let next = bin.join(format!("agentscm.next{suffix}"));
+        // Written fresh, as a download is: `fs::copy` keeps the source's times, and NTFS hands
+        // the old creation time back on the rename in, so the link's stamp would not change.
+        let mut source = std::fs::File::open(env!("CARGO_BIN_EXE_agentscm")).unwrap();
+        std::io::copy(&mut source, &mut std::fs::File::create(&next).unwrap()).unwrap();
+        if link.exists() {
+            std::fs::rename(&link, bin.join(format!("agentscm-previous-{version}.old"))).unwrap();
+        }
+        std::fs::rename(next, link).unwrap();
+    }
+}
+
+/// #951: five agent sessions on the managed install's thin `client mcp` shim keep answering
+/// every call while an update lands, and each reloads its server and replays `initialize`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn shim_sessions_keep_every_call_across_an_update() {
+    let fixture = Fixture::new().await;
+    let bin = fixture.temp.path().join(".agentscm").join("bin");
+    install_managed(&bin, "1.0.0");
+    let link = bin.join(format!("agentscm{}", std::env::consts::EXE_SUFFIX));
+    // Driven by what the Hub sees, under one deadline: all five sessions initialize, the update
+    // lands, all five initialize again on their new servers, and then each keeps calling.
+    let deadline = Instant::now() + Duration::from_secs(60);
+    let reloaded = Arc::new(AtomicBool::new(false));
+    let done = Arc::new(AtomicBool::new(false));
+    let (finished, results) = mpsc::channel();
+    for _ in 0..5 {
+        let mut child = fixture
+            .command(&link)
+            .env("AGENTSCM_NO_AUTO_UPDATE", "1")
+            .args(["--no-telemetry", "client", "mcp"])
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        let mut output = BufReader::new(child.stdout.take().unwrap());
+        let mut input = child.stdin.take().unwrap();
+        let (reloaded, done, finished) = (reloaded.clone(), done.clone(), finished.clone());
+        std::thread::spawn(move || {
+            let call = |input: &mut std::process::ChildStdin,
+                        output: &mut BufReader<ChildStdout>,
+                        message: Value| {
+                writeln!(input, "{message}").unwrap();
+                let mut reply = String::new();
+                output.read_line(&mut reply).unwrap();
+                let reply: Value = serde_json::from_str(&reply).unwrap();
+                assert_eq!(reply["id"], message["id"], "{reply}");
+                assert!(reply["error"].is_null(), "no call drops: {reply}");
+            };
+            call(
+                &mut input,
+                &mut output,
+                json!({"jsonrpc":"2.0","id":0,"method":"initialize","params":{
+                    "protocolVersion":"2025-06-18","capabilities":{},
+                    "clientInfo":{"name":"synthetic-agent","version":"1"}}}),
+            );
+            writeln!(
+                input,
+                "{}",
+                json!({"jsonrpc":"2.0","method":"notifications/initialized"})
+            )
+            .unwrap();
+            let (mut id, mut after_reload) = (0, 0);
+            // Until told to stop, and at least one call on the new server, however slow.
+            while !done.load(Ordering::SeqCst) || after_reload == 0 {
+                let counts = reloaded.load(Ordering::SeqCst);
+                id += 1;
+                call(
+                    &mut input,
+                    &mut output,
+                    json!({"jsonrpc":"2.0","id":id,"method":"ping"}),
+                );
+                after_reload += usize::from(counts);
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            drop(input);
+            assert!(child.wait().unwrap().success());
+            let _ = finished.send(after_reload);
+        });
+    }
+    let initialize = |seen: &Seen| {
+        serde_json::from_slice::<Value>(&seen.body).is_ok_and(|body| body["method"] == "initialize")
+    };
+    let await_initializes = |count: usize, what: &str| {
+        let mut seen_count = 0;
+        while seen_count < count {
+            let left = deadline.saturating_duration_since(Instant::now());
+            let seen = fixture.seen.recv_timeout(left).expect(what);
+            seen_count += usize::from(initialize(&seen));
+        }
+    };
+    await_initializes(5, "every session initializes");
+    install_managed(&bin, "1.0.1");
+    await_initializes(5, "each session initializes again on its new server");
+    reloaded.store(true, Ordering::SeqCst);
+    // Watch for more than two of the shim's 2 s update checks, so a session that reloads again
+    // shows it. This window only limits detection: no assertion waits on it.
+    tokio::time::sleep(Duration::from_millis(4500)).await;
+    done.store(true, Ordering::SeqCst);
+    for _ in 0..5 {
+        let left = deadline.saturating_duration_since(Instant::now());
+        // A session only finishes after calling its new server.
+        results
+            .recv_timeout(left)
+            .expect("every session finishes without a dropped call");
+    }
+    assert!(
+        !std::iter::from_fn(|| fixture.seen.try_recv().ok()).any(|seen| initialize(&seen)),
+        "each session reloads once"
+    );
+}
+
+/// #951: an agent that writes its calls and closes its input at once (a piped one-shot use)
+/// still gets every reply through the shim.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn shim_answers_calls_sent_just_before_the_agent_closes_its_input() {
+    let fixture = Fixture::new().await;
+    let bin = fixture.temp.path().join(".agentscm").join("bin");
+    install_managed(&bin, "1.0.0");
+    let mut child = fixture
+        .command(&bin.join(format!("agentscm{}", std::env::consts::EXE_SUFFIX)))
+        .env("AGENTSCM_NO_AUTO_UPDATE", "1")
+        .args(["--no-telemetry", "client", "mcp"])
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    let mut input = child.stdin.take().unwrap();
+    for id in 1..=3 {
+        writeln!(
+            input,
+            "{}",
+            json!({"jsonrpc":"2.0","id":id,"method":"ping"})
+        )
+        .unwrap();
+    }
+    drop(input);
+    let output = child.wait_with_output().unwrap();
+    assert!(output.status.success());
+    let ids: Vec<Value> = String::from_utf8(output.stdout)
+        .unwrap()
+        .lines()
+        .map(|line| serde_json::from_str::<Value>(line).unwrap()["id"].clone())
+        .collect();
+    assert_eq!(ids, [json!(1), json!(2), json!(3)]);
 }

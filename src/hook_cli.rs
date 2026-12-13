@@ -1760,7 +1760,14 @@ async fn forward_hook(
         .ok()
         .and_then(|dir| Address::new(&dir, url).ok())
     {
-        Some(address) => hook_relay::try_forward(&address, &request, deadline).await,
+        Some(address) => {
+            let forwarded = hook_relay::try_forward(&address, &request, deadline).await;
+            if forwarded.is_none() {
+                // This hook still goes direct; later hooks reach the daemon.
+                crate::client_daemon::spawn(&address, url);
+            }
+            forwarded
+        }
         None => None,
     };
     match forwarded {

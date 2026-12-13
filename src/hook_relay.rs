@@ -1,6 +1,8 @@
-//! An MCP-owned, same-user hook relay. Credentials and HTTPS pools stay in memory.
+//! A same-user hook relay hosted by MCP or the on-demand daemon. Credentials and HTTPS pools stay in memory.
+use std::collections::HashMap;
 use std::io;
 use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime};
 
@@ -9,6 +11,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
+use tokio::sync::Notify;
 use tokio::task::{JoinHandle, JoinSet};
 
 use crate::hub::forge_http::{check_base_url, send};
@@ -88,6 +91,58 @@ impl Address {
             key: crate::store::hex_encode(&digest.finalize()),
             #[cfg(unix)]
             directory: transport::directory(),
+        })
+    }
+
+    /// Any change to the binary, version, Hub, config or proxy environment changes this.
+    pub fn key(&self) -> &str {
+        &self.key
+    }
+}
+
+/// What a daemon host needs for idle exit and status; MCP hosts ignore it.
+pub struct Activity {
+    last: Mutex<Instant>,
+    owner: AtomicBool,
+    sessions: Mutex<HashMap<String, Instant>>,
+}
+
+impl Activity {
+    fn new() -> Self {
+        Self {
+            last: Mutex::new(Instant::now()),
+            owner: AtomicBool::new(false),
+            sessions: Mutex::new(HashMap::new()),
+        }
+    }
+
+    fn touch(&self, session: Option<&str>) {
+        let now = Instant::now();
+        if let Ok(mut last) = self.last.lock() {
+            *last = now;
+        }
+        if let (Some(session), Ok(mut sessions)) = (session, self.sessions.lock()) {
+            sessions.insert(session.to_owned(), now);
+        }
+    }
+
+    /// Time since the host started or last served a hook.
+    pub fn idle_for(&self) -> Duration {
+        self.last
+            .lock()
+            .map_or(Duration::ZERO, |last| last.elapsed())
+    }
+
+    /// Whether this host currently owns the socket (not a standby).
+    pub fn owner(&self) -> bool {
+        self.owner.load(Ordering::Relaxed)
+    }
+
+    /// Distinct native sessions served within `window`; older ones are forgotten.
+    pub fn sessions(&self, window: Duration) -> usize {
+        self.sessions.lock().map_or(0, |mut sessions| {
+            sessions.retain(|_, seen| seen.elapsed() < window);
+            sessions.len()
         })
     }
 }
@@ -335,12 +390,20 @@ impl Pool {
     }
 }
 
-/// Drop this with the MCP stdio server: no independent process or orphan lifecycle.
-pub struct Relay(JoinHandle<()>);
+/// Dropping aborts at once (the MCP stdio server); `drain` lets accepted calls finish first.
+pub struct Relay {
+    task: JoinHandle<()>,
+    activity: Arc<Activity>,
+    stop: Arc<Notify>,
+}
 
 impl Relay {
     pub fn spawn(address: Address) -> Self {
-        Self(tokio::spawn(async move {
+        let activity = Arc::new(Activity::new());
+        let stop = Arc::new(Notify::new());
+        let (shared, stopped) = (activity.clone(), stop.clone());
+        let task = tokio::spawn(async move {
+            let activity = shared;
             let Ok(client) = crate::hub::forge_http::client() else {
                 eprintln!("agentscm: hook relay client unavailable; hooks can use direct HTTPS");
                 return;
@@ -350,19 +413,27 @@ impl Relay {
             loop {
                 match transport::Listener::bind(&address) {
                     Ok(Some(mut listener)) => {
+                        activity.owner.store(true, Ordering::Relaxed);
                         let mut calls = JoinSet::new();
                         let mut observers = JoinSet::new();
                         loop {
                             tokio::select! {
+                                () = stopped.notified() => {
+                                    // Unbind first so new hooks spawn or fall back; then finish accepted calls.
+                                    drop(listener);
+                                    while calls.join_next().await.is_some() {}
+                                    return;
+                                }
                                 connected = listener.accept(), if calls.len() < CONNECTIONS => {
                                     match connected {
                                         Ok(stream) => {
-                                            calls.spawn(serve(stream, address.clone(), pool.clone()));
+                                            calls.spawn(serve(stream, address.clone(), pool.clone(), activity.clone()));
                                         }
                                         Err(error) if matches!(error.kind(), io::ErrorKind::Interrupted | io::ErrorKind::ConnectionAborted) => {
                                             tokio::time::sleep(PROBE).await;
                                         }
                                         Err(_) => {
+                                            activity.owner.store(false, Ordering::Relaxed);
                                             eprintln!("agentscm: hook relay accept failed; hooks can use direct HTTPS");
                                             return;
                                         }
@@ -386,27 +457,48 @@ impl Relay {
                             }
                         }
                     }
-                    Ok(None) => match wait_for_owner(&address).await {
-                        Ok(()) => retry = RETRY_MIN,
-                        Err(error) if error.kind() == io::ErrorKind::InvalidData => return,
-                        Err(_) => {
-                            tokio::time::sleep(retry).await;
-                            retry = (retry * 2).min(RETRY_MAX);
+                    Ok(None) => {
+                        let waited = tokio::select! {
+                            () = stopped.notified() => return,
+                            waited = wait_for_owner(&address) => waited,
+                        };
+                        match waited {
+                            Ok(()) => retry = RETRY_MIN,
+                            Err(error) if error.kind() == io::ErrorKind::InvalidData => return,
+                            Err(_) => {
+                                tokio::time::sleep(retry).await;
+                                retry = (retry * 2).min(RETRY_MAX);
+                            }
                         }
-                    },
+                    }
                     Err(_) => {
                         eprintln!("agentscm: hook relay bind failed; hooks can use direct HTTPS");
                         return;
                     }
                 }
             }
-        }))
+        });
+        Self {
+            task,
+            activity,
+            stop,
+        }
+    }
+
+    pub fn activity(&self) -> Arc<Activity> {
+        self.activity.clone()
+    }
+
+    /// Stop accepting, then wait for accepted calls; each is already bounded by `MAX_TIME`.
+    pub async fn drain(mut self) {
+        self.stop.notify_one();
+        let _ = tokio::time::timeout(MAX_TIME + PROBE, &mut self.task).await;
     }
 }
 
 impl Drop for Relay {
     fn drop(&mut self) {
-        self.0.abort();
+        self.task.abort();
     }
 }
 
@@ -414,6 +506,7 @@ async fn serve(
     mut stream: transport::ServerStream,
     address: Address,
     pool: Arc<Mutex<Pool>>,
+    activity: Arc<Activity>,
 ) -> Option<transport::ServerStream> {
     let started = Instant::now();
     let exchange = async {
@@ -423,6 +516,12 @@ async fn serve(
             return Ok(true);
         }
         let mut head: Head = serde_json::from_slice(&head).map_err(|_| unavailable())?;
+        activity.touch(
+            head.request
+                .native
+                .as_ref()
+                .map(|native| native.session.as_str()),
+        );
         head.request.body = read_frame(&mut stream, STDIN_BYTES).await?;
         let deadline = started + Duration::from_millis(head.remaining_ms).min(MAX_TIME);
         let response = async {
@@ -454,3 +553,7 @@ async fn serve(
 #[cfg(test)]
 #[path = "hook_relay/tests.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "hook_relay_daemon_test.rs"]
+mod daemon_test;

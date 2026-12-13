@@ -839,59 +839,146 @@ async fn cycle(config: &Path) -> Result<()> {
     Ok(())
 }
 
+/// The resident's per-cycle work, shared by `client run` and an on-demand daemon that owns the journal.
+struct Maintenance {
+    pruned_once: bool,
+    refresh_settled: bool,
+    refresh_task: Option<tokio::task::JoinHandle<bool>>,
+    update_task: Option<tokio::task::JoinHandle<()>>,
+}
+
+impl Maintenance {
+    fn new() -> Self {
+        Self {
+            pruned_once: crate::client_update::try_prune_when_settled(),
+            refresh_settled: false,
+            refresh_task: Some(tokio::task::spawn_blocking(
+                crate::client_update::refresh_integrations_settled,
+            )),
+            update_task: None,
+        }
+    }
+
+    async fn step(&mut self, config: &std::path::Path) {
+        if !self.pruned_once {
+            self.pruned_once = crate::client_update::try_prune_when_settled();
+        }
+        if !self.refresh_settled {
+            if let Some(task) = self.refresh_task.take() {
+                if task.is_finished() {
+                    self.refresh_settled = task.await.unwrap_or(false);
+                } else {
+                    self.refresh_task = Some(task);
+                }
+            }
+            if !self.refresh_settled && self.refresh_task.is_none() {
+                self.refresh_task = Some(tokio::task::spawn_blocking(
+                    crate::client_update::refresh_integrations_settled,
+                ));
+            }
+        }
+        if self
+            .update_task
+            .as_ref()
+            .is_none_or(tokio::task::JoinHandle::is_finished)
+        {
+            self.update_task = Some(tokio::spawn(crate::client_update::maybe_check_and_update()));
+        }
+        if cycle(config).await.is_err() {
+            eprintln!("AgentSCM: local cooperation coverage is unknown; pending reports retained.");
+        }
+    }
+}
+
+impl Drop for Maintenance {
+    fn drop(&mut self) {
+        if let Some(task) = self.update_task.take() {
+            task.abort();
+        }
+    }
+}
+
+/// `client run --on-demand <hub>`: the daemon hooks spawn. While no resident holds the journal
+/// (and never on Windows) it also does the resident's maintenance; it exits idle or superseded.
+pub(crate) async fn run_on_demand(hub: String) -> Result<()> {
+    let config = crate::hub_cli::config_dir()?;
+    let mut daemon = crate::client_daemon::Daemon::start(&config, &hub)?;
+    let mut resident: Option<(crate::client_service::RunGuard, Maintenance)> = None;
+    let mut last_cycle: Option<std::time::Instant> = None;
+    // Installed once so a SIGTERM during maintenance or a tick is still seen at the next wait.
+    #[cfg(unix)]
+    let mut terminate =
+        tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()).ok();
+    loop {
+        // Only the relay owner takes the journal (a standby leaves within seconds), and the relay
+        // binds in its own task, so wait for ownership before stamping the cycle.
+        if (daemon.owner() || resident.is_some())
+            && last_cycle.is_none_or(|at| at.elapsed() >= Duration::from_secs(30))
+        {
+            last_cycle = Some(std::time::Instant::now());
+            // A `client service` receipt means launchd owns the journal, even while it restarts.
+            if resident.is_none() && !crate::client_service::has_receipt().unwrap_or(true) {
+                // ponytail: a running resident or Windows (no journal) leaves this daemon relay-only.
+                resident = crate::client_service::begin_run()
+                    .ok()
+                    .flatten()
+                    .map(|guard| (guard, Maintenance::new()));
+            }
+            if resident
+                .as_ref()
+                .is_some_and(|(guard, _)| !guard.is_current().unwrap_or(false))
+            {
+                resident = None;
+            }
+            if let Some((_, maintenance)) = resident.as_mut() {
+                maintenance.step(&config).await;
+            }
+        }
+        let pending = match resident {
+            Some(_) => crate::client_daemon::pending_journal(&config),
+            None => Some(0),
+        };
+        if daemon.tick(pending, resident.is_some()) {
+            break;
+        }
+        tokio::select! {
+            () = tokio::time::sleep(crate::client_daemon::TICK) => {},
+            _ = tokio::signal::ctrl_c() => break,
+            () = terminated(
+                #[cfg(unix)]
+                &mut terminate,
+            ) => break,
+        }
+    }
+    daemon.stop().await;
+    drop(resident);
+    Ok(())
+}
+
+/// SIGTERM drains like Ctrl-C; Windows has no equivalent for a detached process.
+async fn terminated(#[cfg(unix)] signal: &mut Option<tokio::signal::unix::Signal>) {
+    #[cfg(unix)]
+    if let Some(signal) = signal {
+        signal.recv().await;
+        return;
+    }
+    std::future::pending::<()>().await;
+}
+
 pub(crate) async fn run() -> Result<()> {
     let Some(guard) = crate::client_service::begin_run()? else {
         return Ok(());
     };
     let config = crate::hub_cli::config_dir()?;
-    let mut pruned_once = crate::client_update::try_prune_when_settled();
-    let mut refresh_settled = false;
-    let mut refresh_task: Option<tokio::task::JoinHandle<bool>> = Some(
-        tokio::task::spawn_blocking(crate::client_update::refresh_integrations_settled),
-    );
-    let mut update_task: Option<tokio::task::JoinHandle<()>> = None;
-    let result: Result<()> = async {
-        while guard.is_current()? {
-            if !pruned_once {
-                pruned_once = crate::client_update::try_prune_when_settled();
-            }
-            if !refresh_settled {
-                if let Some(task) = refresh_task.take() {
-                    if task.is_finished() {
-                        refresh_settled = task.await.unwrap_or(false);
-                    } else {
-                        refresh_task = Some(task);
-                    }
-                }
-                if !refresh_settled && refresh_task.is_none() {
-                    refresh_task = Some(tokio::task::spawn_blocking(
-                        crate::client_update::refresh_integrations_settled,
-                    ));
-                }
-            }
-            if update_task
-                .as_ref()
-                .is_none_or(tokio::task::JoinHandle::is_finished)
-            {
-                update_task = Some(tokio::spawn(crate::client_update::maybe_check_and_update()));
-            }
-            if cycle(&config).await.is_err() {
-                eprintln!(
-                    "AgentSCM: local cooperation coverage is unknown; pending reports retained."
-                );
-            }
-            if !guard.is_current()? {
-                break;
-            }
-            tokio::select! {_=tokio::time::sleep(Duration::from_secs(30))=>{},_=tokio::signal::ctrl_c()=>break,}
+    let mut maintenance = Maintenance::new();
+    while guard.is_current()? {
+        maintenance.step(&config).await;
+        if !guard.is_current()? {
+            break;
         }
-        Ok(())
+        tokio::select! {_=tokio::time::sleep(Duration::from_secs(30))=>{},_=tokio::signal::ctrl_c()=>break,}
     }
-    .await;
-    if let Some(task) = update_task {
-        task.abort();
-    }
-    result
+    Ok(())
 }
 
 #[cfg(all(test, unix))]

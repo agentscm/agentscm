@@ -121,8 +121,14 @@ any step still needing a person—such as running `/hooks` in Codex when plugin 
 or resolving a CLI setup failure—in `auto_update.manual_attention`, which surfaces in
 `client service status` and `agentscm_setup_status`. Disable automatic updates for one environment
 with `AGENTSCM_NO_AUTO_UPDATE=1`, or persist the preference with
-`agentscm client service auto-update off|on`. `SessionStart` and `client mcp` also note stale MCP
-proxies until affected agents are reopened. `client status` also reports pending/stalled
+`agentscm client service auto-update off|on`. `client mcp` started from `~/.agentscm/bin` is a thin
+shim: it runs the installed binary as its server (one per agent session) and, once an update
+replaces that binary, waits until no call is in flight, starts the new one and replays the
+session's `initialize`, so open agents move to the new version without a restart or a dropped call.
+A call the server was running when it crashed gets an error saying it may not have finished.
+Development builds outside `~/.agentscm/bin` serve in-process. `SessionStart` and `client mcp` note
+stale MCP proxies (proxies from before the shim, which never reload) until affected agents are
+reopened. `client status` also reports pending/stalled
 journal coverage. Installing a package version changes the installed binary; only the next
 setup/quickstart run, `agentscm update`, or automatic resident release update on macOS hands the
 resident over to that version.
@@ -135,6 +141,18 @@ Status separates pending and retained journal records and reports `journal_full`
 dispatch stop at that limit. Claude and Copilot can still deliver hook context, but a full journal
 cannot retain its transport report. Restore connection or file access where possible; seek support
 for a full unresolved journal instead of deleting evidence that prevents duplicate execution.
+
+On macOS, Linux and Windows, a hook from the installed `~/.agentscm/bin` executable that finds no
+local relay starts a detached on-demand daemon (`client run --on-demand`) and sends that hook
+directly. Later hooks reuse the daemon's pooled Hub connection over a same-user Unix socket or named
+pipe. The daemon exits after 10 minutes without hooks. When `client service` is not configured
+and it owns the relay, it also takes the resident's journal and maintenance (never on Windows), and then it waits for
+deliverable reports before exiting. When the binary, version or Hub binding changes, it finishes the calls it has accepted
+and exits, and the next hook starts the new one. If no daemon answers, hooks go directly to the Hub.
+`client service status` lists recent daemons (`daemons`: version, pid, uptime, connected sessions)
+and `pending_journal_items`, and `client doctor` prints the same. Development builds outside
+`~/.agentscm/bin` never start a daemon. While a daemon holds the journal, a foreground `client run`
+reports that another resident owns it; stop the daemon (SIGTERM) or let it go idle first.
 
 A source/manual quickstart does not newly enable managed startup. Use `client service start`
 explicitly on macOS, or `client run` in a Unix foreground session. Linux managed startup is not

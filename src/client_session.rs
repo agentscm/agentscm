@@ -1780,8 +1780,12 @@ pub(crate) fn stale_mcp_proxies(
     let table = command_table()?;
     let self_pid = std::process::id();
     let mut stale = Vec::new();
-    for (&pid, (_, process)) in &table {
-        if pid == self_pid || !is_client_mcp_command(&process.name) {
+    for (&pid, (parent, process)) in &table {
+        // A shim's server answers to the shim, which is the process the agent restarts.
+        let shim_server = table
+            .get(parent)
+            .is_some_and(|(_, parent)| is_client_mcp_command(&parent.name));
+        if pid == self_pid || shim_server || !is_client_mcp_command(&process.name) {
             continue;
         }
         let Some(exe) = process_executable(pid) else {
@@ -1793,7 +1797,9 @@ pub(crate) fn stale_mcp_proxies(
         let Some(running_version) = crate::client_service::version_from_binary_name(&exe) else {
             continue;
         };
-        if is_older_version(&running_version, installed_version) {
+        if is_older_version(&running_version, installed_version)
+            && !reloads_current_server(&table, pid, installed_version, process_executable)
+        {
             stale.push((pid, running_version));
         }
     }
@@ -1820,6 +1826,24 @@ pub(crate) fn stale_mcp_proxies(
             })
             .collect(),
     )
+}
+
+/// A shim (#951) whose server child runs the installed version reloads itself on updates, so
+/// its own older executable is not stale.
+#[cfg(unix)]
+fn reloads_current_server(
+    table: &Table,
+    shim: u32,
+    installed_version: &str,
+    executable: impl Fn(u32) -> Option<PathBuf>,
+) -> bool {
+    table.iter().any(|(&pid, (parent, process))| {
+        *parent == shim
+            && is_client_mcp_command(&process.name)
+            && executable(pid)
+                .and_then(|exe| crate::client_service::version_from_binary_name(&exe))
+                .is_some_and(|version| !is_older_version(&version, installed_version))
+    })
 }
 
 /// Stale MCP proxy inspection is Unix-only; non-Unix platforms return `None`.

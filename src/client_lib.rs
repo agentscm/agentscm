@@ -9,10 +9,12 @@ mod checkout_policy;
 pub mod client_cli;
 pub mod client_config;
 mod client_cooperation;
+mod client_daemon;
 #[cfg(unix)]
 mod client_feedback;
 mod client_journal;
 mod client_mcp;
+mod client_mcp_shim;
 #[cfg(unix)]
 mod client_plugin;
 mod client_service;
@@ -337,7 +339,7 @@ pub fn triggers_background_maintenance(command: &ClientCommand) -> bool {
                 command: cloud_cli::CloudCommand::Init(_)
             }
             | ClientCommand::Client {
-                command: client_cli::ClientCommand::Run
+                command: client_cli::ClientCommand::Run { .. }
                     | client_cli::ClientCommand::Service { .. }
                     | client_cli::ClientCommand::Remove(_)
                     | client_cli::ClientCommand::Renew(_)

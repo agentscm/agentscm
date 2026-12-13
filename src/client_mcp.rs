@@ -622,6 +622,13 @@ fn own_session(client: &str) -> String {
     if name.trim_matches('-').is_empty() {
         name = "mcp".into();
     }
+    // Under the shim its token, so a reloaded server keeps the agent's session.
+    if let Ok(token) = std::env::var(crate::client_mcp_shim::SHIM_ENV)
+        && token.len() == 8
+        && token.bytes().all(|byte| byte.is_ascii_hexdigit())
+    {
+        return format!("{name}-{token}");
+    }
     let mut random = [0_u8; 4];
     // Without a random source the process id still tells two clients on this computer apart.
     if getrandom::fill(&mut random).is_err() {
@@ -1647,7 +1654,7 @@ struct UnchangedLinkCheck {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-enum LinkStamp {
+pub(crate) enum LinkStamp {
     Symlink(PathBuf),
     RegularFile {
         len: u64,
@@ -1658,7 +1665,7 @@ enum LinkStamp {
     },
 }
 
-fn read_link_stamp(link: &Path) -> Option<LinkStamp> {
+pub(crate) fn read_link_stamp(link: &Path) -> Option<LinkStamp> {
     let meta = std::fs::symlink_metadata(link).ok()?;
     if meta.file_type().is_symlink() {
         return std::fs::read_link(link).ok().map(LinkStamp::Symlink);
@@ -1688,7 +1695,10 @@ pub(crate) fn append_update_restart_notice_with(
     running_exe: &Path,
     running_version: &str,
 ) {
-    if state.notified || crate::client_update::parse_plain_stable_semver(running_version).is_none()
+    // The shim reloads its server between calls, so no restart is needed.
+    if state.notified
+        || crate::client_update::parse_plain_stable_semver(running_version).is_none()
+        || std::env::var_os(crate::client_mcp_shim::SHIM_ENV).is_some()
     {
         return;
     }

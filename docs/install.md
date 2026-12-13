@@ -176,11 +176,11 @@ Replacing the AgentSCM executable alone leaves installed plugins and agent confi
 - GitHub Copilot (`copilot`), Gemini CLI (`gemini`), Factory Droid (`droid`)
 - Qwen Code (`qwen`), Junie CLI (`junie`), Crush (`crush`), Grok Build's terminal app (`grok`), Antigravity (`antigravity`)
 
-Fully quit and reopen the agent after setup or an update and follow any host trust prompts; running `agentscm client mcp` proxy processes keep the executable version they launched with until the agent session reopens, and surface a once-per-session restart notice when a newer binary is installed. On macOS and Linux, the Claude Code startup hook warns when automatic refresh recorded an error or has not yet refreshed an older user-scope AgentSCM plugin.
+Fully quit and reopen the agent after setup and follow any host trust prompts. After an update, `agentscm client mcp` started from `~/.agentscm/bin` reloads its server from the new binary between calls, so open sessions need no restart; only proxies from releases before that reload surface a once-per-session restart notice and need the agent reopened once. On macOS and Linux, the Claude Code startup hook warns when automatic refresh recorded an error or has not yet refreshed an older user-scope AgentSCM plugin.
 
-The installed `agentscm client mcp` proxy hosts a local hook relay with its own HTTPS pool,
-without another daemon or setup step. Restart agent MCP sessions after upgrading to regain
-pooling; see [hook transport](hub.md#agent-sessions-mcp-and-hook-endpoints) for matching rules and limits.
+The installed `agentscm client mcp` proxy hosts a local hook relay with its own HTTPS pool, and
+when no relay answers, a hook from `~/.agentscm/bin` starts an on-demand daemon that hosts one; no
+setup step is needed. See [hook transport](hub.md#agent-sessions-mcp-and-hook-endpoints) for matching rules and limits.
 
 On macOS, verified installer setup also manages a deterministic resident using the same native
 executable and launchd. It retries native reports, observes qualified exits and refreshes declared

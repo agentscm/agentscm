@@ -41,7 +41,11 @@ fn invalid(message: &str) -> Error {
 #[derive(Debug, Subcommand)]
 pub enum ClientCommand {
     /// Run native report retries, qualified exit observation and dependency refresh in the foreground.
-    Run,
+    Run {
+        /// Run as the on-demand daemon hooks spawn for this Hub: relay hooks, exit when idle.
+        #[arg(long, value_name = "HUB", hide = true)]
+        on_demand: Option<String>,
+    },
     /// Start, stop or inspect this computer's native maintenance service.
     Service {
         #[command(subcommand)]
@@ -63,7 +67,7 @@ pub enum ClientCommand {
     /// Inspect onboarding proof, or classify a captured native-host error locally.
     Doctor(DoctorArgs),
     /// Serve the checkout-bound Hub MCP transport over standard input/output.
-    Mcp(RootArgs),
+    Mcp(McpArgs),
     /// Control silent completion reporting for one saved checkout connection.
     Reporting {
         #[command(subcommand)]
@@ -196,6 +200,16 @@ pub struct RootArgs {
 }
 
 #[derive(Debug, Args)]
+pub struct McpArgs {
+    /// Checkout root, or any existing path inside it (default: current directory).
+    #[arg(long)]
+    root: Option<PathBuf>,
+    /// Serve in this process; the managed install's shim runs the installed binary with this.
+    #[arg(long, hide = true)]
+    direct: bool,
+}
+
+#[derive(Debug, Args)]
 pub struct RenewArgs {
     #[command(flatten)]
     checkout: RootArgs,
@@ -248,13 +262,16 @@ pub(crate) async fn run(command: ClientCommand) -> Result<()> {
         ClientCommand::Mcp(_)
             | ClientCommand::Renew(_)
             | ClientCommand::AutoConnect(_)
-            | ClientCommand::Run
+            | ClientCommand::Run { .. }
             | ClientCommand::Service { .. }
     ) {
         crate::hub_cli::ask_auto_connect_unasked();
     }
     match command {
-        ClientCommand::Run => crate::client_cooperation::run().await,
+        ClientCommand::Run { on_demand: None } => crate::client_cooperation::run().await,
+        ClientCommand::Run {
+            on_demand: Some(hub),
+        } => crate::client_cooperation::run_on_demand(hub).await,
         ClientCommand::Service { command } => crate::client_service::run(command).await,
         ClientCommand::Connect(args) => {
             let root = selected_root(args.root.as_deref())?;
@@ -316,7 +333,15 @@ pub(crate) async fn run(command: ClientCommand) -> Result<()> {
         ClientCommand::Check(args) => check(args).await,
         ClientCommand::Status(args) => status(args).await,
         ClientCommand::Doctor(args) => doctor(args).await,
-        ClientCommand::Mcp(args) => crate::client_mcp::run(args.root.as_deref()).await,
+        ClientCommand::Mcp(args) => {
+            if !args.direct
+                && let Some(target) = crate::client_mcp_shim::target()
+                && let Some(result) = crate::client_mcp_shim::run(&target)
+            {
+                return result;
+            }
+            crate::client_mcp::run(args.root.as_deref()).await
+        }
         ClientCommand::Reporting { command } => reporting(command),
         ClientCommand::Renew(args) => {
             renew_command(
@@ -2228,6 +2253,30 @@ async fn doctor(args: DoctorArgs) -> Result<()> {
                     &proxy.running_version,
                     &installed
                 )
+            );
+        }
+    }
+    if let Ok(resident) = crate::client_service::status() {
+        let pending = resident
+            .pending_journal_items
+            .map_or("unknown".into(), |items| items.to_string());
+        if resident.daemons.is_empty() {
+            println!(
+                "Local daemon: not running; a hook from the installed agentscm starts it when no relay answers. Pending journal items: {pending}."
+            );
+        }
+        for daemon in &resident.daemons {
+            println!(
+                "Local daemon: {} (pid {}), up {}s, {} connected session(s), pending journal items: {pending}{}.",
+                daemon.version,
+                daemon.pid,
+                daemon.uptime_secs,
+                daemon.connected_sessions,
+                if daemon.owns_journal {
+                    ""
+                } else {
+                    " (journal kept by the resident or next hook)"
+                },
             );
         }
     }

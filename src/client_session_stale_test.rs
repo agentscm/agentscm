@@ -232,3 +232,31 @@ fn live_mcp_proxy_executables_with_collects_only_other_proxies_in_bin_dir() {
     ]);
     assert_eq!(live, expected);
 }
+
+#[cfg(unix)]
+#[test]
+fn a_shim_whose_server_runs_the_installed_version_is_not_stale() {
+    let table = complete_table(
+        "100 1 Thu Dec 10 09:00:00 2026 /home/u/.agentscm/bin/agentscm-0.11.0 client mcp\n\
+         101 100 Thu Dec 10 09:01:00 2026 /home/u/.agentscm/bin/agentscm client mcp --direct\n\
+         200 1 Thu Dec 10 09:02:00 2026 /home/u/.agentscm/bin/agentscm-0.11.0 client mcp\n\
+         201 200 Thu Dec 10 09:03:00 2026 /home/u/.agentscm/bin/agentscm-0.11.0 client mcp --direct\n\
+         300 1 Thu Dec 10 09:04:00 2026 /home/u/.agentscm/bin/agentscm-0.11.0 client mcp\n",
+    )
+    .unwrap();
+    let exe = |pid| {
+        Some(PathBuf::from(match pid {
+            101 => "/home/u/.agentscm/bin/agentscm-0.14.0",
+            _ => "/home/u/.agentscm/bin/agentscm-0.11.0",
+        }))
+    };
+    assert!(reloads_current_server(&table, 100, "0.14.0", exe));
+    assert!(
+        !reloads_current_server(&table, 200, "0.14.0", exe),
+        "its server has not reloaded yet"
+    );
+    assert!(
+        !reloads_current_server(&table, 300, "0.14.0", exe),
+        "an older proxy with no server child"
+    );
+}

@@ -478,8 +478,11 @@ macOS and Linux), and reports retained handoff recovery. `auto-update <on|off>` 
 the client-service `auto-update.json` state file, governing both the 6-hour macOS resident checks
 and the 24-hour detached background checks triggered by CLI and `client mcp` activity across macOS,
 Linux, and Windows. The ordinary client
-status adds bounded pending/stalled journal coverage. `run` is the explicit Unix foreground
-maintenance loop; it runs no model, starts no agent and exposes no listener. Linux managed startup
+status adds bounded pending/stalled journal coverage. `status` also lists recent on-demand daemons
+(`daemons`) and `pending_journal_items`. `run` alone is the explicit Unix foreground maintenance loop; it
+runs no model, starts no agent and exposes no listener. Hooks start `run --on-demand <hub>` (hidden)
+themselves: that daemon relays hooks over a same-user socket or pipe and exits when idle or
+superseded. Linux managed startup
 is not implemented; Windows retains next-call hooks/MCP behavior. Native hook waiters remain the
 transport for notices, and receipt acknowledgement remains an operation of the actual recipient.
 See [computer controls](../connect-this-computer.md) for setup/update, auto-update and cleanup limits.

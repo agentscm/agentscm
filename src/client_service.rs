@@ -1,4 +1,5 @@
-//! The existing native executable's optional per-user resident lifecycle; no listener or model.
+//! The existing native executable's optional per-user resident lifecycle, plus the advisory
+//! status records of on-demand daemons (`client_daemon`); no model.
 
 use std::collections::BTreeSet;
 use std::fs::{File, OpenOptions, TryLockError};
@@ -15,7 +16,7 @@ use sha2::{Digest, Sha256};
 
 use crate::quickstart::manifest::{acquire_lease, sha_hex};
 
-const SCHEMA: u8 = 1;
+pub(crate) const SCHEMA: u8 = 1;
 const RECORD_LIMIT: u64 = 32 * 1024;
 #[cfg(unix)]
 const PRIVATE_FILE_RETRIES: usize = 5;
@@ -72,7 +73,40 @@ pub(crate) struct Status {
     pub(crate) recovery_pending: bool,
     pub(crate) stale_mcp_proxies: Option<Vec<StaleMcpProxy>>,
     pub(crate) auto_update: Option<crate::client_update::State>,
+    /// On-demand daemons that reported recently; empty means the next hook starts one.
+    pub(crate) daemons: Vec<DaemonStatus>,
+    /// `None` when the journal cannot be read (always on Windows).
+    pub(crate) pending_journal_items: Option<usize>,
 }
+
+/// An on-demand daemon's own advisory record, rewritten while it runs and removed on exit.
+#[derive(Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct DaemonRecord {
+    pub(crate) schema: u8,
+    pub(crate) pid: u32,
+    pub(crate) version: String,
+    pub(crate) started_at: i64,
+    pub(crate) updated_at: i64,
+    pub(crate) sessions: usize,
+    pub(crate) owns_journal: bool,
+}
+
+#[derive(Debug, Serialize)]
+pub(crate) struct DaemonStatus {
+    pub(crate) pid: u32,
+    pub(crate) version: String,
+    pub(crate) uptime_secs: u64,
+    pub(crate) connected_sessions: usize,
+    pub(crate) owns_journal: bool,
+}
+
+/// A record older than this belongs to a daemon that did not exit cleanly.
+const DAEMON_FRESH_SECS: i64 = 90;
+
+#[cfg(test)]
+#[path = "client_daemon_records_test.rs"]
+mod daemon_records_test;
 
 #[derive(Debug, Serialize)]
 pub(crate) struct SetupOutcome {
@@ -1155,6 +1189,100 @@ pub(crate) fn installed_version_in(home: &Path) -> Option<String> {
         .or_else(|| installed_copy_version_in(&bin_dir, crate::quickstart::binary::LINK))
 }
 
+/// Write (`Some`) or remove (`None`) one daemon's record; `id` names its Hub binding.
+pub(crate) fn record_daemon(id: &str, record: Option<&DaemonRecord>) -> Result<()> {
+    let paths = Paths::new()?;
+    let path = paths.dir.join(format!("daemon-{id}.json"));
+    match record {
+        Some(record) => {
+            paths.ensure()?;
+            write(&path, record)
+        }
+        None => match std::fs::remove_file(path) {
+            Err(error) if error.kind() != std::io::ErrorKind::NotFound => Err(error.into()),
+            _ => Ok(()),
+        },
+    }
+}
+
+/// Claim the right to spawn the daemon for `id` (none within `gap`), creating the private
+/// client-service directory the daemon writes to; false when another spawn holds the claim.
+pub(crate) fn claim_spawn(id: &str, gap: Duration) -> bool {
+    Paths::new().is_ok_and(|paths| paths.ensure().is_ok() && claim_spawn_in(&paths.dir, id, gap))
+}
+
+fn claim_spawn_in(dir: &Path, id: &str, gap: Duration) -> bool {
+    let marker = dir.join(format!("spawn-{id}"));
+    if std::fs::metadata(&marker)
+        .and_then(|metadata| metadata.modified())
+        .is_ok_and(|at| at.elapsed().is_ok_and(|age| age < gap))
+    {
+        return false;
+    }
+    write(&marker, &()).is_ok()
+}
+
+/// Remove records of daemons that did not exit cleanly and spawn markers older than `gap`;
+/// their ids change with each binary, Hub and proxy setting, so they would otherwise pile up.
+pub(crate) fn prune_daemon_records(gap: Duration) {
+    if let Ok(paths) = Paths::new() {
+        prune_daemon_records_in(&paths.dir, agentscm::hub::store::unix_now(), gap);
+    }
+}
+
+fn prune_daemon_records_in(dir: &Path, now: i64, gap: Duration) {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    for path in entries.filter_map(|entry| Some(entry.ok()?.path())) {
+        let Some(name) = path.file_name().and_then(|name| name.to_str()) else {
+            continue;
+        };
+        let stale = if name.starts_with("daemon-") && name.ends_with(".json") {
+            read::<DaemonRecord>(&path)
+                .ok()
+                .flatten()
+                .is_none_or(|saved| now - saved.updated_at > DAEMON_FRESH_SECS)
+        } else if name.starts_with("spawn-") {
+            std::fs::metadata(&path)
+                .and_then(|metadata| metadata.modified())
+                .is_ok_and(|at| at.elapsed().is_ok_and(|age| age >= gap))
+        } else {
+            false
+        };
+        if stale {
+            let _ = std::fs::remove_file(&path);
+        }
+    }
+}
+
+fn daemons(paths: &Paths, now: i64) -> Vec<DaemonStatus> {
+    let Ok(entries) = std::fs::read_dir(&paths.dir) else {
+        return Vec::new();
+    };
+    let mut daemons: Vec<DaemonStatus> = entries
+        .filter_map(|entry| {
+            let path = entry.ok()?.path();
+            let name = path.file_name()?.to_str()?;
+            if !name.starts_with("daemon-") || !name.ends_with(".json") {
+                return None;
+            }
+            let saved: DaemonRecord = read(&path).ok()??;
+            (saved.schema == SCHEMA && now - saved.updated_at <= DAEMON_FRESH_SECS).then(|| {
+                DaemonStatus {
+                    pid: saved.pid,
+                    version: saved.version,
+                    uptime_secs: u64::try_from(now - saved.started_at).unwrap_or(0),
+                    connected_sessions: saved.sessions,
+                    owns_journal: saved.owns_journal,
+                }
+            })
+        })
+        .collect();
+    daemons.sort_by_key(|daemon| daemon.pid);
+    daemons
+}
+
 /// Read-only lifecycle status; an unknown/corrupt record is never silently replaced.
 pub(crate) fn status() -> Result<Status> {
     let paths = Paths::new()?;
@@ -1180,6 +1308,8 @@ pub(crate) fn status() -> Result<Status> {
         recovery_pending: paths.pending().try_exists()?,
         stale_mcp_proxies,
         auto_update: crate::client_update::load_state(&paths.config).ok(),
+        daemons: daemons(&paths, agentscm::hub::store::unix_now()),
+        pending_journal_items: crate::client_daemon::pending_journal(&paths.config),
     })
 }
 

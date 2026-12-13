@@ -488,6 +488,7 @@ mod unix {
                 Arc::new(Mutex::new(Pool::new(
                     crate::hub::forge_http::client().unwrap(),
                 ))),
+                Arc::new(Activity::new()),
             )
             .await;
         });
@@ -608,7 +609,7 @@ mod unix {
         let mut hello = [0; 64];
         stream.read_exact(&mut hello).await.unwrap();
         assert_eq!(hello, address.key.as_bytes());
-        assert!(!relay.0.is_finished());
+        assert!(!relay.task.is_finished());
         drop(relay);
     }
 
@@ -623,7 +624,7 @@ mod unix {
             .unwrap();
         stream.write_all(&[b'x'; 64]).await.unwrap();
         tokio::time::timeout(Duration::from_secs(1), async {
-            while !relay.0.is_finished() {
+            while !relay.task.is_finished() {
                 tokio::task::yield_now().await;
             }
         })
@@ -647,7 +648,7 @@ mod unix {
         );
         let standby = Relay::spawn(address.clone());
         tokio::time::timeout(Duration::from_secs(1), async {
-            while !standby.0.is_finished() {
+            while !standby.task.is_finished() {
                 tokio::task::yield_now().await;
             }
         })
@@ -674,9 +675,14 @@ mod unix {
                 for _ in 0..2 {
                     let stream = listener.accept().await.unwrap();
                     assert!(
-                        serve(stream, server_address.clone(), server_pool.clone())
-                            .await
-                            .is_none()
+                        serve(
+                            stream,
+                            server_address.clone(),
+                            server_pool.clone(),
+                            Arc::new(Activity::new())
+                        )
+                        .await
+                        .is_none()
                     );
                 }
             });
@@ -840,6 +846,7 @@ mod unix {
                 Arc::new(Mutex::new(Pool::new(
                     crate::hub::forge_http::client().unwrap(),
                 ))),
+                Arc::new(Activity::new()),
             ));
             let mut hello = [0; 64];
             stream.read_exact(&mut hello).await.unwrap();
