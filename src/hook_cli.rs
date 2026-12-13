@@ -23,8 +23,9 @@ mod shell_observation;
 /// Under the shortest timeout an installer gives a hook (3 seconds), so the hook's own "could
 /// not check" reply is printed before the host stops it.
 const LIMIT: Duration = Duration::from_millis(2500);
-/// Session start hooks are given 5 seconds, which leaves room to connect a checkout first.
-const SESSION_START_LIMIT: Duration = Duration::from_millis(4500);
+/// Session start hooks are given 5 seconds, which leaves room to connect a checkout first
+/// while still failing open inside the host kill limit.
+const SESSION_START_LIMIT: Duration = Duration::from_millis(3500);
 /// How long a session start waits for auto-connect before going on without it.
 const AUTO_CONNECT_WAIT: Duration = Duration::from_millis(2500);
 /// A failed auto-connect or renewal is not retried for this long.
@@ -53,6 +54,20 @@ impl HookFailure {
         use sha2::{Digest, Sha256};
         self.token_marker = Some(agentscm::store::hex_encode(&Sha256::digest(token)));
         self
+    }
+
+    fn hub_unreachable(url: &str, cause: &str) -> Self {
+        let text = match hub_origin(url) {
+            Some(origin) => format!("hub {origin} unreachable ({cause})"),
+            None => format!("hub unreachable ({cause})"),
+        };
+        Self {
+            text,
+            code: agentscm::hub::error_envelope::ErrorCode::HubUnreachable
+                .as_str()
+                .into(),
+            token_marker: None,
+        }
     }
 
     fn note_key(&self, session: &str) -> String {
@@ -897,6 +912,7 @@ async fn coordinate(
     let remaining = deadline.saturating_duration_since(Instant::now());
     let local_note = std::sync::Arc::new(std::sync::Mutex::new(None));
     let observed = std::sync::Arc::new(std::sync::Mutex::new(None));
+    let hub_url = std::sync::Arc::new(std::sync::Mutex::new(None));
     let measured = Instant::now();
     let report = crate::hook_report::Pending::load(
         config_dir().ok().as_deref(),
@@ -914,6 +930,7 @@ async fn coordinate(
             original_body: body,
             local_note: local_note.clone(),
             observed: observed.clone(),
+            hub_url: hub_url.clone(),
             deadline,
             report: report.header(),
             end_contexts,
@@ -938,7 +955,11 @@ async fn coordinate(
         Ok(Err(_)) => unknown_output(agent, &payload, "bad reply"),
         Err(_) => {
             call.abort();
-            unknown_output(agent, &payload, "hub unreachable")
+            let failure = match hub_url.lock().ok().and_then(|slot| slot.clone()) {
+                Some(url) => HookFailure::hub_unreachable(&url, "timed out"),
+                None => HookFailure::from("hub unreachable"),
+            };
+            unknown_failure(agent, &payload, &failure)
         }
     };
     // The one-time "coordination unknown" note must not hide what this call was seen to do, so a
@@ -1056,6 +1077,7 @@ struct HubCallContext {
     original_body: Vec<u8>,
     local_note: LocalObservation,
     observed: ObservedSlot,
+    hub_url: std::sync::Arc<std::sync::Mutex<Option<String>>>,
     deadline: Instant,
     report: Option<String>,
     end_contexts: Option<(Vec<crate::client_session::SessionContext>, bool)>,
@@ -1160,6 +1182,7 @@ async fn call_hub(
         original_body,
         local_note,
         observed: observed_slot,
+        hub_url,
         deadline,
         report,
         end_contexts,
@@ -1191,6 +1214,9 @@ async fn call_hub(
                 }
                 routed => routed,
             }?;
+            if let Ok(mut slot) = hub_url.lock() {
+                *slot = Some(routed.connection.hub.clone());
+            }
             if crate::client_cli::reconnect_required(&routed.connection) {
                 return Err(
                     "The Hub sign-in changed. Run `agentscm client connect` in this checkout"
@@ -1237,12 +1263,18 @@ async fn call_hub(
             if end_contexts.is_none()
                 && let Some(session) = session_of(&payload)
             {
-                let _ = crate::client_cooperation::prepare(
-                    &routed.connection,
-                    &agent,
-                    session,
-                    session_start,
-                    payload["hook_event_name"].as_str().unwrap_or(""),
+                let prepare_budget = deadline
+                    .saturating_duration_since(Instant::now())
+                    .min(Duration::from_millis(1500));
+                let _ = tokio::time::timeout(
+                    prepare_budget,
+                    crate::client_cooperation::prepare(
+                        &routed.connection,
+                        &agent,
+                        session,
+                        session_start,
+                        payload["hook_event_name"].as_str().unwrap_or(""),
+                    ),
                 )
                 .await;
             }
@@ -1328,6 +1360,9 @@ async fn call_hub(
                 &cwd_of(&payload),
                 file.as_ref(),
             )?;
+            if let Ok(mut slot) = hub_url.lock() {
+                *slot = Some(url.clone());
+            }
             let root = flag_root(&agent, &payload, &cwd_of(&payload))?;
             if let Some(root) = &root {
                 checkout_id = hook_checkout_id(root);
@@ -1421,6 +1456,7 @@ async fn call_hub(
             checkout_id: checkout_id.clone(),
             report_completion,
             report: report.clone(),
+            cli_version: Some(env!("CARGO_PKG_VERSION").into()),
             body: outbound_body.clone(),
         };
     let (mut status, mut reply) =
@@ -1453,6 +1489,20 @@ async fn call_hub(
                 let _ = crate::client_cooperation::finish_hook(connection, expected).await;
             }
             let mut reply = reply;
+            let hub_version = reply
+                .as_object_mut()
+                .and_then(|reply| reply.remove("agentscm_hub_version"))
+                .and_then(|value| value.as_str().map(str::to_owned));
+            if is_session_start(&agent, &payload)
+                && let Some(warning) = hub_version
+                    .as_deref()
+                    .and_then(crate::hub_cli::outdated_client_warning)
+            {
+                note = Some(match note {
+                    Some(note) => format!("{note}\n{warning}"),
+                    None => warning,
+                });
+            }
             let handoff = reply
                 .as_object_mut()
                 .and_then(|reply| reply.remove("agentscm_handoff"));
@@ -1514,13 +1564,39 @@ fn recovery_unavailable(notice: Option<String>) -> agentscm::hub::error_envelope
     error
 }
 
+fn hub_origin(url: &str) -> Option<String> {
+    let parsed = reqwest::Url::parse(url).ok()?;
+    let host = parsed.host_str()?;
+    Some(match parsed.port() {
+        Some(port) => format!("{}://{host}:{port}", parsed.scheme()),
+        None => format!("{}://{host}", parsed.scheme()),
+    })
+}
+
+fn relay_cause(error: &std::io::Error) -> &'static str {
+    match error.kind() {
+        std::io::ErrorKind::TimedOut => "timed out",
+        _ => "hub request failed",
+    }
+}
+
+fn hub_send_cause(error: &agentscm::hub::HubError) -> String {
+    match error {
+        agentscm::hub::HubError::Unavailable(message) => message
+            .strip_prefix("forge request ")
+            .or_else(|| message.strip_prefix("forge response "))
+            .unwrap_or(message)
+            .to_owned(),
+        other => other.to_string(),
+    }
+}
+
 async fn forward_hook(
     url: &str,
     request: HookRequest,
     deadline: Instant,
 ) -> Result<(u16, Value), HookFailure> {
     let token = request.token.clone();
-    let failure = || HookFailure::from("hub unreachable").with_token(&token);
     // Legacy hooks also use the relay: its key binds the Hub/config, and framing preserves raw JSON.
     let forwarded = match config_dir()
         .ok()
@@ -1530,12 +1606,19 @@ async fn forward_hook(
         None => None,
     };
     match forwarded {
-        Some(reply) => reply.map_err(|_| failure()),
+        Some(reply) => reply
+            .map_err(|err| HookFailure::hub_unreachable(url, relay_cause(&err)).with_token(&token)),
         None => {
-            let client = forge_http::client().map_err(|_| failure())?;
-            let request = request.request(&client, url).map_err(|_| failure())?;
+            let client = forge_http::client().map_err(|_| {
+                HookFailure::hub_unreachable(url, "http client unavailable").with_token(&token)
+            })?;
+            let request = request.request(&client, url).map_err(|_| {
+                HookFailure::hub_unreachable(url, "invalid hub request").with_token(&token)
+            })?;
             // `send` errors carry no URL or credentials. An accepted relay call is never resent.
-            send(request, REPLY_BYTES).await.map_err(|_| failure())
+            send(request, REPLY_BYTES).await.map_err(|err| {
+                HookFailure::hub_unreachable(url, &hub_send_cause(&err)).with_token(&token)
+            })
         }
     }
 }
@@ -2798,6 +2881,15 @@ fn with_note(reply: Value, agent: &str, payload: &Value, note: &str) -> Value {
         top.insert("additional_context".into(), text);
         return Value::Object(top);
     }
+    if let Some(existing) = top.get("additionalContext").and_then(Value::as_str) {
+        let text = if existing.is_empty() {
+            json!(note)
+        } else {
+            json!(format!("{note}\n\n{existing}"))
+        };
+        top.insert("additionalContext".into(), text);
+        return Value::Object(top);
+    }
     match context_reply(agent, payload, note) {
         Value::Object(added) if !added.is_empty() => {
             top.extend(added);
@@ -2845,6 +2937,7 @@ pub(crate) async fn forward_questions(
         checkout_id: None,
         report_completion: false,
         report: None,
+        cli_version: None,
         body: serde_json::to_vec(&payload).map_err(|_| "invalid native question snapshot")?,
     };
     let client = forge_http::client().map_err(|_| "hub unreachable")?;
@@ -4050,11 +4143,13 @@ fn fail_open(agent: &str, payload: &Value, note: Option<&str>) -> Value {
         Some(reason) => context_reply(
             agent,
             payload,
-            &(if reason == "hub unreachable" {
+            &(if reason == "hub unreachable"
+                || (reason.starts_with("hub ") && reason.contains(" unreachable"))
+            {
                 let mut error = agentscm::hub::error_envelope::ErrorEnvelope::local(
                     agentscm::hub::error_envelope::ErrorCode::HubUnreachable,
                 );
-                error.message = "hub unreachable".into();
+                error.message = reason.to_owned();
                 error.hook_note()
             } else {
                 use agentscm::hub::error_envelope::{ErrorCode, RecoveryAction, sanitize};
@@ -4204,6 +4299,10 @@ fn context_reply_with(agent: &str, payload: &Value, note: Option<&str>) -> Value
     match (agent, event, note) {
         ("claude" | "codex" | "copilot", Some(name @ ("PreToolUse" | "SessionStart")), Some(r)) => {
             json!({"hookSpecificOutput": {"hookEventName": name, "additionalContext": text(r)}})
+        }
+        ("copilot", Some("sessionStart"), Some(r)) => json!({"additionalContext": text(r)}),
+        ("copilot", None, Some(r)) if is_session_start(agent, payload) => {
+            json!({"additionalContext": text(r)})
         }
         // Cursor blocks on invalid JSON, so a tool call it did not name an event for still
         // gets an explicit allow.
@@ -6918,6 +7017,7 @@ mod tests {
             branch: None,
             report_completion: false,
             report: None,
+            cli_version: None,
             body: serde_json::to_vec(&routed.payload).unwrap(),
         }
         .request(&reqwest::Client::new(), "https://hub.example.test")
@@ -7575,3 +7675,7 @@ mod tests {
 #[cfg(test)]
 #[path = "hook_cli_silent_test.rs"]
 mod silent_test;
+
+#[cfg(test)]
+#[path = "hook_startup_version_test.rs"]
+mod startup_version_test;

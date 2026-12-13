@@ -1056,6 +1056,17 @@ async fn hook(
     }
     settle_owner_lines(&state, &call, &mut outcome).await;
     let mut rendered = call.render(&outcome);
+    if call.kind == Kind::Start
+        && parts
+            .headers
+            .contains_key(super::onboarding::CLI_VERSION_HEADER)
+        && let Some(reply) = rendered.as_object_mut()
+    {
+        reply.insert(
+            "agentscm_hub_version".into(),
+            json!(env!("CARGO_PKG_VERSION")),
+        );
+    }
     if let (Some(handoff), Some(reply)) = (handoff, rendered.as_object_mut()) {
         reply.insert("agentscm_handoff".into(), handoff);
     }

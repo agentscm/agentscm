@@ -419,7 +419,7 @@ Before approving hooks or MCP configuration:
 
 Setup installs nothing into the repository: everything it installs is per machine, so `git status` stays clean.
 
-`agentscm init-repo` writes the shared agent instruction files for the team to commit (no MCP config, hooks, token or Hub URL). They carry AgentSCM's [required rules](agents.md#required-rules-and-the-session-id) and tell each developer to run `agentscm quickstart` once on their machine, where their Hub is set; the Setup › Agents page verifies the result. When those files are missing or outdated, `client setup` and `client connect` list them and, in a terminal, preview the `init-repo` change and write it only on a yes; `client doctor` and `quickstart` (without `--init`) report them and change nothing.
+`agentscm init-repo` writes the shared agent instruction files for the team to commit (no MCP config, hooks, token or Hub URL; repositories with a `.agents/` layout skip missing per-agent wrapper files). The block points to session-start hooks and MCP for live rules and tells each developer to run `agentscm quickstart` once on their machine, where their Hub is set; the Setup › Agents page verifies the result. When those files are missing or outdated, `client setup` and `client connect` list them and, in a terminal, preview the `init-repo` change and write it only on a yes; `client doctor` and `quickstart` (without `--init`) report them and change nothing.
 
 Then run `agentscm client list` and `agentscm client check` for the local binding. Start a real agent
 task and confirm that its session appears for the expected repository in the hosted Hub. A local

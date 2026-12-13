@@ -1253,14 +1253,39 @@ fn build_label(version: &str, commit: &str) -> String {
     }
 }
 
+/// True when this binary's semver is strictly older than `hub`.
+pub(crate) fn is_client_older(hub: &str) -> bool {
+    let Ok(mine) = semver::Version::parse(env!("CARGO_PKG_VERSION")) else {
+        return false;
+    };
+    let Ok(hub_ver) = semver::Version::parse(hub.trim()) else {
+        return false;
+    };
+    hub_ver > mine
+}
+
+/// Advisory one-line warning when this client is older than the Hub.
+pub(crate) fn outdated_client_warning(hub: &str) -> Option<String> {
+    let hub = hub.trim();
+    is_client_older(hub).then(|| {
+        format!(
+            "AgentSCM: client {} is older than Hub {hub}; run `agentscm update` to update.",
+            env!("CARGO_PKG_VERSION")
+        )
+    })
+}
+
 /// What to do when this program's version differs from the Hub's; nothing for equal or
 /// unparsable versions.
 fn version_note(hub: &str) -> Option<&'static str> {
+    if is_client_older(hub) {
+        return Some(
+            "This agentscm is older than the Hub, so commands its docs describe may be missing: run `agentscm update` (or `npx agentscm@latest`).",
+        );
+    }
     let mine = semver::Version::parse(env!("CARGO_PKG_VERSION")).ok()?;
-    match semver::Version::parse(hub).ok()?.cmp(&mine) {
-        std::cmp::Ordering::Greater => Some(
-            "This agentscm is older than the Hub, so commands its docs describe may be missing: update with npx agentscm@latest.",
-        ),
+    match semver::Version::parse(hub.trim()).ok()?.cmp(&mine) {
+        std::cmp::Ordering::Greater => None,
         std::cmp::Ordering::Less => Some(
             "The Hub is older than this agentscm, so it may refuse newer requests until its operator updates it.",
         ),

@@ -43,6 +43,7 @@ fn request() -> HookRequest {
         branch: None,
         report_completion: false,
         report: None,
+        cli_version: None,
         body: b"{}".to_vec(),
     }
 }

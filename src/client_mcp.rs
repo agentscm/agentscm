@@ -273,6 +273,10 @@ async fn forward(
         .timeout(request_timeout(&body))
         .bearer_auth(token)
         .header(agentscm::hub::onboarding::CLIENT_HEADER, client_id)
+        .header(
+            agentscm::hub::onboarding::CLI_VERSION_HEADER,
+            env!("CARGO_PKG_VERSION"),
+        )
         .header(CONTENT_TYPE, "application/json")
         .body(body);
     let request =
@@ -297,7 +301,16 @@ async fn forward(
     let request = crate::client_config::with_completion_reporting(request, report_completion);
     let reply = send_full(request, RESPONSE_BYTES)
         .await
-        .map_err(map_hub_error)?;
+        .map_err(|error| match error {
+            agentscm::hub::HubError::Unavailable(message) => {
+                let cause = message
+                    .strip_prefix("forge request ")
+                    .or_else(|| message.strip_prefix("forge response "))
+                    .unwrap_or(&message);
+                agentscm::Error::Invalid(cause.to_owned())
+            }
+            other => map_hub_error(other),
+        })?;
     Ok((reply.status, json_content_type(&reply.headers), reply.body))
 }
 
@@ -1048,6 +1061,7 @@ impl Client {
             return refuse(id.as_ref(), reason, writer);
         }
         let checkout = checkout.to_owned();
+        let mut local_recovery_failed = false;
         let mut forwarded = if let Some(token) = token.as_deref() {
             self.forward_call(
                 connection,
@@ -1069,7 +1083,10 @@ impl Client {
                     )
                     .await
                 }
-                None => Ok(self.recovery_unavailable(connection)),
+                None => {
+                    local_recovery_failed = true;
+                    Ok(self.recovery_unavailable(connection))
+                }
             }
         };
         if matches!(forwarded, Ok((401, _, _)))
@@ -1081,12 +1098,17 @@ impl Client {
                     self.forward_call(&current, &token, body, session_call, checkout_id.as_deref())
                         .await
                 }
-                None => Ok(self.recovery_unavailable(connection)),
+                None => {
+                    local_recovery_failed = true;
+                    Ok(self.recovery_unavailable(connection))
+                }
             };
         }
         // A host drops a server whose initialize fails, so discovery also has a local answer.
+        let why_unavailable =
+            unavailable_reason(&connection.hub, &forwarded, local_recovery_failed);
         let reply = if elsewhere.is_none()
-            && let (Some(id), Some(mut result)) = (&id, local_result(&message, HUB_UNAVAILABLE))
+            && let (Some(id), Some(mut result)) = (&id, local_result(&message, &why_unavailable))
             && !matches!(&forwarded, Ok((200, true, reply)) if valid_reply(reply, id))
         {
             if method == "initialize" {
@@ -1127,6 +1149,7 @@ impl Client {
             && let Some(result) = reply.get_mut("result")
         {
             append_constraints_to_initialize(result, &self.start);
+            append_version_warning_to_initialize(result);
         }
         if method == "tools/list"
             && let Some(tools) = reply.pointer_mut("/result/tools")
@@ -1482,19 +1505,32 @@ fn unconnected_in<T>(
     })
 }
 
-/// Append a bounded single-line repository constraint digest from `.agentscm/constraints.txt`
-/// to an MCP `initialize` result's `instructions` string.
-pub(crate) fn append_constraints_to_initialize(result: &mut Value, dir: &Path) {
-    let Some(note) = crate::repo_constraints::read_note_from_dir(dir) else {
+/// Append an advisory warning to an MCP `initialize` result's `instructions` when this
+/// client's version is older than the Hub's `serverInfo.version`.
+pub(crate) fn append_version_warning_to_initialize(result: &mut Value) {
+    let Some(hub_version) = result
+        .pointer("/serverInfo/version")
+        .and_then(Value::as_str)
+    else {
         return;
     };
+    let Some(warning) = crate::hub_cli::outdated_client_warning(hub_version) else {
+        return;
+    };
+    append_instruction_line(result, &warning);
+}
+
+fn append_instruction_line(result: &mut Value, note: &str) {
     let Some(instructions) = result.get_mut("instructions") else {
+        if let Some(obj) = result.as_object_mut() {
+            obj.insert("instructions".into(), json!(note));
+        }
         return;
     };
     let Some(existing) = instructions.as_str() else {
         return;
     };
-    if existing.contains(&note) {
+    if existing.contains(note) {
         return;
     }
     *instructions = if existing.is_empty() {
@@ -1502,6 +1538,17 @@ pub(crate) fn append_constraints_to_initialize(result: &mut Value, dir: &Path) {
     } else {
         json!(format!("{existing}\n\n{note}"))
     };
+}
+
+/// Append a bounded single-line repository constraint digest from `.agentscm/constraints.txt`
+/// to an MCP `initialize` result's `instructions` string.
+pub(crate) fn append_constraints_to_initialize(result: &mut Value, dir: &Path) {
+    let Some(note) = crate::repo_constraints::read_note_from_dir(dir) else {
+        return;
+    };
+    if result.get("instructions").and_then(Value::as_str).is_some() {
+        append_instruction_line(result, &note);
+    }
 }
 
 /// Append a bounded single-line repository constraint digest from `.agentscm/constraints.txt`
@@ -1687,7 +1734,43 @@ static TOOLS_CHANGED: std::sync::LazyLock<Value> = std::sync::LazyLock::new(
 );
 
 const NOT_CONNECTED: &str = "This checkout is not connected to an AgentSCM Hub yet. The tools are listed, and work once it connects; until then a call says why it cannot run.";
-const HUB_UNAVAILABLE: &str = "The AgentSCM Hub gave no usable answer when this session started. The tools are listed, and each call tries the Hub again; until it answers, a call says why it cannot run.";
+
+fn mcp_unreachable_cause(error: &agentscm::Error) -> String {
+    match error {
+        agentscm::Error::Invalid(msg) => msg.trim().to_owned(),
+        agentscm::Error::Hub(envelope) => envelope.message.trim().to_owned(),
+        other => other.to_string(),
+    }
+}
+
+fn unavailable_reason(
+    hub: &str,
+    forwarded: &Result<(u16, bool, Value)>,
+    local_recovery_failed: bool,
+) -> String {
+    match forwarded {
+        Err(err) => format!(
+            "The AgentSCM Hub at {hub} is unreachable ({}). The tools are listed, and each call tries the Hub again; until it answers, a call says why it cannot run.",
+            mcp_unreachable_cause(err)
+        ),
+        Ok((401, true, reply))
+            if local_recovery_failed && reply["error"].as_str() == Some("sign_in_required") =>
+        {
+            format!(
+                "This computer is signed out of the AgentSCM Hub at {hub} (`agentscm hub login`). The tools are listed, and each call tries the Hub again; until it answers, a call says why it cannot run."
+            )
+        }
+        Ok((_, _, _)) if local_recovery_failed => format!(
+            "The AgentSCM Hub at {hub} could not be reached for token recovery when this session started. The tools are listed, and each call tries the Hub again; until it answers, a call says why it cannot run."
+        ),
+        Ok((200, _, _)) => format!(
+            "The AgentSCM Hub at {hub} returned an unusable reply (HTTP 200) when this session started. The tools are listed, and each call tries the Hub again; until it answers, a call says why it cannot run."
+        ),
+        Ok((status, _, _)) => format!(
+            "The AgentSCM Hub at {hub} returned HTTP {status} when this session started. The tools are listed, and each call tries the Hub again; until it answers, a call says why it cannot run."
+        ),
+    }
+}
 
 /// The server's own answer to `initialize` or `tools/list`, for when no Hub can give one; `None`
 /// for any other request. Required rules open the instructions, which a host reads only at `initialize`.
@@ -1925,7 +2008,12 @@ mod tests {
     #[test]
     fn local_initialize_keeps_rules_and_remedies_within_host_budgets() {
         use agentscm::hub::agent_rules;
-        for why in [super::NOT_CONNECTED, super::HUB_UNAVAILABLE] {
+        let unreachable = super::unavailable_reason(
+            "https://hub.example.test",
+            &Err(agentscm::Error::Invalid("could not connect".into())),
+            false,
+        );
+        for why in [super::NOT_CONNECTED, unreachable.as_str()] {
             let reply =
                 super::local_result(&serde_json::json!({"method":"initialize"}), why).unwrap();
             let text = reply["instructions"].as_str().unwrap();
@@ -3458,7 +3546,7 @@ mod tests {
         drop(listener);
         let output = proxied(
             input,
-            &saved(hub, "/checkout", "owner/repo"),
+            &saved(hub.clone(), "/checkout", "owner/repo"),
             "synthetic-token",
         )
         .await;
@@ -3481,7 +3569,7 @@ mod tests {
         );
         let output = proxied(
             input,
-            &saved(hub, "/checkout", "owner/repo"),
+            &saved(hub.clone(), "/checkout", "owner/repo"),
             "synthetic-token",
         )
         .await;
@@ -3492,11 +3580,14 @@ mod tests {
         assert_eq!(replies.len(), 3, "{output}");
         assert_eq!(replies[0]["id"], 1);
         assert_eq!(replies[0]["result"]["protocolVersion"], "2025-06-18");
+        let instructions = replies[0]["result"]["instructions"].as_str().unwrap();
         assert!(
-            replies[0]["result"]["instructions"]
-                .as_str()
-                .unwrap()
-                .contains(HUB_UNAVAILABLE)
+            instructions.contains(&format!("Hub at {hub} is unreachable (could not connect)")),
+            "expected Hub URL and concrete unreachable cause in: {instructions}"
+        );
+        assert!(
+            instructions.contains("The tools are listed, and each call tries the Hub again"),
+            "expected recovery guidance in: {instructions}"
         );
         assert_eq!(replies[1]["id"], 2);
         assert!(!replies[1]["result"]["tools"].as_array().unwrap().is_empty());
@@ -3517,7 +3608,7 @@ mod tests {
         );
         let output = proxied(
             input,
-            &saved(hub, "/checkout", "owner/repo"),
+            &saved(hub.clone(), "/checkout", "owner/repo"),
             "synthetic-token",
         )
         .await;
@@ -3816,3 +3907,7 @@ mod setup_status_tests;
 #[cfg(test)]
 #[path = "client_mcp_update_test.rs"]
 mod update_notice_tests;
+
+#[cfg(test)]
+#[path = "client_mcp_startup_version_test.rs"]
+mod startup_version_tests;

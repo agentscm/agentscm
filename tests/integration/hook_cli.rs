@@ -428,6 +428,7 @@ fn nothing_configured_exits_zero_with_valid_json_for_every_agent() {
                 }
                 ("cursor", "preToolUse") => assert_eq!(out, json!({"permission": "allow"})),
                 ("cursor", "sessionStart") => assert!(out["additional_context"].is_string()),
+                ("copilot", "sessionStart") => assert!(out["additionalContext"].is_string()),
                 _ => assert_eq!(out, json!({})),
             }
         }
@@ -2116,4 +2117,128 @@ fn only_a_shell_tool_failure_reaches_the_hub() {
     let shell = shell_event(CLAUDE, &dir, &seen, &root, at("Bash", "t3"), &path).unwrap();
     assert_eq!(shell["hook_event_name"], "PostToolUseFailure");
     assert_eq!(shell["observed"]["reason"], "missing_snapshot", "{shell}");
+}
+
+#[test]
+fn hanging_hub_session_start_fails_open_inside_host_timeout_with_url() {
+    use std::io::Write;
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let hub = format!("http://{}", listener.local_addr().unwrap());
+    let _holder = std::thread::spawn(move || {
+        let mut conns = Vec::new();
+        while let Ok((stream, _)) = listener.accept() {
+            conns.push(stream);
+        }
+    });
+    let dir = home();
+    let started = std::time::Instant::now();
+    let mut child = Command::new(env!("CARGO_BIN_EXE_agentscm"))
+        .args([
+            "hook",
+            "claude",
+            "--hub-url",
+            &hub,
+            "--repo",
+            "acme/widgets",
+        ])
+        .env_clear()
+        .env("HOME", dir.path())
+        .env("XDG_CONFIG_HOME", dir.path().join("config"))
+        .env("APPDATA", dir.path().join("config"))
+        .env("AGENTSCM_HUB_TOKEN", "synthetic-token")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(br#"{"hook_event_name":"SessionStart","session_id":"hang-s1"}"#)
+        .unwrap();
+    let out = child.wait_with_output().unwrap();
+    let elapsed = started.elapsed();
+    assert!(out.status.success());
+    assert!(
+        elapsed < std::time::Duration::from_millis(4500),
+        "SessionStart took {elapsed:?}, too close to 5s host kill limit"
+    );
+    let reply: Value = serde_json::from_slice(&out.stdout).unwrap();
+    let context = reply["hookSpecificOutput"]["additionalContext"]
+        .as_str()
+        .unwrap_or("");
+    assert!(
+        context.contains(&format!("hub {hub} unreachable")),
+        "expected Hub URL in fail-open context: {reply}"
+    );
+}
+
+#[test]
+fn session_start_warns_when_hub_is_newer_even_in_silent_mode_and_strips_version() {
+    use std::io::{Read, Write};
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let hub = format!("http://{}", listener.local_addr().unwrap());
+    let server = std::thread::spawn(move || {
+        for version in ["999.0.0", env!("CARGO_PKG_VERSION")] {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut buf = [0_u8; 4096];
+            let _ = stream.read(&mut buf);
+            let body = json!({"agentscm_hub_version": version}).to_string();
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            stream.write_all(resp.as_bytes()).unwrap();
+        }
+    });
+    let dir = home();
+    let call = |session: &str| {
+        let mut child = Command::new(env!("CARGO_BIN_EXE_agentscm"))
+            .args([
+                "hook",
+                "claude",
+                "--hub-url",
+                &hub,
+                "--repo",
+                "acme/widgets",
+            ])
+            .current_dir(dir.path())
+            .env_clear()
+            .env("HOME", dir.path())
+            .env("XDG_CONFIG_HOME", dir.path().join("config"))
+            .env("APPDATA", dir.path().join("config"))
+            .env("AGENTSCM_HUB_TOKEN", "synthetic-token")
+            .env("AGENTSCM_HOOK_MODE", "silent")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        child
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(
+                json!({"hook_event_name": "SessionStart", "session_id": session})
+                    .to_string()
+                    .as_bytes(),
+            )
+            .unwrap();
+        let out = child.wait_with_output().unwrap();
+        assert!(out.status.success());
+        serde_json::from_slice::<Value>(&out.stdout).unwrap()
+    };
+
+    let older = call("ver-older");
+    assert!(older.get("agentscm_hub_version").is_none(), "{older}");
+    let context = older["hookSpecificOutput"]["additionalContext"]
+        .as_str()
+        .unwrap_or("");
+    assert!(context.contains("older than Hub 999.0.0"), "{older}");
+    assert!(context.contains("agentscm update"), "{older}");
+
+    let same = call("ver-same");
+    assert_eq!(same, json!({}));
+    server.join().unwrap();
 }

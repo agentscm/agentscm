@@ -159,23 +159,24 @@ fn skills_section(root: &Path) -> String {
 }
 
 fn plan(root: &Path, agents: &[Agent]) -> Vec<Planned> {
+    let pure_dot_agents = root.join(".agents").is_dir();
     targets::targets(agents, &skills_section(root))
         .into_iter()
-        .map(|target| {
+        .filter_map(|target| {
             let import = matches!(target.content, targets::Content::Import(_));
             let path = root.join(target.path);
             if !stays_inside(root, &path) {
-                return Planned {
+                return Some(Planned {
                     path: target.path,
                     import,
                     old: String::new(),
                     new: String::new(),
                     status: Status::Skip("it resolves to a path outside the repository".into()),
-                };
+                });
             }
             // A CLAUDE.md that is a link to AGENTS.md would make AGENTS.md import itself.
             if import && same_file(&path, &root.join("AGENTS.md")) {
-                return Planned {
+                return Some(Planned {
                     path: target.path,
                     import,
                     old: String::new(),
@@ -183,19 +184,25 @@ fn plan(root: &Path, agents: &[Agent]) -> Vec<Planned> {
                     status: Status::Skip(
                         "it is the same file as AGENTS.md, which holds the instructions".into(),
                     ),
-                };
+                });
             }
             let existing = match std::fs::read_to_string(&path) {
                 Ok(text) => Some(text),
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                    // Pure `.agents/` repositories use `AGENTS.md` without creating missing per-agent wrappers.
+                    if pure_dot_agents && target.path != "AGENTS.md" {
+                        return None;
+                    }
+                    None
+                }
                 Err(_) => {
-                    return Planned {
+                    return Some(Planned {
                         path: target.path,
                         import,
                         old: String::new(),
                         new: String::new(),
                         status: Status::Skip("it cannot be read as text".into()),
-                    };
+                    });
                 }
             };
             let old = existing.clone().unwrap_or_default();
@@ -205,13 +212,13 @@ fn plan(root: &Path, agents: &[Agent]) -> Vec<Planned> {
                 Ok(new) if new == old => (new, Status::Unchanged),
                 Ok(new) => (new, Status::Update),
             };
-            Planned {
+            Some(Planned {
                 path: target.path,
                 import,
                 old,
                 new,
                 status,
-            }
+            })
         })
         .collect()
 }
@@ -619,7 +626,7 @@ mod tests {
         assert_eq!(written.len(), 2, "{written:?}");
         let agents = read(root, "AGENTS.md");
         assert!(agents.starts_with("# Team\n\nOur rules.\n\n<!-- agentscm:begin -->\n"));
-        assert!(agentscm::hub::agent_rules::carries_all(&agents));
+        assert!(agents.contains("`agentscm quickstart`"));
         assert_eq!(read(root, "CLAUDE.md"), "@AGENTS.md\n");
         // A repeat finds everything current and writes nothing.
         assert!(instructions_state(root, &claude).is_empty());
@@ -649,6 +656,27 @@ mod tests {
         );
         assert!(text.ends_with("<!-- agentscm:end -->\n\nafter\n"), "{text}");
         assert!(!text.contains("old rules"));
+    }
+
+    #[test]
+    fn pure_dot_agents_layout_skips_missing_wrappers_and_matches_skills_lock() {
+        let dir = repo();
+        let root = dir.path();
+        std::fs::create_dir(root.join(".agents")).unwrap();
+        std::fs::write(
+            root.join("agentscm-skills.lock.json"),
+            include_bytes!("../../agentscm-skills.lock.json"),
+        )
+        .unwrap();
+        std::fs::write(root.join("AGENTS.md"), "# Team\n").unwrap();
+        let all = names(&["claude", "codex", "cursor", "copilot", "gemini"]);
+        assert_eq!(
+            instructions_state(root, &all),
+            ["AGENTS.md has no current AgentSCM block"]
+        );
+        let written = offer(root, &all, Some(&Ui { yes: true }), false);
+        assert_eq!(written, [PathBuf::from("AGENTS.md")]);
+        assert!(instructions_state(root, &all).is_empty());
     }
 
     #[cfg(unix)]

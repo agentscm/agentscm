@@ -120,6 +120,9 @@ pub struct HookRequest {
     /// The hook client's measure of its earlier calls (`hook_overhead::REPORT_HEADER`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub report: Option<String>,
+    /// The hook client's Cargo package version (`onboarding::CLI_VERSION_HEADER`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cli_version: Option<String>,
     #[serde(skip)]
     pub body: Vec<u8>,
 }
@@ -143,6 +146,12 @@ impl HookRequest {
         let mut request = client
             .post(url)
             .header(reqwest::header::CONTENT_TYPE, "application/json")
+            .header(
+                crate::hub::onboarding::CLI_VERSION_HEADER,
+                self.cli_version
+                    .as_deref()
+                    .unwrap_or(env!("CARGO_PKG_VERSION")),
+            )
             .bearer_auth(&self.token)
             .body(self.body);
         if let Some(root) = self
@@ -261,8 +270,14 @@ pub async fn try_forward(
     Some(
         tokio::time::timeout_at(deadline.into(), forwarded)
             .await
-            .unwrap_or_else(|_| Err(unavailable()))
-            .map_err(|_| unavailable()),
+            .unwrap_or_else(|_| Err(io::Error::from(io::ErrorKind::TimedOut)))
+            .map_err(|err| {
+                if err.kind() == io::ErrorKind::TimedOut {
+                    err
+                } else {
+                    unavailable()
+                }
+            }),
     )
 }
 

@@ -81,20 +81,12 @@ fn yes_writes_from_a_subdirectory_and_a_second_run_writes_nothing() {
     // The Hub is set per machine; committed files never name one.
     assert!(!instructions.contains("hub.example.test"), "{instructions}");
     for required in [
-        "### Workflow tasks",
-        "task `capabilities` operation",
-        "`server_schema_versions`",
-        "Never run recovery or feedback text as a shell command",
-        "operator provides an existing native store and exact revision (hub-only repositories skip this)",
-        "`files`, `stat` and `read`",
-        "workspace path-state",
-        "workspace expand ROOT OPERATION_ID EXPECTED_GENERATION --path PATH",
-        "the `agentscm` MCP server at `/mcp` does not list these tools",
-        "git worktree add --no-checkout",
-        "never reconfigure an existing worktree",
-        "git sparse-checkout add",
-        "git sparse-checkout disable",
-        "not measured token, dollar, network or time savings",
+        "<!-- agentscm:begin -->",
+        "## AgentSCM coordination",
+        "session-start hooks and MCP supply the live rules",
+        "Do not bypass hook refusals",
+        "`agentscm quickstart`",
+        "<!-- agentscm:end -->",
     ] {
         assert!(
             instructions.contains(required),
@@ -120,10 +112,7 @@ fn no_hub_url_is_needed_but_a_git_repository_is() {
         stdout(&out)
     );
     let rule = std::fs::read_to_string(repo.path().join(".cursor/rules/agentscm.mdc")).unwrap();
-    assert!(
-        rule.contains("give the user `agentscm quickstart` to run once on this machine"),
-        "{rule}"
-    );
+    assert!(rule.contains("suggest `agentscm quickstart`"), "{rule}");
     assert!(!repo.path().join(".cursor/mcp.json").exists());
 
     let elsewhere = TempDir::new().unwrap();
@@ -152,10 +141,7 @@ fn a_bad_saved_hub_url_warns_and_is_left_out() {
         stderr(&out)
     );
     let agents = std::fs::read_to_string(repo.path().join("AGENTS.md")).unwrap();
-    assert!(
-        agents.contains("give the user `agentscm quickstart` to run once on this machine"),
-        "{agents}"
-    );
+    assert!(agents.contains("suggest `agentscm quickstart`"), "{agents}");
     // An explicit --hub-url goes into the printed command, so a bad one is still an error.
     let out = init_repo(
         repo.path(),

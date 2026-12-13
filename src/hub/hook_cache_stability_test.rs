@@ -587,3 +587,27 @@ async fn silent_parallel_pre_tool_use_edits_preserve_both_files_in_work_scope() 
         );
     }
 }
+
+#[tokio::test]
+async fn start_includes_hub_version_when_cli_version_header_is_sent() {
+    let (_dir, _state, url, tok_a, _tok_b_id, _tok_b, client) = spawn_test_hub().await;
+    let raw = client
+        .post(format!("{url}/v1/hub/hook/claude?repo=acme/widgets"))
+        .bearer_auth(&tok_a)
+        .header("content-type", "application/json")
+        .header(HOOK_MODE_HEADER, "silent")
+        .header(BRANCH_HEADER, "feat/cli-ver")
+        .header(super::super::onboarding::CLI_VERSION_HEADER, "0.8.0")
+        .body(json!({"hook_event_name": "SessionStart", "session_id": "cli-ver-s1"}).to_string())
+        .send()
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    let reply: Value = serde_json::from_str(&raw).unwrap();
+    assert_eq!(
+        reply,
+        json!({"agentscm_hub_version": env!("CARGO_PKG_VERSION")})
+    );
+}
