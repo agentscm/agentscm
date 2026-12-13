@@ -50,9 +50,8 @@ Rules for the whole task:
 To undo everything later, run `npx agentscm uninstall`.
 ```
 
-The prompt uses `--local` and `--github-login`, which `quickstart --help` no longer lists but which
-still work: without a terminal, quickstart needs every choice as a flag (see
-[other flags](setup-guide.md#other-flags)).
+The prompt uses `--local` and `--github-login`: without a terminal, quickstart needs every choice as
+a flag (see [other flags](setup-guide.md#other-flags)).
 
 ## Set up this computer
 
@@ -91,14 +90,18 @@ These options are shown in `agentscm quickstart --help`:
 
 | Flag | Meaning |
 | --- | --- |
+| `--local` | Run a Hub on this computer (same as `--hub local`). |
+| `--hub local\|existing\|skip\|URL` | Choose a local Hub, an existing Hub, skip live warnings, or pass the Hub URL directly. |
 | `--hub-url URL` | Join the Hub at URL instead of running one here. |
+| `--hub-runtime native\|docker` | Choose the local Hub runtime (`native` on Apple Silicon macOS, or `docker`). |
+| `--github-login LOGIN` | Your GitHub login, to make you the local Hub's administrator. |
 | `--yes` | Take the recommended answers; never ask. |
 | `--only AGENT` | Set up only this agent: `claude`, `codex`, `cursor`, `copilot`, `gemini`, `droid`, `qwen`, `junie`, `crush`, `grok` or `antigravity` (repeatable). |
 | `--no-modify-path` | Do not add `~/.agentscm/bin` to your shell startup file (macOS/Linux). |
 | `--dry-run` | Print what it would do and write nothing. |
 | `--json` | Print one JSON result on stdout and progress on stderr (not on Windows). |
 
-Older flags (`--local`, `--hub`, `--agent`, `--no-agents`, `--init` and others) still parse and are
+Other flags (`--agent`, `--no-agents`, `--init` and others) still parse and are
 documented in the [setup guide](setup-guide.md#other-flags).
 
 To try agents against a Hub on this computer without a GitHub App or any forge sign-in, see
@@ -122,14 +125,18 @@ command list instead; `install.sh --help` shows these flags):
 
 | Flag | What it does |
 |---|---|
+| `--local` | Run a Hub on this computer (same as `--hub local`). |
+| `--hub local\|existing\|skip\|URL` | How to get live warnings: `local`, `existing`, `skip`, or the Hub's URL. |
 | `--hub-url URL` | Connect to the hub that already runs at URL. |
+| `--hub-runtime native\|docker` | Local Hub runtime (`native` on Apple Silicon macOS, or `docker`). |
+| `--github-login LOGIN` | Your GitHub login, to make you the local Hub's administrator. |
 | `--yes` | Answer every question with the recommended choice (needed without a terminal). |
 | `--only AGENT` | Set up this coding agent (`claude`, `codex`, `cursor`, `copilot`, `gemini`, `droid`, `qwen`, `junie`, `crush`, `grok` or `antigravity`); repeat for more. Default: every detected agent on supported Unix hosts. |
 | `--no-modify-path` | Do not add `~/.agentscm/bin` to your shell startup file (macOS/Linux). |
 | `--dry-run` | Print what would be written and stop without writing. |
 | `--json` | Print one JSON object on stdout when done (`agents.installed`, `agents.skipped`, `agents.needs_user`, `hub`, `hub_up`, `signed_in`); the progress text goes to stderr. Not on Windows. |
 
-These flags still work but are hidden from help, and will go in a later release: `--local`, `--hosted`, `--hub`, `--agent` (the same as `--only`), `--hub-runtime`, `--hub-port`, `--hub-project`, `--github-login`, `--agent-token-file`, `--slack-config-file`, `--provider`, `--no-agents`, `--no-collisions` and `--init`. The rest of this page still uses them.
+These flags still work but are hidden from help: `--hosted`, `--agent` (the same as `--only`), `--hub-port`, `--hub-project`, `--agent-token-file`, `--slack-config-file`, `--provider`, `--no-agents`, `--no-collisions` and `--init`. The rest of this page still uses them.
 
 ### If you are an agent installing AgentSCM for someone
 

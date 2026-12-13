@@ -803,3 +803,75 @@ fn serve_writes_the_first_run_link_on_an_empty_hub() {
             .exists()
     );
 }
+
+#[cfg(unix)]
+#[tokio::test]
+async fn serve_without_forge_skips_first_run_link() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = TempDir::new().unwrap();
+    let secrets = dir.path().join("secrets");
+    std::fs::create_dir_all(&secrets).unwrap();
+    std::fs::set_permissions(&secrets, std::fs::Permissions::from_mode(0o700)).unwrap();
+    std::fs::write(secrets.join("bootstrap-setup-url"), "http://stale.invalid").unwrap();
+    let mut command = Command::new(env!("CARGO_BIN_EXE_agentscm"));
+    command
+        .env_clear()
+        .env(
+            "AGENTSCM_DATABASE_URL",
+            format!("sqlite://{}", dir.path().join("hub.sqlite").display()),
+        )
+        .args(["hub", "serve", "--bind", "127.0.0.1:0", "--objects"])
+        .arg(dir.path().join("objects"))
+        .arg("--secrets")
+        .arg(&secrets)
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped());
+    let mut server = Server(command.spawn().unwrap());
+    let mut stderr = BufReader::new(server.0.stderr.take().unwrap());
+    let mut seen = String::new();
+    let mut addr = None;
+    loop {
+        let mut line = String::new();
+        assert!(
+            stderr.read_line(&mut line).unwrap() > 0,
+            "hub exited: {seen}"
+        );
+        if let Some(rest) = line.strip_prefix("hub listening on ") {
+            addr = rest.split_whitespace().next().map(str::to_owned);
+        }
+        seen.push_str(&line);
+        if line.contains("memory delivery:") {
+            break;
+        }
+    }
+    let addr = addr.expect("hub should print listen address");
+    // Wait until the listener serves /v1/hub/health, which runs after startup bootstrap.
+    let client = reqwest::Client::builder()
+        .no_proxy()
+        .timeout(std::time::Duration::from_secs(2))
+        .build()
+        .unwrap();
+    let mut healthy = false;
+    for _ in 0..40 {
+        if client
+            .get(format!("http://{addr}/v1/hub/health"))
+            .send()
+            .await
+            .is_ok_and(|r| r.status().is_success())
+        {
+            healthy = true;
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    assert!(healthy, "hub did not answer /v1/hub/health: {seen}");
+    drop(server);
+    let mut tail = String::new();
+    let _ = std::io::Read::read_to_string(&mut stderr, &mut tail);
+    seen.push_str(&tail);
+    assert!(
+        !seen.contains("hub: first run:") && !seen.contains("bootstrap-setup-url"),
+        "unexpected first-run link output: {seen}"
+    );
+    assert!(!dir.path().join("secrets/bootstrap-setup-url").exists());
+}

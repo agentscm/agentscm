@@ -20,8 +20,7 @@ export AGENTSCM_DATABASE_URL=sqlite://$HOME/agentscm-hub/hub.sqlite
 agentscm hub serve --objects ~/agentscm-hub/objects --secrets ~/agentscm-hub/secrets
 ```
 
-Leave it running; it listens on `http://127.0.0.1:7332`. Its first-run note about a GitHub App
-setup link does not apply here and can be ignored. Then, in a second shell with the same
+Leave it running; it listens on `http://127.0.0.1:7332`. Then, in a second shell with the same
 `umask 077` and `AGENTSCM_DATABASE_URL`:
 
 ```sh

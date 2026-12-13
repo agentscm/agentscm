@@ -112,6 +112,7 @@ pub async fn serve_with(
         store.backend()
     );
     let address = listener.local_addr().map_err(crate::Error::Io)?;
+    let has_public_url = config.public_url.is_some();
     let public_url = config
         .public_url
         .unwrap_or_else(|| format!("http://{address}"));
@@ -134,6 +135,7 @@ pub async fn serve_with(
         ));
     }
     sync::prepare_secrets_dir(&config.secrets, false)?;
+    let secrets_dir = config.secrets.clone();
     let github = GithubSync::new(SyncConfig::from_lookup(
         &public_url,
         config.secrets,
@@ -226,8 +228,27 @@ pub async fn serve_with(
     let (state, extra) = customize(state)?;
     let extra = extra.merge(super::local_page::routes_for(config.bind, config.public));
     sync::start(&state).await?;
-    if let Err(error) = sync::bootstrap(&state, signin, |name| std::env::var(name).ok()).await {
-        crate::hub::error_envelope::log_internal(&error);
+    let has_github_or_public_url = has_public_url
+        || [
+            "AGENTSCM_GITHUB_URL",
+            "AGENTSCM_GITHUB_API_URL",
+            "AGENTSCM_GITHUB_APP_NAME",
+            "AGENTSCM_GITHUB_APP_ORG",
+            "AGENTSCM_GITHUB_PAT",
+            "AGENTSCM_GITHUB_PAT_FILE",
+        ]
+        .iter()
+        .any(|name| {
+            std::env::var(name)
+                .ok()
+                .is_some_and(|v| !v.trim().is_empty())
+        });
+    if signin || has_github_or_public_url {
+        if let Err(error) = sync::bootstrap(&state, signin, |name| std::env::var(name).ok()).await {
+            crate::hub::error_envelope::log_internal(&error);
+        }
+    } else {
+        let _ = std::fs::remove_file(secrets_dir.join("bootstrap-setup-url"));
     }
     tokio::spawn(sync::poll_loop(state.clone(), config.poll_seconds));
     tokio::spawn(super::change_record_http::sweep_loop(state.clone()));

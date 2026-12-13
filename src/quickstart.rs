@@ -64,7 +64,7 @@ pub struct QuickstartArgs {
     #[arg(long)]
     yes: bool,
     /// Run everything on this machine (recommended for the beta); same as --hub local.
-    #[arg(hide = true, long, conflicts_with_all = ["hub", "hosted"])]
+    #[arg(long, conflicts_with_all = ["hub", "hosted"])]
     local: bool,
     /// Use a shared hub on a server: prints the agent-guided hosted guide (unsupported in
     /// the beta), then connects only when --hub-url is given.
@@ -72,7 +72,7 @@ pub struct QuickstartArgs {
     hosted: bool,
     /// How to get live warnings: local, existing or skip, or the hub's URL (the same as
     /// --hub-url), so `--hub URL` means one thing in every command.
-    #[arg(hide = true, id = "hub", long = "hub", value_name = "local|existing|skip|URL", value_parser = parse_hub)]
+    #[arg(id = "hub", long = "hub", value_name = "local|existing|skip|URL", value_parser = parse_hub)]
     hub_arg: Option<HubArg>,
     /// Set from `--hub` once parsed.
     #[arg(skip)]
@@ -81,7 +81,7 @@ pub struct QuickstartArgs {
     #[arg(long)]
     hub_url: Option<String>,
     /// Local hub runtime; native is recommended on qualified macOS ARM64 hosts.
-    #[arg(hide = true, long, value_enum)]
+    #[arg(long, value_enum)]
     hub_runtime: Option<HubRuntime>,
     /// Loopback port for the local hub; reuse the recorded port on resume.
     #[arg(hide = true, long, value_parser = clap::value_parser!(u16).range(1..))]
@@ -90,7 +90,7 @@ pub struct QuickstartArgs {
     #[arg(hide = true, long)]
     hub_project: Option<String>,
     /// Your GitHub login, to make you the local hub's administrator.
-    #[arg(hide = true, long)]
+    #[arg(long)]
     github_login: Option<String>,
     /// An agent token you already have; it is checked and used instead of signing in.
     #[arg(hide = true, long)]
@@ -543,6 +543,10 @@ fn dry_run(args: &QuickstartArgs) -> Result<()> {
     );
     if found.repo_root.is_none() {
         println!("Run it inside a Git repository to connect agents.");
+    } else if found.remote.is_none() {
+        println!(
+            "This checkout cannot connect to a hub yet: it has no usable origin remote (add one with `git remote add origin URL`)."
+        );
     }
     Ok(())
 }
@@ -1639,7 +1643,29 @@ fn path_stage(_cx: &mut Cx<'_>) -> (PathOutcome, bool) {
 /// The closing lines: what is set up, what the person does next, and how to undo it.
 fn summary(cx: &Cx<'_>, changed: bool, command: &str, path_outcome: &PathOutcome) {
     if !changed {
-        println!("\nNo changes made.");
+        if cx.live.hub.is_none()
+            && cx.live.hub_error.is_none()
+            && cx.failure.is_none()
+            && cx.args.yes
+            && cx.args.hub.is_none()
+            && !cx.args.local
+            && !cx.args.hosted
+            && cx.args.hub_url.is_none()
+        {
+            println!(
+                "\nNo changes made. Without a hub flag, --yes skips live warnings; pass --local or --hub-url URL (or --init to write repository instructions)."
+            );
+        } else if cx.live.hub.is_none()
+            && cx.live.hub_error.is_none()
+            && cx.failure.is_none()
+            && matches!(cx.args.hub, Some(HubChoice::Skip))
+        {
+            println!(
+                "\nNo changes made. Live warnings were skipped (--hub skip); pass --local or --hub-url URL to connect a hub, or --init to write repository instructions."
+            );
+        } else {
+            println!("\nNo changes made.");
+        }
     }
     #[cfg(unix)]
     if !cx.live.installed.is_empty() {
@@ -2093,7 +2119,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn help_shows_five_flags_and_hidden_ones_still_parse() {
+    fn help_shows_core_flags_and_hidden_ones_still_parse() {
         use clap::{Args, FromArgMatches};
         let command = QuickstartArgs::augment_args(clap::Command::new("quickstart"));
         let mut shown: Vec<&str> = command
@@ -2107,30 +2133,47 @@ mod tests {
             shown,
             [
                 "dry-run",
+                "github-login",
+                "hub",
+                "hub-runtime",
                 "hub-url",
                 "json",
+                "local",
                 "no-modify-path",
                 "only",
                 "yes"
             ]
         );
         #[cfg(not(unix))]
-        assert_eq!(shown, ["dry-run", "hub-url", "json", "yes"]);
-        // The agent flags exist only on Unix.
+        assert_eq!(
+            shown,
+            [
+                "dry-run",
+                "github-login",
+                "hub",
+                "hub-runtime",
+                "hub-url",
+                "json",
+                "local",
+                "yes"
+            ]
+        );
+        // Hidden flags (such as --init and --agent alias) keep parsing.
         #[cfg(unix)]
         let argv = [
             "quickstart",
             "--local",
+            "--init",
             "--agent",
             "codex",
             "--only",
             "claude",
         ];
         #[cfg(not(unix))]
-        let argv = ["quickstart", "--local"];
+        let argv = ["quickstart", "--local", "--init"];
         let matches = command.try_get_matches_from(argv).unwrap();
         let args = QuickstartArgs::from_arg_matches(&matches).unwrap();
-        assert!(args.local);
+        assert!(args.local && args.init);
         #[cfg(unix)]
         assert_eq!(args.agent.len(), 2);
     }

@@ -141,7 +141,7 @@ const CORE_HELP: [(&str, &[&str]); 3] = [
             "client doctor",
         ],
     ),
-    ("Every day", &["open"]),
+    ("Every day", &["client status"]),
 ];
 
 /// Keep the historical help ordering when Clap composes commands from separate crates.

@@ -7072,3 +7072,58 @@ fn failed_hub_switch_does_not_claim_live_warnings_on_for_the_old_repo_connection
         last_line(&output)
     );
 }
+
+#[test]
+fn short_help_and_quickstart_help_match_current_flags() {
+    let machine = Machine::new();
+    let short = ok(&machine.run(machine.home.path(), &["--help"]));
+    assert!(short.contains("Every day:\n  client status "), "{short}");
+    assert!(!short.contains("  open "), "{short}");
+    let all = ok(&machine.run(machine.home.path(), &["help", "--all"]));
+    assert!(all.contains("  open "), "{all}");
+
+    let help = ok(&machine.run(machine.home.path(), &["help", "quickstart"]));
+    for flag in [
+        "--local",
+        "--github-login <GITHUB_LOGIN>",
+        "--hub <local|existing|skip|URL>",
+        "--hub-runtime <HUB_RUNTIME>",
+    ] {
+        assert!(help.contains(flag), "missing {flag} in:\n{help}");
+    }
+}
+
+#[test]
+fn quickstart_yes_no_op_and_dry_run_without_remote_explain_why() {
+    let machine = Machine::new();
+    let repo = TempDir::new().unwrap();
+    assert!(
+        Command::new("git")
+            .args(["init"])
+            .current_dir(repo.path())
+            .status()
+            .unwrap()
+            .success()
+    );
+    let dry = ok(&machine.run(repo.path(), &["quickstart", "--dry-run"]));
+    assert!(
+        dry.contains("This checkout cannot connect to a hub yet: it has no usable origin remote"),
+        "{dry}"
+    );
+
+    let yes_noop = ok(&machine.run(repo.path(), &["quickstart", "--yes"]));
+    assert!(
+        yes_noop.contains(
+            "No changes made. Without a hub flag, --yes skips live warnings; pass --local or --hub-url URL"
+        ),
+        "{yes_noop}"
+    );
+
+    let skip_noop = ok(&machine.run(repo.path(), &["quickstart", "--yes", "--hub", "skip"]));
+    assert!(
+        skip_noop.contains(
+            "No changes made. Live warnings were skipped (--hub skip); pass --local or --hub-url URL"
+        ),
+        "{skip_noop}"
+    );
+}

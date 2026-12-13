@@ -64,7 +64,7 @@ not own this separate configuration. See [local change capture](change-capture.m
 
 ## Other flags
 
-The flags `--hub-url`, `--yes`, `--only`, `--no-modify-path`, `--dry-run` and `--json` are the ones `quickstart --help` shows. The rest still parse and are for scripts and special cases. Without a terminal quickstart refuses unless you pass `--yes`, which takes the recommended setup answers. Telemetry still requires an earlier eligible choice or explicit enablement.
+The flags `--local`, `--hub`, `--hub-url`, `--hub-runtime`, `--github-login`, `--yes`, `--only`, `--no-modify-path`, `--dry-run` and `--json` are the ones `quickstart --help` shows. The rest still parse and are for scripts and special cases. Without a terminal quickstart refuses unless you pass `--yes`, which takes the recommended setup answers. Telemetry still requires an earlier eligible choice or explicit enablement.
 
 | Flag | Meaning |
 | --- | --- |
