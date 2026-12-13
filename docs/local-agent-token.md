@@ -55,5 +55,13 @@ AGENTSCM_HUB_TOKEN_FILE=$HOME/agentscm-hub/a.token agentscm hook claude --hub-ur
 
 For the AgentSCM MCP tools, add `http://127.0.0.1:7332/mcp` as a remote MCP server with the header `Authorization: Bearer <token>`, as [supported agents](agents.md) describes.
 
+## What a local Hub cannot do
+
+A Hub with no sign-in provider has no forge sessions or Hub administrators, so person-authenticated routes are unavailable:
+
+- **Sign-in and user tokens:** `agentscm hub login` and `agentscm hub token create` require a configured GitHub or GitLab sign-in provider. Use `agentscm hub local-token` instead.
+- **Memory promotion and review:** `agentscm hub memory promote`, `unpromote`, and `remove` require a signed-in forge user. Read-only listing (`agentscm hub memory list`) works in a connected checkout using its agent token.
+- **Forge sync and admin routes:** repository discovery, webhooks, role checks, and Hub administrator commands require a forge connection and a signed-in administrator.
+
 To see two agents meet on one file without a forge or any agent at all, try the
 [scripted demo](scripted-demo.md) first.

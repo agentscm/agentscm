@@ -2,8 +2,8 @@
 use agentscm::hub::{forge_http, store::unix_now};
 use agentscm::{Error, Result};
 use agentscm_client::hub_cli::{
-    SESSION_EXPIRED, admin_request, ask_auto_connect_unasked, call, clean, invalid, load_session,
-    map_hub_error, refusal_error, refusal_with_message, when,
+    admin_request, ask_auto_connect_unasked, call, clean, invalid, load_session, map_hub_error,
+    refusal_error, when,
 };
 use clap::Subcommand;
 use reqwest::Method;
@@ -13,8 +13,9 @@ use std::path::PathBuf;
 
 #[derive(Debug, Subcommand)]
 pub enum HubCommand {
-    /// [experimental] Review a repository's memory with the saved session: list notes, promote
-    /// or unpromote one (needs write access), or remove one (its owner or a Hub admin).
+    /// [experimental] Review a repository's memory with the saved session: list notes (also works
+    /// in a connected checkout with its agent token), promote or unpromote one (needs write
+    /// access), or remove one (its owner or a Hub admin).
     Memory {
         #[command(subcommand)]
         command: MemoryCommand,
@@ -87,7 +88,24 @@ pub enum MemoryCommand {
     },
 }
 
+fn checkout_agent_token(hub_arg: Option<&str>, repo: &str) -> Option<(String, String)> {
+    let (conn_hub, conn_repo, token) =
+        agentscm_client::client_config::credentials_for_checkout(&std::env::current_dir().ok()?)
+            .ok()?;
+    let explicit = hub_arg
+        .map(str::to_owned)
+        .or_else(agentscm_client::hub_cli::env_hub);
+    let hub_ok =
+        explicit.is_none_or(|t| forge_http::check_base_url(&t).is_ok_and(|u| u == conn_hub));
+    (conn_repo.eq_ignore_ascii_case(repo) && hub_ok).then_some((conn_hub, token))
+}
+
 async fn memory(command: MemoryCommand) -> Result<()> {
+    use agentscm_client::hub_cli::{load_session_or_local_hint, unauthorized_error};
+    const LOCAL_LIST: &str = "this Hub has no sign-in provider configured; connect this checkout with an agent token from `agentscm hub local-token` to list repository memory";
+    const LOCAL_REFRESH: &str = "this Hub has no sign-in provider configured; refresh this checkout's agent token with `agentscm hub local-token`";
+    const LOCAL_REVIEW: &str = "this Hub has no sign-in provider configured; reviewing or promoting memory requires a Hub with forge sign-in";
+
     let client = forge_http::client().map_err(map_hub_error)?;
     let mut url = reqwest::Url::parse("http://hub.invalid/").map_err(|_| invalid("url"))?;
     let id_path = |id: &str, suffix: &str| -> Result<String> {
@@ -123,20 +141,63 @@ async fn memory(command: MemoryCommand) -> Result<()> {
         }
         MemoryCommand::Remove { id, repo, hub } => (hub, Method::DELETE, id_path(id, "")?, repo),
     };
+    let agent_query = url.query().unwrap_or_default().to_owned();
     url.query_pairs_mut().append_pair("repository", repo);
-    let query = url.query().unwrap_or_default().to_owned();
-    let (hub, session) = load_session(hub_arg.as_deref())?;
-    let (status, reply) = call(
-        &client,
-        method,
-        &format!("{hub}{path}?{query}"),
-        Some(&session),
-        None,
-    )
-    .await?;
+    let review_query = url.query().unwrap_or_default().to_owned();
+    let is_list = matches!(command, MemoryCommand::List { .. });
+    let local_hint = if is_list { LOCAL_LIST } else { LOCAL_REVIEW };
+    let session_attempt = match load_session(hub_arg.as_deref()) {
+        Ok((hub, session)) => {
+            let url = format!("{hub}{path}?{review_query}");
+            let (s, r) = call(&client, method, &url, Some(&session), None).await?;
+            Some((hub, s, r))
+        }
+        Err(_) => None,
+    };
+    let (hub, status, reply, using_agent_token) = match session_attempt {
+        Some((h, s, r)) if !(s == 401 && is_list) => (h, s, r, false),
+        attempt => {
+            if is_list && let Some((h, token)) = checkout_agent_token(hub_arg.as_deref(), repo) {
+                let q = if agent_query.is_empty() {
+                    String::new()
+                } else {
+                    format!("?{agent_query}")
+                };
+                let (s, r) = call(
+                    &client,
+                    Method::GET,
+                    &format!("{h}/v1/hub/memory{q}"),
+                    Some(&token),
+                    None,
+                )
+                .await?;
+                (h, s, r, true)
+            } else if let Some((h, s, r)) = attempt {
+                (h, s, r, false)
+            } else {
+                return Err(
+                    load_session_or_local_hint(&client, hub_arg.as_deref(), local_hint)
+                        .await
+                        .unwrap_err(),
+                );
+            }
+        }
+    };
     let now = unix_now();
     match (status, &command) {
-        (401, _) => Err(refusal_with_message(status, &reply, SESSION_EXPIRED)),
+        (401, _) => {
+            let default_msg = if using_agent_token {
+                "this checkout's agent token was rejected by the Hub; refresh it with `agentscm client connect`"
+            } else {
+                agentscm_client::hub_cli::SESSION_EXPIRED
+            };
+            let local_msg = if using_agent_token {
+                LOCAL_REFRESH
+            } else {
+                local_hint
+            };
+            Err(unauthorized_error(&client, &hub, &reply, (default_msg, local_msg)).await)
+        }
         (200, MemoryCommand::List { .. }) => {
             eprintln!(
                 "{} of at most {} notes ({})",

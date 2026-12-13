@@ -805,6 +805,256 @@ fn serve_writes_the_first_run_link_on_an_empty_hub() {
 }
 
 #[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn local_hub_without_provider_lists_memory_with_agent_token_and_avoids_hub_login() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = TempDir::new().unwrap();
+    let db_path = dir.path().join("hub.sqlite");
+    let store = agentscm::hub::store::open(&format!("sqlite://{}", db_path.display())).unwrap();
+    let objects = std::sync::Arc::new(
+        agentscm::backend::LocalBackend::open(dir.path().join("objects")).unwrap(),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    let login = agentscm::hub::login::Login::new(
+        agentscm::hub::login::LoginConfig::from_lookup(&base, |_| None).unwrap(),
+    )
+    .unwrap();
+    let state = agentscm::hub::HubState::new(store.clone(), objects).with_login(login);
+    let server = tokio::spawn(async move {
+        let _ = axum::serve(
+            listener,
+            agentscm::hub::router(state)
+                .into_make_service_with_connect_info::<std::net::SocketAddr>(),
+        )
+        .await;
+    });
+
+    let local_id = agentscm::hub::store::ForgeIdentity {
+        provider: "github".into(),
+        host: "localhost".into(),
+        user_id: 1,
+    };
+    let user = store.upsert_user(&local_id, "maya").unwrap();
+    let (_, secret) =
+        agentscm::hub::store::mint_agent_token(&*store, &user.id, "claude-a", "local/notes", 3600)
+            .unwrap();
+    let client = reqwest::Client::builder().no_proxy().build().unwrap();
+    let write_text = client
+        .post(format!("{base}/v1/hub/memory"))
+        .bearer_auth(secret.expose())
+        .header("content-type", "application/json")
+        .body(serde_json::json!({"body": "Keep SQLite migrations idempotent"}).to_string())
+        .send()
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    let write_reply: serde_json::Value = serde_json::from_str(&write_text).unwrap();
+    let note_id = write_reply["id"].as_str().unwrap().to_owned();
+
+    let home = TempDir::new().unwrap();
+    let config = home.path().join("config");
+    let repo = TempDir::new().unwrap();
+    assert!(
+        Command::new("git")
+            .args(["init"])
+            .current_dir(repo.path())
+            .status()
+            .unwrap()
+            .success()
+    );
+    assert!(
+        Command::new("git")
+            .args([
+                "remote",
+                "add",
+                "origin",
+                "https://localhost/local/notes.git"
+            ])
+            .current_dir(repo.path())
+            .status()
+            .unwrap()
+            .success()
+    );
+    let token_file = home.path().join("a.token");
+    std::fs::write(&token_file, secret.expose()).unwrap();
+    std::fs::set_permissions(&token_file, std::fs::Permissions::from_mode(0o600)).unwrap();
+
+    let run = |cwd: &std::path::Path, args: &[&str]| {
+        Command::new(env!("CARGO_BIN_EXE_agentscm"))
+            .current_dir(cwd)
+            .env_clear()
+            .env("HOME", home.path())
+            .env("XDG_CONFIG_HOME", &config)
+            .env("PATH", std::env::var_os("PATH").unwrap_or_default())
+            .args(["--no-telemetry"])
+            .args(args)
+            .output()
+            .unwrap()
+    };
+
+    // 1. Before connecting the checkout, `hub memory list` points to `hub local-token`, not `hub login`.
+    let unconnected = run(
+        home.path(),
+        &[
+            "hub",
+            "memory",
+            "list",
+            "--repo",
+            "local/notes",
+            "--hub",
+            &base,
+        ],
+    );
+    assert!(!unconnected.status.success());
+    let stderr = String::from_utf8_lossy(&unconnected.stderr);
+    assert!(
+        stderr.contains("no sign-in provider") && stderr.contains("hub local-token"),
+        "{stderr}"
+    );
+    assert!(!stderr.contains("agentscm hub login"), "{stderr}");
+
+    // 2. Connect the checkout with the agent token; `hub memory list` succeeds via GET /v1/hub/memory.
+    let connect = run(
+        repo.path(),
+        &[
+            "client",
+            "connect",
+            "--hub",
+            &base,
+            "--repo",
+            "local/notes",
+            "--token-file",
+            token_file.to_str().unwrap(),
+        ],
+    );
+    assert!(
+        connect.status.success(),
+        "connect failed: {}",
+        String::from_utf8_lossy(&connect.stderr)
+    );
+    let listed = run(
+        repo.path(),
+        &[
+            "hub",
+            "memory",
+            "list",
+            "--repo",
+            "local/notes",
+            "--hub",
+            &base,
+        ],
+    );
+    assert!(
+        listed.status.success(),
+        "list failed: {}",
+        String::from_utf8_lossy(&listed.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&listed.stdout);
+    assert!(
+        stdout.contains(&note_id) && stdout.contains("Keep SQLite migrations idempotent"),
+        "{stdout}"
+    );
+
+    // 3. `hub memory promote` without a session says forge sign-in is required, never `hub login`.
+    let promote_no_session = run(
+        repo.path(),
+        &[
+            "hub",
+            "memory",
+            "promote",
+            &note_id,
+            "--repo",
+            "local/notes",
+            "--hub",
+            &base,
+        ],
+    );
+    assert!(!promote_no_session.status.success());
+    let stderr = String::from_utf8_lossy(&promote_no_session.stderr);
+    assert!(
+        stderr.contains("no sign-in provider") && stderr.contains("forge sign-in"),
+        "{stderr}"
+    );
+    assert!(!stderr.contains("agentscm hub login"), "{stderr}");
+
+    // 4. With an invalid saved session (HTTP 401), promote still says forge sign-in is required.
+    let session_dir = config.join("agentscm");
+    std::fs::create_dir_all(&session_dir).unwrap();
+    let session_file = session_dir.join("hub-session.json");
+    std::fs::write(
+        &session_file,
+        serde_json::json!({
+            "hub": base,
+            "session": "stale-session-token",
+            "expires_at": agentscm::hub::store::unix_now() + 3600
+        })
+        .to_string(),
+    )
+    .unwrap();
+    std::fs::set_permissions(&session_file, std::fs::Permissions::from_mode(0o600)).unwrap();
+    let promote_401 = run(
+        repo.path(),
+        &[
+            "hub",
+            "memory",
+            "promote",
+            &note_id,
+            "--repo",
+            "local/notes",
+            "--hub",
+            &base,
+        ],
+    );
+    assert!(!promote_401.status.success());
+    let stderr = String::from_utf8_lossy(&promote_401.stderr);
+    assert!(
+        stderr.contains("no sign-in provider") && stderr.contains("forge sign-in"),
+        "{stderr}"
+    );
+    assert!(!stderr.contains("agentscm hub login"), "{stderr}");
+
+    // 5. With that same stale saved session, `hub memory list` falls back to the checkout agent token.
+    let listed_with_stale = run(
+        repo.path(),
+        &[
+            "hub",
+            "memory",
+            "list",
+            "--repo",
+            "local/notes",
+            "--hub",
+            &base,
+        ],
+    );
+    assert!(
+        listed_with_stale.status.success(),
+        "list with stale session failed: {}",
+        String::from_utf8_lossy(&listed_with_stale.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&listed_with_stale.stdout);
+    assert!(
+        stdout.contains(&note_id) && stdout.contains("Keep SQLite migrations idempotent"),
+        "{stdout}"
+    );
+
+    // 6. `hub token list` with a stale saved session on a local Hub points to `hub local-token`, not `hub login`.
+    let token_401 = run(repo.path(), &["hub", "token", "list", "--hub", &base]);
+    assert!(!token_401.status.success());
+    let stderr = String::from_utf8_lossy(&token_401.stderr);
+    assert!(
+        stderr.contains("no sign-in provider") && stderr.contains("hub local-token"),
+        "{stderr}"
+    );
+    assert!(!stderr.contains("agentscm hub login"), "{stderr}");
+
+    server.abort();
+}
+
+#[cfg(unix)]
 #[tokio::test]
 async fn serve_without_forge_skips_first_run_link() {
     use std::os::unix::fs::PermissionsExt;

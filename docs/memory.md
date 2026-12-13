@@ -87,7 +87,7 @@ when someone else starts writing.
 
 ## For people
 
-With a Hub sign-in (`agentscm hub login`), the CLI reviews a repository's notes:
+With a Hub sign-in (`agentscm hub login`), the CLI reviews a repository's notes (`agentscm hub memory list` also works in a connected checkout using its agent token, including on a local Hub without a sign-in provider):
 
 ```sh
 agentscm hub memory list --repo acme/widgets [--query TEXT] [--after CURSOR] [--limit N]

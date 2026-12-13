@@ -600,7 +600,7 @@ pub(crate) fn default_hub_or(bound: Option<String>) -> Result<String> {
 }
 
 /// `AGENTSCM_HUB`, when set: the Hub for commands run without `--hub`.
-fn env_hub() -> Option<String> {
+pub fn env_hub() -> Option<String> {
     std::env::var("AGENTSCM_HUB")
         .ok()
         .map(|hub| hub.trim().to_owned())
@@ -1032,6 +1032,63 @@ pub fn refusal_with_message(status: u16, reply: &Value, message: &'static str) -
     Error::Hub(Box::new(envelope))
 }
 
+/// True when `hub` answers `GET /v1/hub/login` with an empty provider list (a local-only Hub).
+pub async fn hub_has_no_signin_provider(client: &reqwest::Client, hub: &str) -> bool {
+    matches!(
+        call(client, Method::GET, &format!("{hub}/v1/hub/login"), None, None).await,
+        Ok((200, reply)) if reply["providers"].as_array().is_some_and(Vec::is_empty)
+    )
+}
+
+/// Replaces `default_msg` on 401 when the Hub has no sign-in provider.
+pub async fn unauthorized_error(
+    client: &reqwest::Client,
+    hub: &str,
+    reply: &Value,
+    (default_msg, local_msg): (&'static str, &'static str),
+) -> Error {
+    use agentscm::hub::error_envelope::{Recovery, RecoveryAction, decode};
+    let mut env = decode(401, reply);
+    if hub_has_no_signin_provider(client, hub).await {
+        env.message = local_msg.into();
+        env.recovery = Recovery {
+            action: RecoveryAction::None,
+            command: None,
+        };
+    } else {
+        env.message = default_msg.into();
+    }
+    Error::Hub(Box::new(env))
+}
+
+/// Loads the saved session, or explains why sign-in isn't possible on a Hub with no provider.
+pub async fn load_session_or_local_hint(
+    client: &reqwest::Client,
+    hub: Option<&str>,
+    local_message: &'static str,
+) -> Result<(String, String)> {
+    let error = match load_session(hub) {
+        Ok(saved) => return Ok(saved),
+        Err(error) => error,
+    };
+    let target = hub
+        .map(str::to_owned)
+        .or_else(env_hub)
+        .or_else(|| load_sessions().ok().map(|s| s.default_hub))
+        .or_else(|| {
+            let cwd = std::env::current_dir().ok()?;
+            crate::client_config::credentials_for_checkout(&cwd)
+                .ok()
+                .map(|c| c.0)
+        });
+    if let Some(url) = target.and_then(|t| check_base_url(&t).ok())
+        && hub_has_no_signin_provider(client, &url).await
+    {
+        return Err(invalid(local_message));
+    }
+    Err(error)
+}
+
 /// Ends the saved session when it belongs to `hub`: the hub is told (best effort) and only
 /// that exact local session is removed. A concurrently replaced session is preserved.
 pub(crate) async fn end_session(hub: &str) -> Result<bool> {
@@ -1295,15 +1352,20 @@ fn version_note(hub: &str) -> Option<&'static str> {
 
 /// A computer credential the Hub no longer accepts is forgotten, so this computer shows as
 /// signed out instead of failing on every call.
-fn signed_out(hub: &str, auth: &HubAuth, reply: &Value) -> Error {
+async fn signed_out(client: &reqwest::Client, hub: &str, auth: &HubAuth, reply: &Value) -> Error {
     if let HubAuth::Device(secret) = auth {
         let _ = forget_device_if(hub, secret);
     }
-    refusal_with_message(
-        401,
+    unauthorized_error(
+        client,
+        hub,
         reply,
-        "this computer is signed out of the Hub; run agentscm hub login",
+        (
+            "this computer is signed out of the Hub; run agentscm hub login",
+            "this Hub has no sign-in provider configured; computer credentials require a Hub with forge sign-in",
+        ),
     )
+    .await
 }
 
 async fn devices(command: DeviceCommand) -> Result<()> {
@@ -1343,7 +1405,7 @@ async fn devices(command: DeviceCommand) -> Result<()> {
                     }
                     Ok(())
                 }
-                (401, reply) => Err(signed_out(&hub, &auth, &reply)),
+                (401, reply) => Err(signed_out(&client, &hub, &auth, &reply).await),
                 (status, reply) => Err(refusal_error(status, &reply)),
             }
         }
@@ -1361,7 +1423,7 @@ async fn devices(command: DeviceCommand) -> Result<()> {
                     eprintln!("renamed this computer on {hub}");
                     Ok(())
                 }
-                (401, reply) => Err(signed_out(&hub, &auth, &reply)),
+                (401, reply) => Err(signed_out(&client, &hub, &auth, &reply).await),
                 (400, reply) => Err(refusal_with_message(
                     400,
                     &reply,
@@ -1394,7 +1456,7 @@ async fn devices(command: DeviceCommand) -> Result<()> {
                     eprintln!("signed {id} out of {hub}");
                     Ok(())
                 }
-                (401, reply) => Err(signed_out(&hub, &auth, &reply)),
+                (401, reply) => Err(signed_out(&client, &hub, &auth, &reply).await),
                 (404, reply) => Err(refusal_with_message(
                     404,
                     &reply,
@@ -2412,7 +2474,9 @@ async fn token(command: TokenCommand) -> Result<()> {
             (hub, Method::DELETE, format!("/v1/hub/tokens/{id}"), None)
         }
     };
-    let (hub, session) = load_session(hub_arg.as_deref())?;
+    const LOCAL_TOKEN_HINT: &str = "this Hub has no sign-in provider configured; use `agentscm hub local-token` to mint an agent token";
+    let (hub, session) =
+        load_session_or_local_hint(&client, hub_arg.as_deref(), LOCAL_TOKEN_HINT).await?;
     let (status, reply) = call(
         &client,
         method,
@@ -2422,7 +2486,12 @@ async fn token(command: TokenCommand) -> Result<()> {
     )
     .await?;
     match (status, &command) {
-        (401, _) => Err(refusal_with_message(status, &reply, SESSION_EXPIRED)),
+        (401, _) => {
+            Err(
+                unauthorized_error(&client, &hub, &reply, (SESSION_EXPIRED, LOCAL_TOKEN_HINT))
+                    .await,
+            )
+        }
         (403, _) if reply["error"] == "not_connected" => Err(refusal_with_message(
             status,
             &reply,
@@ -2506,7 +2575,9 @@ pub async fn admin_request(
     body: Option<Value>,
 ) -> Result<(u16, Value)> {
     let client = forge_http::client().map_err(map_hub_error)?;
-    let (hub, session) = load_session(hub.as_deref())?;
+    const LOCAL_ADMIN_HINT: &str = "this Hub has no sign-in provider configured; administrator commands require a Hub with forge sign-in";
+    let (hub, session) =
+        load_session_or_local_hint(&client, hub.as_deref(), LOCAL_ADMIN_HINT).await?;
     let (status, reply) = call(
         &client,
         method,
@@ -2516,7 +2587,9 @@ pub async fn admin_request(
     )
     .await?;
     match status {
-        401 => Err(refusal_with_message(status, &reply, SESSION_EXPIRED)),
+        401 => Err(
+            unauthorized_error(&client, &hub, &reply, (SESSION_EXPIRED, LOCAL_ADMIN_HINT)).await,
+        ),
         403 => Err(refusal_with_message(
             status,
             &reply,
