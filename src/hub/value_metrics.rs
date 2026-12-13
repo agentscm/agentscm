@@ -198,6 +198,9 @@ pub struct ValueMetrics {
     /// Hook calls, client-measured latency, timeouts, fail-open answers and injected characters.
     #[serde(default)]
     pub overhead: super::hook_overhead::OverheadMetrics,
+    /// Per-week overlap, log-only rehearsal collisions, resolution outcomes, fix cost, and finish checks.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub weekly_collisions: Vec<super::value_metrics_weekly::WeeklyCollisionBucket>,
 }
 
 /// Produced only by existing admission/evidence paths, never accepted from a public metrics API.
@@ -237,8 +240,8 @@ impl ValueObservation {
         ] {
             super::intent::text(name, value, 255)?;
         }
-        if !matches!(self.kind.as_str(), "issue" | "followup")
-            || !matches!(
+        let valid_kind_state = match self.kind.as_str() {
+            "issue" | "followup" => matches!(
                 self.state.as_str(),
                 "unresolved"
                     | "resolved"
@@ -248,8 +251,26 @@ impl ValueObservation {
                     | "stale"
                     | "cancelled"
                     | "unknown"
-            )
-        {
+            ),
+            "rehearsal_result" => matches!(
+                self.state.as_str(),
+                "clean" | "text_conflict" | "check_failed"
+            ),
+            "collision_resolution" => matches!(
+                self.state.as_str(),
+                "before_finish"
+                    | "same_session_after_push"
+                    | "later_session"
+                    | "by_person"
+                    | "never"
+            ),
+            "finish_check" => matches!(
+                self.state.as_str(),
+                "held_then_passed" | "pushed_while_failing"
+            ),
+            _ => false,
+        };
+        if !valid_kind_state {
             return Err(HubError::Invalid("invalid value observation".into()));
         }
         Ok(())
@@ -417,6 +438,13 @@ pub fn project(
     now: i64,
 ) -> Result<ValueMetrics> {
     let (since, until) = query.window(now)?;
+    let weekly_collisions = super::value_metrics_weekly::project_weekly_all(
+        &facts,
+        since,
+        until,
+        now,
+        query.work_id.as_deref(),
+    );
     let mut scopes = Vec::new();
     let mut context = ContextMetrics::default();
     let mut issues = IssueMetrics::default();
@@ -632,6 +660,9 @@ pub fn project(
                 continue;
             }
             let o = &stored.observation;
+            if !matches!(o.kind.as_str(), "issue" | "followup") {
+                continue;
+            }
             // Keep the producer's binding even if a bounded aggregate omitted the Work.
             // Missing current metadata makes applicability unknown, never unlinked/current.
             let work_id = o.work_id.clone();
@@ -1346,6 +1377,7 @@ pub fn project(
         next_after,
         merge_observations: merges.len(),
         overhead,
+        weekly_collisions,
     })
 }
 

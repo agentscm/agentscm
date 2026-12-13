@@ -1270,14 +1270,15 @@ impl SqliteStore {
         if who.read_only {
             return Err(HubError::Unauthorized);
         }
-        let changed=tx.execute("INSERT OR IGNORE INTO hub_value_observations(provider,host,repository,repository_key,observation_id,payload,observed_at) SELECT ?1,?2,?3,?4,?5,?6,?7 WHERE (SELECT COUNT(*) FROM hub_value_observations WHERE provider=?1 AND host=?2 AND repository=?3 AND repository_key=?4)<10000",params![who.owner.identity.provider,who.owner.identity.host,who.repository,who.repository_id.unwrap_or(-1),id,payload,now])?;
-        if changed == 0 {
-            let exists:bool=tx.query_row("SELECT EXISTS(SELECT 1 FROM hub_value_observations WHERE provider=?1 AND host=?2 AND repository=?3 AND repository_key=?4 AND observation_id=?5)",params![who.owner.identity.provider,who.owner.identity.host,who.repository,who.repository_id.unwrap_or(-1),id],|r|r.get(0))?;
-            if !exists {
-                return Err(HubError::Unavailable(
-                    "value observation capacity reached".into(),
-                ));
-            }
+        let changed = tx.execute(
+            "INSERT OR IGNORE INTO hub_value_observations(provider,host,repository,repository_key,observation_id,payload,observed_at) VALUES (?1,?2,?3,?4,?5,?6,?7)",
+            params![who.owner.identity.provider, who.owner.identity.host, who.repository, who.repository_id.unwrap_or(-1), id, payload, now],
+        )?;
+        if changed > 0 {
+            tx.execute(
+                "DELETE FROM hub_value_observations WHERE provider=?1 AND host=?2 AND repository=?3 AND repository_key=?4 AND seq NOT IN (SELECT seq FROM hub_value_observations WHERE provider=?1 AND host=?2 AND repository=?3 AND repository_key=?4 ORDER BY seq DESC LIMIT 10000)",
+                params![who.owner.identity.provider, who.owner.identity.host, who.repository, who.repository_id.unwrap_or(-1)],
+            )?;
         }
         tx.commit()?;
         Ok(())

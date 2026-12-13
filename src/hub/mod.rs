@@ -91,6 +91,9 @@ pub mod validation_evidence_http;
 #[cfg(unix)]
 mod validation_summary;
 pub mod value_metrics;
+pub mod value_metrics_weekly;
+#[cfg(test)]
+mod value_metrics_weekly_test;
 pub mod viewer;
 pub mod why;
 pub mod work;
