@@ -44,7 +44,7 @@ Release preparation installs the checksum-pinned GNU build of release-plz on Ubu
 8. Set the package to public once in the GHCR package settings and link it to the repository; confirm an anonymous pull works.
 9. Verify the published index reports exactly `linux/amd64` and `linux/arm64`, pull and run each child on matching native hardware, and repeat the clean Apple Silicon install from the public artifacts. Verify the index attestation with `gh attestation verify oci://ghcr.io/<owner>/agentscm@<digest> --repo <owner>/agentscm --signer-workflow <owner>/agentscm/.github/workflows/release.yml --source-ref refs/tags/v<version> --deny-self-hosted-runners` (after `docker login ghcr.io` if the package is still private). Verify each child digest the same way and verify its SPDX predicate with `--predicate-type https://spdx.dev/Document/v2.3`.
 10. The automated path accepts only plain SemVer package versions. The publishing workflow retains its historical suffixed dry-tag handling, but those candidates do not pass the release metadata check and are not a supported main-branch rehearsal. Extended CI qualifies native builds and runtime tests before merge; exact packaging, provenance and npm publication are still verified by the tag-triggered workflow. No fully qualified no-publication end-to-end rehearsal is implemented for this path. The Windows and macOS binaries are not code-signed or notarized; see [install](install.md).
-11. A bad release is superseded by a new version, never edited: delete the tag and release only if nothing has pulled the image.
+11. A bad release is superseded by a new version, never edited: delete the tag and release only if nothing has pulled the image. To stop clients and `npx agentscm` from picking up a bad published release while a fix is prepared, follow [Halt a client rollout](#halt-a-client-rollout).
 
 ## Known release pitfalls
 
@@ -64,14 +64,36 @@ Whoever drives a release, person or agent, stops for a maintainer's explicit app
 
 `RELEASE_SIGNING_KEY` (an Ed25519 PKCS#8 PEM) lives only in the `release-signing` environment
 of the public repository, which deploys from `v*` tags alone; the `attest` job is its only user.
-The matching public key is `RELEASE_PUBLIC_KEY_HEX` in `src/client_update.rs`, and residents
-auto-update only to releases whose `SHA256SUMS.sig` verifies against the key they were built with.
+The matching public key is `RELEASE_PUBLIC_KEY_HEX` in `src/client_update.rs`. Across all five
+release targets (macOS, Linux and Windows), `~/.agentscm/bin` installs auto-update and run
+`agentscm update` only to releases whose `SHA256SUMS.sig` verifies against the key they were
+built with.
 
 To rotate the key, or replace a lost one: generate a new keypair, set the new PEM on the
-environment, update `RELEASE_PUBLIC_KEY_HEX`, and release. Residents built with the old key
+environment, update `RELEASE_PUBLIC_KEY_HEX`, and release. Clients built with the old key
 cannot verify the new release, so they stop auto-updating until the user reinstalls once with
 `install.sh` or `npx agentscm`. Say so in that release's CHANGELOG entry. If the key leaked,
-delete the environment secret at once, because a leaked key can sign a release that residents accept.
+delete the environment secret at once, because a leaked key can sign a release that installed
+clients accept.
+
+## Halt a client rollout
+
+If a published release `v<bad>` must be pulled from automatic client updates and new `npx agentscm`
+installs while a forward fix release is prepared, run both steps:
+
+1. Move GitHub's `Latest` release pointer off `v<bad>` and back to the last good release `v<good>` (client auto-update and `agentscm update` resolve `/releases/latest` and require a plain stable tag):
+
+   ```sh
+   gh release edit v<bad> --repo agentscm/agentscm --prerelease --latest=false && gh release edit v<good> --repo agentscm/agentscm --latest
+   ```
+
+2. Repoint npm's `latest` dist-tag to `<good>`:
+
+   ```sh
+   npm dist-tag add agentscm@<good> latest
+   ```
+
+Machines that have already upgraded to `<bad>` never auto-downgrade: client updates refuse to move `~/.agentscm/bin/agentscm` backwards. Ship a forward fix release (`v<next>`) to supersede `<bad>` on already-upgraded machines.
 
 ## Publishing identity
 

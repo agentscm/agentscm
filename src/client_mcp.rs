@@ -701,6 +701,7 @@ struct Client {
     answered_locally: bool,
     local_tools_served: Option<Value>,
     prompted_sign_in: bool,
+    update_notice: UpdateNoticeState,
     #[cfg(unix)]
     capture_tasks: std::collections::HashMap<String, tokio::task::JoinHandle<()>>,
 }
@@ -722,6 +723,7 @@ impl Client {
             answered_locally: false,
             local_tools_served: None,
             prompted_sign_in: false,
+            update_notice: UpdateNoticeState::default(),
             #[cfg(unix)]
             capture_tasks: std::collections::HashMap::new(),
         })
@@ -1157,6 +1159,9 @@ impl Client {
         {
             append_setup_attention_to_reply(&mut reply, &message, &config);
         }
+        if method == "tools/call" {
+            self.append_update_restart_notice(&mut reply);
+        }
         // A call that left the default repository says so: a later call about the same Work
         // names no path, and needs `root` to follow it.
         if let Some((connection, checkout)) = &elsewhere
@@ -1246,6 +1251,25 @@ impl Client {
         }
         (503, true, json!({"error": "unavailable"}))
     }
+
+    fn append_update_restart_notice(&mut self, reply: &mut Value) {
+        if self.update_notice.notified {
+            return;
+        }
+        let Some(home) = crate::client_update::home_dir() else {
+            return;
+        };
+        let Ok(exe) = std::env::current_exe() else {
+            return;
+        };
+        append_update_restart_notice_with(
+            reply,
+            &mut self.update_notice,
+            &home,
+            &exe,
+            env!("AGENTSCM_INSTALL_VERSION"),
+        );
+    }
 }
 
 #[cfg(unix)]
@@ -1321,9 +1345,20 @@ fn unconnected<T>(
     look: impl FnMut(&Value) -> std::result::Result<bool, String>,
     prompted: &mut bool,
 ) -> Result<Option<Waited<T>>> {
-    unconnected_in(reader, writer, find, poll, look, prompted, None)
+    let mut update_notice = UpdateNoticeState::default();
+    unconnected_in(
+        reader,
+        writer,
+        find,
+        poll,
+        look,
+        prompted,
+        &mut update_notice,
+        None,
+    )
 }
 
+#[allow(clippy::too_many_arguments)]
 fn unconnected_in<T>(
     reader: &mut (impl BufRead + Send),
     writer: &mut impl Write,
@@ -1331,6 +1366,7 @@ fn unconnected_in<T>(
     poll: Duration,
     mut look: impl FnMut(&Value) -> std::result::Result<bool, String>,
     prompted: &mut bool,
+    update_notice: &mut UpdateNoticeState,
     start: Option<&Path>,
 ) -> Result<Option<Waited<T>>> {
     std::thread::scope(|scope| {
@@ -1421,12 +1457,25 @@ fn unconnected_in<T>(
                 }
             };
             let mut reply = json!({"jsonrpc": "2.0", "id": id, "result": result});
-            if message["method"].as_str() == Some("tools/call")
-                && message.pointer("/params/name").and_then(Value::as_str)
+            if message["method"].as_str() == Some("tools/call") {
+                if message.pointer("/params/name").and_then(Value::as_str)
                     == Some("agentscm_setup_status")
-                && let Ok(config) = crate::hub_cli::config_dir()
-            {
-                append_setup_attention_to_reply(&mut reply, &message, &config);
+                    && let Ok(config) = crate::hub_cli::config_dir()
+                {
+                    append_setup_attention_to_reply(&mut reply, &message, &config);
+                }
+                if !update_notice.notified
+                    && let (Some(home), Ok(exe)) =
+                        (crate::client_update::home_dir(), std::env::current_exe())
+                {
+                    append_update_restart_notice_with(
+                        &mut reply,
+                        update_notice,
+                        &home,
+                        &exe,
+                        env!("AGENTSCM_INSTALL_VERSION"),
+                    );
+                }
             }
             write_json(writer, &reply)?;
         }
@@ -1534,6 +1583,103 @@ pub(crate) fn append_setup_attention_to_reply(reply: &mut Value, message: &Value
         return;
     }
     content.push(json!({"type": "text", "text": note}));
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct UpdateNoticeState {
+    pub(crate) notified: bool,
+    unchanged: Option<UnchangedLinkCheck>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct UnchangedLinkCheck {
+    link: PathBuf,
+    running_exe: PathBuf,
+    running_version: String,
+    stamp: LinkStamp,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum LinkStamp {
+    Symlink(PathBuf),
+    RegularFile {
+        len: u64,
+        modified: std::time::SystemTime,
+        created: Option<std::time::SystemTime>,
+        #[cfg(unix)]
+        dev_ino: (u64, u64),
+    },
+}
+
+fn read_link_stamp(link: &Path) -> Option<LinkStamp> {
+    let meta = std::fs::symlink_metadata(link).ok()?;
+    if meta.file_type().is_symlink() {
+        return std::fs::read_link(link).ok().map(LinkStamp::Symlink);
+    }
+    if meta.file_type().is_file() {
+        let modified = meta.modified().ok()?;
+        #[cfg(unix)]
+        let dev_ino = {
+            use std::os::unix::fs::MetadataExt;
+            (meta.dev(), meta.ino())
+        };
+        return Some(LinkStamp::RegularFile {
+            len: meta.len(),
+            modified,
+            created: meta.created().ok(),
+            #[cfg(unix)]
+            dev_ino,
+        });
+    }
+    None
+}
+
+pub(crate) fn append_update_restart_notice_with(
+    reply: &mut Value,
+    state: &mut UpdateNoticeState,
+    home: &Path,
+    running_exe: &Path,
+    running_version: &str,
+) {
+    if state.notified || crate::client_update::parse_plain_stable_semver(running_version).is_none()
+    {
+        return;
+    }
+    let link = crate::quickstart::binary::bin_dir(home).join(crate::quickstart::binary::LINK);
+    let Some(stamp) = read_link_stamp(&link) else {
+        state.unchanged = None;
+        return;
+    };
+    let current = UnchangedLinkCheck {
+        link,
+        running_exe: running_exe.to_path_buf(),
+        running_version: running_version.to_owned(),
+        stamp,
+    };
+    if state.unchanged.as_ref() == Some(&current) {
+        return;
+    }
+    let Some(installed) =
+        crate::client_update::installed_newer_version_in(home, running_exe, running_version)
+    else {
+        state.unchanged = Some(current);
+        return;
+    };
+    let note = format!("AgentSCM updated to v{installed}; restart this session to load it.");
+    let Some(content) = reply
+        .pointer_mut("/result/content")
+        .and_then(Value::as_array_mut)
+    else {
+        return;
+    };
+    if !content
+        .iter()
+        .any(|item| item.get("text").and_then(Value::as_str) == Some(note.as_str()))
+    {
+        content.push(json!({"type": "text", "text": note}));
+    }
+    state.notified = true;
+    state.unchanged = None;
 }
 
 static TOOLS_CHANGED: std::sync::LazyLock<Value> = std::sync::LazyLock::new(
@@ -1714,6 +1860,7 @@ pub(crate) async fn run(root: Option<&Path>) -> Result<()> {
                 "AgentSCM MCP: {why}; tool calls for this checkout fail until it is connected"
             );
             let mut prompted = client.prompted_sign_in;
+            let mut update_notice = std::mem::take(&mut client.update_notice);
             loop {
                 let find = || {
                     connection(root)
@@ -1740,16 +1887,20 @@ pub(crate) async fn run(root: Option<&Path>) -> Result<()> {
                     POLL,
                     look,
                     &mut prompted,
+                    &mut update_notice,
                     Some(root.unwrap_or(&cwd)),
                 )? {
                     Some(Waited::Connected(found, line)) => {
                         client.prompted_sign_in = prompted;
+                        client.update_notice = update_notice;
                         break (found, Some(line));
                     }
                     Some(Waited::Elsewhere(line)) => {
+                        client.update_notice = update_notice.clone();
                         let message = serde_json::from_slice(&line)?;
                         client.send(message, line, None, &mut writer).await?;
                         prompted |= client.prompted_sign_in;
+                        update_notice = client.update_notice.clone();
                     }
                     None => return Ok(()),
                 }
@@ -3661,3 +3812,7 @@ mod cache_stability_test;
 #[cfg(test)]
 #[path = "client_mcp_setup_status_test.rs"]
 mod setup_status_tests;
+
+#[cfg(test)]
+#[path = "client_mcp_update_test.rs"]
+mod update_notice_tests;

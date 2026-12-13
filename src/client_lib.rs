@@ -108,6 +108,8 @@ pub enum ClientCommand {
     /// set up coding agents with `client setup`. Asks before every change; `agentscm uninstall`
     /// undoes it.
     Quickstart(quickstart::QuickstartArgs),
+    /// Check for a newer signed AgentSCM release and update ~/.agentscm/bin/agentscm.
+    Update(client_update::UpdateArgs),
     /// Undo what `agentscm quickstart` recorded: client connections, plugin and MCP entries, the
     /// program copy and a local hub.
     Uninstall(quickstart::UninstallArgs),
@@ -222,6 +224,7 @@ pub async fn run(command: ClientCommand, no_telemetry: bool) -> Result<i32> {
                 return Ok(i32::from(code));
             }
         }
+        ClientCommand::Update(args) => client_update::run_cli(args).await?,
         ClientCommand::Uninstall(args) => quickstart::uninstall(args).await?,
         ClientCommand::PackageNative {
             output,
@@ -261,6 +264,12 @@ pub fn verified_install_command(command: &ClientCommand) -> bool {
     if matches!(command, ClientCommand::Feedback(_)) {
         return false;
     }
+    if matches!(
+        command,
+        ClientCommand::Update(args) if args.background || args.refresh_only || args.complete_swap
+    ) {
+        return false;
+    }
     !matches!(
         command,
         ClientCommand::Demo(_)
@@ -291,5 +300,48 @@ pub fn is_mcp(command: &ClientCommand) -> bool {
         ClientCommand::Client {
             command: client_cli::ClientCommand::Mcp(_)
         }
+    )
+}
+
+pub fn maybe_spawn_background_maintenance() {
+    client_update::maybe_spawn_background_maintenance();
+}
+
+pub fn triggers_background_maintenance(command: &ClientCommand) -> bool {
+    #[cfg(unix)]
+    if matches!(
+        command,
+        ClientCommand::Feedback(_)
+            | ClientCommand::ClientPlugin(_)
+            | ClientCommand::Client {
+                command: client_cli::ClientCommand::Setup(_)
+            }
+    ) {
+        return false;
+    }
+    !matches!(
+        command,
+        ClientCommand::Update(_)
+            | ClientCommand::Hook(_)
+            | ClientCommand::HookWait(_)
+            | ClientCommand::Intent(_)
+            | ClientCommand::Quickstart(_)
+            | ClientCommand::Uninstall(_)
+            | ClientCommand::PackageNative { .. }
+            | ClientCommand::Tray(_)
+            | ClientCommand::Telemetry {
+                command: telemetry_cli::TelemetryCommand::Off
+                    | telemetry_cli::TelemetryCommand::Send
+            }
+            | ClientCommand::Cloud {
+                command: cloud_cli::CloudCommand::Init(_)
+            }
+            | ClientCommand::Client {
+                command: client_cli::ClientCommand::Run
+                    | client_cli::ClientCommand::Service { .. }
+                    | client_cli::ClientCommand::Remove(_)
+                    | client_cli::ClientCommand::Renew(_)
+                    | client_cli::ClientCommand::AutoConnect(_)
+            }
     )
 }

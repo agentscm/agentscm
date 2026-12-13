@@ -6,7 +6,7 @@ title: "Native CLI reference"
 
 > **Experimental.** The native ledger commands below are not part of the main path, may change without migration, and have had limited testing. See the [advanced index](../advanced/README.md). Start with the [README](../../README.md), [setup guide](../setup-guide.md) and [this computer's controls](../connect-this-computer.md) for everyday setup, sign-in and inspection; the [collision](../collisions.md), [who holds a file](../intents.md) and [Hub](../hub.md) guides cover coordination commands.
 
-`agentscm --help` (and `agentscm help`) lists only the core commands, in groups: `quickstart`, `uninstall`, `hub login`, `hub whoami`, `client setup`, `client remove`, `client doctor` and `client status`. `agentscm help --all` lists the remaining visible commands, such as `serve`, `hub`, `client`, `work`, `intent`, `collisions` and `autopsy`. Most native and experimental commands are hidden from both lists, among them `change-capture`, `attached-worktree`, `agent-task`, `local-ci`, `local-validation`, `skill`, `skill-workflow`, `pipeline`, `continuation`, `operating-policy`, `git-export`, `git-snapshot`, `init`, `files`, `approve`, `workspace`, `sync` and the `check-*` commands. All of them keep working by name, and `agentscm COMMAND --help` prints any command's usage, where the experimental ones are marked "[experimental]". `workflow`, `recovery`, `team` and `package-native` are internal commands, as is the `git-remote-credential` helper. `setup` is a contributor helper, documented in [native installation helper](../advanced/native-installation.md). The trusted-local task-workspace entry through `workflow` is documented below; the other internal commands are not documented here.
+`agentscm --help` (and `agentscm help`) lists only the core commands, in groups: `quickstart`, `update`, `uninstall`, `hub login`, `hub whoami`, `client setup`, `client remove`, `client doctor` and `client status`. `agentscm help --all` lists the remaining visible commands, such as `serve`, `hub`, `client`, `work`, `intent`, `collisions` and `autopsy`. Most native and experimental commands are hidden from both lists, among them `change-capture`, `attached-worktree`, `agent-task`, `local-ci`, `local-validation`, `skill`, `skill-workflow`, `pipeline`, `continuation`, `operating-policy`, `git-export`, `git-snapshot`, `init`, `files`, `approve`, `workspace`, `sync` and the `check-*` commands. All of them keep working by name, and `agentscm COMMAND --help` prints any command's usage, where the experimental ones are marked "[experimental]". `workflow`, `recovery`, `team` and `package-native` are internal commands, as is the `git-remote-credential` helper. `setup` is a contributor helper, documented in [native installation helper](../advanced/native-installation.md). The trusted-local task-workspace entry through `workflow` is documented below; the other internal commands are not documented here.
 
 ## Commands
 
@@ -21,6 +21,10 @@ Every command accepts `--data-dir`; its default is `.agentscm`. The global `--no
 - `deployed` prints one plain line saying what it recorded.
 - `hook` reads an agent's hook JSON on standard input and prints that agent's reply; it always exits 0, even on usage errors, and prints a valid "no information" reply when the hub cannot be consulted. `init-repo` prints one line per file and asks before writing (`d` or `--diff` shows the diff; colored on a terminal unless `NO_COLOR` is set); without a terminal it needs `--yes`. See [supported agents](../agents.md).
 - `quickstart` and `uninstall` are guided and print plain text. Without a terminal they need `--yes`; otherwise they refuse and list their flags. `uninstall` exits nonzero when it could not undo something, and keeps its record of it.
+
+### `update`
+
+`agentscm update` checks GitHub Releases immediately for a newer plain stable SemVer release on the five supported targets (`aarch64-apple-darwin`, `x86_64-apple-darwin`, `x86_64-unknown-linux-musl`, `aarch64-unknown-linux-musl`, `x86_64-pc-windows-msvc`), verifies `SHA256SUMS.sig` with Ed25519 against the compiled-in release public key plus the binary SHA-256 checksum, installs `agentscm-<version>` in `~/.agentscm/bin` (`%USERPROFILE%\.agentscm\bin` on Windows), updates the `agentscm` symlink or `agentscm.exe` copy without moving backwards or replacing a `+dev` or custom binary, prunes older auto-managed binaries, refreshes installed user-scope agent integrations on macOS and Linux, schedules macOS resident handoff when applicable, and prints one JSON summary (`status`: `"updated"`, `"updated_locked"` when Windows `agentscm.exe` is locked in use, or `"up_to_date"`). It bypasses the automatic check interval, `AGENTSCM_NO_AUTO_UPDATE=1`, and `client service auto-update off`, and refuses development/commit builds or executables outside `~/.agentscm/bin` with `error_kind: "invalid"`. See [versions and upgrades](../install.md#versions-and-upgrades).
 
 ### `continuity` (experimental, Unix)
 
@@ -469,10 +473,11 @@ and setup/update; only an explicit `start` enables it again. `status` separates 
 and running versions, lists running `client mcp` proxies older than the installed binary
 (`stale_mcp_proxies`, or `null` when no installed binary exists or process inspection is
 unavailable, such as on Windows), reports `auto_update` state (including `refreshed_version` and
-`manual_attention` items from post-handoff user-scope integration refresh), and reports retained
-handoff recovery. `auto-update <on|off>` persists opt-out in the client-service `auto-update.json`
-state file; on non-macOS hosts the preference is stored and reported, and background release updates
-stay inactive. The ordinary client
+`manual_attention` items from automatic and `agentscm update` user-scope integration refreshes on
+macOS and Linux), and reports retained handoff recovery. `auto-update <on|off>` persists opt-out in
+the client-service `auto-update.json` state file, governing both the 6-hour macOS resident checks
+and the 24-hour detached background checks triggered by CLI and `client mcp` activity across macOS,
+Linux, and Windows. The ordinary client
 status adds bounded pending/stalled journal coverage. `run` is the explicit Unix foreground
 maintenance loop; it runs no model, starts no agent and exposes no listener. Linux managed startup
 is not implemented; Windows retains next-call hooks/MCP behavior. Native hook waiters remain the

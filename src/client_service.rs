@@ -1,6 +1,5 @@
 //! The existing native executable's optional per-user resident lifecycle; no listener or model.
 
-#[cfg(target_os = "macos")]
 use std::collections::BTreeSet;
 use std::fs::{File, OpenOptions, TryLockError};
 use std::io::Read;
@@ -28,7 +27,7 @@ const LEGACY_LABEL_PREFIX: &str = "com.counterbranch.agentscm.client.";
 
 #[derive(Debug, Subcommand)]
 pub enum AutoUpdateCommand {
-    /// Enable automatic release checks and updates for the macOS resident.
+    /// Enable automatic release checks and updates.
     On,
     /// Disable automatic release updates and persist the preference.
     Off,
@@ -46,7 +45,7 @@ pub enum ServiceCommand {
     Stop,
     /// Print resident lifecycle and version coverage as JSON.
     Status,
-    /// Enable or disable automatic resident release updates.
+    /// Enable or disable automatic release updates.
     AutoUpdate {
         #[command(subcommand)]
         command: AutoUpdateCommand,
@@ -501,6 +500,14 @@ pub(crate) fn schedule_self_handoff(new_executable: &Path, expected_sha256: &str
     schedule_self_handoff_in(&paths, new_executable, expected_sha256, &manager)
 }
 
+#[cfg(not(target_os = "macos"))]
+pub(crate) fn schedule_self_handoff(
+    _new_executable: &Path,
+    _expected_sha256: &str,
+) -> Result<bool> {
+    Ok(false)
+}
+
 #[cfg(any(target_os = "macos", all(test, unix)))]
 fn schedule_self_handoff_in(
     paths: &Paths,
@@ -544,7 +551,6 @@ fn schedule_self_handoff_in(
 }
 
 /// Canonical executables referenced by active/pending resident records, plus whether a handoff is pending.
-#[cfg(target_os = "macos")]
 pub(crate) fn resident_protection() -> Result<(BTreeSet<PathBuf>, bool)> {
     let paths = Paths::new()?;
     let mut protected = BTreeSet::new();
@@ -562,6 +568,15 @@ pub(crate) fn resident_protection() -> Result<(BTreeSet<PathBuf>, bool)> {
         protected.insert(pending.candidate.executable);
     }
     Ok((protected, pending_exists))
+}
+
+/// Non-blocking check whether a local resident currently holds `run.lock`.
+pub(crate) fn is_resident_running() -> bool {
+    Paths::new()
+        .and_then(|p| running(&p))
+        .ok()
+        .flatten()
+        .is_some()
 }
 
 fn manager(args: &[&str]) -> Result<crate::quickstart::process::Output> {
@@ -1078,13 +1093,66 @@ pub(crate) fn version_from_binary_name(path: &Path) -> Option<String> {
         .then(|| version.to_owned())
 }
 
-/// Read the currently linked release/dev version under `<home>/.agentscm/bin/agentscm`.
+/// Match a regular-file copy `bin_dir/<link_name>` (Windows layout) against `agentscm-<version>`
+/// siblings by byte equality, breaking ties in favor of the highest version.
+pub(crate) fn installed_copy_version_in(bin_dir: &Path, link_name: &str) -> Option<String> {
+    let link = bin_dir.join(link_name);
+    if !link
+        .symlink_metadata()
+        .is_ok_and(|meta| meta.file_type().is_file())
+    {
+        return None;
+    }
+    let strip_exe = link_name.ends_with(".exe");
+    let entries = std::fs::read_dir(bin_dir).ok()?;
+    let mut matched: Vec<String> = entries
+        .filter_map(|entry| {
+            let entry = entry.ok()?;
+            let path = entry.path();
+            let name = path.file_name()?.to_str()?;
+            if !name.starts_with("agentscm-")
+                || name == link_name
+                || name.ends_with(".old")
+                || name.contains(".tmp-")
+                || !path
+                    .symlink_metadata()
+                    .is_ok_and(|meta| meta.file_type().is_file())
+            {
+                return None;
+            }
+            let raw = version_from_binary_name(&path)?;
+            let version = if strip_exe {
+                raw.strip_suffix(".exe")
+                    .filter(|trimmed| !trimmed.is_empty())
+                    .unwrap_or(&raw)
+                    .to_owned()
+            } else {
+                raw
+            };
+            crate::quickstart::binary::same_contents(&link, &path).then_some(version)
+        })
+        .collect();
+    matched.sort_by(|a, b| {
+        match (
+            semver::Version::parse(a).ok(),
+            semver::Version::parse(b).ok(),
+        ) {
+            (Some(va), Some(vb)) => va.cmp(&vb).then_with(|| a.cmp(b)),
+            (Some(_), None) => std::cmp::Ordering::Greater,
+            (None, Some(_)) => std::cmp::Ordering::Less,
+            (None, None) => a.cmp(b),
+        }
+    });
+    matched.pop()
+}
+
+/// Read the currently linked or copied release/dev version under `<home>/.agentscm/bin/agentscm`.
 pub(crate) fn installed_version_in(home: &Path) -> Option<String> {
-    std::fs::read_link(
-        crate::quickstart::binary::bin_dir(home).join(crate::quickstart::binary::LINK),
-    )
-    .ok()
-    .and_then(|target| version_from_binary_name(&target))
+    let bin_dir = crate::quickstart::binary::bin_dir(home);
+    std::fs::read_link(bin_dir.join(crate::quickstart::binary::LINK))
+        .ok()
+        .and_then(|target| version_from_binary_name(&target))
+        .or_else(|| installed_copy_version_in(&bin_dir, crate::quickstart::binary::LINK))
 }
 
 /// Read-only lifecycle status; an unknown/corrupt record is never silently replaced.

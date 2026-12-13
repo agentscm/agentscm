@@ -130,7 +130,7 @@ enum ParsedCli {
 /// The commands `agentscm --help` shows, in groups; the rest are listed by `agentscm help --all`
 /// and keep working by name.
 const CORE_HELP: [(&str, &[&str]); 3] = [
-    ("Get started", &["quickstart", "uninstall"]),
+    ("Get started", &["quickstart", "update", "uninstall"]),
     (
         "Connect this computer",
         &[
@@ -339,6 +339,16 @@ async fn run_parsed(cli: Cli) {
         telemetry::record_installation(invocation_off);
     }
     let feature = telemetry_feature(&cli.command);
+    if matches!(&cli.command, Command::Client(c) if agentscm_client::triggers_background_maintenance(c))
+        || matches!(
+            &cli.command,
+            Command::Hub {
+                command: HubCommand::Client(h)
+            } if !matches!(h, agentscm_client::hub_cli::HubCommand::Serve { .. })
+        )
+    {
+        agentscm_client::maybe_spawn_background_maintenance();
+    }
     let result = run(cli).await;
     if verified_install && install_after_command && matches!(result, Ok(0)) {
         telemetry::record_installation(invocation_off);

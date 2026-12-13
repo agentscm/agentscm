@@ -540,7 +540,10 @@ fn production_source_and_error_recording_stay_hardened() {
     let src = production_source().unwrap();
     assert_eq!(src.base_url, RELEASE_BASE_URL);
     assert!(!src.allow_http_loopback);
-    assert_eq!(src.target.is_some(), cfg!(target_os = "macos"));
+    assert_eq!(
+        src.target,
+        release_target_for(std::env::consts::OS, std::env::consts::ARCH)
+    );
 
     let temp = tempfile::tempdir().unwrap();
     let config = temp.path().join("config");

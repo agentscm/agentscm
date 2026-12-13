@@ -1,21 +1,36 @@
-//! Ed25519-verified resident self-update from signed GitHub Releases, plus ledger-only pruning.
+//! Ed25519-verified client self-update from signed GitHub Releases, plus ledger-only pruning.
 
 use std::path::{Path, PathBuf};
 
 use agentscm::{Error, Result};
 use serde::{Deserialize, Serialize};
 
-use crate::quickstart::manifest::acquire_lease_in;
 #[cfg(unix)]
-use crate::quickstart::manifest::{Manifest, acquire_lease_in_with_timeout_blocking};
+use crate::quickstart::manifest::acquire_lease_in_with_timeout_blocking;
+use crate::quickstart::manifest::{Manifest, acquire_lease_in};
 
 /// Compiled-in 32-byte Ed25519 public key (lowercase hex) corresponding to `RELEASE_SIGNING_KEY`.
-#[cfg(any(target_os = "macos", all(test, unix)))]
 pub(crate) const RELEASE_PUBLIC_KEY_HEX: &str =
     "d4ce8533ca88d963cd0c74096c7a95ba1dbb14b1d06723f75af4b66f58b1f4e7";
 const SCHEMA: u8 = 1;
 const STATE_LIMIT_BYTES: u64 = 32 * 1024;
 const LAST_ERROR_CHARS: usize = 256;
+#[cfg_attr(not(any(target_os = "macos", test)), allow(dead_code))]
+pub(crate) const RESIDENT_CHECK_INTERVAL_SECS: i64 = 6 * 60 * 60;
+pub(crate) const CLI_CHECK_INTERVAL_SECS: i64 = 24 * 60 * 60;
+
+#[derive(Debug, Default, clap::Args)]
+pub struct UpdateArgs {
+    /// Run a non-interactive background update check (used by detached auto-update).
+    #[arg(long, hide = true)]
+    pub(crate) background: bool,
+    /// Refresh installed user-scope agent integrations for this binary and exit.
+    #[arg(long, hide = true, conflicts_with_all = ["background", "complete_swap"])]
+    pub(crate) refresh_only: bool,
+    /// Retry swapping a verified staged release binary after a locked-executable update.
+    #[arg(long, hide = true, conflicts_with_all = ["background", "refresh_only"])]
+    pub(crate) complete_swap: bool,
+}
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct ManualAttention {
@@ -232,18 +247,46 @@ pub(crate) fn clear_codex_hooks_changed_if_verified(config: &Path, observed_at: 
     }
 }
 
-#[cfg(unix)]
+pub(crate) fn home_dir() -> Option<PathBuf> {
+    ["HOME", "USERPROFILE"].into_iter().find_map(|key| {
+        std::env::var_os(key)
+            .filter(|val| !val.is_empty())
+            .map(PathBuf::from)
+            .filter(|path| path.is_absolute())
+    })
+}
+
+pub(crate) fn is_managed_install_exe(home: &Path, exe: &Path) -> bool {
+    let (Ok(canon_dir), Ok(canon_exe)) = (
+        crate::quickstart::binary::bin_dir(home).canonicalize(),
+        exe.canonicalize(),
+    ) else {
+        return false;
+    };
+    canon_exe.parent() == Some(canon_dir.as_path())
+}
+
+pub(crate) fn env_disabled_from(val: Option<&str>) -> bool {
+    val == Some("1")
+}
+
+pub(crate) fn env_disabled() -> bool {
+    env_disabled_from(std::env::var("AGENTSCM_NO_AUTO_UPDATE").ok().as_deref())
+}
+
 fn read_manifest_if_present(config: &Path) -> Result<Option<Manifest>> {
     use std::io::Read;
-    use std::os::unix::fs::OpenOptionsExt;
 
     const MANIFEST_LIMIT: u64 = 256 * 1024;
     let path = config.join("agentscm/quickstart.json");
-    let file = match std::fs::OpenOptions::new()
-        .read(true)
-        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC)
-        .open(&path)
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
     {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC);
+    }
+    let file = match options.open(&path) {
         Ok(file) => file,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         Err(error) => return Err(error.into()),
@@ -368,10 +411,7 @@ pub(crate) fn refresh_integrations() -> Result<bool> {
     if parse_plain_stable_semver(env!("AGENTSCM_INSTALL_VERSION")).is_none() {
         return Ok(false);
     }
-    let Some(home) = std::env::var_os("HOME")
-        .map(PathBuf::from)
-        .filter(|home| home.is_absolute())
-    else {
+    let Some(home) = home_dir() else {
         return Ok(false);
     };
     let config = crate::hub_cli::config_dir()?;
@@ -405,17 +445,177 @@ pub(crate) fn refresh_integrations_settled() -> bool {
     refresh_integrations().is_ok()
 }
 
-#[cfg(any(target_os = "macos", all(test, unix)))]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum BackgroundAction {
+    None,
+    CompleteLockedSwap(PathBuf),
+    UpdateAndRefresh,
+    RefreshOnly,
+}
+
+fn link_points_to_exe(home: &Path, current_exe: &Path) -> bool {
+    let link = crate::quickstart::binary::bin_dir(home).join(crate::quickstart::binary::LINK);
+    match (link.canonicalize(), current_exe.canonicalize()) {
+        (Ok(canon_link), Ok(canon_exe)) => canon_link == canon_exe,
+        _ => false,
+    }
+}
+
+pub(crate) fn pending_locked_swap_executable(
+    home: &Path,
+    state: &State,
+) -> Option<(String, PathBuf)> {
+    if state.last_result.as_deref() != Some("updated_locked") {
+        return None;
+    }
+    let version = state.latest_seen_version.as_ref()?;
+    let target_semver = parse_plain_stable_semver(version)?;
+    if !state.managed_versions.contains(version) {
+        return None;
+    }
+    let expected_sha = state.managed_sha256.get(version)?;
+    if engine::install_link_is_ahead_or_at(home, &target_semver) {
+        return None;
+    }
+    let staged =
+        crate::quickstart::binary::bin_dir(home).join(engine::installed_file_name(version));
+    if !staged
+        .symlink_metadata()
+        .is_ok_and(|meta| meta.file_type().is_file())
+    {
+        return None;
+    }
+    let actual_sha = crate::client_service::executable_hash(&staged).ok()?;
+    (actual_sha == *expected_sha).then(|| (version.clone(), staged))
+}
+
+pub(crate) fn complete_pending_locked_swap_in(home: &Path, config: &Path) -> Result<bool> {
+    let initial = load_state(config)?;
+    if pending_locked_swap_executable(home, &initial).is_none() {
+        return Ok(false);
+    }
+    update_state(config, |state| {
+        let Some((version, _)) = pending_locked_swap_executable(home, state) else {
+            return Ok(false);
+        };
+        let swapped = engine::swap_install_link(
+            &crate::quickstart::binary::bin_dir(home),
+            &engine::installed_file_name(&version),
+        )?;
+        if swapped {
+            state.last_result = Some("updated".into());
+            state.last_error = None;
+        }
+        Ok(swapped)
+    })
+}
+
+pub(crate) fn plan_background_maintenance(
+    home: &Path,
+    config: &Path,
+    current_exe: &Path,
+    current_version: &str,
+    now: i64,
+    env_off: bool,
+    resident_active: bool,
+) -> BackgroundAction {
+    if parse_plain_stable_semver(current_version).is_none()
+        || !is_managed_install_exe(home, current_exe)
+        || resident_active
+    {
+        return BackgroundAction::None;
+    }
+    let state = load_state(config).unwrap_or_default();
+    if !env_off
+        && state.enabled
+        && let Some((_, staged_exe)) = pending_locked_swap_executable(home, &state)
+    {
+        return BackgroundAction::CompleteLockedSwap(staged_exe);
+    }
+    let interval_elapsed = !state
+        .last_checked_at
+        .is_some_and(|last| last <= now && now.saturating_sub(last) < CLI_CHECK_INTERVAL_SECS);
+    let need_update = !env_off && state.enabled && interval_elapsed;
+    let need_refresh = cfg!(unix)
+        && state.refreshed_version.as_deref() != Some(current_version)
+        && link_points_to_exe(home, current_exe);
+    if need_update {
+        BackgroundAction::UpdateAndRefresh
+    } else if need_refresh {
+        BackgroundAction::RefreshOnly
+    } else {
+        BackgroundAction::None
+    }
+}
+
+pub(crate) fn maybe_spawn_background_maintenance() {
+    use std::process::{Command, Stdio};
+
+    let (Some(home), Ok(config), Ok(exe)) = (
+        home_dir(),
+        crate::hub_cli::config_dir(),
+        std::env::current_exe(),
+    ) else {
+        return;
+    };
+    let now = agentscm::hub::store::unix_now();
+    let env_off = env_disabled();
+    let resident_active = cfg!(target_os = "macos") && crate::client_service::is_resident_running();
+    let (spawn_exe, flag) = match plan_background_maintenance(
+        &home,
+        &config,
+        &exe,
+        env!("AGENTSCM_INSTALL_VERSION"),
+        now,
+        env_off,
+        resident_active,
+    ) {
+        BackgroundAction::None => return,
+        BackgroundAction::CompleteLockedSwap(staged_exe) => (staged_exe, "--complete-swap"),
+        BackgroundAction::UpdateAndRefresh => (exe, "--background"),
+        BackgroundAction::RefreshOnly => (exe, "--refresh-only"),
+    };
+    let mut cmd = Command::new(spawn_exe);
+    cmd.args(["--no-telemetry", "update", flag])
+        .env_remove("AGENTSCM_VERIFIED_INSTALL")
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    #[cfg(unix)]
+    std::os::unix::process::CommandExt::process_group(&mut cmd, 0);
+    #[cfg(windows)]
+    std::os::windows::process::CommandExt::creation_flags(&mut cmd, 0x08000000);
+    let _ = cmd.spawn();
+}
+
+pub(crate) fn installed_newer_version_in(
+    home: &Path,
+    running_exe: &Path,
+    running_version: &str,
+) -> Option<String> {
+    if parse_plain_stable_semver(running_version).is_none()
+        || !is_managed_install_exe(home, running_exe)
+    {
+        return None;
+    }
+    let installed = crate::client_service::installed_version_in(home)?;
+    let _ = parse_plain_stable_semver(&installed)?;
+    crate::client_session::is_older_version(running_version, &installed).then_some(installed)
+}
+
 mod engine {
     use std::collections::BTreeSet;
+    use std::fs::{OpenOptions, TryLockError};
     use std::io::Write;
     use std::path::{Path, PathBuf};
     use std::time::Duration;
 
+    use agentscm::lease::Lease;
     use agentscm::{Error, Result};
     use ed25519_dalek::{Signature, VerifyingKey};
     use sha2::{Digest, Sha256};
 
+    #[cfg(unix)]
     use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt};
 
     use super::*;
@@ -424,13 +624,13 @@ mod engine {
 
     pub(super) const RELEASE_BASE_URL: &str = "https://github.com/agentscm/agentscm";
     pub(super) const SIGNATURE_DOMAIN: &[u8] = b"agentscm.release-sha256sums/v1\n";
-    const CHECK_INTERVAL_SECS: i64 = 6 * 60 * 60;
     pub(super) const SUMS_MAX_BYTES: usize = 64 * 1024;
     const SIG_MAX_BYTES: usize = 1024;
     // Matches client_service::executable_hash, which refuses larger binaries at handoff.
     const BINARY_MAX_BYTES: usize = 128 * 1024 * 1024;
     const REQUEST_TIMEOUT: Duration = Duration::from_secs(15);
     const DOWNLOAD_TIMEOUT: Duration = Duration::from_secs(300);
+    const FORCE_CHECK_LEASE_WAIT: Duration = Duration::from_secs(15);
     const RETAIN_MANAGED_COUNT: usize = 2;
     // Bare client identifier only: never include version, OS, architecture, install ID or telemetry.
     const USER_AGENT: &str = "agentscm";
@@ -444,16 +644,31 @@ mod engine {
         pub(crate) allow_http_loopback: bool,
     }
 
+    #[derive(Clone, Copy)]
+    pub(crate) struct CheckOptions<'a> {
+        pub(crate) force: bool,
+        pub(crate) interval_secs: i64,
+        pub(crate) current_exe: Option<&'a Path>,
+        pub(crate) env_disabled: bool,
+    }
+
     #[derive(Debug, PartialEq, Eq)]
     pub(crate) enum CheckOutcome {
         SkippedDevBuild,
+        SkippedUnmanagedInstall,
         Disabled,
         IntervalNotElapsed,
+        CheckInProgress,
         UnsupportedPlatform,
         UpToDate {
             version: String,
         },
         Updated {
+            version: String,
+            executable: PathBuf,
+            sha256: String,
+        },
+        UpdatedLocked {
             version: String,
             executable: PathBuf,
             sha256: String,
@@ -496,30 +711,138 @@ mod engine {
         Ok(key)
     }
 
+    pub(crate) fn release_target_for(os: &str, arch: &str) -> Option<&'static str> {
+        match (os, arch) {
+            ("macos", "aarch64") => Some("aarch64-apple-darwin"),
+            ("macos", "x86_64") => Some("x86_64-apple-darwin"),
+            ("linux", "x86_64") => Some("x86_64-unknown-linux-musl"),
+            ("linux", "aarch64") => Some("aarch64-unknown-linux-musl"),
+            ("windows", "x86_64") => Some("x86_64-pc-windows-msvc"),
+            _ => None,
+        }
+    }
+
     pub(crate) fn release_target() -> Option<&'static str> {
-        #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
-        {
-            Some("aarch64-apple-darwin")
-        }
-        #[cfg(all(target_os = "macos", target_arch = "x86_64"))]
-        {
-            Some("x86_64-apple-darwin")
-        }
-        #[cfg(not(all(
-            target_os = "macos",
-            any(target_arch = "aarch64", target_arch = "x86_64")
-        )))]
-        {
-            None
-        }
+        release_target_for(std::env::consts::OS, std::env::consts::ARCH)
     }
 
     pub(crate) fn asset_name(target: &str) -> String {
-        format!("agentscm-{target}")
+        if target.ends_with("-windows-msvc") {
+            format!("agentscm-{target}.exe")
+        } else {
+            format!("agentscm-{target}")
+        }
     }
 
     pub(crate) fn installed_file_name(version: &str) -> String {
-        format!("agentscm-{version}")
+        format!("agentscm-{version}{}", std::env::consts::EXE_SUFFIX)
+    }
+
+    pub(crate) fn is_locked_exe_error(err: &std::io::Error) -> bool {
+        err.kind() == std::io::ErrorKind::PermissionDenied
+            || matches!(err.raw_os_error(), Some(5 | 32 | 33))
+    }
+
+    pub(crate) fn check_lock_path(config: &Path) -> PathBuf {
+        config.join("agentscm/client-service/update-check.lock")
+    }
+
+    fn try_acquire_check_lease_once(config: &Path) -> Result<Option<Lease>> {
+        let lock = check_lock_path(config);
+        let dir = lock
+            .parent()
+            .ok_or_else(|| invalid("update-check lock has no parent directory"))?;
+        crate::quickstart::private_dir(dir)?;
+        let dir_meta = std::fs::symlink_metadata(dir)?;
+        if !dir_meta.is_dir() || dir_meta.file_type().is_symlink() {
+            return Err(invalid(
+                "update-check lock directory is not a regular directory",
+            ));
+        }
+        if let Ok(metadata) = lock.symlink_metadata()
+            && (!metadata.is_file() || metadata.file_type().is_symlink())
+        {
+            return Err(invalid(format!(
+                "{} is not a regular update-check lock file; refusing to follow it",
+                lock.display()
+            )));
+        }
+        let mut options = OpenOptions::new();
+        options.read(true).write(true).create(true).truncate(false);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600).custom_flags(libc::O_NOFOLLOW);
+        }
+        let file = options.open(&lock).map_err(|error| {
+            invalid(format!(
+                "cannot open update-check lock {}: {error}",
+                lock.display()
+            ))
+        })?;
+        let metadata = file.metadata()?;
+        if !metadata.is_file() || metadata.file_type().is_symlink() {
+            return Err(invalid(format!(
+                "{} is not a regular update-check lock file",
+                lock.display()
+            )));
+        }
+        #[cfg(unix)]
+        {
+            file.set_permissions(std::fs::Permissions::from_mode(0o600))
+                .map_err(|error| {
+                    invalid(format!(
+                        "cannot make update-check lock {} private: {error}",
+                        lock.display()
+                    ))
+                })?;
+        }
+        match Lease::try_exclusive(file) {
+            Ok(lease) => Ok(Some(lease)),
+            Err(TryLockError::WouldBlock) => Ok(None),
+            Err(TryLockError::Error(error)) => {
+                Err(invalid(format!("cannot lock {}: {error}", lock.display())))
+            }
+        }
+    }
+
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) fn try_acquire_check_lease(
+        config: &Path,
+        wait: Option<Duration>,
+    ) -> Result<Option<Lease>> {
+        let deadline = wait.map(|d| std::time::Instant::now() + d);
+        loop {
+            if let Some(lease) = try_acquire_check_lease_once(config)? {
+                return Ok(Some(lease));
+            }
+            let Some(deadline) = deadline else {
+                return Ok(None);
+            };
+            if std::time::Instant::now() >= deadline {
+                return Ok(None);
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    }
+
+    async fn try_acquire_check_lease_async(
+        config: &Path,
+        wait: Option<Duration>,
+    ) -> Result<Option<Lease>> {
+        let deadline = wait.map(|d| tokio::time::Instant::now() + d);
+        loop {
+            if let Some(lease) = try_acquire_check_lease_once(config)? {
+                return Ok(Some(lease));
+            }
+            let Some(deadline) = deadline else {
+                return Ok(None);
+            };
+            if tokio::time::Instant::now() >= deadline {
+                return Ok(None);
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
     }
 
     pub(crate) fn verify_sha256sums_signature(
@@ -700,11 +1023,13 @@ mod engine {
         if agentscm::store::hex_encode(&hasher.finalize()) != expected_sha256 {
             return Err(invalid("downloaded release binary SHA-256 mismatch"));
         }
+        #[cfg(unix)]
         file.as_file()
             .set_permissions(std::fs::Permissions::from_mode(0o755))?;
         Ok(file)
     }
 
+    #[cfg(unix)]
     pub(super) fn ensure_bin_dir(dir: &Path) -> Result<()> {
         if !dir.try_exists()? {
             std::fs::DirBuilder::new()
@@ -726,45 +1051,284 @@ mod engine {
         Ok(())
     }
 
+    #[cfg(not(unix))]
+    pub(super) fn ensure_bin_dir(dir: &Path) -> Result<()> {
+        std::fs::create_dir_all(dir)?;
+        let metadata = std::fs::symlink_metadata(dir)?;
+        if !metadata.is_dir() || metadata.file_type().is_symlink() {
+            return Err(invalid("install bin directory is not a regular directory"));
+        }
+        Ok(())
+    }
+
+    fn check_link_threshold(
+        home: &Path,
+        latest_semver: &semver::Version,
+        include_equal: bool,
+    ) -> Result<bool> {
+        let exceeds = |version: &str| {
+            parse_plain_stable_semver(version).is_none_or(|linked| {
+                if include_equal {
+                    linked >= *latest_semver
+                } else {
+                    linked > *latest_semver
+                }
+            })
+        };
+        #[cfg(unix)]
+        {
+            let bin_dir = binary::bin_dir(home);
+            let link = bin_dir.join(binary::LINK);
+            match std::fs::symlink_metadata(&link) {
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+                Err(e) => return Err(e.into()),
+                Ok(meta) if !meta.file_type().is_symlink() => {
+                    return Err(invalid(format!(
+                        "{} exists and is not a symlink; refusing to replace",
+                        link.display()
+                    )));
+                }
+                Ok(_) => {}
+            }
+            let Ok(target) = std::fs::read_link(&link) else {
+                return Ok(true);
+            };
+            let stays_in_bin_dir = if target.is_absolute() {
+                target.parent() == Some(bin_dir.as_path())
+            } else {
+                target.components().count() == 1
+                    && matches!(
+                        target.components().next(),
+                        Some(std::path::Component::Normal(_))
+                    )
+            };
+            if !stays_in_bin_dir {
+                return Ok(true);
+            }
+            let Some(version) = crate::client_service::version_from_binary_name(&target) else {
+                return Ok(true);
+            };
+            Ok(exceeds(&version))
+        }
+        #[cfg(not(unix))]
+        {
+            install_copy_threshold_in(
+                &binary::bin_dir(home),
+                binary::LINK,
+                latest_semver,
+                include_equal,
+            )
+        }
+    }
+
+    #[cfg(any(not(unix), test))]
+    pub(crate) fn install_copy_is_ahead_in(
+        bin_dir: &Path,
+        link_name: &str,
+        latest_semver: &semver::Version,
+    ) -> Result<bool> {
+        install_copy_threshold_in(bin_dir, link_name, latest_semver, false)
+    }
+
+    #[cfg(any(not(unix), test))]
+    fn install_copy_threshold_in(
+        bin_dir: &Path,
+        link_name: &str,
+        latest_semver: &semver::Version,
+        include_equal: bool,
+    ) -> Result<bool> {
+        let exceeds = |version: &str| {
+            parse_plain_stable_semver(version).is_none_or(|linked| {
+                if include_equal {
+                    linked >= *latest_semver
+                } else {
+                    linked > *latest_semver
+                }
+            })
+        };
+        let link = bin_dir.join(link_name);
+        let meta = match std::fs::symlink_metadata(&link) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+            Err(e) => return Err(e.into()),
+            Ok(meta) => meta,
+        };
+        if meta.is_dir() {
+            return Err(invalid(format!(
+                "{} exists and is a directory; refusing to replace",
+                link.display()
+            )));
+        }
+        if meta.file_type().is_symlink() {
+            let Ok(target) = std::fs::read_link(&link) else {
+                return Ok(true);
+            };
+            let stays_in_bin_dir = if target.is_absolute() {
+                target.parent() == Some(bin_dir)
+            } else {
+                target.components().count() == 1
+                    && matches!(
+                        target.components().next(),
+                        Some(std::path::Component::Normal(_))
+                    )
+            };
+            if !stays_in_bin_dir {
+                return Ok(true);
+            }
+            let Some(raw) = crate::client_service::version_from_binary_name(&target) else {
+                return Ok(true);
+            };
+            let version = if link_name.ends_with(".exe") {
+                raw.strip_suffix(".exe")
+                    .filter(|trimmed| !trimmed.is_empty())
+                    .unwrap_or(&raw)
+                    .to_owned()
+            } else {
+                raw
+            };
+            return Ok(exceeds(&version));
+        }
+        if !meta.file_type().is_file() {
+            return Err(invalid(format!(
+                "{} exists and is not a regular file; refusing to replace",
+                link.display()
+            )));
+        }
+        let Some(version) = crate::client_service::installed_copy_version_in(bin_dir, link_name)
+        else {
+            return Ok(true);
+        };
+        Ok(exceeds(&version))
+    }
+
     pub(crate) fn install_link_is_ahead(
         home: &Path,
         latest_semver: &semver::Version,
     ) -> Result<bool> {
-        let bin_dir = binary::bin_dir(home);
-        let link = bin_dir.join(binary::LINK);
-        match std::fs::symlink_metadata(&link) {
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
-            Err(e) => return Err(e.into()),
-            Ok(meta) if !meta.file_type().is_symlink() => {
-                return Err(invalid(format!(
-                    "{} exists and is not a symlink; refusing to replace",
-                    link.display()
-                )));
-            }
-            Ok(_) => {}
-        }
-        let Ok(target) = std::fs::read_link(&link) else {
-            return Ok(true);
-        };
-        let stays_in_bin_dir = if target.is_absolute() {
-            target.parent() == Some(bin_dir.as_path())
-        } else {
-            target.components().count() == 1
-                && matches!(
-                    target.components().next(),
-                    Some(std::path::Component::Normal(_))
-                )
-        };
-        if !stays_in_bin_dir {
-            return Ok(true);
-        }
-        let Some(version) = crate::client_service::version_from_binary_name(&target) else {
-            return Ok(true);
-        };
-        Ok(parse_plain_stable_semver(&version).is_none_or(|linked| linked > *latest_semver))
+        check_link_threshold(home, latest_semver, false)
     }
 
-    fn swap_install_link(dir: &Path, versioned_name: &str) -> Result<()> {
+    pub(super) fn install_link_is_ahead_or_at(
+        home: &Path,
+        target_semver: &semver::Version,
+    ) -> bool {
+        check_link_threshold(home, target_semver, true).unwrap_or(true)
+    }
+
+    #[cfg(any(not(unix), test))]
+    pub(crate) fn swap_install_copy_in(
+        dir: &Path,
+        link_name: &str,
+        versioned_name: &str,
+    ) -> Result<bool> {
+        swap_install_copy_with(dir, link_name, versioned_name, |from, to| {
+            std::fs::rename(from, to)
+        })
+    }
+
+    #[cfg(any(not(unix), test))]
+    pub(crate) fn swap_install_copy_with(
+        dir: &Path,
+        link_name: &str,
+        versioned_name: &str,
+        mut rename_fn: impl FnMut(&Path, &Path) -> std::io::Result<()>,
+    ) -> Result<bool> {
+        let link = dir.join(link_name);
+        let versioned = dir.join(versioned_name);
+        if link
+            .symlink_metadata()
+            .is_ok_and(|meta| meta.file_type().is_dir())
+        {
+            return Err(invalid(format!(
+                "{} exists and is a directory; refusing to replace",
+                link.display()
+            )));
+        }
+        if binary::same_contents(&link, &versioned) {
+            return Ok(true);
+        }
+        let mut temp = tempfile::NamedTempFile::new_in(dir)?;
+        let mut src = std::fs::File::open(&versioned)?;
+        std::io::copy(&mut src, temp.as_file_mut())?;
+        temp.as_file().sync_all()?;
+        #[cfg(unix)]
+        temp.as_file()
+            .set_permissions(std::fs::Permissions::from_mode(0o755))?;
+        let temp_path = temp.into_temp_path();
+        let sync_dir_if_unix = || -> Result<()> {
+            #[cfg(unix)]
+            std::fs::File::open(dir)?.sync_all()?;
+            Ok(())
+        };
+        let warn_locked = || {
+            eprintln!(
+                "agentscm: could not replace {} (in use?); it keeps the previous version",
+                link.display()
+            );
+        };
+        match rename_fn(&temp_path, &link) {
+            Ok(()) => {
+                let _ = temp_path.keep();
+                sync_dir_if_unix()?;
+                Ok(true)
+            }
+            Err(err) if is_locked_exe_error(&err) && link.exists() => {
+                let primary_aside = dir.join(previous_aside_name());
+                let primary_busy = matches!(
+                    std::fs::remove_file(&primary_aside),
+                    Err(ref remove_err) if remove_err.kind() != std::io::ErrorKind::NotFound
+                ) || primary_aside.symlink_metadata().is_ok();
+                let unique_aside = next_unique_aside_path(dir);
+                let aside = if primary_busy {
+                    match rename_fn(&link, &unique_aside) {
+                        Ok(()) => Some(unique_aside),
+                        Err(aside_err) if is_locked_exe_error(&aside_err) => None,
+                        Err(aside_err) => return Err(aside_err.into()),
+                    }
+                } else {
+                    match rename_fn(&link, &primary_aside) {
+                        Ok(()) => Some(primary_aside),
+                        Err(aside_err) if is_locked_exe_error(&aside_err) => {
+                            match rename_fn(&link, &unique_aside) {
+                                Ok(()) => Some(unique_aside),
+                                Err(unique_err) if is_locked_exe_error(&unique_err) => None,
+                                Err(unique_err) => return Err(unique_err.into()),
+                            }
+                        }
+                        Err(aside_err) => return Err(aside_err.into()),
+                    }
+                };
+                let Some(aside) = aside else {
+                    warn_locked();
+                    return Ok(false);
+                };
+                match rename_fn(&temp_path, &link) {
+                    Ok(()) => {
+                        let _ = temp_path.keep();
+                        let _ = std::fs::remove_file(&aside);
+                        sync_dir_if_unix()?;
+                        Ok(true)
+                    }
+                    Err(err2) => {
+                        let _ = rename_fn(&aside, &link);
+                        if is_locked_exe_error(&err2) {
+                            warn_locked();
+                            Ok(false)
+                        } else {
+                            Err(err2.into())
+                        }
+                    }
+                }
+            }
+            Err(err) if is_locked_exe_error(&err) => {
+                warn_locked();
+                Ok(false)
+            }
+            Err(err) => Err(err.into()),
+        }
+    }
+
+    #[cfg(unix)]
+    pub(super) fn swap_install_link(dir: &Path, versioned_name: &str) -> Result<bool> {
         let link = dir.join(binary::LINK);
         if link
             .symlink_metadata()
@@ -776,14 +1340,19 @@ mod engine {
             )));
         }
         if std::fs::read_link(&link).ok().as_deref() == Some(Path::new(versioned_name)) {
-            return Ok(());
+            return Ok(true);
         }
         tempfile::Builder::new()
             .make_in(dir, |temp| std::os::unix::fs::symlink(versioned_name, temp))?
             .persist(&link)
             .map_err(|error| error.error)?;
         std::fs::File::open(dir)?.sync_all()?;
-        Ok(())
+        Ok(true)
+    }
+
+    #[cfg(not(unix))]
+    pub(super) fn swap_install_link(dir: &Path, versioned_name: &str) -> Result<bool> {
+        swap_install_copy_in(dir, binary::LINK, versioned_name)
     }
 
     fn record_check(state: &mut State, now: i64, result: &str, error: Option<&str>) {
@@ -799,6 +1368,34 @@ mod engine {
         }
     }
 
+    pub(crate) fn previous_aside_name() -> String {
+        format!("agentscm-previous{}.old", std::env::consts::EXE_SUFFIX)
+    }
+
+    #[cfg(any(not(unix), test))]
+    fn unique_previous_aside_name(attempt: u32) -> String {
+        format!(
+            "agentscm-previous-{}-{attempt}{}.old",
+            std::process::id(),
+            std::env::consts::EXE_SUFFIX
+        )
+    }
+
+    #[cfg(any(not(unix), test))]
+    fn next_unique_aside_path(dir: &Path) -> PathBuf {
+        for attempt in 0..16u32 {
+            let candidate = dir.join(unique_previous_aside_name(attempt));
+            if candidate.symlink_metadata().is_err() {
+                return candidate;
+            }
+        }
+        dir.join(unique_previous_aside_name(16))
+    }
+
+    pub(crate) fn is_previous_aside_name(name: &str) -> bool {
+        name.starts_with("agentscm-previous") && name.ends_with(".old")
+    }
+
     fn collect_protected_paths(
         home: &Path,
         config: &Path,
@@ -811,11 +1408,19 @@ mod engine {
         if let Ok(exe) = std::env::current_exe() {
             add_protected(&mut protected, &exe);
         }
-        let link = binary::bin_dir(home).join(binary::LINK);
+        let bin_dir = binary::bin_dir(home);
+        let link = bin_dir.join(binary::LINK);
         add_protected(&mut protected, &link);
         if let Ok(target) = std::fs::read_link(&link) {
-            add_protected(&mut protected, &binary::bin_dir(home).join(target));
+            add_protected(&mut protected, &bin_dir.join(target));
         }
+        if let Some(installed_ver) = crate::client_service::installed_version_in(home) {
+            add_protected(
+                &mut protected,
+                &bin_dir.join(installed_file_name(&installed_ver)),
+            );
+        }
+        add_protected(&mut protected, &bin_dir.join(previous_aside_name()));
         if let Some(manifest) = read_manifest_if_present(config)?
             && let Some(native_hub) = manifest.native_hub
         {
@@ -854,13 +1459,33 @@ mod engine {
             return Ok(Vec::new());
         }
         let _lease = acquire_lease_in(config)?;
+        let Ok(canon_dir) = binary::bin_dir(home).canonicalize() else {
+            return Ok(Vec::new());
+        };
+        let current_canon = std::env::current_exe()
+            .ok()
+            .and_then(|exe| exe.canonicalize().ok());
+        if let Ok(entries) = std::fs::read_dir(&canon_dir) {
+            for entry in entries.flatten() {
+                let path = entry.path();
+                let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+                    continue;
+                };
+                if is_previous_aside_name(name)
+                    && path
+                        .symlink_metadata()
+                        .is_ok_and(|meta| meta.file_type().is_file())
+                    && !extra_protected.contains(&path)
+                    && current_canon.as_ref() != path.canonicalize().ok().as_ref()
+                {
+                    let _ = std::fs::remove_file(&path);
+                }
+            }
+        }
         let mut state = load_state(config)?;
         if state.managed_versions.is_empty() {
             return Ok(Vec::new());
         }
-        let Ok(canon_dir) = binary::bin_dir(home).canonicalize() else {
-            return Ok(Vec::new());
-        };
         let mut protected = collect_protected_paths(home, config, extra_protected)?;
         let Some(live_paths) = live_proxies(home) else {
             return Err(invalid("process table is unavailable; skipping prune"));
@@ -903,6 +1528,7 @@ mod engine {
             match std::fs::remove_file(&candidate) {
                 Ok(()) => removed_versions.push(version),
                 Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                Err(error) if is_locked_exe_error(&error) => kept_versions.push(version),
                 Err(error) => return Err(error.into()),
             }
         }
@@ -919,6 +1545,7 @@ mod engine {
         Ok(removed_versions)
     }
 
+    #[cfg(test)]
     pub(crate) async fn check_and_install_with(
         home: &Path,
         config: &Path,
@@ -927,28 +1554,92 @@ mod engine {
         extra_protected: &BTreeSet<PathBuf>,
         pending_exists: bool,
     ) -> Result<CheckOutcome> {
+        check_and_install_with_options(
+            home,
+            config,
+            source,
+            now,
+            extra_protected,
+            pending_exists,
+            CheckOptions {
+                force: false,
+                interval_secs: RESIDENT_CHECK_INTERVAL_SECS,
+                current_exe: None,
+                env_disabled: false,
+            },
+        )
+        .await
+    }
+
+    pub(crate) async fn check_and_install_with_options(
+        home: &Path,
+        config: &Path,
+        source: &Source<'_>,
+        now: i64,
+        extra_protected: &BTreeSet<PathBuf>,
+        pending_exists: bool,
+        opts: CheckOptions<'_>,
+    ) -> Result<CheckOutcome> {
         let Some(current_semver) = parse_plain_stable_semver(source.current_version) else {
             return Ok(CheckOutcome::SkippedDevBuild);
         };
+        if let Some(exe) = opts.current_exe
+            && !is_managed_install_exe(home, exe)
+        {
+            return Ok(CheckOutcome::SkippedUnmanagedInstall);
+        }
         let Some(target) = source.target else {
             return Ok(CheckOutcome::UnsupportedPlatform);
         };
-        let initial = load_state(config)?;
-        if !initial.enabled {
-            return Ok(CheckOutcome::Disabled);
+        if !opts.force {
+            if opts.env_disabled {
+                return Ok(CheckOutcome::Disabled);
+            }
+            let initial = load_state(config)?;
+            if !initial.enabled {
+                return Ok(CheckOutcome::Disabled);
+            }
+            if initial
+                .last_checked_at
+                .is_some_and(|last| last <= now && now.saturating_sub(last) < opts.interval_secs)
+            {
+                return Ok(CheckOutcome::IntervalNotElapsed);
+            }
         }
-        if initial
-            .last_checked_at
-            .is_some_and(|last| last <= now && now.saturating_sub(last) < CHECK_INTERVAL_SECS)
-        {
-            return Ok(CheckOutcome::IntervalNotElapsed);
+        let lease_wait = opts.force.then_some(FORCE_CHECK_LEASE_WAIT);
+        let Some(_check_lease) = try_acquire_check_lease_async(config, lease_wait).await? else {
+            return if opts.force {
+                Err(invalid(
+                    "another agentscm update check is already running; wait for it to finish, then retry",
+                ))
+            } else {
+                Ok(CheckOutcome::CheckInProgress)
+            };
+        };
+        if !opts.force {
+            let state = load_state(config)?;
+            if !state.enabled {
+                return Ok(CheckOutcome::Disabled);
+            }
+            if state
+                .last_checked_at
+                .is_some_and(|last| last <= now && now.saturating_sub(last) < opts.interval_secs)
+            {
+                return Ok(CheckOutcome::IntervalNotElapsed);
+            }
         }
+
+        enum InstallStep {
+            LinkAhead,
+            Installed { swapped: bool },
+        }
+
         let outcome: Result<CheckOutcome> = async {
             let meta_client = http_client(REQUEST_TIMEOUT, source.allow_http_loopback)?;
             let latest_version = fetch_latest_stable_version(&meta_client, source.base_url).await?;
             let latest_semver = parse_plain_stable_semver(&latest_version)
                 .ok_or_else(|| invalid("latest version is not plain stable SemVer"))?;
-            // The install link can lead the resident (install without handoff, rolled-back
+            // The install link can lead the caller (install without handoff, rolled-back
             // handoff, a hand-linked dev build). Never move it backwards or off a non-stable build.
             let link_ahead = install_link_is_ahead(home, &latest_semver)?;
             if latest_semver <= current_semver || link_ahead {
@@ -1013,42 +1704,70 @@ mod engine {
                 let url = format!("{tag_base}/{asset}");
                 Some(download_to_temp_verified(&client, &url, &bin_dir, &expected_sha256).await?)
             };
-            let installed = update_state(config, |state| {
-                if !state.enabled {
+            let step = update_state(config, |state| {
+                if !opts.force && !state.enabled {
                     return Err(invalid("auto-update disabled while installing"));
                 }
                 if install_link_is_ahead(home, &latest_semver)? {
                     record_check(state, now, "link_ahead", None);
                     state.latest_seen_version = Some(latest_version.clone());
-                    return Ok(false);
+                    return Ok(InstallStep::LinkAhead);
                 }
                 if let Some(staged) = staged {
-                    staged
-                        .persist_noclobber(&versioned)
-                        .map_err(|error| error.error)?;
-                    if !state.managed_versions.contains(&latest_version) {
-                        state.managed_versions.push(latest_version.clone());
+                    if versioned.symlink_metadata().is_ok() {
+                        if crate::client_service::executable_hash(&versioned)? != expected_sha256 {
+                            return Err(invalid(format!(
+                                "{} already exists with a different checksum; refusing to overwrite",
+                                versioned.display()
+                            )));
+                        }
+                    } else {
+                        staged
+                            .persist_noclobber(&versioned)
+                            .map_err(|error| error.error)?;
+                        if !state.managed_versions.contains(&latest_version) {
+                            state.managed_versions.push(latest_version.clone());
+                        }
+                        state
+                            .managed_sha256
+                            .insert(latest_version.clone(), expected_sha256.clone());
                     }
-                    state
-                        .managed_sha256
-                        .insert(latest_version.clone(), expected_sha256.clone());
+                } else if crate::client_service::executable_hash(&versioned)? != expected_sha256 {
+                    return Err(invalid(format!(
+                        "{} already exists with a different checksum; refusing to overwrite",
+                        versioned.display()
+                    )));
                 }
-                swap_install_link(&bin_dir, &name)?;
-                record_check(state, now, "updated", None);
+                let swapped = swap_install_link(&bin_dir, &name)?;
+                record_check(
+                    state,
+                    now,
+                    if swapped { "updated" } else { "updated_locked" },
+                    None,
+                );
                 state.latest_seen_version = Some(latest_version.clone());
-                Ok(true)
+                Ok(InstallStep::Installed { swapped })
             })?;
-            if !installed {
+            let InstallStep::Installed { swapped } = step else {
                 return Ok(CheckOutcome::UpToDate {
                     version: latest_version,
                 });
-            }
+            };
             let _ = prune_managed_binaries_with(home, config, extra_protected, pending_exists);
-            Ok(CheckOutcome::Updated {
-                version: latest_version,
-                executable: versioned.canonicalize()?,
-                sha256: expected_sha256,
-            })
+            let executable = versioned.canonicalize()?;
+            if swapped {
+                Ok(CheckOutcome::Updated {
+                    version: latest_version,
+                    executable,
+                    sha256: expected_sha256,
+                })
+            } else {
+                Ok(CheckOutcome::UpdatedLocked {
+                    version: latest_version,
+                    executable,
+                    sha256: expected_sha256,
+                })
+            }
         }
         .await;
         if let Err(error) = &outcome {
@@ -1079,12 +1798,8 @@ mod engine {
     }
 }
 
-#[cfg(target_os = "macos")]
 pub(crate) fn try_prune_when_settled() -> bool {
-    let Some(home) = std::env::var_os("HOME")
-        .map(PathBuf::from)
-        .filter(|home| home.is_absolute())
-    else {
+    let Some(home) = home_dir() else {
         return true;
     };
     let Ok((protected, pending_exists)) = crate::client_service::resident_protection() else {
@@ -1109,23 +1824,18 @@ pub(crate) fn try_prune_when_settled() -> bool {
     }
 }
 
-#[cfg(not(target_os = "macos"))]
-pub(crate) fn try_prune_when_settled() -> bool {
-    true
-}
-
 #[cfg(target_os = "macos")]
 pub(crate) async fn maybe_check_and_update() {
+    if env_disabled() {
+        return;
+    }
     let Ok(source) = engine::production_source() else {
         return;
     };
     if parse_plain_stable_semver(source.current_version).is_none() {
         return;
     }
-    let Some(home) = std::env::var_os("HOME")
-        .map(PathBuf::from)
-        .filter(|home| home.is_absolute())
-    else {
+    let Some(home) = home_dir() else {
         return;
     };
     let Ok(config) = crate::hub_cli::config_dir() else {
@@ -1134,15 +1844,23 @@ pub(crate) async fn maybe_check_and_update() {
     let Ok((protected, pending_exists)) = crate::client_service::resident_protection() else {
         return;
     };
+    let current_exe = std::env::current_exe().ok();
+    let opts = engine::CheckOptions {
+        force: false,
+        interval_secs: RESIDENT_CHECK_INTERVAL_SECS,
+        current_exe: current_exe.as_deref(),
+        env_disabled: false,
+    };
     if let Ok(engine::CheckOutcome::Updated {
         executable, sha256, ..
-    }) = engine::check_and_install_with(
+    }) = engine::check_and_install_with_options(
         &home,
         &config,
         &source,
         agentscm::hub::store::unix_now(),
         &protected,
         pending_exists,
+        opts,
     )
     .await
     {
@@ -1156,6 +1874,312 @@ pub(crate) async fn maybe_check_and_update() {
 #[cfg(not(target_os = "macos"))]
 pub(crate) async fn maybe_check_and_update() {}
 
+fn update_summary(
+    status: &str,
+    previous_version: &str,
+    version: &str,
+    link_swapped: bool,
+    integrations_refreshed: bool,
+    resident_handoff_scheduled: bool,
+) -> serde_json::Value {
+    serde_json::json!({
+        "ok": true,
+        "status": status,
+        "previous_version": previous_version,
+        "version": version,
+        "link_swapped": link_swapped,
+        "integrations_refreshed": integrations_refreshed,
+        "resident_handoff_scheduled": resident_handoff_scheduled,
+    })
+}
+
+pub(crate) async fn run_update(force: bool) -> Result<serde_json::Value> {
+    let current = env!("AGENTSCM_INSTALL_VERSION");
+    if parse_plain_stable_semver(current).is_none() {
+        if force {
+            return Err(invalid(
+                "this build is not a stable release build (development and commit builds do not self-update)",
+            ));
+        }
+        return Ok(update_summary(
+            "skipped_dev_build",
+            current,
+            current,
+            false,
+            false,
+            false,
+        ));
+    }
+    let Some(home) = home_dir() else {
+        if force {
+            return Err(invalid(
+                "this agentscm executable is not installed under ~/.agentscm/bin; update it via the package manager or installer you used",
+            ));
+        }
+        return Ok(update_summary(
+            "skipped_unmanaged_install",
+            current,
+            current,
+            false,
+            false,
+            false,
+        ));
+    };
+    let exe = match std::env::current_exe() {
+        Ok(exe) => exe,
+        Err(_) if force => {
+            return Err(invalid(
+                "this agentscm executable is not installed under ~/.agentscm/bin; update it via the package manager or installer you used",
+            ));
+        }
+        Err(_) => {
+            return Ok(update_summary(
+                "skipped_unmanaged_install",
+                current,
+                current,
+                false,
+                false,
+                false,
+            ));
+        }
+    };
+    if !is_managed_install_exe(&home, &exe) {
+        if force {
+            return Err(invalid(
+                "this agentscm executable is not installed under ~/.agentscm/bin; update it via the package manager or installer you used",
+            ));
+        }
+        return Ok(update_summary(
+            "skipped_unmanaged_install",
+            current,
+            current,
+            false,
+            false,
+            false,
+        ));
+    }
+    if engine::release_target().is_none() {
+        if force {
+            return Err(invalid("auto-update is not supported on this platform"));
+        }
+        return Ok(update_summary(
+            "unsupported_platform",
+            current,
+            current,
+            false,
+            false,
+            false,
+        ));
+    }
+    let config = crate::hub_cli::config_dir()?;
+    let (protected, pending_exists) = crate::client_service::resident_protection()?;
+    let source = engine::production_source()?;
+    let opts = engine::CheckOptions {
+        force,
+        interval_secs: CLI_CHECK_INTERVAL_SECS,
+        current_exe: Some(&exe),
+        env_disabled: if force { false } else { env_disabled() },
+    };
+    let outcome = engine::check_and_install_with_options(
+        &home,
+        &config,
+        &source,
+        agentscm::hub::store::unix_now(),
+        &protected,
+        pending_exists,
+        opts,
+    )
+    .await?;
+
+    match outcome {
+        engine::CheckOutcome::Updated {
+            version,
+            executable,
+            sha256,
+        } => {
+            #[cfg(unix)]
+            let refreshed = {
+                let before_refreshed = load_state(&config).ok().and_then(|s| s.refreshed_version);
+                let exe_for_refresh = executable.clone();
+                let config_for_refresh = config.clone();
+                let ver_for_refresh = version.clone();
+                tokio::task::spawn_blocking(move || {
+                    let mut cmd = std::process::Command::new(&exe_for_refresh);
+                    cmd.args(["--no-telemetry", "update", "--refresh-only"])
+                        .env_remove("AGENTSCM_VERIFIED_INSTALL");
+                    let ok = crate::quickstart::process::run(
+                        &mut cmd,
+                        std::time::Duration::from_secs(60),
+                    )
+                    .is_ok_and(|out| out.success && !out.timed_out);
+                    ok && before_refreshed.as_deref() != Some(ver_for_refresh.as_str())
+                        && load_state(&config_for_refresh)
+                            .ok()
+                            .and_then(|s| s.refreshed_version)
+                            .as_deref()
+                            == Some(ver_for_refresh.as_str())
+                })
+                .await
+                .unwrap_or(false)
+            };
+            #[cfg(not(unix))]
+            let refreshed = false;
+
+            let handoff = match crate::client_service::schedule_self_handoff(&executable, &sha256) {
+                Ok(scheduled) => scheduled,
+                Err(err) => {
+                    engine::record_result_in(&config, "handoff_failed", Some(&err.to_string()));
+                    return Err(err);
+                }
+            };
+            Ok(update_summary(
+                "updated", current, &version, true, refreshed, handoff,
+            ))
+        }
+        engine::CheckOutcome::UpdatedLocked { version, .. } => Ok(update_summary(
+            "updated_locked",
+            current,
+            &version,
+            false,
+            false,
+            false,
+        )),
+        engine::CheckOutcome::UpToDate { version } => {
+            #[cfg(unix)]
+            let refreshed = matches!(
+                tokio::task::spawn_blocking(refresh_integrations).await,
+                Ok(Ok(true))
+            );
+            #[cfg(not(unix))]
+            let refreshed = false;
+
+            #[cfg(target_os = "macos")]
+            let handoff = if crate::client_service::is_resident_running()
+                && let Ok(svc_status) = crate::client_service::status()
+                && svc_status.running
+                && let (Some(installed_ver), Some(running_ver)) = (
+                    crate::client_service::installed_version_in(&home),
+                    svc_status.running_version,
+                )
+                && installed_ver != running_ver
+                && parse_plain_stable_semver(&installed_ver).is_some_and(|inst_sv| {
+                    semver::Version::parse(&running_ver)
+                        .ok()
+                        .is_none_or(|run_sv| inst_sv >= run_sv)
+                }) {
+                let candidate = crate::quickstart::binary::bin_dir(&home)
+                    .join(engine::installed_file_name(&installed_ver));
+                if candidate
+                    .symlink_metadata()
+                    .is_ok_and(|meta| meta.file_type().is_file())
+                    && let Ok(actual_sha) = crate::client_service::executable_hash(&candidate)
+                {
+                    let state = load_state(&config).unwrap_or_default();
+                    let hash_matches = state
+                        .managed_sha256
+                        .get(&installed_ver)
+                        .is_none_or(|expected| expected == &actual_sha);
+                    if hash_matches {
+                        match crate::client_service::schedule_self_handoff(&candidate, &actual_sha)
+                        {
+                            Ok(scheduled) => scheduled,
+                            Err(err) => {
+                                engine::record_result_in(
+                                    &config,
+                                    "handoff_failed",
+                                    Some(&err.to_string()),
+                                );
+                                return Err(err);
+                            }
+                        }
+                    } else {
+                        false
+                    }
+                } else {
+                    false
+                }
+            } else {
+                false
+            };
+            #[cfg(not(target_os = "macos"))]
+            let handoff = false;
+
+            Ok(update_summary(
+                "up_to_date",
+                current,
+                &version,
+                false,
+                refreshed,
+                handoff,
+            ))
+        }
+        other => {
+            let status = match other {
+                engine::CheckOutcome::SkippedDevBuild => "skipped_dev_build",
+                engine::CheckOutcome::SkippedUnmanagedInstall => "skipped_unmanaged_install",
+                engine::CheckOutcome::Disabled => "disabled",
+                engine::CheckOutcome::IntervalNotElapsed => "interval_not_elapsed",
+                engine::CheckOutcome::CheckInProgress => "check_in_progress",
+                engine::CheckOutcome::UnsupportedPlatform => "unsupported_platform",
+                engine::CheckOutcome::Updated { .. }
+                | engine::CheckOutcome::UpdatedLocked { .. }
+                | engine::CheckOutcome::UpToDate { .. } => unreachable!(),
+            };
+            Ok(update_summary(
+                status, current, current, false, false, false,
+            ))
+        }
+    }
+}
+
+pub(crate) async fn run_cli(args: UpdateArgs) -> Result<()> {
+    if args.refresh_only {
+        let _ = tokio::task::spawn_blocking(refresh_integrations).await;
+        return Ok(());
+    }
+    if args.complete_swap {
+        let resident_active =
+            cfg!(target_os = "macos") && crate::client_service::is_resident_running();
+        if !env_disabled() && !resident_active {
+            if let (Some(home), Ok(config)) = (home_dir(), crate::hub_cli::config_dir())
+                && matches!(complete_pending_locked_swap_in(&home, &config), Ok(true))
+            {
+                let _ = try_prune_when_settled();
+                #[cfg(unix)]
+                {
+                    let _ = tokio::task::spawn_blocking(refresh_integrations).await;
+                }
+            }
+            let _ = run_update(false).await;
+        }
+        return Ok(());
+    }
+    if args.background {
+        #[cfg(unix)]
+        {
+            let _ = tokio::task::spawn_blocking(refresh_integrations).await;
+        }
+        let resident_active =
+            cfg!(target_os = "macos") && crate::client_service::is_resident_running();
+        if !env_disabled() && !resident_active {
+            if let (Some(home), Ok(config)) = (home_dir(), crate::hub_cli::config_dir())
+                && matches!(complete_pending_locked_swap_in(&home, &config), Ok(true))
+            {
+                let _ = try_prune_when_settled();
+            }
+            let _ = run_update(false).await;
+        }
+        return Ok(());
+    }
+    let out = run_update(true).await?;
+    println!("{out}");
+    Ok(())
+}
+
 #[cfg(all(test, unix))]
 #[path = "client_update_test.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "client_update_cross_os_test.rs"]
+mod cross_os_tests;

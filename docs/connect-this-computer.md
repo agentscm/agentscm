@@ -103,25 +103,29 @@ agent session remains a resume/recovery action.
 the explicit way to enable it again. `client service status` reports the invoked, installed and
 running versions separately, lists running `client mcp` proxies older than the installed binary
 (`stale_mcp_proxies`, or `null` when unavailable), and reports `auto_update` status while retaining
-unknown recovery state. On macOS, while the resident runs, it checks every 6 hours for a newer plain
-stable release, verifies `SHA256SUMS.sig` with Ed25519 against the compiled-in release public key
-plus the binary SHA-256 checksum, installs into `~/.agentscm/bin/`, prunes older auto-managed
-binaries beyond the current and previous versions, and triggers a detached one-shot launchd handoff
-(`start --handoff`) that respects an explicit `stop` and records the handoff outcome
-(`handoff_complete` or `handoff_rolled_back` in `auto_update.last_result`). Auto-update skips moving
-`~/.agentscm/bin/agentscm` backwards or off a newer/dev symlink (`link_ahead`), and pruning never
-removes manual/dev binaries or any executable pinned by `client_service`, `~/.agentscm/bin/agentscm`,
-`quickstart.json`, or a live `client mcp` proxy process. Once the new resident starts from
-`~/.agentscm/bin/agentscm`, it non-interactively refreshes installed user-scope agent integrations
-once per version (`auto_update.refreshed_version`) and records any step still needing a person—such
-as running `/hooks` in Codex when plugin `hooks.json` changes, or resolving a CLI setup failure—in
-`auto_update.manual_attention`, which surfaces in `client service status` and
-`agentscm_setup_status`. Disable or re-enable automatic updates with
-`agentscm client service auto-update off|on`. `SessionStart` also notes those stale MCP proxies in
-startup context until affected agents are reopened. `client status` also reports pending/stalled
+unknown recovery state. For stable releases installed in `~/.agentscm/bin` (`%USERPROFILE%\.agentscm\bin`
+on Windows), AgentSCM checks for a newer plain stable release—every 6 hours while the macOS resident
+runs, or every 24 hours via a detached background check from CLI/`client mcp` activity on Linux,
+Windows, and macOS hosts without a running resident—verifies `SHA256SUMS.sig` with Ed25519 against
+the compiled-in release public key plus the binary SHA-256 checksum, installs into `~/.agentscm/bin/`,
+and prunes older auto-managed binaries beyond the current and previous versions. On macOS, a running
+resident also triggers a detached one-shot launchd handoff (`start --handoff`) that respects an
+explicit `stop` and records the handoff outcome (`handoff_complete` or `handoff_rolled_back` in
+`auto_update.last_result`). Run `agentscm update` to check and install immediately. Auto-update skips
+executables outside `~/.agentscm/bin` and never moves `~/.agentscm/bin/agentscm` backwards or off a
+newer/dev binary (`link_ahead`), and pruning never removes manual/dev binaries or any executable
+pinned by `client_service`, `~/.agentscm/bin/agentscm`, `quickstart.json`, or a live `client mcp`
+proxy process. On macOS and Linux, automatic updates and `agentscm update` non-interactively refresh
+installed user-scope agent integrations once per version (`auto_update.refreshed_version`) and record
+any step still needing a person—such as running `/hooks` in Codex when plugin `hooks.json` changes,
+or resolving a CLI setup failure—in `auto_update.manual_attention`, which surfaces in
+`client service status` and `agentscm_setup_status`. Disable automatic updates for one environment
+with `AGENTSCM_NO_AUTO_UPDATE=1`, or persist the preference with
+`agentscm client service auto-update off|on`. `SessionStart` and `client mcp` also note stale MCP
+proxies until affected agents are reopened. `client status` also reports pending/stalled
 journal coverage. Installing a package version changes the installed binary; only the next
-setup/quickstart run (or automatic resident release update on macOS) hands the resident over to that
-version.
+setup/quickstart run, `agentscm update`, or automatic resident release update on macOS hands the
+resident over to that version.
 
 An observed exit that the Hub cannot qualify is parked locally without ending the Hub session or
 changing its Work. Pending reports remain eligible for recovery; the session's holds still end on the

@@ -1717,7 +1717,6 @@ fn process_executable(pid: u32) -> Option<PathBuf> {
 }
 
 #[cfg(unix)]
-#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 pub(crate) fn live_mcp_proxy_executables_with(
     home: &Path,
     self_pid: u32,
@@ -1745,7 +1744,6 @@ pub(crate) fn live_mcp_proxy_executables_with(
 }
 
 #[cfg(unix)]
-#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 pub(crate) fn live_mcp_proxy_executables(
     home: &Path,
 ) -> Option<std::collections::BTreeSet<PathBuf>> {
@@ -1756,6 +1754,13 @@ pub(crate) fn live_mcp_proxy_executables(
         &table,
         process_executable,
     ))
+}
+
+#[cfg(not(unix))]
+pub(crate) fn live_mcp_proxy_executables(
+    _home: &Path,
+) -> Option<std::collections::BTreeSet<PathBuf>> {
+    Some(std::collections::BTreeSet::new())
 }
 
 /// Discover running `client mcp` processes from `<home>/.agentscm/bin` older than `installed_version`.

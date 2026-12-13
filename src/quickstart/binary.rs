@@ -70,7 +70,7 @@ pub(crate) fn quote(path: &Path) -> String {
 }
 
 /// Whether two files have the same bytes, compared a block at a time.
-fn same_contents(a: &Path, b: &Path) -> bool {
+pub(crate) fn same_contents(a: &Path, b: &Path) -> bool {
     use std::io::Read;
     let (Ok(mut a), Ok(mut b)) = (std::fs::File::open(a), std::fs::File::open(b)) else {
         return false;

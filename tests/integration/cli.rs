@@ -548,3 +548,37 @@ fn source_exploration_pages_metadata_before_checkout_and_types_unavailable_reads
         "nonexistent"
     );
 }
+
+#[test]
+fn update_help_hides_internal_flags_and_unmanaged_binary_fails_with_invalid_json() {
+    let data = TempDir::new().unwrap();
+    let help = agentscm(&data, &["update", "--help"]);
+    assert!(
+        help.status.success(),
+        "{}",
+        String::from_utf8_lossy(&help.stderr)
+    );
+    let help_stdout = String::from_utf8_lossy(&help.stdout);
+    assert!(help_stdout.contains("update"), "{help_stdout}");
+    assert!(!help_stdout.contains("--background"), "{help_stdout}");
+    assert!(!help_stdout.contains("--refresh-only"), "{help_stdout}");
+
+    let home = TempDir::new().unwrap();
+    let config = TempDir::new().unwrap();
+    let output = Command::new(env!("CARGO_BIN_EXE_agentscm"))
+        .args(["--no-telemetry", "--data-dir"])
+        .arg(data.path())
+        .arg("update")
+        .env("HOME", home.path())
+        .env("USERPROFILE", home.path())
+        .env("XDG_CONFIG_HOME", config.path())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .output()
+        .expect("run agentscm update");
+    assert!(!output.status.success());
+    assert!(output.stdout.is_empty());
+    let err: Value = serde_json::from_slice(&output.stderr).expect("JSON stderr on failure");
+    assert_eq!(err["ok"], false);
+    assert_eq!(err["error_kind"], "invalid");
+}
