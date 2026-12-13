@@ -17,6 +17,13 @@ pub struct PluginArgs {
 
 use crate::client_setup::SKILL;
 
+static CLAUDE_SKILL: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| {
+    format!(
+        "---\nname: coordinate-edits\ndescription: Coordinate shared repository work and edits through AgentSCM when hooks flag an overlap, refusal, or handoff.\n---\n\n# AgentSCM coordination\n\n## Required rules\n\n{}\n\n## Details\n\nNative Claude Code hooks track session start, file claims, checkpoints, and finish automatically, so routine edits need no AgentSCM MCP tool calls.\n\nUse AgentSCM MCP tools only when a hook notice asks you to coordinate, resolve a handoff, check a shell write, or act on an AgentSCM Hub message. Follow the exact next step and arguments a hook notice or tool reply names.\n\nWhen a hook notice reports another agent holds a file you are editing, bring in their branch if they pushed changes, or patch only your own lines if their task text leaves your lines alone; otherwise coordinate or use `agentscm_handoff` / `agentscm_coordination_inbox` as the notice directs. Ask your user only for incompatible live goals, data loss, breaking main or a release, or security, billing, or public decisions.\n",
+        agentscm::hub::agent_rules::markdown_of(&agentscm::hub::agent_rules::HOOKED_RULES)
+    )
+});
+
 const CLAUDE_PLUGIN_ID: &str = "agentscm@agentscm-claude-client";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -230,7 +237,8 @@ fn claude_files_with_version(program: &str, version: &str) -> Vec<(&'static str,
     // not documented, so it takes the project directory, when Claude Code substitutes it.
     let mcp = json!({"mcpServers": {"agentscm": {
         "command":program,
-        "args":["--no-telemetry", "client", "mcp", "--root", "${CLAUDE_PROJECT_DIR:-.}"]
+        "args":["--no-telemetry", "client", "mcp", "--root", "${CLAUDE_PROJECT_DIR:-.}"],
+        "env":{"AGENTSCM_MCP_HOOKS": "1"}
     }}});
     let manifest = json!({
         "name":"agentscm", "displayName":"AgentSCM", "version":version,
@@ -252,7 +260,7 @@ fn claude_files_with_version(program: &str, version: &str) -> Vec<(&'static str,
         json_file("agentscm/.mcp.json", mcp),
         (
             "agentscm/skills/coordinate-edits/SKILL.md",
-            SKILL.as_bytes().to_vec(),
+            CLAUDE_SKILL.as_bytes().to_vec(),
         ),
         (
             "agentscm/assets/icon.png",
@@ -1406,15 +1414,22 @@ mod tests {
         assert_eq!(
             read(&old, "agentscm/.mcp.json"),
             json!({"mcpServers": {"agentscm": {"command": "/opt/old agentscm",
-                "args": ["--no-telemetry", "client", "mcp", "--root", "${CLAUDE_PROJECT_DIR:-.}"]}}})
+                "args": ["--no-telemetry", "client", "mcp", "--root", "${CLAUDE_PROJECT_DIR:-.}"],
+                "env": {"AGENTSCM_MCP_HOOKS": "1"}}}})
         );
         assert_eq!(
             old.iter()
                 .find(|(path, _)| *path == "agentscm/skills/coordinate-edits/SKILL.md")
                 .unwrap()
                 .1,
-            SKILL.as_bytes()
+            CLAUDE_SKILL.as_bytes()
         );
+        assert!(!CLAUDE_SKILL.contains("agentscm_start"));
+        assert!(!CLAUDE_SKILL.contains("agentscm_work_overview"));
+        assert!(!CLAUDE_SKILL.contains("SessionStart"));
+        for rule in agentscm::hub::agent_rules::HOOKED_RULES {
+            assert!(CLAUDE_SKILL.contains(rule), "missing hooked rule: {rule}");
+        }
     }
 
     #[cfg(unix)]

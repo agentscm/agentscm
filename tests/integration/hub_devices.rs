@@ -1124,6 +1124,38 @@ impl Machine {
         )
     }
 
+    /// One hook event with explicit `AGENTSCM_HOOK_MODE=verbose`.
+    fn hook_in_verbose(&self, cwd: &std::path::Path, session: &str, event: Value) -> Value {
+        use std::io::Write;
+        let mut child = self
+            .command(&["--no-telemetry", "hook", "claude", "--client-connection"])
+            .env("AGENTSCM_HOOK_MODE", "verbose")
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut payload = event;
+        payload["session_id"] = json!(session);
+        payload["cwd"] = json!(cwd);
+        child
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(payload.to_string().as_bytes())
+            .unwrap();
+        let output = child.wait_with_output().unwrap();
+        serde_json::from_slice(&output.stdout).unwrap()
+    }
+
+    /// One SessionStart hook with explicit `AGENTSCM_HOOK_MODE=verbose`.
+    fn session_start_verbose(&self, session: &str) -> Value {
+        self.hook_in_verbose(
+            &self.root(),
+            session,
+            json!({"hook_event_name": "SessionStart", "source": "startup"}),
+        )
+    }
+
     /// One hook event, `event` plus the session and `cwd`; returns the hook's JSON reply.
     fn hook_in(&self, cwd: &std::path::Path, session: &str, event: Value) -> Value {
         use std::io::Write;
@@ -1335,14 +1367,27 @@ async fn an_agent_connects_itself_renews_and_stops_when_access_ends() {
     let (ok, _, stderr) = machine.run(&["hub", "auto-connect", "on"]);
     assert!(ok, "{stderr}");
 
-    // The next session connects the checkout and says so in one line, writing no file in it.
-    // That line is not always first: a Hub that shares agent conversations says so before it.
+    // The next session connects the checkout silently by default on Unix (0-turn happy path),
+    // writing no file in it. Conversation-sharing disclosure may still appear, without the
+    // verbose coordination/connection banner.
     let reply = machine.session_start("s1");
-    assert!(
-        context(&reply).contains(&format!("AgentSCM: coordinating on {REPO} at "))
-            && context(&reply).contains("This checkout was just connected."),
-        "{reply}"
-    );
+    if cfg!(unix) {
+        let ctx = reply
+            .pointer("/hookSpecificOutput/additionalContext")
+            .and_then(Value::as_str)
+            .unwrap_or_default();
+        assert!(
+            !ctx.contains(&format!("AgentSCM: coordinating on {REPO} at "))
+                && !ctx.contains("This checkout was just connected."),
+            "{reply}"
+        );
+    } else {
+        assert!(
+            context(&reply).contains(&format!("AgentSCM: coordinating on {REPO} at "))
+                && context(&reply).contains("This checkout was just connected."),
+            "{reply}"
+        );
+    }
     let connection = machine.connection();
     assert_eq!(connection["repo"], REPO);
     // The agent is recorded, so removing another checkout keeps the hooks this one uses.
@@ -1873,8 +1918,8 @@ async fn a_session_declares_work_in_the_other_connected_repository_it_edits() {
         assert!(ok, "{stderr}");
     }
 
-    // The start context names the second repository, so the agent knows it is covered.
-    let reply = machine.session_start("native-1");
+    // In verbose mode, the start context names the second repository so the agent knows it is covered.
+    let reply = machine.session_start_verbose("native-1");
     assert!(
         context(&reply).contains(&format!("Also connected on this computer: {OTHER}.")),
         "{reply}"
@@ -2200,7 +2245,7 @@ async fn a_paused_holder_sees_the_blocked_writer_and_a_narrowing_frees_it() {
         "{admitted}"
     );
     let edit = |path: &str| {
-        machine.hook_in(
+        machine.hook_in_verbose(
             &linked,
             "writer",
             json!({"hook_event_name": "PreToolUse", "tool_name": "Edit",

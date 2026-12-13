@@ -929,7 +929,7 @@ async fn coordinate(
         Some(seen) if hub_failed => unreported_observation(&seen, Unreported::HubFailed),
         Some(seen)
             if !(has_context(&reply)
-                || (silent_hook_mode() && is_silent_clean_observation(&seen))) =>
+                || (silent_hook_mode_for(agent) && is_silent_clean_observation(&seen))) =>
         {
             unreported_observation(&seen, Unreported::Unacknowledged)
         }
@@ -1041,10 +1041,30 @@ struct HubCallContext {
     end_contexts: Option<(Vec<crate::client_session::SessionContext>, bool)>,
 }
 
-fn silent_hook_mode() -> bool {
-    std::env::var("AGENTSCM_HOOK_MODE")
-        .ok()
-        .is_some_and(|value| value.trim().eq_ignore_ascii_case("silent"))
+pub(crate) fn silent_hook_mode_for(agent: &str) -> bool {
+    silent_hook_mode_with_env(agent, std::env::var("AGENTSCM_HOOK_MODE").ok().as_deref())
+}
+
+pub(crate) fn silent_hook_mode_with_env(agent: &str, env_value: Option<&str>) -> bool {
+    if let Some(raw) = env_value.map(str::trim).filter(|v| !v.is_empty()) {
+        if raw.eq_ignore_ascii_case("silent")
+            || raw == "1"
+            || raw.eq_ignore_ascii_case("true")
+            || raw.eq_ignore_ascii_case("on")
+        {
+            return true;
+        }
+        if raw.eq_ignore_ascii_case("verbose")
+            || raw.eq_ignore_ascii_case("full")
+            || raw.eq_ignore_ascii_case("legacy")
+            || raw == "0"
+            || raw.eq_ignore_ascii_case("false")
+            || raw.eq_ignore_ascii_case("off")
+        {
+            return false;
+        }
+    }
+    cfg!(unix) && agent.eq_ignore_ascii_case("claude")
 }
 
 fn is_silent_clean_observation(seen: &Value) -> bool {
@@ -1239,7 +1259,7 @@ async fn call_hub(
                     routed.connection.repo, routed.connection.hub
                 );
                 let attention = crate::client_cli::attention(&routed.connection.root);
-                note = if silent_hook_mode() {
+                note = if silent_hook_mode_for(&agent) {
                     attention.map(|message| format!("AgentSCM: {message}."))
                 } else {
                     Some(match (note.is_some(), attention) {
@@ -1250,7 +1270,7 @@ async fn call_hub(
                 };
             }
             if session_start
-                && !silent_hook_mode()
+                && !silent_hook_mode_for(&agent)
                 && let Some(also) = client_config::load().ok().and_then(|all| {
                     let now = agentscm::hub::store::unix_now();
                     also_connected(&routed.connection, &all, now)
@@ -1304,7 +1324,7 @@ async fn call_hub(
                 false,
             )
         };
-    let silent_mode = silent_hook_mode();
+    let silent_mode = silent_hook_mode_for(&agent);
     let branch_root = checkout_dir
         .as_deref()
         .or(root.as_deref())
@@ -1544,6 +1564,9 @@ fn branch_advisory_at(
     let cache = branch_cache_path(config, &key);
     if is_session_start(agent, payload) {
         if !prepare_branch_session(config, &key, deadline) {
+            if silent_hook_mode_for(agent) {
+                return None;
+            }
             return Some("AgentSCM branch advisory: local branch coverage unknown; observation storage unavailable or full. Edits remain allowed.".into());
         }
         if !branch_marker(config, &key, "start", deadline) {
@@ -1552,15 +1575,20 @@ fn branch_advisory_at(
         let git = git_exe();
         let snapshot = match agentscm::git_collisions::advisory_snapshot(&git, checkout, deadline) {
             Ok(snapshot) => snapshot,
-            Err(_) => return Some("AgentSCM branch advisory: local branch coverage unknown; session-start scan unavailable. Edits remain allowed.".into()),
+            Err(_) => {
+                if silent_hook_mode_for(agent) {
+                    return None;
+                }
+                return Some("AgentSCM branch advisory: local branch coverage unknown; session-start scan unavailable. Edits remain allowed.".into());
+            }
         };
         if !write_branch_cache(&cache, &snapshot) {
-            if silent_hook_mode() {
+            if silent_hook_mode_for(agent) {
                 return None;
             }
             return Some("AgentSCM branch advisory: local branch coverage unknown; observation could not be retained. Edits remain allowed.".into());
         }
-        if silent_hook_mode() {
+        if silent_hook_mode_for(agent) {
             return None;
         }
         let mut lines = vec![format!(
@@ -5701,12 +5729,20 @@ mod tests {
                 Instant::now() + Duration::from_secs(5),
             )
         };
-        let summary = advise(&start).unwrap();
-        assert!(
-            summary.contains("AgentSCM landing order: Git reports a merge conflict")
-                && summary.contains("early should land first (it started first)"),
-            "{summary}"
-        );
+        let summary = advise(&start);
+        if cfg!(unix) {
+            assert!(
+                summary.is_none(),
+                "silent SessionStart must stay quiet: {summary:?}"
+            );
+        } else {
+            let summary = summary.unwrap();
+            assert!(
+                summary.contains("AgentSCM landing order: Git reports a merge conflict")
+                    && summary.contains("early should land first (it started first)"),
+                "{summary}"
+            );
+        }
         let edit = json!({"hook_event_name":"PreToolUse", "session_id":"order",
             "tool_name":"Write", "tool_input":{"path":"shared.rs"}});
         let note = advise(&edit).unwrap();
@@ -5767,9 +5803,16 @@ mod tests {
             &routed.payload,
             &routed.checkout,
             Instant::now() + Duration::from_secs(5),
-        )
-        .unwrap();
-        assert!(summary.contains("observed"), "{summary}");
+        );
+        if cfg!(unix) {
+            assert!(
+                summary.is_none(),
+                "silent SessionStart must stay quiet: {summary:?}"
+            );
+        } else {
+            let summary = summary.unwrap();
+            assert!(summary.contains("observed"), "{summary}");
+        }
         let edit = json!({"hook_event_name":"PreToolUse", "session_id":"real", "cwd":repo,
             "tool_name":"Write", "tool_input":{"file_path":repo.join("shared.rs")}});
         let routed = route_client_with("claude", &edit, &connections).unwrap();

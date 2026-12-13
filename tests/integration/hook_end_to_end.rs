@@ -177,6 +177,7 @@ fn claude_hook(hub: &str, secret: &str, config: &Path, payload: &Value) -> Value
     let mut child = Command::new(env!("CARGO_BIN_EXE_agentscm"))
         .args(["hook", "claude", "--hub-url", hub, "--repo", REPO])
         .env_clear()
+        .env("AGENTSCM_HOOK_MODE", "verbose")
         .env("AGENTSCM_HUB_TOKEN", secret)
         .env("XDG_CONFIG_HOME", config)
         .stdin(Stdio::piped())
@@ -330,6 +331,7 @@ mod conflict {
         command
             .args(["hook", "claude", "--client-connection"])
             .env_clear()
+            .env("AGENTSCM_HOOK_MODE", "verbose")
             .env("XDG_CONFIG_HOME", config)
             .env("HOME", config)
             .env("PATH", std::env::var_os("PATH").unwrap_or_default())

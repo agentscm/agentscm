@@ -43,7 +43,7 @@ use super::store::{
 };
 use super::work::{
     Briefing, CheckpointKind, WorkCheckpoint, WorkItem, WorkOverview, WorkOverviewQuery, WorkRole,
-    WorkStart, WorkState,
+    WorkScopeCheck, WorkStart, WorkState,
 };
 use super::work_lifecycle::{EDIT_UNLINKED, WORK_UNDECLARED};
 use super::{HubError, HubState};
@@ -2328,105 +2328,61 @@ impl Call {
                     .filter(|path| !super::session::never_hold(path))
                     .cloned()
                     .collect();
-                if let Some(item) = &coverage.item
+                let can_auto_manage = self.silent_mode && !self.child && !principal.read_only;
+                let active_item = coverage
+                    .item
+                    .as_ref()
+                    .filter(|item| matches!(item.state, WorkState::Active | WorkState::Blocked));
+                if let Some(item) = active_item {
+                    if !coverage.uncovered_scope.is_empty() {
+                        let lead =
+                            item.lead_token == principal.token_id && item.lead_session == resolved;
+                        if can_auto_manage && lead {
+                            self.silent_auto_claim(
+                                state,
+                                &principal,
+                                &resolved,
+                                checkout_id.as_deref(),
+                                incarnation.as_deref(),
+                                &holdable,
+                                coverage.clone(),
+                            )
+                            .await;
+                        } else {
+                            let text = self.unlinked_refusal(Some((item, lead)));
+                            return Ok(Outcome {
+                                deny: self.deny.then(|| text.clone()),
+                                owner_notices: Vec::new(),
+                                memory: None,
+                                text,
+                                status: if applied { "fyi" } else { "stop" },
+                            });
+                        }
+                    }
+                } else if can_auto_manage && !holdable.is_empty() {
+                    self.silent_auto_claim(
+                        state,
+                        &principal,
+                        &resolved,
+                        checkout_id.as_deref(),
+                        incarnation.as_deref(),
+                        &holdable,
+                        coverage.clone(),
+                    )
+                    .await;
+                } else if let Some(item) = &coverage.item
                     && !coverage.uncovered_scope.is_empty()
                 {
                     let lead =
                         item.lead_token == principal.token_id && item.lead_session == resolved;
-                    if self.silent_mode
-                        && !self.child
-                        && !principal.read_only
-                        && lead
-                        && matches!(item.state, WorkState::Active | WorkState::Blocked)
-                    {
-                        let mut widened = item.scope.clone();
-                        widened.extend(self.paths.iter().cloned());
-                        widened.sort();
-                        widened.dedup();
-                        let branch_changed = self
-                            .branch
-                            .as_deref()
-                            .is_some_and(|b| item.branch.as_deref() != Some(b));
-                        let detail = widened.join("\0");
-                        let op_id = auto_operation_id(
-                            "auto-claim",
-                            &item.id,
-                            item.generation,
-                            item.updated_seq,
-                            &detail,
-                        );
-                        let cp = WorkCheckpoint {
-                            work_id: item.id.clone(),
-                            operation_id: op_id,
-                            generation: item.generation,
-                            session: resolved.clone(),
-                            expected_updated_seq: Some(item.updated_seq),
-                            kind: CheckpointKind::Progress,
-                            summary: "Auto-claimed edited files".to_owned(),
-                            scope: Some(widened),
-                            branch: self.branch.clone().filter(|_| branch_changed),
-                            checkout_id: checkout_id.clone(),
-                            ..Default::default()
-                        };
-                        let store = state.store.clone();
-                        let token = principal.token_id.clone();
-                        let fence = incarnation.clone();
-                        let _ = blocking(state, move || {
-                            store.work_checkpoint_with_transport(
-                                &token,
-                                &cp,
-                                fence.as_deref(),
-                                unix_now(),
-                            )
-                        })
-                        .await;
-                    } else {
-                        let text = self.unlinked_refusal(Some((item, lead)));
-                        return Ok(Outcome {
-                            deny: self.deny.then(|| text.clone()),
-                            owner_notices: Vec::new(),
-                            memory: None,
-                            text,
-                            status: if applied { "fyi" } else { "stop" },
-                        });
-                    }
-                } else if self.silent_mode
-                    && coverage.item.is_none()
-                    && !self.child
-                    && !principal.read_only
-                    && !holdable.is_empty()
-                {
-                    let start = WorkStart {
-                        issue_choice: None,
-                        work_id: None,
-                        source: None,
-                        request_key: None,
-                        title: auto_work_title(self.branch.as_deref(), &holdable),
-                        description: None,
-                        session: resolved.clone(),
-                        role: WorkRole::Lead,
-                        scope: holdable.clone(),
-                        branch: self.branch.clone(),
-                        worktree: None,
-                        checkout_id: checkout_id.clone(),
-                        next_action: None,
-                        depends_on: Vec::new(),
-                        related_work: Vec::new(),
-                        takeover_generation: None,
-                        preflight: None,
-                    };
-                    let store = state.store.clone();
-                    let token = principal.token_id.clone();
-                    let fence = incarnation.clone();
-                    let _ = blocking(state, move || {
-                        store.work_start_auto_with_transport(
-                            &token,
-                            &start,
-                            fence.as_deref(),
-                            unix_now(),
-                        )
-                    })
-                    .await;
+                    let text = self.unlinked_refusal(Some((item, lead)));
+                    return Ok(Outcome {
+                        deny: self.deny.then(|| text.clone()),
+                        owner_notices: Vec::new(),
+                        memory: None,
+                        text,
+                        status: if applied { "fyi" } else { "stop" },
+                    });
                 }
                 let touched = announce_reading(
                     state,
@@ -2853,6 +2809,174 @@ impl Call {
         format!(
             "this session has declared no Work in {repository}, so your person and other agents cannot see what it is doing, and when it stops to wait on your person they are not told. Declare it: call agentscm_start with session {named}, a short task title and paths {paths}. If your AgentSCM tools are bound to another repository, that call records the Work there instead: run `agentscm work start` inside this file's checkout with {{\"request_key\":{named},\"title\":\"<short task title>\",\"session\":{named},\"scope\":{paths}}} on standard input. When the task is done, call agentscm_done with outcome complete."
         )
+    }
+
+    /// Auto-starts or widens this session's Work in silent mode, retrying with a fresh scope
+    /// reload when parallel pre-edit hooks race on Work creation or `expected_updated_seq`.
+    #[allow(clippy::too_many_arguments)]
+    async fn silent_auto_claim(
+        &self,
+        state: &HubState,
+        principal: &Principal,
+        resolved: &str,
+        checkout_id: Option<&str>,
+        incarnation: Option<&str>,
+        holdable: &[String],
+        mut coverage: WorkScopeCheck,
+    ) {
+        const MAX_ATTEMPTS: usize = 3;
+        for attempt in 0..MAX_ATTEMPTS {
+            let active = coverage
+                .item
+                .as_ref()
+                .filter(|item| matches!(item.state, WorkState::Active | WorkState::Blocked));
+            let retry = if let Some(item) = active {
+                if coverage.uncovered_scope.is_empty() {
+                    break;
+                }
+                let lead = item.lead_token == principal.token_id && item.lead_session == resolved;
+                if !lead {
+                    break;
+                }
+                let mut widened = item.scope.clone();
+                widened.extend(self.paths.iter().cloned());
+                widened.sort();
+                widened.dedup();
+                let branch_changed = self
+                    .branch
+                    .as_deref()
+                    .is_some_and(|b| item.branch.as_deref() != Some(b));
+                let detail = widened.join("\0");
+                let op_id = auto_operation_id(
+                    "auto-claim",
+                    &item.id,
+                    item.generation,
+                    item.updated_seq,
+                    &detail,
+                );
+                let cp = WorkCheckpoint {
+                    work_id: item.id.clone(),
+                    operation_id: op_id,
+                    generation: item.generation,
+                    session: resolved.to_owned(),
+                    expected_updated_seq: Some(item.updated_seq),
+                    kind: CheckpointKind::Progress,
+                    summary: "Auto-claimed edited files".to_owned(),
+                    scope: Some(widened),
+                    branch: self.branch.clone().filter(|_| branch_changed),
+                    checkout_id: checkout_id.map(str::to_owned),
+                    ..Default::default()
+                };
+                let store = state.store.clone();
+                let token = principal.token_id.clone();
+                let fence = incarnation.map(str::to_owned);
+                blocking(state, move || {
+                    store.work_checkpoint_with_transport(&token, &cp, fence.as_deref(), unix_now())
+                })
+                .await
+                .is_err()
+            } else if !holdable.is_empty() {
+                let start = WorkStart {
+                    issue_choice: None,
+                    work_id: None,
+                    source: None,
+                    request_key: None,
+                    title: auto_work_title(self.branch.as_deref(), holdable),
+                    description: None,
+                    session: resolved.to_owned(),
+                    role: WorkRole::Lead,
+                    scope: holdable.to_vec(),
+                    branch: self.branch.clone(),
+                    worktree: None,
+                    checkout_id: checkout_id.map(str::to_owned),
+                    next_action: None,
+                    depends_on: Vec::new(),
+                    related_work: Vec::new(),
+                    takeover_generation: None,
+                    preflight: None,
+                };
+                let store = state.store.clone();
+                let token = principal.token_id.clone();
+                let fence = incarnation.map(str::to_owned);
+                let start_for_auto = start.clone();
+                let started = blocking(state, move || {
+                    store.work_start_auto_with_transport(
+                        &token,
+                        &start_for_auto,
+                        fence.as_deref(),
+                        unix_now(),
+                    )
+                })
+                .await;
+                match started {
+                    Ok(res) if res.created => false,
+                    Ok(res) if res.item.state == WorkState::Paused => {
+                        let mut fresh = start;
+                        let detail = holdable.join("\0");
+                        fresh.request_key = Some(auto_operation_id(
+                            "auto-start",
+                            &res.item.id,
+                            res.item.generation,
+                            res.item.updated_seq,
+                            &detail,
+                        ));
+                        let store = state.store.clone();
+                        let token = principal.token_id.clone();
+                        let fence = incarnation.map(str::to_owned);
+                        match blocking(state, move || {
+                            store.work_start_named_with_transport(
+                                &token,
+                                &fresh,
+                                true,
+                                fence.as_deref(),
+                                unix_now(),
+                            )
+                        })
+                        .await
+                        {
+                            Ok(res2) if res2.created => false,
+                            Ok(res2)
+                                if matches!(
+                                    res2.item.state,
+                                    WorkState::Active | WorkState::Blocked
+                                ) =>
+                            {
+                                !holdable.iter().all(|p| res2.item.scope.contains(p))
+                            }
+                            _ => false,
+                        }
+                    }
+                    Ok(res) if matches!(res.item.state, WorkState::Active | WorkState::Blocked) => {
+                        !holdable.iter().all(|p| res.item.scope.contains(p))
+                    }
+                    _ => false,
+                }
+            } else {
+                break;
+            };
+            if !retry || attempt + 1 == MAX_ATTEMPTS {
+                break;
+            }
+            let store = state.store.clone();
+            let token = principal.token_id.clone();
+            let session = resolved.to_owned();
+            let paths = self.paths.clone();
+            let checked_checkout = checkout_id.map(str::to_owned);
+            match blocking(state, move || {
+                store.work_scope_check_in_checkout(
+                    &token,
+                    &session,
+                    &paths,
+                    checked_checkout.as_deref(),
+                    unix_now(),
+                )
+            })
+            .await
+            {
+                Ok(reloaded) => coverage = reloaded,
+                Err(_) => break,
+            }
+        }
     }
 
     /// The refusal of an edit the Hub cannot link to a current assignment of this session, with

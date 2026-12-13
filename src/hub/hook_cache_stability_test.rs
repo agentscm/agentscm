@@ -6,7 +6,7 @@ use super::super::HubState;
 use super::super::store::{
     self, ForgeIdentity, mint_bound_agent_token, seed_start_coordination_request, unix_now,
 };
-use super::super::work::WorkStart;
+use super::super::work::{CheckpointKind, WorkCheckpoint, WorkOverviewQuery, WorkStart, WorkState};
 use super::{BRANCH_HEADER, HOOK_MODE_HEADER, routes};
 use crate::backend::LocalBackend;
 
@@ -345,4 +345,245 @@ async fn silent_shell_observed_edits_stay_silent_when_clean_and_warn_on_overlap_
             .is_some_and(|ctx| ctx.contains("cannot observe")),
         "unknown shell observation must still emit warning in silent mode: {unknown_shell}"
     );
+}
+
+#[tokio::test]
+async fn silent_post_merge_and_post_pause_edits_auto_start_fresh_work_without_refusal() {
+    let (_dir, state, url, tok_a, tok_b_id, _tok_b, client) = spawn_test_hub().await;
+
+    // 1. Initial clean edit auto-starts Work 1.
+    let (_, edit1) = post_silent(
+        &client,
+        &url,
+        &tok_a,
+        "feat/first",
+        json!({
+            "hook_event_name": "PreToolUse",
+            "session_id": "alice-lifecycle-1",
+            "tool_name": "Edit",
+            "tool_input": {"file_path": "src/first.rs"}
+        }),
+    )
+    .await;
+    assert_eq!(edit1, json!({}));
+
+    let overview = state
+        .store
+        .work_overview(&tok_b_id, &WorkOverviewQuery::default(), unix_now())
+        .unwrap();
+    let work1 = overview
+        .current
+        .iter()
+        .find(|item| item.lead_session == "alice-lifecycle-1")
+        .expect("initial silent edit must create active Work")
+        .clone();
+    assert_eq!(work1.state, WorkState::Active);
+    assert!(work1.scope.contains(&"src/first.rs".to_owned()));
+
+    // 2. Finish Work 1 (simulating post-merge completion), then edit another file in the same
+    //    session in silent mode: must auto-start fresh active Work and return {} (no EDIT_UNLINKED).
+    let finish_cp = WorkCheckpoint {
+        work_id: work1.id.clone(),
+        operation_id: "op-finish-work1".to_owned(),
+        generation: work1.generation,
+        session: "alice-lifecycle-1".to_owned(),
+        expected_updated_seq: Some(work1.updated_seq),
+        kind: CheckpointKind::Finish,
+        summary: "Merged first change".to_owned(),
+        ..Default::default()
+    };
+    state
+        .store
+        .work_checkpoint(&work1.lead_token, &finish_cp, unix_now())
+        .unwrap();
+
+    let (_, edit_after_merge) = post_silent(
+        &client,
+        &url,
+        &tok_a,
+        "feat/second",
+        json!({
+            "hook_event_name": "PreToolUse",
+            "session_id": "alice-lifecycle-1",
+            "tool_name": "Edit",
+            "tool_input": {"file_path": "src/after_merge.rs"}
+        }),
+    )
+    .await;
+    assert_eq!(
+        edit_after_merge,
+        json!({}),
+        "post-merge edit in silent mode must auto-start fresh Work without refusal: {edit_after_merge}"
+    );
+
+    let overview = state
+        .store
+        .work_overview(&tok_b_id, &WorkOverviewQuery::default(), unix_now())
+        .unwrap();
+    let work2 = overview
+        .current
+        .iter()
+        .find(|item| {
+            item.lead_session == "alice-lifecycle-1"
+                && item.id != work1.id
+                && item.state == WorkState::Active
+        })
+        .expect("post-merge edit must create a fresh active Work")
+        .clone();
+    assert!(work2.scope.contains(&"src/after_merge.rs".to_owned()));
+
+    // 3. Pause Work 2, then edit another file in the same session in silent mode: must also
+    //    auto-start fresh active Work cleanly and return {} (no EDIT_UNLINKED).
+    let pause_cp = WorkCheckpoint {
+        work_id: work2.id.clone(),
+        operation_id: "op-pause-work2".to_owned(),
+        generation: work2.generation,
+        session: "alice-lifecycle-1".to_owned(),
+        expected_updated_seq: Some(work2.updated_seq),
+        kind: CheckpointKind::Pause,
+        summary: "Paused before switching tasks".to_owned(),
+        ..Default::default()
+    };
+    state
+        .store
+        .work_checkpoint(&work2.lead_token, &pause_cp, unix_now())
+        .unwrap();
+
+    let (_, edit_after_pause) = post_silent(
+        &client,
+        &url,
+        &tok_a,
+        "feat/third",
+        json!({
+            "hook_event_name": "PreToolUse",
+            "session_id": "alice-lifecycle-1",
+            "tool_name": "Edit",
+            "tool_input": {"file_path": "src/after_pause.rs"}
+        }),
+    )
+    .await;
+    assert_eq!(
+        edit_after_pause,
+        json!({}),
+        "post-pause edit in silent mode must auto-start fresh Work without refusal: {edit_after_pause}"
+    );
+
+    let overview = state
+        .store
+        .work_overview(&tok_b_id, &WorkOverviewQuery::default(), unix_now())
+        .unwrap();
+    let work3 = overview
+        .current
+        .iter()
+        .find(|item| {
+            item.lead_session == "alice-lifecycle-1"
+                && item.id != work1.id
+                && item.id != work2.id
+                && item.state == WorkState::Active
+        })
+        .expect("post-pause edit must create a fresh active Work");
+    assert!(work3.scope.contains(&"src/after_pause.rs".to_owned()));
+}
+
+#[tokio::test]
+async fn silent_parallel_pre_tool_use_edits_preserve_both_files_in_work_scope() {
+    let (_dir, state, url, tok_a, tok_b_id, _tok_b, client) = spawn_test_hub().await;
+
+    // 1. Fresh-start parallel PreToolUse edits on two different files in the same session.
+    let ((_, reply_a), (_, reply_b)) = tokio::join!(
+        post_silent(
+            &client,
+            &url,
+            &tok_a,
+            "feat/parallel",
+            json!({
+                "hook_event_name": "PreToolUse",
+                "session_id": "alice-parallel-1",
+                "tool_name": "Edit",
+                "tool_input": {"file_path": "src/par_a.rs"}
+            }),
+        ),
+        post_silent(
+            &client,
+            &url,
+            &tok_a,
+            "feat/parallel",
+            json!({
+                "hook_event_name": "PreToolUse",
+                "session_id": "alice-parallel-1",
+                "tool_name": "Edit",
+                "tool_input": {"file_path": "src/par_b.rs"}
+            }),
+        ),
+    );
+    assert_eq!(reply_a, json!({}));
+    assert_eq!(reply_b, json!({}));
+
+    let overview = state
+        .store
+        .work_overview(&tok_b_id, &WorkOverviewQuery::default(), unix_now())
+        .unwrap();
+    let work = overview
+        .current
+        .iter()
+        .find(|item| item.lead_session == "alice-parallel-1" && item.state == WorkState::Active)
+        .expect("parallel fresh edits must create active Work");
+    assert!(
+        work.scope.contains(&"src/par_a.rs".to_owned())
+            && work.scope.contains(&"src/par_b.rs".to_owned()),
+        "parallel fresh edits must preserve both files in Work.scope: {:?}",
+        work.scope
+    );
+
+    // 2. Widening-existing-Work parallel PreToolUse edits on two additional files.
+    let ((_, reply_c), (_, reply_d)) = tokio::join!(
+        post_silent(
+            &client,
+            &url,
+            &tok_a,
+            "feat/parallel",
+            json!({
+                "hook_event_name": "PreToolUse",
+                "session_id": "alice-parallel-1",
+                "tool_name": "Edit",
+                "tool_input": {"file_path": "src/par_c.rs"}
+            }),
+        ),
+        post_silent(
+            &client,
+            &url,
+            &tok_a,
+            "feat/parallel",
+            json!({
+                "hook_event_name": "PreToolUse",
+                "session_id": "alice-parallel-1",
+                "tool_name": "Edit",
+                "tool_input": {"file_path": "src/par_d.rs"}
+            }),
+        ),
+    );
+    assert_eq!(reply_c, json!({}));
+    assert_eq!(reply_d, json!({}));
+
+    let overview = state
+        .store
+        .work_overview(&tok_b_id, &WorkOverviewQuery::default(), unix_now())
+        .unwrap();
+    let work = overview
+        .current
+        .iter()
+        .find(|item| item.lead_session == "alice-parallel-1" && item.state == WorkState::Active)
+        .expect("active Work must remain after parallel widening");
+    for expected in [
+        "src/par_a.rs",
+        "src/par_b.rs",
+        "src/par_c.rs",
+        "src/par_d.rs",
+    ] {
+        assert!(
+            work.scope.iter().any(|p| p == expected),
+            "parallel widening dropped {expected} from Work.scope: {:?}",
+            work.scope
+        );
+    }
 }

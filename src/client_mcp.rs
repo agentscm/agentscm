@@ -125,11 +125,18 @@ fn current_token(
     Ok((saved, current))
 }
 
+pub(crate) fn mcp_hooks_enabled_with_env(value: Option<&str>) -> bool {
+    let Some(raw) = value.map(str::trim).filter(|v| !v.is_empty()) else {
+        return false;
+    };
+    if raw == "0" || raw.eq_ignore_ascii_case("false") || raw.eq_ignore_ascii_case("off") {
+        return false;
+    }
+    raw == "1" || raw.eq_ignore_ascii_case("true") || raw.eq_ignore_ascii_case("on")
+}
+
 fn mcp_hooks_enabled() -> bool {
-    matches!(
-        std::env::var("AGENTSCM_MCP_HOOKS").as_deref(),
-        Ok("1" | "true")
-    )
+    mcp_hooks_enabled_with_env(std::env::var("AGENTSCM_MCP_HOOKS").ok().as_deref())
 }
 
 fn endpoint(connection: &Connection) -> Result<reqwest::Url> {

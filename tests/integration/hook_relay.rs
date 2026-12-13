@@ -582,12 +582,19 @@ async fn a_real_hub_registers_and_ends_a_session_over_the_relay_pool() {
     };
     assert_ne!(owner, mcp);
     let (peer, reply) = send("SessionStart");
-    assert!(
-        reply["hookSpecificOutput"]["additionalContext"]
+    if cfg!(unix) {
+        let ctx = reply["hookSpecificOutput"]["additionalContext"]
             .as_str()
-            .unwrap()
-            .contains("native session ID")
-    );
+            .unwrap_or_default();
+        assert!(!ctx.contains("native session ID"), "{reply}");
+    } else {
+        assert!(
+            reply["hookSpecificOutput"]["additionalContext"]
+                .as_str()
+                .unwrap()
+                .contains("native session ID")
+        );
+    }
     assert_eq!(
         peer, owner,
         "SessionStart must reuse the relay's pooled connection"

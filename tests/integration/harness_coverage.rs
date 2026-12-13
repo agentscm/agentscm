@@ -371,10 +371,17 @@ fn claude_code_gets_what_its_row_says() {
             json!({"file_path": bench.file(file), "old_string": "a", "new_string": "b"});
         edit
     };
-    names_session_only(
-        &bench.hook("claude", &pascal(&bench.root, "SessionStart")),
-        HOOK_CONTEXT,
-    );
+    let start = bench.hook("claude", &pascal(&bench.root, "SessionStart"));
+    if cfg!(unix) {
+        let ctx = start
+            .pointer(HOOK_CONTEXT)
+            .and_then(Value::as_str)
+            .unwrap_or_default();
+        assert!(!ctx.contains(SESSION), "{start}");
+        assert!(!ctx.contains("branch advisory"), "{start}");
+    } else {
+        names_session_only(&start, HOOK_CONTEXT);
+    }
     // The edit check runs before the write and lets edits through with a one-time live-hold note.
     bench.other_holds("src/held.rs");
     let noted = bench.hook("claude", &edit(&bench, "src/held.rs"));
@@ -396,7 +403,18 @@ fn claude_code_gets_what_its_row_says() {
     let bench = Bench::start();
     let request = bench.request();
     let started = bench.hook("claude", &pascal(&bench.root, "SessionStart"));
-    assert!(text(&started, HOOK_CONTEXT).contains(&request), "{started}");
+    if cfg!(unix) {
+        let ctx = started
+            .pointer(HOOK_CONTEXT)
+            .and_then(Value::as_str)
+            .unwrap_or_default();
+        assert!(
+            !ctx.contains(&request),
+            "silent SessionStart must not carry dynamic requests: {started}"
+        );
+    } else {
+        assert!(text(&started, HOOK_CONTEXT).contains(&request), "{started}");
+    }
     let prompted = bench.hook("claude", &pascal(&bench.root, "UserPromptSubmit"));
     assert!(
         text(&prompted, HOOK_CONTEXT).contains(&request),

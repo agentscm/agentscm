@@ -1874,7 +1874,7 @@ fn shell_end_context(hook: &[&str], failed: bool, reply: Value) -> Option<String
             "tool_name": "Bash", "tool_use_id": "t1", "tool_input": {"command": "true"}});
         run_with(
             hook,
-            &[("PATH", &path)],
+            &[("PATH", &path), ("AGENTSCM_HOOK_MODE", "verbose")],
             &dir,
             payload.to_string().as_bytes(),
         )
