@@ -1592,7 +1592,7 @@ async fn cloud_token(command: CloudTokenCommand) -> Result<()> {
                     }
                     Ok(())
                 }
-                (401, reply) => Err(signed_out(&hub, &auth, &reply)),
+                (401, reply) => Err(signed_out(&client, &hub, &auth, &reply).await),
                 (status, reply) => Err(refusal_error(status, &reply)),
             }
         }
@@ -1619,7 +1619,7 @@ async fn cloud_token(command: CloudTokenCommand) -> Result<()> {
                         ));
                     }
                 }
-                (401, reply) => return Err(signed_out(&hub, &auth, &reply)),
+                (401, reply) => return Err(signed_out(&client, &hub, &auth, &reply).await),
                 (status, reply) => return Err(refusal_error(status, &reply)),
             }
             let url = format!("{hub}/v1/hub/devices/{id}");
@@ -1628,7 +1628,7 @@ async fn cloud_token(command: CloudTokenCommand) -> Result<()> {
                     eprintln!("revoked cloud credential {id} on {hub}");
                     Ok(())
                 }
-                (401, reply) => Err(signed_out(&hub, &auth, &reply)),
+                (401, reply) => Err(signed_out(&client, &hub, &auth, &reply).await),
                 (404, reply) => Err(refusal_with_message(
                     404,
                     &reply,
