@@ -23,10 +23,10 @@ account and nothing to set up.
 
 | Path | Who it is for | What to install | How it works |
 |---|---|---|---|
-| **PR reviewer** | Reviewers and maintainers inspecting pull requests | Nothing (zero-install) | Read the Hub's commit statuses and compact summary comment directly on the GitHub PR (experimental, GitHub-only; [hub local validation](advanced/hub-local-validation.md), [local validation](advanced/local-validation.md)). |
+| **PR reviewer** | Reviewers and maintainers inspecting pull requests | Nothing (zero-install) | Read the Hub's coordination and workflow commit statuses directly on the GitHub PR (org-managed local-validation summaries live in [AgentSCM Hosted](hosted-vs-community.md)). |
 | **Zero-binary remote MCP** | Teammates or cloud clients without a local helper | Nothing (zero-binary) | Point the MCP client at `POST /mcp` on the Hub with OAuth 2.1 (or a Hub UI Bearer token fallback) and `?repo=owner/name`. Advice only; see [member onboarding](team-member-onboarding.md#zero-binary-remote-mcp). |
 | **Guided local hooks** | Developers authoring locally with supported agents | `npx agentscm` / `agentscm client setup` | Installs the local helper, native hooks/plugins, and local MCP proxy for automatic pre-edit overlap notes and guardrails. |
-| **Trusted check runner** | Unix machines running and signing local PR checks | `agentscm local-validation` | Canonical path (experimental, GitHub-only): `agentscm local-validation run` / `submit` signs and posts check attestations ([hub local validation](advanced/hub-local-validation.md), [local validation](advanced/local-validation.md)); `local-ci device` ([local-ci devices](advanced/local-ci-devices.md)) is experimental/unconsumed. |
+| **Signed PR checks (Hosted)** | Teams running org-trusted signed local PR checks | [AgentSCM Hosted](hosted-vs-community.md) | Org-managed signed PR check attestation, reconciliation and device enrollment live in Hosted; Community Edition provides Rust [local CI plan contracts](advanced/local-ci-plans.md) without a top-level CLI runner. |
 
 ## Let your coding agent set it up
 

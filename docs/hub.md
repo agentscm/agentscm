@@ -620,26 +620,7 @@ start; until then they stop working (401 `sign_in_required`).
 - Administrators only (403 `forbidden` otherwise): the GitHub routes below and
   `GET /v1/hub/users`,
   `POST /v1/hub/users/{id}/disable` and `/enable` (204; 404 for an unknown
-  user; an administrator cannot disable themselves, 400). Disabling also ends that person's sessions on this hub process.
-- Administrators only, experimental ([trusted local CI devices](advanced/local-ci-devices.md)):
-  `POST /v1/hub/admin/local-ci/devices` (`request_id`, `repository` as `host/owner/name`,
-  `owner` as a Hub user id, `not_after_ms`, `statement`, `signature`; enrolls generation 1),
-  `POST .../devices/{id}/rotate` (`request_id`, `expected_generation`, `not_after_ms`, `statement`,
-  `signature`), `POST .../devices/{id}/revoke` (`request_id`, `expected_generation`) and
-  `GET .../devices?repository=host/owner/name` (devices with audit events). Refusals are 400
-  (`invalid_request`, `invalid_request_id`, `invalid_expiry`, `enrollment_invalid`), 404
-  (`unknown_repository`, `unknown_owner`, `unknown_device`), 409 (`stale_generation`,
-  `device_exists`, `duplicate_key`, `request_conflict`, `device_revoked`, `owner_disabled`,
-  `owner_wrong_forge`, `owner_role_missing`, `repository_renamed`) and 503
-  (`role_check_unavailable`) when the forge role check is uncertain; its `reason` field is the
-  denial kind, and only `permission_unavailable` is temporary (`not_connected` and
-  `access_check_unavailable` need the Hub's forge connection fixed; `sign_in_required` needs the
-  owner to sign in to the Hub again). An exact
-  replay of an applied `request_id` returns the device as stored now, before the expiry, owner
-  and role checks; enrollment still looks the repository up first. No route accepts a result.
-- A signed-in person or their computer credential (not an agent token, read-only token or
-  administrator-only credential): `GET /v1/hub/local-ci/devices?repository=host/owner/name` lists
-  that person's own devices on the repository, and an unknown repository gives an empty list.
+  user; an administrator cannot disable themselves, 400). Disabling also ends that person's sessions on this hub process. (Org-managed trusted local CI device routes moved to [AgentSCM Hosted](hosted-vs-community.md).)
 
 ## Read-only tokens
 
@@ -1711,8 +1692,7 @@ repository. Find its `rep_` id in `GET /v1/hub/admin/repositories`, then run
 `agentscm hub connections transfer-repo <rep_id> --to <con_id>`
 (`GET /v1/hub/admin/repos/{repo}/connection?to=<con_id>`). The preview changes nothing. It
 names the current and target connections and the target App's installation on the repository,
-runs the [publisher check](advanced/hub-local-validation.md#choose-one-publication-mode) against the target, and says whether
-validation summaries are enabled, how many rows the move resets, and what blocks it. Add
+runs the publisher permission check against the target, and says how many rows the move resets and what blocks it. Add
 `--yes` to move it: the CLI sends the connection the preview showed as `expect_from`, and the
 Hub moves the repository only if that is still its connection.
 
@@ -1947,8 +1927,7 @@ exact-source rules, for GitHub App connections only; see
 raw pushes and administrator bypass are closed, is pending: the Hub reports
 `protection: "unverified"` and does not enforce it. For GitLab see the next subsection. A native
 store that exists only on a laptop cannot be pinned here; signed local attestations
-for that case are not implemented in the Hub. The experimental, Hub-independent
-[local validation attestations](advanced/local-validation.md) are a separate verifier-posted status and do not use this path.
+for that case are not implemented in the Community Edition Hub (org-managed local-validation attestations live in [AgentSCM Hosted](hosted-vs-community.md)).
 
 `GET .../publications/{id}` adds a read-only `forge_check` object for a candidate
 publication with a pull request (see the [API notes](api.md#hub-publication-forge-check)).

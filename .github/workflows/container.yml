@@ -65,11 +65,9 @@ jobs:
       - run: rustup target add "$TARGET"
       - run: cargo build --locked --release --target "$TARGET"
       - name: Smoke test
-        run: '"target/$TARGET/release/agentscm" --version'
-      - name: Smoke test the reconciliation command surface
         run: |
-          help=$("target/$TARGET/release/agentscm" local-validation reconcile --help)
-          grep -F -- '--github-authenticated-fetch' <<<"$help"
+          "target/$TARGET/release/agentscm" --version
+          "target/$TARGET/release/agentscm" --help >/dev/null
       - name: Stage the binary and its SHA-256
         run: |
           mkdir dist

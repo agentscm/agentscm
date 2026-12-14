@@ -60,9 +60,7 @@ observed actions and source; they are not independent verification or human appr
 - [Work outcomes and scope reservations](design/work-lifecycle.md): design for separating why Work ended from the advisory hold on its files.
 - [Supported skills](design/supported-skills.md): experimental `pr-gate` v1 and its self-reported evidence.
 - [Work reconciliation](design/work-reconciliation.md): durable exact-head prerequisite conditions, preserved reports, reassessment and scope disposition through HTTP, CLI and MCP.
-- [Hub local-validation summaries](advanced/hub-local-validation.md): opt-in durable evidence, one GitHub summary, explicit migration and standalone fallback.
 - [Immutable local CI plans](advanced/local-ci-plans.md): experimental command-first requirements, exact source bindings and independent coverage checks; execution adapters remain separate.
-- [Trusted local CI devices](advanced/local-ci-devices.md): experimental administrator enrollment of device keys and the current-authorization check; no result submission or execution.
 - [Productive actions](advanced/productive-workflow-actions.md) and [pipeline rules](advanced/pipeline-rules.md): bounded artifacts and operator-local post-merge workflows, separate from native admission.
 - [Portable responsibility](advanced/portable-responsibility.md): continue enrolled Work through installed Claude Code and Codex clients on one Unix computer.
 - [Operating policy](advanced/operating-policy.md): draft, inspect, rehearse and explicitly activate rules for managed post-merge work.

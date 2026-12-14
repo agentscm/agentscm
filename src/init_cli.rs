@@ -665,7 +665,7 @@ mod tests {
         std::fs::create_dir(root.join(".agents")).unwrap();
         std::fs::write(
             root.join("agentscm-skills.lock.json"),
-            include_bytes!("../../agentscm-skills.lock.json"),
+            include_bytes!("../agentscm-skills.lock.json"),
         )
         .unwrap();
         std::fs::write(root.join("AGENTS.md"), "# Team\n").unwrap();

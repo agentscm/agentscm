@@ -154,10 +154,10 @@ less than fully:
 
 | Participation path | What it needs | What it provides |
 |---|---|---|
-| **PR reviewer** | Nothing (browser on GitHub) | Hub commit statuses and compact PR summary comments (experimental, GitHub-only; [hub local validation](advanced/hub-local-validation.md), [local validation](advanced/local-validation.md)). |
+| **PR reviewer** | Nothing (browser on GitHub) | Hub coordination and workflow commit statuses on GitHub pull requests (org-managed local-validation summaries live in [AgentSCM Hosted](hosted-vs-community.md)). |
 | **Zero-binary remote MCP** | `POST /mcp` with OAuth 2.1 (or Hub UI Bearer token) and `?repo=owner/name` / `X-AgentSCM-Repo` | Advisory MCP coordination tools only; no local edit hooks. |
 | **Guided local hooks** | `npx agentscm` / `agentscm client setup` | Local helper, native hooks/plugins, local MCP proxy, pre-edit overlap notes, and `WORK_UNDECLARED`/`EDIT_UNLINKED` guardrails. |
-| **Trusted check runner** | `agentscm local-validation` (Unix) | Canonical signed PR check runner (experimental, GitHub-only: `run` / `submit`, [hub local validation](advanced/hub-local-validation.md), [local validation](advanced/local-validation.md); `local-ci device` is experimental/unconsumed). |
+| **Signed PR checks (Hosted)** | [AgentSCM Hosted](hosted-vs-community.md) | Org-managed signed PR check attestation, reconciliation and device enrollment live in Hosted; Community Edition provides Rust [local CI plan contracts](advanced/local-ci-plans.md) without a top-level CLI runner. |
 
 | Tier | Agents | How |
 | --- | --- | --- |

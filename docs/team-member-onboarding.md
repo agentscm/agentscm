@@ -33,10 +33,10 @@ Windows, hosted cloud agents or general browser and desktop chats.
 
 | Path | Who it is for | What to install | How it works |
 |---|---|---|---|
-| **PR reviewer** | Reviewers inspecting pull requests | Nothing | Read Hub commit statuses and the compact PR summary comment directly on GitHub (experimental, GitHub-only; [hub local validation](advanced/hub-local-validation.md), [local validation](advanced/local-validation.md)). |
+| **PR reviewer** | Reviewers inspecting pull requests | Nothing | Read Hub coordination and workflow commit statuses directly on GitHub (org-managed local-validation summaries live in [AgentSCM Hosted](hosted-vs-community.md)). |
 | **Zero-binary remote MCP** | Teammates or cloud clients without a local binary | Nothing | Connect directly to `POST /mcp` on the Hub (see [below](#zero-binary-remote-mcp)). Advice only; no local edit hooks. |
 | **Guided local hooks** | Developers authoring locally with supported agents | `npx agentscm --hub-url ...` | Installs the local helper, native hooks/plugins, and local MCP proxy ([Join with one command](#join-with-one-command)). |
-| **Trusted check runner** | Unix machines running and signing PR checks | `agentscm local-validation` | Canonical path (experimental, GitHub-only): `local-validation run` / `submit` ([hub local validation](advanced/hub-local-validation.md), [local validation](advanced/local-validation.md)); `local-ci device` ([local-ci devices](advanced/local-ci-devices.md)) is experimental/unconsumed. |
+| **Signed PR checks (Hosted)** | Teams running org-trusted signed PR checks | [AgentSCM Hosted](hosted-vs-community.md) | Org-managed signed PR check attestation, reconciliation and device enrollment live in Hosted; Community Edition provides Rust [local CI plan contracts](advanced/local-ci-plans.md) without a top-level CLI runner. |
 
 ## Zero-binary remote MCP
 
