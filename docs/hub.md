@@ -410,13 +410,21 @@ status shown; clients show `message` as is.
   that repository's own connection only, whether the requested one is its fork; when one is, the
   message names it and `fork_of` gives its name. `auto: true` (auto-connect) records
   `auto_connected`.
-- `GET /v1/hub/devices` (session or credential): the owner's computers, live ones first, then
-  those revoked in the last 30 days, newest first, at most 100: `id`, `name`, `created_at`,
+- `GET /v1/hub/devices` (session or credential): the owner's computers and cloud credentials, live ones first, then
+  those revoked in the last 30 days, newest first, at most 100: `id`, `name`, `kind` (`"computer"`, `"cloud"`, or `"app"`), `allowed_repositories` (list or `null`), `created_at`,
   `last_used_at`, `revoked_at`, `current` (the calling credential) and `repositories` (with a
   live agent token minted through it). `DELETE /v1/hub/devices/{id}`: the owner revokes one of
-  their computers (a credential cannot name itself, 400), an administrator's session revokes
-  anyone's; 204 or 404. Revoking a computer revokes every agent token it minted in the same
+  their computers or cloud credentials (a credential cannot name itself, 400), an administrator's session revokes
+  anyone's; 204 or 404. Revoking a computer or cloud credential revokes every agent token it minted in the same
   transaction, and ends this Hub process's session from the sign-in that signed it in.
+- `POST /v1/hub/cloud-credentials` (human session or web cookie with CSRF): creates a dedicated
+  `kind = "cloud"` credential (`{"name", "repositories"?: ["owner/name", ...] | null}`, 201 with
+  `id`, `name`, `kind`, `allowed_repositories`, `credential` shown once, `created_at`, `Cache-Control: no-store`).
+  Cloud credentials share the 90-day sliding idle expiry and live forge-role re-checks, are
+  **mint-only** (allowed on `GET /v1/hub/device`, `POST /v1/hub/device/tokens`, `POST /mcp`, and
+  zero-binary HTTP hooks, enforcing `allowed_repositories` when set; refused with 403
+  `cloud_not_allowed` on device management routes and `DELETE /v1/hub/device`), and can be managed
+  with `agentscm hub cloud-token create|list|revoke`.
 - Administrators (session only): `GET /v1/hub/admin/devices` (every computer, with its `owner`),
   `GET /v1/hub/admin/repositories` (each connected repository, with its `rep_` `id`, the number of
   computers and live agent tokens using it) and `GET /v1/hub/admin/sign-in-refusals`: refused sign-ins and

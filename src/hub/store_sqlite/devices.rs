@@ -126,12 +126,17 @@ impl SqliteStore {
     ) -> Result<String> {
         validate_device_name(name)?;
         let id = new_id("dev")?;
+        let kind = if app.is_some() {
+            crate::hub::device::DeviceKind::App
+        } else {
+            crate::hub::device::DeviceKind::Computer
+        };
         let mut conn = self.conn();
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let inserted = tx.execute(
-            "INSERT INTO hub_devices (id, owner, name, digest, created_at, last_used_at, app_id)
-             SELECT ?1, id, ?3, ?4, ?5, ?5, ?6 FROM hub_users WHERE id = ?2 AND disabled = 0",
-            params![id, owner, name, digest.as_str(), now, app],
+            "INSERT INTO hub_devices (id, owner, name, digest, created_at, last_used_at, app_id, kind)
+             SELECT ?1, id, ?3, ?4, ?5, ?5, ?6, ?7 FROM hub_users WHERE id = ?2 AND disabled = 0",
+            params![id, owner, name, digest.as_str(), now, app, kind.as_str()],
         )?;
         if inserted == 0 {
             return Err(HubError::Invalid("unknown or disabled owner".into()));
@@ -153,6 +158,38 @@ impl SqliteStore {
             }
         }
         append(&tx, &Event::device_created(&id, owner, name, app)?)?;
+        tx.commit()?;
+        Ok(id)
+    }
+
+    pub(super) fn insert_cloud_credential(
+        &self,
+        owner: &str,
+        name: &str,
+        digest: &TokenDigest,
+        allowed_repositories: Option<&[String]>,
+        now: i64,
+    ) -> Result<String> {
+        validate_device_name(name)?;
+        let validated = allowed_repositories
+            .map(crate::hub::device::validate_allowed_repositories)
+            .transpose()?;
+        let encoded = crate::hub::device::encode_allowed_repositories(validated.as_deref())?;
+        let id = new_id("dev")?;
+        let mut conn = self.conn();
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let inserted = tx.execute(
+            "INSERT INTO hub_devices (id, owner, name, digest, created_at, last_used_at, app_id, kind, allowed_repositories)
+             SELECT ?1, id, ?3, ?4, ?5, ?5, NULL, 'cloud', ?6 FROM hub_users WHERE id = ?2 AND disabled = 0",
+            params![id, owner, name, digest.as_str(), now, encoded],
+        )?;
+        if inserted == 0 {
+            return Err(HubError::Invalid("unknown or disabled owner".into()));
+        }
+        append(
+            &tx,
+            &Event::cloud_credential_created(&id, owner, name, validated.as_deref())?,
+        )?;
         tx.commit()?;
         Ok(id)
     }
@@ -305,6 +342,21 @@ impl SqliteStore {
         .map_err(Into::into)
     }
 
+    pub(super) fn token_allowed_repositories(&self, token_id: &str) -> Result<Option<Vec<String>>> {
+        let conn = self.conn();
+        let raw: Option<Option<String>> = conn
+            .query_row(
+                "SELECT d.allowed_repositories
+                 FROM hub_agent_tokens t
+                 JOIN hub_devices d ON d.id = t.device_id
+                 WHERE t.id = ?1",
+                [token_id],
+                |row| row.get(0),
+            )
+            .optional()?;
+        crate::hub::device::decode_allowed_repositories(raw.flatten())
+    }
+
     pub(super) fn authenticate_device(
         &self,
         digest: &TokenDigest,
@@ -312,36 +364,56 @@ impl SqliteStore {
         touch: bool,
     ) -> Result<Option<DevicePrincipal>> {
         let conn = self.conn();
-        let found = conn
+        let raw_found = conn
             .query_row(
                 "SELECT d.id, d.name, d.created_at, d.last_used_at,
-                        u.id, u.provider, u.host, u.forge_user_id, u.login, u.disabled, d.app_id
+                        u.id, u.provider, u.host, u.forge_user_id, u.login, u.disabled,
+                        d.app_id, d.kind, d.allowed_repositories
                  FROM hub_devices d JOIN hub_users u ON u.id = d.owner
                  WHERE d.digest = ?1 AND d.revoked_at IS NULL
                    AND COALESCE(d.last_used_at, d.created_at) > ?2",
                 params![digest.as_str(), now - DEVICE_IDLE_SECONDS],
                 |row| {
-                    Ok(DevicePrincipal {
-                        device_id: row.get(0)?,
-                        name: row.get(1)?,
-                        created_at: row.get(2)?,
-                        last_used_at: row.get(3)?,
-                        owner: User {
-                            id: row.get(4)?,
-                            identity: ForgeIdentity {
-                                provider: row.get(5)?,
-                                host: row.get(6)?,
-                                user_id: row.get(7)?,
+                    let app_id: Option<String> = row.get(10)?;
+                    let kind_raw: String = row.get(11)?;
+                    let allowed_raw: Option<String> = row.get(12)?;
+                    Ok((
+                        DevicePrincipal {
+                            device_id: row.get(0)?,
+                            name: row.get(1)?,
+                            kind: crate::hub::device::DeviceKind::from_db(
+                                &kind_raw,
+                                app_id.as_deref(),
+                            ),
+                            allowed_repositories: None,
+                            created_at: row.get(2)?,
+                            last_used_at: row.get(3)?,
+                            owner: User {
+                                id: row.get(4)?,
+                                identity: ForgeIdentity {
+                                    provider: row.get(5)?,
+                                    host: row.get(6)?,
+                                    user_id: row.get(7)?,
+                                },
+                                login: row.get(8)?,
+                                name: None,
+                                disabled: row.get(9)?,
                             },
-                            login: row.get(8)?,
-                            name: None,
-                            disabled: row.get(9)?,
+                            app_id,
                         },
-                        app_id: row.get(10)?,
-                    })
+                        allowed_raw,
+                    ))
                 },
             )
             .optional()?;
+        let found = match raw_found {
+            Some((mut device, allowed_raw)) => {
+                device.allowed_repositories =
+                    crate::hub::device::decode_allowed_repositories(allowed_raw)?;
+                Some(device)
+            }
+            None => None,
+        };
         if touch
             && let Some(device) = found.as_ref()
             && device
@@ -358,38 +430,53 @@ impl SqliteStore {
 
     pub(super) fn devices(&self, owner: Option<&str>, now: i64) -> Result<Vec<Device>> {
         let conn = self.conn();
-        let mut devices = conn
+        let raw_devices = conn
             .prepare(
                 "SELECT d.id, d.name, d.created_at, d.last_used_at, d.revoked_at,
-                        u.id, u.provider, u.host, u.forge_user_id, u.login, u.disabled, d.app_id
+                        u.id, u.provider, u.host, u.forge_user_id, u.login, u.disabled,
+                        d.app_id, d.kind, d.allowed_repositories
                  FROM hub_devices d JOIN hub_users u ON u.id = d.owner
                  WHERE (?1 IS NULL OR d.owner = ?1)
                    AND (d.revoked_at IS NULL OR d.revoked_at > ?3)
                  ORDER BY d.revoked_at IS NULL DESC, d.created_at DESC, d.id DESC LIMIT ?2",
             )?
             .query_map(params![owner, MAX_DEVICES, now - REFUSAL_SECONDS], |row| {
-                Ok(Device {
-                    id: row.get(0)?,
-                    name: row.get(1)?,
-                    created_at: row.get(2)?,
-                    last_used_at: row.get(3)?,
-                    revoked_at: row.get(4)?,
-                    owner: User {
-                        id: row.get(5)?,
-                        identity: ForgeIdentity {
-                            provider: row.get(6)?,
-                            host: row.get(7)?,
-                            user_id: row.get(8)?,
+                let app_id: Option<String> = row.get(11)?;
+                let kind_raw: String = row.get(12)?;
+                let allowed_raw: Option<String> = row.get(13)?;
+                Ok((
+                    Device {
+                        id: row.get(0)?,
+                        name: row.get(1)?,
+                        kind: crate::hub::device::DeviceKind::from_db(&kind_raw, app_id.as_deref()),
+                        allowed_repositories: None,
+                        created_at: row.get(2)?,
+                        last_used_at: row.get(3)?,
+                        revoked_at: row.get(4)?,
+                        owner: User {
+                            id: row.get(5)?,
+                            identity: ForgeIdentity {
+                                provider: row.get(6)?,
+                                host: row.get(7)?,
+                                user_id: row.get(8)?,
+                            },
+                            login: row.get(9)?,
+                            name: None,
+                            disabled: row.get(10)?,
                         },
-                        login: row.get(9)?,
-                        name: None,
-                        disabled: row.get(10)?,
+                        repositories: Vec::new(),
+                        app_id,
                     },
-                    repositories: Vec::new(),
-                    app_id: row.get(11)?,
-                })
+                    allowed_raw,
+                ))
             })?
             .collect::<std::result::Result<Vec<_>, _>>()?;
+        let mut devices = Vec::with_capacity(raw_devices.len());
+        for (mut device, allowed_raw) in raw_devices {
+            device.allowed_repositories =
+                crate::hub::device::decode_allowed_repositories(allowed_raw)?;
+            devices.push(device);
+        }
         let mut statement = conn.prepare(
             "SELECT DISTINCT repository FROM hub_agent_tokens
              WHERE device_id = ?1 AND revoked = 0 AND expires_at > ?2 AND read_only = 0

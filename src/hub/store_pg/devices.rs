@@ -131,6 +131,12 @@ impl PgStore {
     ) -> Result<String> {
         validate_device_name(name)?;
         let id = new_id("dev")?;
+        let kind = if app.is_some() {
+            crate::hub::device::DeviceKind::App
+        } else {
+            crate::hub::device::DeviceKind::Computer
+        };
+        let kind_str = kind.as_str();
         self.run(false, |client| {
             let mut tx = client.transaction()?;
             // Taken before any other lock: without it two racing connects each miss the
@@ -142,10 +148,10 @@ impl PgStore {
                 )?;
             }
             let inserted = tx.execute(
-                "INSERT INTO hub_devices (id, owner, name, digest, created_at, last_used_at, app_id)
-                 SELECT $1, id, $3, $4, $5, $5, $6 FROM hub_users WHERE id = $2 AND NOT disabled
+                "INSERT INTO hub_devices (id, owner, name, digest, created_at, last_used_at, app_id, kind)
+                 SELECT $1, id, $3, $4, $5, $5, $6, $7 FROM hub_users WHERE id = $2 AND NOT disabled
                  FOR SHARE",
-                &[&id, &owner, &name, &digest.as_str(), &now, &app],
+                &[&id, &owner, &name, &digest.as_str(), &now, &app, &kind_str],
             )?;
             if inserted == 0 {
                 return Err(HubError::Invalid("unknown or disabled owner".into()));
@@ -172,6 +178,40 @@ impl PgStore {
                 }
             }
             append(&mut tx, &Event::device_created(&id, owner, name, app)?)?;
+            tx.commit()?;
+            Ok(id.clone())
+        })
+    }
+
+    pub(super) fn insert_cloud_credential(
+        &self,
+        owner: &str,
+        name: &str,
+        digest: &TokenDigest,
+        allowed_repositories: Option<&[String]>,
+        now: i64,
+    ) -> Result<String> {
+        validate_device_name(name)?;
+        let validated = allowed_repositories
+            .map(crate::hub::device::validate_allowed_repositories)
+            .transpose()?;
+        let encoded = crate::hub::device::encode_allowed_repositories(validated.as_deref())?;
+        let id = new_id("dev")?;
+        self.run(false, |client| {
+            let mut tx = client.transaction()?;
+            let inserted = tx.execute(
+                "INSERT INTO hub_devices (id, owner, name, digest, created_at, last_used_at, app_id, kind, allowed_repositories)
+                 SELECT $1, id, $3, $4, $5, $5, NULL, 'cloud', $6 FROM hub_users WHERE id = $2 AND NOT disabled
+                 FOR SHARE",
+                &[&id, &owner, &name, &digest.as_str(), &now, &encoded],
+            )?;
+            if inserted == 0 {
+                return Err(HubError::Invalid("unknown or disabled owner".into()));
+            }
+            append(
+                &mut tx,
+                &Event::cloud_credential_created(&id, owner, name, validated.as_deref())?,
+            )?;
             tx.commit()?;
             Ok(id.clone())
         })
@@ -340,6 +380,21 @@ impl PgStore {
         })
     }
 
+    pub(super) fn token_allowed_repositories(&self, token_id: &str) -> Result<Option<Vec<String>>> {
+        self.run(true, |client| {
+            let raw: Option<Option<String>> = client
+                .query_opt(
+                    "SELECT d.allowed_repositories
+                     FROM hub_agent_tokens t
+                     JOIN hub_devices d ON d.id = t.device_id
+                     WHERE t.id = $1",
+                    &[&token_id],
+                )?
+                .map(|row| row.get(0));
+            crate::hub::device::decode_allowed_repositories(raw.flatten())
+        })
+    }
+
     pub(super) fn authenticate_device(
         &self,
         digest: &TokenDigest,
@@ -351,30 +406,40 @@ impl PgStore {
                 .query_opt(
                     "SELECT d.id, d.name, d.created_at, d.last_used_at,
                             u.id, u.provider, u.host, u.forge_user_id, u.login, u.disabled,
-                            d.app_id
+                            d.app_id, d.kind, d.allowed_repositories
                      FROM hub_devices d JOIN hub_users u ON u.id = d.owner
                      WHERE d.digest = $1 AND d.revoked_at IS NULL
                        AND COALESCE(d.last_used_at, d.created_at) > $2",
                     &[&digest.as_str(), &(now - DEVICE_IDLE_SECONDS)],
                 )?
-                .map(|row| DevicePrincipal {
-                    device_id: row.get(0),
-                    name: row.get(1),
-                    created_at: row.get(2),
-                    last_used_at: row.get(3),
-                    owner: User {
-                        id: row.get(4),
-                        identity: ForgeIdentity {
-                            provider: row.get(5),
-                            host: row.get(6),
-                            user_id: row.get(7),
+                .map(|row| -> Result<DevicePrincipal> {
+                    let app_id: Option<String> = row.get(10);
+                    let kind_raw: String = row.get(11);
+                    let allowed_raw: Option<String> = row.get(12);
+                    Ok(DevicePrincipal {
+                        device_id: row.get(0),
+                        name: row.get(1),
+                        kind: crate::hub::device::DeviceKind::from_db(&kind_raw, app_id.as_deref()),
+                        allowed_repositories: crate::hub::device::decode_allowed_repositories(
+                            allowed_raw,
+                        )?,
+                        created_at: row.get(2),
+                        last_used_at: row.get(3),
+                        owner: User {
+                            id: row.get(4),
+                            identity: ForgeIdentity {
+                                provider: row.get(5),
+                                host: row.get(6),
+                                user_id: row.get(7),
+                            },
+                            login: row.get(8),
+                            name: None,
+                            disabled: row.get(9),
                         },
-                        login: row.get(8),
-                        name: None,
-                        disabled: row.get(9),
-                    },
-                    app_id: row.get(10),
-                });
+                        app_id,
+                    })
+                })
+                .transpose()?;
             if touch
                 && let Some(device) = found.as_ref()
                 && device
@@ -400,36 +465,44 @@ impl PgStore {
                             WHERE t.device_id = d.id AND NOT t.revoked AND t.expires_at > $3
                               AND NOT t.read_only
                             ORDER BY t.repository), '{}'),
-                        d.app_id
+                        d.app_id, d.kind, d.allowed_repositories
                  FROM hub_devices d JOIN hub_users u ON u.id = d.owner
                  WHERE ($1::text IS NULL OR d.owner = $1)
                    AND (d.revoked_at IS NULL OR d.revoked_at > $4)
                  ORDER BY d.revoked_at IS NULL DESC, d.created_at DESC, d.id DESC LIMIT $2",
                 &[&owner, &MAX_DEVICES, &now, &(now - REFUSAL_SECONDS)],
             )?;
-            Ok(rows
-                .iter()
-                .map(|row| Device {
-                    id: row.get(0),
-                    name: row.get(1),
-                    created_at: row.get(2),
-                    last_used_at: row.get(3),
-                    revoked_at: row.get(4),
-                    owner: User {
-                        id: row.get(5),
-                        identity: ForgeIdentity {
-                            provider: row.get(6),
-                            host: row.get(7),
-                            user_id: row.get(8),
+            rows.iter()
+                .map(|row| -> Result<Device> {
+                    let app_id: Option<String> = row.get(12);
+                    let kind_raw: String = row.get(13);
+                    let allowed_raw: Option<String> = row.get(14);
+                    Ok(Device {
+                        id: row.get(0),
+                        name: row.get(1),
+                        kind: crate::hub::device::DeviceKind::from_db(&kind_raw, app_id.as_deref()),
+                        allowed_repositories: crate::hub::device::decode_allowed_repositories(
+                            allowed_raw,
+                        )?,
+                        created_at: row.get(2),
+                        last_used_at: row.get(3),
+                        revoked_at: row.get(4),
+                        owner: User {
+                            id: row.get(5),
+                            identity: ForgeIdentity {
+                                provider: row.get(6),
+                                host: row.get(7),
+                                user_id: row.get(8),
+                            },
+                            login: row.get(9),
+                            name: None,
+                            disabled: row.get(10),
                         },
-                        login: row.get(9),
-                        name: None,
-                        disabled: row.get(10),
-                    },
-                    repositories: row.get(11),
-                    app_id: row.get(12),
+                        repositories: row.get(11),
+                        app_id,
+                    })
                 })
-                .collect())
+                .collect()
         })
     }
 

@@ -803,6 +803,8 @@ An incomplete catch-up continuation returns `catchup_continuation_incomplete`. S
 | `app_not_allowed` | 403 | no | `none` |
 | `app_read_only` | 403 | no | `provide_field` |
 | `app_cannot_answer` | 403 | no | `none` |
+| `cloud_not_allowed` | 403 | no | `none` |
+| `repository_not_allowed` | 403 | no | `none` |
 | `invalid_client` | 400 | no | `contact_operator` |
 | `invalid_grant` | 400 | no | `sign_in` |
 | `invalid_target` | 400 | no | `provide_field` |

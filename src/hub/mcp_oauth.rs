@@ -241,6 +241,13 @@ pub(super) async fn resolve_device_principal(
     repo_name: &str,
 ) -> std::result::Result<Principal, ApiError> {
     validate_repository(repo_name)?;
+    if !device.allows_repository(repo_name) {
+        return Err(
+            ApiError::new(StatusCode::FORBIDDEN, "repository_not_allowed").with_message(format!(
+                "This cloud credential is not scoped to {repo_name}"
+            )),
+        );
+    }
     let (repo, level) = devices::mint_level(state, &device.owner, repo_name, "mcp").await?;
     let read_only = device.app_id.is_some() || level == Level::Read;
     let token_name = format!("mcp-{}", device.device_id);

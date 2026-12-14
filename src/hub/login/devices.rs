@@ -50,6 +50,7 @@ pub(super) fn routes() -> Router<HubState> {
         )
         .route("/v1/hub/devices", get(list).post(enroll))
         .route("/v1/hub/devices/{id}", delete(revoke))
+        .route("/v1/hub/cloud-credentials", post(create_cloud_credential))
         .route("/v1/hub/admin/devices", get(admin_devices))
         .route("/v1/hub/admin/repositories", get(admin_repositories))
         .route("/v1/hub/admin/sign-in-refusals", get(admin_refusals))
@@ -155,6 +156,11 @@ impl FromRequestParts<HubState> for DeviceAuth {
         if device.app_id.is_some() {
             return Err(ApiError::new(StatusCode::FORBIDDEN, "app_not_allowed").with_message(
                 "A connected app only reads, mints read-only tokens and answers requests for its person",
+            ));
+        }
+        if device.is_cloud() {
+            return Err(ApiError::new(StatusCode::FORBIDDEN, "cloud_not_allowed").with_message(
+                "A cloud credential can only mint repository tokens and coordinate allowed repositories",
             ));
         }
         Ok(Self(device))
@@ -276,7 +282,9 @@ pub(super) async fn issue(
         let replaced = match replaces.as_deref().map(device_digest) {
             Some(Ok(old)) => store
                 .authenticate_device(&old, now, true)?
-                .filter(|device| device.owner.id == owner && device.app_id.is_none())
+                .filter(|device| {
+                    device.owner.id == owner && device.app_id.is_none() && !device.is_cloud()
+                })
                 .map(|device| device.device_id),
             _ => None,
         };
@@ -326,7 +334,9 @@ pub(super) async fn record_refusal(state: &HubState, user: &User, reason: &str, 
 }
 
 fn device_json(device: &Device, current: Option<&str>) -> Value {
-    json!({"id": device.id, "name": device.name, "created_at": device.created_at,
+    json!({"id": device.id, "name": device.name, "kind": device.kind.as_str(),
+        "allowed_repositories": device.allowed_repositories,
+        "created_at": device.created_at,
         "last_used_at": device.last_used_at, "revoked_at": device.revoked_at,
         "current": current == Some(device.id.as_str()), "repositories": device.repositories,
         // A connected app's credential is named after its app, and keeps that name.
@@ -335,7 +345,8 @@ fn device_json(device: &Device, current: Option<&str>) -> Value {
 
 async fn status(DeviceOrApp(device): DeviceOrApp) -> Json<Value> {
     Json(json!({
-        "device": {"id": device.device_id, "name": device.name,
+        "device": {"id": device.device_id, "name": device.name, "kind": device.kind.as_str(),
+            "allowed_repositories": device.allowed_repositories,
             "created_at": device.created_at, "last_used_at": device.last_used_at},
         "user": super::user_json(&device.owner),
     }))
@@ -345,6 +356,11 @@ async fn sign_out(
     State(state): State<HubState>,
     DeviceOrApp(device): DeviceOrApp,
 ) -> ApiResult<StatusCode> {
+    if device.is_cloud() {
+        return Err(ApiError::new(StatusCode::FORBIDDEN, "cloud_not_allowed").with_message(
+            "Revoke a cloud credential from your account or computer (`agentscm hub cloud-token revoke`), not from inside a cloud environment",
+        ));
+    }
     revoke_device(
         &state,
         device.device_id.clone(),
@@ -353,6 +369,64 @@ async fn sign_out(
     )
     .await?;
     Ok(StatusCode::NO_CONTENT)
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct CloudCredentialBody {
+    name: String,
+    #[serde(default)]
+    repositories: Option<Vec<String>>,
+}
+
+/// Creates a dedicated long-lived cloud credential (`kind = "cloud"`, 90-day sliding idle expiry,
+/// mint-only, optional repository allowlist). Accepts both CLI Bearer sessions and web cookies
+/// with CSRF so users can create cloud credentials from either `agentscm hub cloud-token create`
+/// or the Hosted web UI.
+async fn create_cloud_credential(
+    State(state): State<HubState>,
+    super::HumanSession(human): super::HumanSession,
+    JsonBody(body): JsonBody<CloudCredentialBody>,
+) -> ApiResult<Response> {
+    validate_device_name(&body.name).map_err(ApiError::from)?;
+    let allowed = body
+        .repositories
+        .as_deref()
+        .map(super::super::device::validate_allowed_repositories)
+        .transpose()
+        .map_err(ApiError::from)?;
+    let decision = access::decide(&state, &human.user).await?;
+    admitted(&state, &human.user, &decision, "cloud_credential").await?;
+    let secret = random_hex()?;
+    let digest = device_digest(&secret)?;
+    let now = unix_now();
+    let (store, owner, name, allowed_for_store) = (
+        state.store.clone(),
+        human.user.id.clone(),
+        body.name.clone(),
+        allowed.clone(),
+    );
+    let id = blocking(&state, move || {
+        store.insert_cloud_credential(&owner, &name, &digest, allowed_for_store.as_deref(), now)
+    })
+    .await?;
+    let mut response = (
+        StatusCode::CREATED,
+        Json(json!({
+            "id": id,
+            "name": body.name,
+            "kind": "cloud",
+            "allowed_repositories": allowed,
+            "credential": secret,
+            "created_at": now,
+        })),
+    )
+        .into_response();
+    response.headers_mut().insert(
+        axum::http::header::CACHE_CONTROL,
+        axum::http::HeaderValue::from_static("no-store"),
+    );
+    Ok(response)
 }
 
 #[derive(Deserialize)]
@@ -496,6 +570,14 @@ async fn mint(
     }
     validate_agent_name(&body.name)?;
     validate_repository(&body.repository)?;
+    if !device.allows_repository(&body.repository) {
+        return Err(
+            ApiError::new(StatusCode::FORBIDDEN, "repository_not_allowed").with_message(format!(
+                "This cloud credential is not scoped to {}",
+                body.repository
+            )),
+        );
+    }
     let owner = device.owner.clone();
     let need = if body.read_only {
         Level::Read
@@ -845,6 +927,15 @@ struct Listed {
 /// [`Listed`] for `owner`: every repository on their Git host that passes [`readable`], or,
 /// with an embedder, the ones it grants there.
 async fn listed(state: &HubState, owner: &User, decision: &Decision) -> ApiResult<Listed> {
+    listed_filtered(state, owner, decision, None).await
+}
+
+async fn listed_filtered(
+    state: &HubState,
+    owner: &User,
+    decision: &Decision,
+    allowed_repositories: Option<&[String]>,
+) -> ApiResult<Listed> {
     let host = owner.identity.host.clone();
     let mut read_only = HashSet::new();
     let mut candidates = match decision {
@@ -867,6 +958,15 @@ async fn listed(state: &HubState, owner: &User, decision: &Decision) -> ApiResul
             })
             .collect(),
     };
+    // Filter by explicit cloud credential allowlist before truncation and forge probes so
+    // disallowed repositories are never probed, leaked via `unchecked`/`complete`, or counted.
+    if let Some(allowed) = allowed_repositories {
+        candidates.retain(|repo| {
+            allowed
+                .iter()
+                .any(|entry| entry.eq_ignore_ascii_case(&repo.full_name))
+        });
+    }
     let complete = candidates.len() <= super::MAX_SIGN_IN_PROBES;
     candidates.truncate(super::MAX_SIGN_IN_PROBES);
     let (repositories, unchecked) = match decision {
@@ -954,6 +1054,11 @@ async fn device_repositories(
     State(state): State<HubState>,
     DeviceOrApp(device): DeviceOrApp,
 ) -> ApiResult<Json<Value>> {
+    if device.is_cloud() {
+        return Err(ApiError::new(StatusCode::FORBIDDEN, "cloud_not_allowed").with_message(
+            "A cloud credential can only mint repository tokens and coordinate allowed repositories",
+        ));
+    }
     repositories_for_owner(state, device.owner, true).await
 }
 
@@ -1200,7 +1305,7 @@ async fn agent_repositories_route(
     State(state): State<HubState>,
     super::super::http::Reader(principal): super::super::http::Reader,
 ) -> ApiResult<Json<Value>> {
-    agent_repositories(&state, &principal).await.map(Json)
+    agent_repositories(&state, &principal, None).await.map(Json)
 }
 
 /// The repositories on the person's forge host the token's owner can read now, each with its current unfinished
@@ -1211,6 +1316,7 @@ async fn agent_repositories_route(
 pub(in crate::hub) async fn agent_repositories(
     state: &HubState,
     principal: &Principal,
+    allowed_override: Option<&[String]>,
 ) -> ApiResult<Value> {
     let now = unix_now();
     let reads = || {
@@ -1223,6 +1329,16 @@ pub(in crate::hub) async fn agent_repositories(
     {
         return Ok(value.clone());
     }
+    let inherited_allowed = if allowed_override.is_some() {
+        None
+    } else if principal.token_id.starts_with("tok_") {
+        let store = state.store.clone();
+        let token_id = principal.token_id.clone();
+        blocking(state, move || store.token_allowed_repositories(&token_id)).await?
+    } else {
+        None
+    };
+    let effective_allowed = allowed_override.or(inherited_allowed.as_deref());
     let owner = principal.owner.clone();
     let decision = access::decide(state, &owner).await?;
     admitted(state, &owner, &decision, "agent_repositories").await?;
@@ -1231,7 +1347,7 @@ pub(in crate::hub) async fn agent_repositories(
         unchecked,
         complete: all_candidates,
         ..
-    } = listed(state, &owner, &decision).await?;
+    } = listed_filtered(state, &owner, &decision, effective_allowed).await?;
     readable.sort_by(|a, b| a.full_name.cmp(&b.full_name));
     let store = state.store.clone();
     let (rows, work_complete) = blocking(state, move || {
@@ -2106,5 +2222,196 @@ mod tests {
         forget_role_checks(&login, "usr_a");
         assert_eq!(cached_role(&login, "usr_a", &docs, 100), None);
         assert_eq!(cached_role(&login, "usr_ab", &widgets, 100), Some(true));
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn cloud_credential_lifecycle_mint_only_and_allowlist() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("hub.sqlite");
+        let objects = std::sync::Arc::new(
+            crate::backend::LocalBackend::open(dir.path().join("objects")).unwrap(),
+        );
+        let store = crate::hub::store::open(&format!("sqlite://{}", db.display())).unwrap();
+        let user = store
+            .upsert_user(
+                &crate::hub::store::ForgeIdentity {
+                    provider: "github".into(),
+                    host: "github.com".into(),
+                    user_id: 42,
+                },
+                "alice",
+            )
+            .unwrap();
+        let state = crate::hub::HubState::new(store.clone(), objects);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, crate::hub::router(state)).await;
+        });
+
+        let cookie_secret = random_hex().unwrap();
+        let now = unix_now();
+        store
+            .insert_browser_session(
+                &user.id,
+                &crate::hub::store::browser_session_digest(&cookie_secret).unwrap(),
+                now + 3600,
+                now,
+            )
+            .unwrap();
+        let client = reqwest::Client::new();
+        let read_json = |resp: reqwest::Response| async move {
+            let status = resp.status();
+            let cache_control = resp
+                .headers()
+                .get("cache-control")
+                .and_then(|v| v.to_str().ok())
+                .map(str::to_owned);
+            let bytes = resp.bytes().await.unwrap();
+            let body: Value = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
+            (status, cache_control, body)
+        };
+        let (st, _, sess) = read_json(
+            client
+                .get(format!("{base}/v1/hub/session"))
+                .header("cookie", format!("__Host-agentscm_session={cookie_secret}"))
+                .send()
+                .await
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "{sess}");
+        let csrf = sess["csrf_token"].as_str().unwrap().to_owned();
+
+        // 1. Empty allowlist is rejected (400).
+        let (st, _, _) = read_json(
+            client
+                .post(format!("{base}/v1/hub/cloud-credentials"))
+                .header("cookie", format!("__Host-agentscm_session={cookie_secret}"))
+                .header("x-csrf-token", &csrf)
+                .header("content-type", "application/json")
+                .body(json!({"name": "bad-empty", "repositories": []}).to_string())
+                .send()
+                .await
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(st, StatusCode::BAD_REQUEST);
+
+        // 2. Create scoped cloud credential via web cookie + CSRF.
+        let (st, cc, created) = read_json(
+            client
+                .post(format!("{base}/v1/hub/cloud-credentials"))
+                .header("cookie", format!("__Host-agentscm_session={cookie_secret}"))
+                .header("x-csrf-token", &csrf)
+                .header("content-type", "application/json")
+                .body(
+                    json!({"name": "antigravity-cloud", "repositories": ["acme/allowed"]})
+                        .to_string(),
+                )
+                .send()
+                .await
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(st, StatusCode::CREATED, "{created}");
+        assert_eq!(cc.as_deref(), Some("no-store"));
+        assert_eq!(created["kind"], "cloud");
+        assert_eq!(created["allowed_repositories"], json!(["acme/allowed"]));
+        let cred_id = created["id"].as_str().unwrap().to_owned();
+        let cred_secret = created["credential"].as_str().unwrap().to_owned();
+
+        // 3. GET /v1/hub/device works and reports kind=cloud + allowed_repositories.
+        let (st, _, dev_status) = read_json(
+            client
+                .get(format!("{base}/v1/hub/device"))
+                .bearer_auth(&cred_secret)
+                .send()
+                .await
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "{dev_status}");
+        assert_eq!(dev_status["device"]["kind"], "cloud");
+        assert_eq!(
+            dev_status["device"]["allowed_repositories"],
+            json!(["acme/allowed"])
+        );
+
+        // 4. Mint-only enforcement: cloud credential is refused on device management routes.
+        for (method, path, body) in [
+            (reqwest::Method::GET, "/v1/hub/devices", None),
+            (reqwest::Method::GET, "/v1/hub/device/repositories", None),
+            (reqwest::Method::DELETE, "/v1/hub/device", None),
+            (
+                reqwest::Method::POST,
+                "/v1/hub/device/name",
+                Some(json!({"name": "renamed"})),
+            ),
+        ] {
+            let mut req = client
+                .request(method.clone(), format!("{base}{path}"))
+                .bearer_auth(&cred_secret);
+            if let Some(payload) = body {
+                req = req
+                    .header("content-type", "application/json")
+                    .body(payload.to_string());
+            }
+            let (st, _, err_body) = read_json(req.send().await.unwrap()).await;
+            assert_eq!(st, StatusCode::FORBIDDEN, "{method} {path}: {err_body}");
+            assert_eq!(err_body["error"], "cloud_not_allowed");
+        }
+
+        // 5. Minting for a disallowed repository fails with 403 repository_not_allowed.
+        let (st, _, err_body) = read_json(
+            client
+                .post(format!("{base}/v1/hub/device/tokens"))
+                .bearer_auth(&cred_secret)
+                .header("content-type", "application/json")
+                .body(json!({"name": "cloud-init", "repository": "acme/other"}).to_string())
+                .send()
+                .await
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(st, StatusCode::FORBIDDEN, "{err_body}");
+        assert_eq!(err_body["error"], "repository_not_allowed");
+
+        // 6. Owner lists devices (sees kind=cloud) and revokes it; revoked credential returns 401.
+        let (st, _, listed) = read_json(
+            client
+                .get(format!("{base}/v1/hub/devices"))
+                .header("cookie", format!("__Host-agentscm_session={cookie_secret}"))
+                .send()
+                .await
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "{listed}");
+        let listed_dev = listed["devices"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|d| d["id"] == cred_id)
+            .expect("cloud credential must appear in GET /v1/hub/devices");
+        assert_eq!(listed_dev["kind"], "cloud");
+        assert_eq!(listed_dev["allowed_repositories"], json!(["acme/allowed"]));
+
+        let resp = client
+            .delete(format!("{base}/v1/hub/devices/{cred_id}"))
+            .header("cookie", format!("__Host-agentscm_session={cookie_secret}"))
+            .header("x-csrf-token", &csrf)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::NO_CONTENT);
+
+        let resp = client
+            .get(format!("{base}/v1/hub/device"))
+            .bearer_auth(&cred_secret)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
     }
 }

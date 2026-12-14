@@ -317,6 +317,21 @@ impl Store for PgStore {
         PgStore::insert_device(self, owner, name, digest, replaces, app, now)
     }
 
+    fn insert_cloud_credential(
+        &self,
+        owner: &str,
+        name: &str,
+        digest: &TokenDigest,
+        allowed_repositories: Option<&[String]>,
+        now: i64,
+    ) -> Result<String> {
+        PgStore::insert_cloud_credential(self, owner, name, digest, allowed_repositories, now)
+    }
+
+    fn token_allowed_repositories(&self, token_id: &str) -> Result<Option<Vec<String>>> {
+        PgStore::token_allowed_repositories(self, token_id)
+    }
+
     fn enroll_local_ci_device(
         &self,
         repository: &str,

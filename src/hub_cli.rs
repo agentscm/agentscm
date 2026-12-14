@@ -153,6 +153,11 @@ pub enum HubCommand {
         #[command(subcommand)]
         command: TokenCommand,
     },
+    /// Create, list or revoke dedicated cloud credentials (90-day sliding idle expiry, mint-only).
+    CloudToken {
+        #[command(subcommand)]
+        command: CloudTokenCommand,
+    },
     /// Connect GitHub (administrators).
     Github {
         #[command(subcommand)]
@@ -271,6 +276,35 @@ pub enum TokenCommand {
 }
 
 #[derive(Debug, Subcommand)]
+pub enum CloudTokenCommand {
+    /// Create a dedicated cloud credential (90-day sliding idle expiry, mint-only); the secret is
+    /// printed alone on stdout. Pass one or more `--repo` values, or `--all-repos`.
+    Create {
+        #[arg(long)]
+        name: String,
+        /// Restrict this credential to these repositories (owner/name, repeatable).
+        #[arg(long = "repo")]
+        repos: Vec<String>,
+        /// Allow this credential to mint tokens for any repository you can access on the Hub.
+        #[arg(long)]
+        all_repos: bool,
+        #[arg(long)]
+        hub: Option<String>,
+    },
+    /// List your cloud credentials on the Hub, without their secrets.
+    List {
+        #[arg(long)]
+        hub: Option<String>,
+    },
+    /// Revoke a cloud credential and every agent token it minted.
+    Revoke {
+        id: String,
+        #[arg(long)]
+        hub: Option<String>,
+    },
+}
+
+#[derive(Debug, Subcommand)]
 pub enum DeviceCommand {
     /// This computer and your other computers on the Hub, without their secrets.
     List {
@@ -311,6 +345,9 @@ pub fn telemetry_action(command: &HubCommand) -> bool {
         HubCommand::Token {
             command: TokenCommand::List { .. },
         }
+        | HubCommand::CloudToken {
+            command: CloudTokenCommand::List { .. },
+        }
         | HubCommand::Connections {
             command: ConnectionCommand::List { .. },
         } => false,
@@ -327,6 +364,7 @@ pub fn telemetry_action(command: &HubCommand) -> bool {
         | HubCommand::Devices { .. }
         | HubCommand::AutoConnect { .. }
         | HubCommand::Token { .. }
+        | HubCommand::CloudToken { .. }
         | HubCommand::Github { .. }
         | HubCommand::Connections { .. } => true,
         #[cfg(unix)]
@@ -427,6 +465,7 @@ pub async fn run(command: HubCommand, data_dir: &std::path::Path) -> Result<()> 
             Ok(())
         }
         HubCommand::Token { command } => token(command).await,
+        HubCommand::CloudToken { command } => cloud_token(command).await,
         HubCommand::Github { command } => github(command).await,
         HubCommand::Connections { command } => connections(command).await,
         #[cfg(unix)]
@@ -1461,6 +1500,139 @@ async fn devices(command: DeviceCommand) -> Result<()> {
                     404,
                     &reply,
                     "no such computer of yours on this hub",
+                )),
+                (status, reply) => Err(refusal_error(status, &reply)),
+            }
+        }
+    }
+}
+
+async fn cloud_token(command: CloudTokenCommand) -> Result<()> {
+    let client = forge_http::client().map_err(map_hub_error)?;
+    match command {
+        CloudTokenCommand::Create {
+            name,
+            repos,
+            all_repos,
+            hub,
+        } => {
+            agentscm::hub::device::validate_device_name(&name).map_err(map_hub_error)?;
+            if all_repos && !repos.is_empty() {
+                return Err(invalid(
+                    "pass either `--repo OWNER/NAME` or `--all-repos`, not both",
+                ));
+            }
+            if !all_repos && repos.is_empty() {
+                return Err(invalid(
+                    "specify at least one `--repo OWNER/NAME`, or pass `--all-repos` to allow all accessible repositories",
+                ));
+            }
+            let repositories = if all_repos {
+                Value::Null
+            } else {
+                let validated = agentscm::hub::device::validate_allowed_repositories(&repos)
+                    .map_err(map_hub_error)?;
+                json!(validated)
+            };
+            let (hub, session) = load_session(hub.as_deref())?;
+            let url = format!("{hub}/v1/hub/cloud-credentials");
+            let body = json!({
+                "name": name,
+                "repositories": repositories,
+            });
+            match call(&client, Method::POST, &url, Some(&session), Some(body)).await? {
+                (201, reply) => {
+                    let secret = reply["credential"]
+                        .as_str()
+                        .filter(|s| !s.is_empty())
+                        .ok_or_else(|| invalid("hub reply missing cloud credential secret"))?;
+                    let id = clean(reply["id"].as_str().unwrap_or("?"));
+                    println!("{secret}");
+                    eprintln!(
+                        "created cloud credential {id} on {hub} (90-day sliding idle expiry; set as AGENTSCM_CLOUD_TOKEN)"
+                    );
+                    Ok(())
+                }
+                (401, _) => Err(invalid(SESSION_EXPIRED)),
+                (status, reply) => Err(refusal_error(status, &reply)),
+            }
+        }
+        CloudTokenCommand::List { hub } => {
+            let (hub, auth) = load_auth(hub.as_deref())?;
+            let url = format!("{hub}/v1/hub/devices");
+            match call(&client, Method::GET, &url, Some(auth.secret()), None).await? {
+                (200, reply) => {
+                    for device in reply["devices"]
+                        .as_array()
+                        .into_iter()
+                        .flatten()
+                        .filter(|d| d["kind"].as_str() == Some("cloud"))
+                    {
+                        let state = match device["revoked_at"].as_i64() {
+                            Some(at) => format!("revoked={at}"),
+                            None => format!(
+                                "last_used={}",
+                                device["last_used_at"].as_i64().unwrap_or(0)
+                            ),
+                        };
+                        let scope = match device["allowed_repositories"].as_array() {
+                            Some(list) => list
+                                .iter()
+                                .filter_map(Value::as_str)
+                                .map(clean)
+                                .collect::<Vec<_>>()
+                                .join(","),
+                            None => "all-repos".to_owned(),
+                        };
+                        println!(
+                            "{}  {}  {state}  {scope}",
+                            clean(device["id"].as_str().unwrap_or("?")),
+                            clean(device["name"].as_str().unwrap_or("?")),
+                        );
+                    }
+                    Ok(())
+                }
+                (401, reply) => Err(signed_out(&hub, &auth, &reply)),
+                (status, reply) => Err(refusal_error(status, &reply)),
+            }
+        }
+        CloudTokenCommand::Revoke { id, hub } => {
+            if !id
+                .strip_prefix("dev_")
+                .is_some_and(|hex| lower_hex(hex, 32))
+            {
+                return Err(invalid(
+                    "a cloud credential id looks like dev_ followed by 32 hex digits; see agentscm hub cloud-token list",
+                ));
+            }
+            let (hub, auth) = load_auth(hub.as_deref())?;
+            // Guard against accidentally revoking a computer or connected app via `cloud-token revoke`.
+            let list_url = format!("{hub}/v1/hub/devices");
+            match call(&client, Method::GET, &list_url, Some(auth.secret()), None).await? {
+                (200, reply) => {
+                    let is_cloud = reply["devices"].as_array().into_iter().flatten().any(|d| {
+                        d["id"].as_str() == Some(id.as_str()) && d["kind"].as_str() == Some("cloud")
+                    });
+                    if !is_cloud {
+                        return Err(invalid(
+                            "no such cloud credential of yours on this hub; use `agentscm hub devices revoke` for computers",
+                        ));
+                    }
+                }
+                (401, reply) => return Err(signed_out(&hub, &auth, &reply)),
+                (status, reply) => return Err(refusal_error(status, &reply)),
+            }
+            let url = format!("{hub}/v1/hub/devices/{id}");
+            match call(&client, Method::DELETE, &url, Some(auth.secret()), None).await? {
+                (204, _) => {
+                    eprintln!("revoked cloud credential {id} on {hub}");
+                    Ok(())
+                }
+                (401, reply) => Err(signed_out(&hub, &auth, &reply)),
+                (404, reply) => Err(refusal_with_message(
+                    404,
+                    &reply,
+                    "no such cloud credential of yours on this hub",
                 )),
                 (status, reply) => Err(refusal_error(status, &reply)),
             }

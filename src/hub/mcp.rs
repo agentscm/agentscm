@@ -576,7 +576,12 @@ async fn mcp(
                     if name == Some("agentscm_work_repositories") && target.is_none() {
                         let overview = super::mcp_oauth::device_overview_principal(&device);
                         let outcome = Ok(
-                            match super::login::devices::agent_repositories(&state, &overview).await
+                            match super::login::devices::agent_repositories(
+                                &state,
+                                &overview,
+                                device.allowed_repositories.as_deref(),
+                            )
+                            .await
                             {
                                 Ok(value) => structured(&value),
                                 Err(error) => error.envelope().clone().mcp(),
@@ -3676,7 +3681,7 @@ async fn call_inner(
             return Ok(invalid_args(name, &error));
         }
         return Ok(
-            match super::login::devices::agent_repositories(state, principal).await {
+            match super::login::devices::agent_repositories(state, principal, None).await {
                 Ok(value) => structured(&value),
                 Err(error) => error.envelope().clone().mcp(),
             },

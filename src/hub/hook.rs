@@ -1527,6 +1527,9 @@ async fn authenticate_device_hook(
     let repo_name = repo.ok_or_else(|| error_envelope::from_code(ErrorCode::WrongRepository))?;
     validate_repository(&repo_name)
         .map_err(|_| error_envelope::from_code(ErrorCode::WrongRepository))?;
+    if !device.allows_repository(&repo_name) {
+        return Err(error_envelope::from_code(ErrorCode::RepositoryNotAllowed));
+    }
     let connected = super::login::devices::contribute_check_cached(
         state,
         &device.owner,

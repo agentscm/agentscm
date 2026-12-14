@@ -355,6 +355,19 @@ pub trait Store: Send + Sync + std::any::Any {
         app: Option<&str>,
         now: i64,
     ) -> Result<String>;
+    /// A new cloud credential (`kind = 'cloud'`) for an enabled `owner`, optionally restricted to
+    /// `allowed_repositories`. Returns the `dev_` id.
+    fn insert_cloud_credential(
+        &self,
+        owner: &str,
+        name: &str,
+        digest: &TokenDigest,
+        allowed_repositories: Option<&[String]>,
+        now: i64,
+    ) -> Result<String>;
+    /// Explicit repository allowlist inherited from the parent cloud credential that minted
+    /// `token_id`, or `None` for unrestricted/standalone tokens. Fails closed on corrupt JSON.
+    fn token_allowed_repositories(&self, token_id: &str) -> Result<Option<Vec<String>>>;
     /// None if unknown, revoked or idle past `DEVICE_IDLE_SECONDS`. A disabled owner is returned
     /// with `owner.disabled` set, so the caller can say so. When `touch` is true, records use at
     /// most once per `DEVICE_TOUCH_SECONDS`.

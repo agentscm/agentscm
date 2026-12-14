@@ -2,10 +2,12 @@
 //! The store holds the state; `login` serves the routes.
 use serde_json::json;
 
-use super::store::{Event, User};
+use super::store::{Event, User, validate_repository};
 use super::{HubError, Result};
 
 const MAX_DEVICE_NAME_CHARS: usize = 64;
+/// Maximum number of repositories in a cloud credential's explicit allowlist.
+pub const MAX_CLOUD_ALLOWED_REPOSITORIES: usize = 100;
 /// A computer credential unused this long stops working.
 pub const DEVICE_IDLE_SECONDS: i64 = 90 * 24 * 60 * 60;
 /// `last_used_at` is written at most this often.
@@ -20,6 +22,36 @@ pub(super) const REFUSAL_SECONDS: i64 = 30 * 24 * 60 * 60;
 /// Computers listed per owner (or for an administrator).
 pub(super) const MAX_DEVICES: i64 = 100;
 
+/// Kind of persistent credential stored in `hub_devices`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum DeviceKind {
+    #[default]
+    Computer,
+    Cloud,
+    App,
+}
+
+impl DeviceKind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Computer => "computer",
+            Self::Cloud => "cloud",
+            Self::App => "app",
+        }
+    }
+
+    pub fn from_db(kind: &str, app_id: Option<&str>) -> Self {
+        if app_id.is_some() {
+            return Self::App;
+        }
+        match kind {
+            "cloud" => Self::Cloud,
+            "app" => Self::App,
+            _ => Self::Computer,
+        }
+    }
+}
+
 /// 1 to 64 characters, no control characters, not blank.
 pub fn validate_device_name(name: &str) -> Result<()> {
     if name.trim().is_empty()
@@ -33,32 +65,109 @@ pub fn validate_device_name(name: &str) -> Result<()> {
     Ok(())
 }
 
-/// A computer as its owner or an administrator sees it; never the secret or digest.
+/// Validates and deduplicates an explicit repository allowlist for a cloud credential.
+/// Passing `Some(&[])` is refused so callers explicitly pass `None` for all accessible repos.
+pub fn validate_allowed_repositories(repos: &[String]) -> Result<Vec<String>> {
+    if repos.is_empty() {
+        return Err(HubError::Invalid(
+            "repositories allowlist must not be empty; omit or pass null for all accessible repositories"
+                .into(),
+        ));
+    }
+    if repos.len() > MAX_CLOUD_ALLOWED_REPOSITORIES {
+        return Err(HubError::Invalid(format!(
+            "repositories allowlist may contain at most {MAX_CLOUD_ALLOWED_REPOSITORIES} repositories"
+        )));
+    }
+    let mut out = Vec::with_capacity(repos.len());
+    for repo in repos {
+        let trimmed = repo.trim();
+        validate_repository(trimmed)?;
+        if !out
+            .iter()
+            .any(|existing: &String| existing.eq_ignore_ascii_case(trimmed))
+        {
+            out.push(trimmed.to_owned());
+        }
+    }
+    out.sort_by_key(|r| r.to_ascii_lowercase());
+    Ok(out)
+}
+
+/// Serializes an optional repository allowlist for storage in `hub_devices.allowed_repositories`.
+pub(super) fn encode_allowed_repositories(repos: Option<&[String]>) -> Result<Option<String>> {
+    repos
+        .map(|list| {
+            serde_json::to_string(list)
+                .map_err(|_| HubError::Invalid("invalid repositories allowlist".into()))
+        })
+        .transpose()
+}
+
+/// Parses `hub_devices.allowed_repositories` from SQLite/PostgreSQL, failing closed on corrupt
+/// or empty JSON so a malformed allowlist can never widen access to all repositories.
+pub(super) fn decode_allowed_repositories(raw: Option<String>) -> Result<Option<Vec<String>>> {
+    let Some(json) = raw else {
+        return Ok(None);
+    };
+    let parsed: Vec<String> = serde_json::from_str(&json).map_err(|_| {
+        HubError::Unavailable("corrupt allowed_repositories on stored device".into())
+    })?;
+    if parsed.is_empty() {
+        return Err(HubError::Unavailable(
+            "empty allowed_repositories on stored device".into(),
+        ));
+    }
+    Ok(Some(parsed))
+}
+
+/// A computer, cloud credential, or connected app as its owner or an administrator sees it;
+/// never the secret or digest.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Device {
     /// `dev_` + 32 lowercase hex.
     pub id: String,
     pub owner: User,
     pub name: String,
+    pub kind: DeviceKind,
+    /// Explicit repository allowlist for a cloud credential; None means all accessible repos.
+    pub allowed_repositories: Option<Vec<String>>,
     pub created_at: i64,
     pub last_used_at: Option<i64>,
     pub revoked_at: Option<i64>,
     /// Repositories with a live agent token minted through this computer, sorted.
     pub repositories: Vec<String>,
-    /// The connected app this credential was issued to; None for a computer.
+    /// The connected app this credential was issued to; None for a computer or cloud credential.
     pub app_id: Option<String>,
 }
 
-/// An authenticated computer credential.
+/// An authenticated computer, cloud, or connected-app credential.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct DevicePrincipal {
     pub device_id: String,
     pub name: String,
+    pub kind: DeviceKind,
+    /// Explicit repository allowlist for a cloud credential; None means all accessible repos.
+    pub allowed_repositories: Option<Vec<String>>,
     pub created_at: i64,
     pub last_used_at: Option<i64>,
     pub owner: User,
-    /// The connected app this credential was issued to; None for a computer.
+    /// The connected app this credential was issued to; None for a computer or cloud credential.
     pub app_id: Option<String>,
+}
+
+impl DevicePrincipal {
+    pub fn is_cloud(&self) -> bool {
+        self.kind == DeviceKind::Cloud
+    }
+
+    pub fn allows_repository(&self, repository: &str) -> bool {
+        self.allowed_repositories.as_ref().is_none_or(|allowed| {
+            allowed
+                .iter()
+                .any(|entry| entry.eq_ignore_ascii_case(repository))
+        })
+    }
 }
 
 /// Why a sign-in or a computer mint was refused, for administrators.
@@ -93,10 +202,34 @@ impl Event {
         name: &str,
         app_id: Option<&str>,
     ) -> Result<Self> {
+        let kind = if app_id.is_some() {
+            DeviceKind::App
+        } else {
+            DeviceKind::Computer
+        };
         Self::new(
             "device_created",
             device,
-            json!({"owner": owner, "name": name, "app_id": app_id}),
+            json!({"owner": owner, "name": name, "kind": kind.as_str(), "app_id": app_id}),
+        )
+    }
+
+    pub(super) fn cloud_credential_created(
+        device: &str,
+        owner: &str,
+        name: &str,
+        allowed_repositories: Option<&[String]>,
+    ) -> Result<Self> {
+        Self::new(
+            "device_created",
+            device,
+            json!({
+                "owner": owner,
+                "name": name,
+                "kind": DeviceKind::Cloud.as_str(),
+                "allowed_repositories": allowed_repositories,
+                "app_id": serde_json::Value::Null,
+            }),
         )
     }
 
@@ -139,5 +272,40 @@ mod tests {
             device_digest(&raw).unwrap(),
             agent_token_digest(&raw).unwrap()
         );
+    }
+
+    #[test]
+    fn allowed_repositories_validation_and_matching() {
+        assert!(validate_allowed_repositories(&[]).is_err());
+        assert!(validate_allowed_repositories(&["not a repo".into()]).is_err());
+        let too_many: Vec<String> = (0..=MAX_CLOUD_ALLOWED_REPOSITORIES)
+            .map(|i| format!("acme/repo-{i}"))
+            .collect();
+        assert!(validate_allowed_repositories(&too_many).is_err());
+
+        let normalized = validate_allowed_repositories(&[
+            "acme/Beta".into(),
+            "acme/alpha".into(),
+            "ACME/BETA".into(),
+        ])
+        .unwrap();
+        assert_eq!(normalized, vec!["acme/alpha", "acme/Beta"]);
+
+        assert_eq!(DeviceKind::from_db("cloud", None), DeviceKind::Cloud);
+        assert_eq!(
+            DeviceKind::from_db("computer", Some("slack")),
+            DeviceKind::App
+        );
+        assert_eq!(DeviceKind::from_db("computer", None), DeviceKind::Computer);
+
+        // decode_allowed_repositories fails closed on corrupt or empty JSON.
+        assert_eq!(decode_allowed_repositories(None).unwrap(), None);
+        assert_eq!(
+            decode_allowed_repositories(Some("[\"acme/alpha\"]".into())).unwrap(),
+            Some(vec!["acme/alpha".into()])
+        );
+        assert!(decode_allowed_repositories(Some("not json".into())).is_err());
+        assert!(decode_allowed_repositories(Some("[]".into())).is_err());
+        assert!(decode_allowed_repositories(Some("{\"a\":1}".into())).is_err());
     }
 }

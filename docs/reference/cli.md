@@ -14,7 +14,7 @@ Every command accepts `--data-dir`; its default is `.agentscm`. The global `--no
 
 - `--help` and `--version` print plain text.
 - `serve`, `hub serve` and `team serve` print nothing on standard output; they log to standard error.
-- `hub` subcommands are text-oriented: `login`, `logout`, `sessions remove`, `token revoke`, `connections outbound` and `connections add-repo` report on standard error; `token create` prints only the secret on standard output; `sessions list`, `token list`, `connections list` and `connections refresh` print text lines; `github setup` prints only the setup URL.
+- `hub` subcommands are text-oriented: `login`, `logout`, `sessions remove`, `token revoke`, `cloud-token revoke`, `connections outbound` and `connections add-repo` report on standard error; `token create` and `cloud-token create` print only the secret on standard output; `sessions list`, `token list`, `cloud-token list`, `connections list` and `connections refresh` print text lines; `github setup` prints only the setup URL.
 - `hub publish` and `hub slack` print a multi-line JSON value; `hub publish` on an incomplete or rejected publication also exits nonzero.
 - `intent` is retired and only says what replaced it: run by hand it fails with that message; installed as a hook (`--hook`) it exits 0, never blocks an edit, and tells the agent at session start to run `agentscm client setup`. See [who holds a file](../intents.md#retired-plain-intents-and-agentscm-intent).
 - `setup` reports its errors as a structured JSON object.
