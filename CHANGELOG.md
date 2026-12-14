@@ -2,11 +2,49 @@
 
 All notable changes are listed here, newest first. The AgentSCM Community Edition is in public beta: any release may change the CLI, the HTTP API, storage and schemas without a migration.
 
-## [Unreleased]
+## [0.16.0](https://github.com/agentscm/agentscm/compare/v0.15.0...v0.16.0) - 2026-12-14
+
+### Added
+
+- *(hub)* refuse below-minimum client versions with HTTP 426
+- *(client)* add a cross-OS local daemon and reload MCP across updates
+- guard remote MCP migration and add helper diagnostics
+- *(metrics)* add warm-bounce finish-check and repair-token metrics
+- *(hook)* add bounded 1-turn warm Stop-hook bounce
+- add startup version warning and unreachable-Hub diagnostics
+- *(client)* add cross-OS Ed25519 auto-update and agentscm update
+- *(client)* harden resident auto-update and refresh integrations
+- Default silent hooks on for Claude Code and fix auto-claim races
+- *(hub)* project weekly collisions, fix cost, and finish checks
+- *(work)* allow owner cross-checkout resume of paused or stale Work
+- *(mcp)* make slim core tool set default and enforce prefix budget
+- *(quickstart)* add ~/.agentscm/bin to shell PATH during install
+- *(hub)* normalize usage cache buckets and occurred_at attribution
 
 ### Changed
 
-- Moved org-managed CI-skipping attestation & reconciliation to AgentSCM Hosted; Community Edition retains local `local-ci` execution.
+- Move org-managed `local-validation` attestation, reconciliation, and `local-ci` device Hub routes to AgentSCM Hosted, remove the experimental `local-ci device` CLI commands, and retain Rust `local-ci` plan and coverage contracts in Community Edition.
+
+### Fixed
+
+- repair standalone build, release smoke check, and docs links
+- *(client)* stop the Windows on-demand daemon inheriting hook pipes
+- *(client)* compile the install link threshold check on Windows
+- *(cli)* support agent-token memory listing and local-Hub 401 guidance
+- *(cli)* align first-run quickstart, help, and hub serve messages
+- *(hooks)* keep clean shell-observed edits silent in silent mode
+- Retry a native start proof that loses a concurrent cursor race
+- fix upgrade notice, quickstart status, and resident handoff race
+- *(hooks)* keep silent SessionStart and MCP tools/list cache-stable
+
+### Other
+
+- *(hooks)* align relay unreachable assertion and SessionStart budget
+- *(deps)* Update dependencies
+- *(hub)* share /auth/complete card layout and theme in device_page
+- Wait for the full PID line in the killed-CLI continuity test
+- *(release)* validate the issue repository secret as a bare name
+- *(release)* close the tracking issue with a scoped app token
 
 ## [0.15.0](https://github.com/agentscm/agentscm/compare/v0.14.0...v0.15.0) - 2026-12-12
 
