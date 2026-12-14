@@ -2,6 +2,26 @@
 
 All notable changes are listed here, newest first. The AgentSCM Community Edition is in public beta (`0.x`): Hub database migrations run automatically on startup (back up before upgrading; downgrades are not supported), and CLI flags or HTTP APIs may evolve between `0.x` releases.
 
+## [0.17.0](https://github.com/agentscm/agentscm/compare/v0.16.0...v0.17.0) - 2026-12-14
+
+v0.16.0 was tagged but never published to GitHub Releases or npm: its release qualification failed (silent hooks denied a second Claude Code session in the same checkout, fixed below). Upgrading from 0.15.0 to 0.17.0 also brings in every change in the [0.16.0 changelog](https://github.com/agentscm/agentscm/blob/v0.16.0/CHANGELOG.md).
+
+### Added
+
+- *(mcp)* add OAuth 2.1 DCR and explicit mcp:write consent
+- *(hub)* add dedicated cloud credentials with repo allowlist
+
+### Fixed
+
+- *(hub)* allow shared-checkout edits with advisory in silent mode
+- *(cli)* await async signed_out in cloud-token list and revoke
+- *(cloud)* harden cloud init UX and Antigravity detection
+
+### Other
+
+- align public beta, migration, and security policy wording
+- *(docs)* fix the API reference link to connected apps and remote MCP OAuth
+
 ## [0.16.0](https://github.com/agentscm/agentscm/compare/v0.15.0...v0.16.0) - 2026-12-14
 
 ### Added
