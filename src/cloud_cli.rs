@@ -245,7 +245,9 @@ where
         || non_empty("ANTIGRAVITY_WORKSPACE")
         || non_empty("JETSKI_CONVERSATION_ID")
         || home.is_some_and(|dir| {
-            dir.join(".gemini/jetski").is_dir() || dir.join(".gemini/antigravity").is_dir()
+            dir.join(".gemini/config").is_dir()
+                || dir.join(".gemini/jetski").is_dir()
+                || dir.join(".gemini/antigravity").is_dir()
         })
     {
         return (CloudEnv::Antigravity, CloudAgent::Antigravity);
@@ -269,7 +271,7 @@ fn detect_installed_agent(home: Option<&Path>) -> CloudAgent {
         CloudAgent::Codex
     } else if home.join(".cursor").is_dir() {
         CloudAgent::Cursor
-    } else if home.join(".gemini").is_dir() {
+    } else if home.join(".gemini/settings.json").is_file() || home.join(".gemini").is_dir() {
         CloudAgent::Gemini
     } else {
         CloudAgent::Mcp
@@ -372,18 +374,106 @@ fn cloud_token_path(hub: &str, root: &Path, repo: &str) -> Result<PathBuf> {
         .join(format!("cloud-{suffix}.token")))
 }
 
-enum ResolvedRepoToken {
-    MintedFromDevice(String),
-    DirectAgentToken(String),
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum ProbedToken {
+    DeviceCredential,
+    SingleRepoAgentToken { repository: String },
+    Rejected(String),
 }
 
-async fn resolve_repo_token(hub: &str, repo: &str, env_token: &str) -> Result<ResolvedRepoToken> {
+const MAX_HUB_MESSAGE_CHARS: usize = 240;
+
+fn hub_error_message(status: u16, body: &Value) -> String {
+    let raw = body
+        .get("message")
+        .or_else(|| body.get("error"))
+        .and_then(Value::as_str)
+        .unwrap_or_default();
+    let cleaned = crate::hub_cli::clean(raw);
+    let trimmed = cleaned.trim();
+    if trimmed.is_empty() {
+        return format!("hub returned HTTP {status}");
+    }
+    let mut bounded: String = trimmed.chars().take(MAX_HUB_MESSAGE_CHARS).collect();
+    if trimmed.chars().count() > MAX_HUB_MESSAGE_CHARS {
+        bounded.push_str("...");
+    }
+    bounded
+}
+
+fn is_auth_refusal(status: u16) -> bool {
+    matches!(status, 400 | 401 | 403)
+}
+
+/// Probes the supplied credential once against the Hub before touching repositories so expired,
+/// revoked, read-only, or single-repo tokens fail fast with an accurate diagnostic instead of
+/// burning 2*N requests across every discovered checkout.
+pub(crate) async fn probe_token(hub: &str, env_token: &str) -> Result<ProbedToken> {
+    let client = forge_http::client().map_err(map_hub_error)?;
+    let device_url = format!("{hub}/v1/hub/device");
+    let (status, body) = send(
+        client
+            .request(Method::GET, &device_url)
+            .bearer_auth(env_token),
+        REPLY_BYTES,
+    )
+    .await
+    .map_err(map_hub_error)?;
+    if status == 200 {
+        return Ok(ProbedToken::DeviceCredential);
+    }
+    // 401 means not a device credential; 404 means an older Hub without computer sign-in.
+    if status != 401 && status != 404 {
+        let message = hub_error_message(status, &body);
+        if is_auth_refusal(status) {
+            return Ok(ProbedToken::Rejected(message));
+        }
+        return Err(map_hub_error(agentscm::hub::HubError::Unavailable(message)));
+    }
+
+    // Not a computer/cloud credential; probe as a single-repo agent token.
+    let whoami_url = format!("{hub}/v1/hub/whoami");
+    let (whoami_status, whoami_body) = send(
+        client
+            .request(Method::GET, &whoami_url)
+            .bearer_auth(env_token),
+        REPLY_BYTES,
+    )
+    .await
+    .map_err(map_hub_error)?;
+    if whoami_status == 200 {
+        let token_obj = whoami_body
+            .get("token")
+            .ok_or_else(|| invalid("hub whoami reply missing token"))?;
+        if token_obj.get("read_only").and_then(Value::as_bool) != Some(false) {
+            return Ok(ProbedToken::Rejected(
+                "read-only tokens cannot connect cloud workspaces; use a writable cloud credential or agent token"
+                    .into(),
+            ));
+        }
+        let repository = token_obj
+            .get("repository")
+            .and_then(Value::as_str)
+            .filter(|s| valid_repo(s))
+            .ok_or_else(|| invalid("hub whoami reply missing valid token.repository"))?;
+        return Ok(ProbedToken::SingleRepoAgentToken {
+            repository: repository.to_owned(),
+        });
+    }
+    let message = hub_error_message(whoami_status, &whoami_body);
+    if is_auth_refusal(whoami_status) {
+        return Ok(ProbedToken::Rejected(message));
+    }
+    Err(map_hub_error(agentscm::hub::HubError::Unavailable(message)))
+}
+
+async fn mint_repo_token(hub: &str, repo: &str, device_token: &str) -> Result<String> {
     let url = format!("{hub}/v1/hub/device/tokens");
     let client = forge_http::client().map_err(map_hub_error)?;
     let (status, body) = send(
         client
             .request(Method::POST, &url)
-            .bearer_auth(env_token)
+            .bearer_auth(device_token)
             .header("content-type", "application/json")
             .body(
                 json!({
@@ -403,19 +493,9 @@ async fn resolve_repo_token(hub: &str, repo: &str, env_token: &str) -> Result<Re
             .and_then(Value::as_str)
             .filter(|s| !s.is_empty())
             .ok_or_else(|| invalid("hub reply missing minted token"))?;
-        return Ok(ResolvedRepoToken::MintedFromDevice(token.to_owned()));
+        return Ok(token.to_owned());
     }
-    if status == 401 {
-        // Not a device credential; fall back to treating the env token as a repo-scoped agent token.
-        return Ok(ResolvedRepoToken::DirectAgentToken(env_token.to_owned()));
-    }
-    let message = body
-        .get("message")
-        .or_else(|| body.get("error"))
-        .and_then(Value::as_str)
-        .map(str::to_owned)
-        .unwrap_or_else(|| format!("hub returned HTTP {status}"));
-    Err(invalid(message))
+    Err(invalid(hub_error_message(status, &body)))
 }
 
 fn wire_agent(agent: CloudAgent, root: Option<&Path>) -> (bool, Option<String>) {
@@ -465,18 +545,23 @@ fn wire_agent(agent: CloudAgent, root: Option<&Path>) -> (bool, Option<String>) 
 }
 
 async fn run_init(args: CloudInitArgs) -> Result<()> {
-    let home = std::env::var_os("HOME")
+    run_init_with(args, |key| std::env::var(key).ok()).await
+}
+
+pub(crate) async fn run_init_with<F>(args: CloudInitArgs, env_get: F) -> Result<()>
+where
+    F: Fn(&str) -> Option<String>,
+{
+    let home = env_get("HOME")
         .filter(|value| !value.is_empty())
-        .or_else(|| std::env::var_os("USERPROFILE").filter(|value| !value.is_empty()))
+        .or_else(|| env_get("USERPROFILE").filter(|value| !value.is_empty()))
         .map(PathBuf::from);
-    let (cloud_env, detected_agent) =
-        detect_cloud_env(|key| std::env::var(key).ok(), home.as_deref());
+    let (cloud_env, detected_agent) = detect_cloud_env(&env_get, home.as_deref());
     let agent = match args.agent {
         CloudAgent::Auto => detected_agent,
         explicit => explicit,
     };
-    let (checked_envs, token_found) =
-        resolve_token_from(args.token_env.as_deref(), |key| std::env::var(key).ok())?;
+    let (checked_envs, token_found) = resolve_token_from(args.token_env.as_deref(), &env_get)?;
     let Some((token_env_name, env_token)) = token_found else {
         let hint = format!(
             "Set {} to a computer/cloud credential or agent token and re-run `agentscm cloud init` (or pass --require-token to fail hard).",
@@ -489,7 +574,7 @@ async fn run_init(args: CloudInitArgs) -> Result<()> {
             )));
         }
         let http_hook_snippet = if args.print_http_hook {
-            let hub_url = resolve_snippet_hub(args.hub.as_deref())?;
+            let hub_url = resolve_snippet_hub_from(args.hub.as_deref(), &env_get)?;
             Some(render_hook_snippet(
                 &hub_url,
                 agent.to_snippet_agent(),
@@ -526,6 +611,32 @@ async fn run_init(args: CloudInitArgs) -> Result<()> {
     let mut repo_summaries = Vec::new();
     let mut first_connected_repo: Option<String> = None;
 
+    let probed = if repos.is_empty() {
+        None
+    } else {
+        match probe_token(&hub, &env_token).await? {
+            ProbedToken::Rejected(message) => {
+                let hint = format!(
+                    "Hub rejected ${token_env_name}: {message}. Replace it with a valid cloud credential or agent token for {hub}."
+                );
+                let summary = CloudInitSummary {
+                    status: "error".into(),
+                    environment: cloud_env.name().into(),
+                    agent: agent.as_str().into(),
+                    hub: Some(hub),
+                    token_env: Some(token_env_name),
+                    checked_token_envs: Vec::new(),
+                    repositories: Vec::new(),
+                    hint: Some(hint.clone()),
+                    http_hook_snippet: None,
+                };
+                print_summary(&summary, args.json);
+                return Err(invalid(hint));
+            }
+            other => Some(other),
+        }
+    };
+
     for root in &repos {
         let Ok((_, repo_name)) = origin_identity(root) else {
             repo_summaries.push(RepoSummary {
@@ -538,25 +649,43 @@ async fn run_init(args: CloudInitArgs) -> Result<()> {
             });
             continue;
         };
-        let resolved = match resolve_repo_token(&hub, &repo_name, &env_token).await {
-            Ok(resolved) => resolved,
-            Err(error) => {
-                repo_summaries.push(RepoSummary {
-                    root: root.display().to_string(),
-                    repo: Some(repo_name),
-                    status: "error".into(),
-                    token_source: None,
-                    wired: Some(false),
-                    note: Some(error.to_string()),
-                });
-                continue;
+        let (token_secret, token_source) = match probed.as_ref() {
+            Some(ProbedToken::DeviceCredential) => {
+                match mint_repo_token(&hub, &repo_name, &env_token).await {
+                    Ok(secret) => (secret, "device_mint"),
+                    Err(error) => {
+                        repo_summaries.push(RepoSummary {
+                            root: root.display().to_string(),
+                            repo: Some(repo_name),
+                            status: "error".into(),
+                            token_source: Some("device_mint".into()),
+                            wired: Some(false),
+                            note: Some(error.to_string()),
+                        });
+                        continue;
+                    }
+                }
             }
-        };
-        let (token_secret, token_source) = match resolved {
-            ResolvedRepoToken::MintedFromDevice(secret) => (secret, "device_mint"),
-            ResolvedRepoToken::DirectAgentToken(secret) => (secret, "agent_token"),
+            Some(ProbedToken::SingleRepoAgentToken { repository }) => {
+                if !repo_name.eq_ignore_ascii_case(repository) {
+                    repo_summaries.push(RepoSummary {
+                        root: root.display().to_string(),
+                        repo: Some(repo_name.clone()),
+                        status: "error".into(),
+                        token_source: Some("agent_token".into()),
+                        wired: Some(false),
+                        note: Some(format!(
+                            "token in ${token_env_name} is scoped to {repository}, not {repo_name}; use a cloud credential for multi-repo workspaces"
+                        )),
+                    });
+                    continue;
+                }
+                (env_token.clone(), "agent_token")
+            }
+            Some(ProbedToken::Rejected(_)) | None => unreachable!("handled before repo loop"),
         };
         let token_path = cloud_token_path(&hub, root, &repo_name)?;
+        let existed = token_path.exists();
         write_private(&token_path, &format!("{token_secret}\n"))?;
         let connect_args = ConnectArgs {
             hub: Some(hub.clone()),
@@ -564,7 +693,7 @@ async fn run_init(args: CloudInitArgs) -> Result<()> {
             token_file: Some(token_path.clone()),
             replace: true,
             no_sign_in: true,
-            auto: true,
+            quiet: true,
             ..Default::default()
         };
         match crate::client_cli::connect(connect_args, root.clone(), None).await {
@@ -583,7 +712,9 @@ async fn run_init(args: CloudInitArgs) -> Result<()> {
                 });
             }
             Err(error) => {
-                let _ = std::fs::remove_file(&token_path);
+                if !existed {
+                    let _ = std::fs::remove_file(&token_path);
+                }
                 repo_summaries.push(RepoSummary {
                     root: root.display().to_string(),
                     repo: Some(repo_name),
@@ -634,6 +765,11 @@ async fn run_init(args: CloudInitArgs) -> Result<()> {
         http_hook_snippet,
     };
     print_summary(&summary, args.json);
+    if status == "error" {
+        return Err(invalid(
+            "cloud init failed to connect any discovered repository",
+        ));
+    }
     Ok(())
 }
 

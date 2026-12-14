@@ -209,7 +209,7 @@ pub(crate) fn detect(cwd: &Path) -> Detected {
         #[cfg(unix)]
         agents: installed_agents(
             &|name| which(name).is_some(),
-            &|path| path.is_dir(),
+            &|path| path.exists(),
             &|name| std::env::var_os(name),
         ),
     }
@@ -233,6 +233,22 @@ fn installed_agents(
             .or_else(|| home.as_ref().map(|home| home.join(default)))
             .is_some_and(|path| exists(&path))
     };
+    let non_empty_var = |name: &str| {
+        var(name)
+            .and_then(|v| v.into_string().ok())
+            .is_some_and(|v| !v.trim().is_empty())
+    };
+    // Antigravity stores state under `~/.gemini/{config,jetski,antigravity}` and sets cloud env
+    // markers; a `~/.gemini` folder holding only Antigravity state is not Gemini CLI.
+    let antigravity_marker = dir(None, ".gemini/config")
+        || dir(None, ".gemini/jetski")
+        || dir(None, ".gemini/antigravity")
+        || non_empty_var("ANTIGRAVITY_ENV")
+        || non_empty_var("ANTIGRAVITY_WORKSPACE")
+        || non_empty_var("JETSKI_CONVERSATION_ID");
+    let gemini_found = on_path("gemini")
+        || dir(None, ".gemini/settings.json")
+        || (dir(None, ".gemini") && !antigravity_marker);
     [
         (Agent::Claude, on_path("claude")),
         (Agent::Codex, on_path("codex")),
@@ -244,14 +260,15 @@ fn installed_agents(
             Agent::Copilot,
             on_path("copilot") || dir(Some("COPILOT_HOME"), ".copilot"),
         ),
-        (Agent::Gemini, on_path("gemini") || dir(None, ".gemini")),
+        (Agent::Gemini, gemini_found),
     ]
     .into_iter()
     .chain(Agent::value_variants().iter().filter_map(|agent| {
         let table = agent.table()?;
         let folder = home.as_ref().map(|home| table.folder(home, var));
         let found = table.programs.iter().any(|program| on_path(program))
-            || table.found_by_folder && folder.is_some_and(|folder| exists(&folder));
+            || table.found_by_folder && folder.is_some_and(|folder| exists(&folder))
+            || (*agent == Agent::Antigravity && antigravity_marker);
         Some((*agent, found))
     }))
     .filter_map(|(agent, found)| found.then_some(agent))
@@ -289,7 +306,7 @@ pub(crate) fn unwired_notice(root: &Path, configured: &[String]) -> Vec<String> 
     unwired(
         installed_agents(
             &|name| which(name).is_some(),
-            &|path| path.is_dir(),
+            &|path| path.exists(),
             &|name| std::env::var_os(name),
         ),
         configured,
@@ -360,6 +377,78 @@ mod tests {
             &moved,
         );
         assert_eq!(found, [Agent::Droid, Agent::Qwen, Agent::Crush]);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn antigravity_folder_is_not_misdetected_as_gemini_cli() {
+        use crate::client_setup::Agent;
+        let home = |name: &str| (name == "HOME").then(|| std::ffi::OsString::from("/home/me"));
+        // Pure Antigravity VM: `~/.gemini` and `~/.gemini/jetski` exist, no `gemini` CLI or settings.json.
+        let antigravity_only = installed_agents(
+            &|_| false,
+            &|path| {
+                [
+                    Path::new("/home/me/.gemini"),
+                    Path::new("/home/me/.gemini/jetski"),
+                ]
+                .contains(&path)
+            },
+            &home,
+        );
+        assert_eq!(antigravity_only, [Agent::Antigravity]);
+
+        // Both installed: `gemini` on PATH (or `.gemini/settings.json`) plus `.gemini/jetski`.
+        let both_via_settings = installed_agents(
+            &|_| false,
+            &|path| {
+                [
+                    Path::new("/home/me/.gemini"),
+                    Path::new("/home/me/.gemini/jetski"),
+                    Path::new("/home/me/.gemini/settings.json"),
+                ]
+                .contains(&path)
+            },
+            &home,
+        );
+        assert_eq!(both_via_settings, [Agent::Gemini, Agent::Antigravity]);
+
+        // Pure Gemini CLI folder without Antigravity markers still detects Gemini only.
+        let gemini_only = installed_agents(
+            &|_| false,
+            &|path| path == Path::new("/home/me/.gemini"),
+            &home,
+        );
+        assert_eq!(gemini_only, [Agent::Gemini]);
+
+        // `.gemini/config` and `.gemini/antigravity` also identify Antigravity without Gemini CLI.
+        for marker in ["/home/me/.gemini/config", "/home/me/.gemini/antigravity"] {
+            let found = installed_agents(
+                &|_| false,
+                &|path| [Path::new("/home/me/.gemini"), Path::new(marker)].contains(&path),
+                &home,
+            );
+            assert_eq!(found, [Agent::Antigravity], "marker {marker}");
+        }
+
+        // Antigravity cloud env vars also detect Antigravity without needing a config folder.
+        for env_key in [
+            "ANTIGRAVITY_ENV",
+            "ANTIGRAVITY_WORKSPACE",
+            "JETSKI_CONVERSATION_ID",
+        ] {
+            let env_var = |name: &str| {
+                if name == "HOME" {
+                    Some(std::ffi::OsString::from("/home/me"))
+                } else if name == env_key {
+                    Some(std::ffi::OsString::from("1"))
+                } else {
+                    None
+                }
+            };
+            let found = installed_agents(&|_| false, &|_| false, &env_var);
+            assert_eq!(found, [Agent::Antigravity], "env {env_key}");
+        }
     }
 
     #[cfg(unix)]

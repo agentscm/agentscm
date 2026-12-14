@@ -120,6 +120,9 @@ pub struct ConnectArgs {
     /// Auto-connect from a hook: only this computer's credential, no sign-in, nothing printed.
     #[arg(skip)]
     pub(crate) auto: bool,
+    /// Suppress progress output on stdout without refusing an existing connection.
+    #[arg(skip)]
+    pub(crate) quiet: bool,
     /// A token auto-connect already minted, so connect uses it instead of minting.
     #[arg(skip)]
     pub(crate) minted: Option<Preminted>,
@@ -1494,7 +1497,7 @@ async fn connect_inner(
     wait: Option<&AppWait<'_>>,
     setup: Option<SetupInstallation<'_>>,
 ) -> Result<()> {
-    let quiet = args.auto;
+    let quiet = args.auto || args.quiet;
     let preminted = args.minted.take();
     let initial_lifecycle = lifecycle_lock()?;
     let invocation_program = invocation_program_fence()?;

@@ -139,6 +139,7 @@ const CORE_HELP: [(&str, &[&str]); 3] = [
             "client setup",
             "client remove",
             "client doctor",
+            "cloud init",
         ],
     ),
     ("Every day", &["client status"]),

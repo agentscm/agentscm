@@ -355,8 +355,8 @@ install afterwards has no AgentSCM hooks until you set it up. Two things find it
 An agent counts as installed when its program is on `PATH` (`claude`, `codex`, `cursor` or
 `cursor-agent`, `copilot`, `gemini`, `droid`, `qwen`, `junie`, `crush`, `grok`, `agy`) or, for every agent but
 Claude Code, Codex and `grok` (Grok Build's desktop app makes `~/.grok` too), when its configuration directory exists (`~/.cursor`, `$COPILOT_HOME` or
-`~/.copilot`, `~/.gemini`, `~/.factory`, `$QWEN_HOME` or `~/.qwen`, `~/.junie`, the Crush folder
-above, `~/.gemini/config`). No
+`~/.copilot`, `~/.gemini/settings.json` or `~/.gemini` without Antigravity-only subfolders, `~/.factory`, `$QWEN_HOME` or `~/.qwen`, `~/.junie`, the Crush folder
+above, `~/.gemini/config`, `~/.gemini/jetski` or `~/.gemini/antigravity`). No
 hook reports it at session start, so nothing tells you until you run one of those commands.
 
 For GitHub Copilot, the two user files above are the ones both Copilot CLI and VS Code's Copilot

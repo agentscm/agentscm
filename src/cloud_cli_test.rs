@@ -1,12 +1,19 @@
 use std::collections::HashMap;
 use std::process::Command;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
-use serde_json::Value;
+use axum::Router;
+use axum::http::StatusCode;
+use axum::response::Json;
+use axum::routing::get;
+use serde_json::{Value, json};
+use tokio::net::TcpListener;
 
 use super::{
-    CloudAgent, CloudEnv, CloudInitArgs, SnippetAgent, detect_cloud_env, discover_repos,
-    render_hook_snippet, resolve_snippet_hub_from, resolve_token_from, run_init,
-    valid_env_var_name,
+    CloudAgent, CloudEnv, CloudInitArgs, ProbedToken, SnippetAgent, detect_cloud_env,
+    discover_repos, probe_token, render_hook_snippet, resolve_snippet_hub_from, resolve_token_from,
+    run_init_with, valid_env_var_name,
 };
 
 #[test]
@@ -204,28 +211,307 @@ async fn cloud_init_fails_open_without_token_and_fails_hard_with_require_token()
     let missing_var = "AGENTSCM_TEST_UNSET_CLOUD_TOKEN_930";
 
     // Fail-open by default (exits cleanly with Ok(())).
-    let ok = run_init(CloudInitArgs {
-        hub: Some("https://hub.example.com".into()),
-        token_env: Some(missing_var.into()),
-        agent: CloudAgent::Auto,
-        dir: Some(dir.path().to_path_buf()),
-        require_token: false,
-        print_http_hook: true,
-        json: true,
-    })
+    let ok = run_init_with(
+        CloudInitArgs {
+            hub: Some("https://hub.example.com".into()),
+            token_env: Some(missing_var.into()),
+            agent: CloudAgent::Auto,
+            dir: Some(dir.path().to_path_buf()),
+            require_token: false,
+            print_http_hook: true,
+            json: true,
+        },
+        |_| None,
+    )
     .await;
     assert!(ok.is_ok(), "expected fail-open without token, got: {ok:?}");
 
     // Fail-hard when --require-token is set.
-    let err = run_init(CloudInitArgs {
-        hub: Some("https://hub.example.com".into()),
-        token_env: Some(missing_var.into()),
-        agent: CloudAgent::Auto,
-        dir: Some(dir.path().to_path_buf()),
-        require_token: true,
-        print_http_hook: false,
-        json: false,
-    })
+    let err = run_init_with(
+        CloudInitArgs {
+            hub: Some("https://hub.example.com".into()),
+            token_env: Some(missing_var.into()),
+            agent: CloudAgent::Auto,
+            dir: Some(dir.path().to_path_buf()),
+            require_token: true,
+            print_http_hook: false,
+            json: false,
+        },
+        |_| None,
+    )
     .await;
     assert!(err.is_err(), "expected error with --require-token");
+}
+
+async fn spawn_mock_hub(router: Router) -> String {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, router).await;
+    });
+    format!("http://{addr}")
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn probe_token_classifies_device_single_repo_older_hub_read_only_and_errors() {
+    let device_hub = spawn_mock_hub(Router::new().route(
+        "/v1/hub/device",
+        get(|| async { (StatusCode::OK, Json(json!({"device": {"id": "dev_1"}}))) }),
+    ))
+    .await;
+    assert_eq!(
+        probe_token(&device_hub, "secret").await.unwrap(),
+        ProbedToken::DeviceCredential
+    );
+
+    // Both 401 and 404 (older Hub without computer sign-in) fall through to /v1/hub/whoami.
+    for device_status in [StatusCode::UNAUTHORIZED, StatusCode::NOT_FOUND] {
+        let agent_hub = spawn_mock_hub(
+            Router::new()
+                .route(
+                    "/v1/hub/device",
+                    get(move || async move {
+                        (device_status, Json(json!({"error": "not_found_or_unauth"})))
+                    }),
+                )
+                .route(
+                    "/v1/hub/whoami",
+                    get(|| async {
+                        (
+                            StatusCode::OK,
+                            Json(json!({"token": {"repository": "acme/widgets", "read_only": false}})),
+                        )
+                    }),
+                ),
+        )
+        .await;
+        assert_eq!(
+            probe_token(&agent_hub, "secret").await.unwrap(),
+            ProbedToken::SingleRepoAgentToken {
+                repository: "acme/widgets".into()
+            }
+        );
+    }
+
+    // Read-only token is rejected cleanly.
+    let read_only_hub = spawn_mock_hub(
+        Router::new()
+            .route(
+                "/v1/hub/device",
+                get(|| async {
+                    (
+                        StatusCode::UNAUTHORIZED,
+                        Json(json!({"error": "unauthorized"})),
+                    )
+                }),
+            )
+            .route(
+                "/v1/hub/whoami",
+                get(|| async {
+                    (
+                        StatusCode::OK,
+                        Json(json!({"token": {"repository": "acme/widgets", "read_only": true}})),
+                    )
+                }),
+            ),
+    )
+    .await;
+    assert!(matches!(
+        probe_token(&read_only_hub, "secret").await.unwrap(),
+        ProbedToken::Rejected(msg) if msg.contains("read-only")
+    ));
+
+    // Malformed repository in whoami reply fails validation.
+    let bad_repo_hub = spawn_mock_hub(
+        Router::new()
+            .route(
+                "/v1/hub/device",
+                get(|| async { (StatusCode::UNAUTHORIZED, Json(json!({}))) }),
+            )
+            .route(
+                "/v1/hub/whoami",
+                get(|| async {
+                    (
+                        StatusCode::OK,
+                        Json(json!({"token": {"repository": "not a repo\n", "read_only": false}})),
+                    )
+                }),
+            ),
+    )
+    .await;
+    assert!(probe_token(&bad_repo_hub, "secret").await.is_err());
+
+    // 401/403 returns Rejected with sanitized message; 503 returns Err (Unavailable), not Rejected.
+    let rejected_hub = spawn_mock_hub(
+        Router::new()
+            .route(
+                "/v1/hub/device",
+                get(|| async {
+                    (
+                        StatusCode::UNAUTHORIZED,
+                        Json(json!({"message": "sign in"})),
+                    )
+                }),
+            )
+            .route(
+                "/v1/hub/whoami",
+                get(|| async {
+                    (
+                        StatusCode::UNAUTHORIZED,
+                        Json(json!({"message": "token\x1b[31m expired\nnow"})),
+                    )
+                }),
+            ),
+    )
+    .await;
+    let ProbedToken::Rejected(sanitized) = probe_token(&rejected_hub, "secret").await.unwrap()
+    else {
+        panic!("expected Rejected");
+    };
+    assert!(!sanitized.contains('\x1b') && !sanitized.contains('\n'));
+    assert!(sanitized.contains("expired"));
+
+    let outage_hub = spawn_mock_hub(Router::new().route(
+        "/v1/hub/device",
+        get(|| async {
+            (
+                StatusCode::SERVICE_UNAVAILABLE,
+                Json(json!({"message": "hub restarting"})),
+            )
+        }),
+    ))
+    .await;
+    assert!(
+        probe_token(&outage_hub, "secret").await.is_err(),
+        "5xx outage must return Err, not ProbedToken::Rejected"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn cloud_init_fails_fast_and_returns_error_on_rejected_token() {
+    let workspace = tempfile::tempdir().unwrap();
+    for name in ["repo-a", "repo-b", "repo-c"] {
+        let path = workspace.path().join(name);
+        init_git_repo(&path);
+        let status = Command::new("git")
+            .args([
+                "remote",
+                "add",
+                "origin",
+                &format!("https://github.com/acme/{name}.git"),
+            ])
+            .current_dir(&path)
+            .status()
+            .unwrap();
+        assert!(status.success());
+    }
+
+    let hits = Arc::new(AtomicUsize::new(0));
+    let hits_device = Arc::clone(&hits);
+    let hits_whoami = Arc::clone(&hits);
+    let hub = spawn_mock_hub(
+        Router::new()
+            .route(
+                "/v1/hub/device",
+                get(move || {
+                    let hits = Arc::clone(&hits_device);
+                    async move {
+                        hits.fetch_add(1, Ordering::SeqCst);
+                        (
+                            StatusCode::UNAUTHORIZED,
+                            Json(json!({"message": "sign in required"})),
+                        )
+                    }
+                }),
+            )
+            .route(
+                "/v1/hub/whoami",
+                get(move || {
+                    let hits = Arc::clone(&hits_whoami);
+                    async move {
+                        hits.fetch_add(1, Ordering::SeqCst);
+                        (
+                            StatusCode::UNAUTHORIZED,
+                            Json(json!({"message": "credential rejected"})),
+                        )
+                    }
+                }),
+            ),
+    )
+    .await;
+
+    let result = run_init_with(
+        CloudInitArgs {
+            hub: Some(hub),
+            token_env: Some("AGENTSCM_CLOUD_TOKEN".into()),
+            agent: CloudAgent::Auto,
+            dir: Some(workspace.path().to_path_buf()),
+            require_token: false,
+            print_http_hook: false,
+            json: true,
+        },
+        |k| (k == "AGENTSCM_CLOUD_TOKEN").then(|| "expired-synthetic-token".into()),
+    )
+    .await;
+
+    assert!(result.is_err(), "expected non-zero error on rejected token");
+    assert_eq!(
+        hits.load(Ordering::SeqCst),
+        2,
+        "expected fail-fast after 1 device probe + 1 whoami probe across 3 repos"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn cloud_init_reports_single_repo_scope_mismatch_and_exits_error() {
+    let workspace = tempfile::tempdir().unwrap();
+    let repo_b = workspace.path().join("repo-b");
+    init_git_repo(&repo_b);
+    let status = Command::new("git")
+        .args([
+            "remote",
+            "add",
+            "origin",
+            "https://github.com/acme/repo-b.git",
+        ])
+        .current_dir(&repo_b)
+        .status()
+        .unwrap();
+    assert!(status.success());
+
+    let hub = spawn_mock_hub(
+        Router::new()
+            .route(
+                "/v1/hub/device",
+                get(|| async { (StatusCode::UNAUTHORIZED, Json(json!({}))) }),
+            )
+            .route(
+                "/v1/hub/whoami",
+                get(|| async {
+                    (
+                        StatusCode::OK,
+                        Json(json!({"token": {"repository": "acme/repo-a", "read_only": false}})),
+                    )
+                }),
+            ),
+    )
+    .await;
+
+    let result = run_init_with(
+        CloudInitArgs {
+            hub: Some(hub),
+            token_env: Some("AGENTSCM_CLOUD_TOKEN".into()),
+            agent: CloudAgent::Auto,
+            dir: Some(workspace.path().to_path_buf()),
+            require_token: false,
+            print_http_hook: false,
+            json: true,
+        },
+        |k| (k == "AGENTSCM_CLOUD_TOKEN").then(|| "single-repo-synthetic-token".into()),
+    )
+    .await;
+    assert!(
+        result.is_err(),
+        "expected non-zero error when single-repo token matches 0 discovered repos"
+    );
 }
