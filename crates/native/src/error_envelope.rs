@@ -138,10 +138,12 @@ error_codes! {
     AppCannotAnswer => ("app_cannot_answer", 403, false, None, "This connected app only reads; it can't answer for its person or change anything."),
     CloudNotAllowed => ("cloud_not_allowed", 403, false, None, "A cloud credential can only mint repository tokens and coordinate allowed repositories."),
     RepositoryNotAllowed => ("repository_not_allowed", 403, false, None, "This cloud credential is not scoped to the requested repository."),
-    // The OAuth token endpoint's own codes (RFC 6749 section 5.2).
+    // The OAuth token and dynamic registration endpoints' own codes (RFC 6749 section 5.2, RFC 7591 section 3.2.2).
     InvalidClient => ("invalid_client", 400, false, ContactOperator, "The app's client ID or secret was not accepted; check what the Hub operator registered for it."),
     InvalidGrant => ("invalid_grant", 400, false, SignIn, "The authorization code is invalid, expired or already used; connect the app again."),
     InvalidTarget => ("invalid_target", 400, false, ProvideField, "The requested OAuth resource does not match this Hub."),
+    InvalidRedirectUri => ("invalid_redirect_uri", 400, false, ProvideField, "The OAuth client redirect URI is invalid; use an exact https URL or loopback http URL without query or fragment."),
+    InvalidClientMetadata => ("invalid_client_metadata", 400, false, ProvideField, "The OAuth client registration metadata is invalid or unsupported."),
     PromiseConflict => ("promise_conflict", 409, false, InspectWork, "The promise changed; read its current version before sending a new request."),
     TooManyPublications => ("too_many_publications", 429, false, ContactOperator, "The publication limit was reached; ask the Hub operator to inspect retained publications."),
     AlreadyConnected => ("already_connected", 409, false, None, "This repository is already connected; use the existing connection."),

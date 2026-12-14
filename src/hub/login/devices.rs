@@ -17,7 +17,7 @@ use super::super::access::{self, Decision, Level};
 use super::super::connection::ConnectedRepository;
 use super::super::device::{
     DEVICE_AGENT_TOKEN_TTL_SECONDS, DEVICE_READ_TOKEN_TTL_SECONDS, Device, DevicePrincipal,
-    Refusal, validate_device_name,
+    Refusal, is_dynamic_oauth_client, validate_device_name,
 };
 use super::super::forge_api::ForgeApi;
 use super::super::github::GhError;
@@ -122,12 +122,12 @@ pub(in crate::hub) async fn credential_from_bearer_with_touch(
     .await?;
     match found {
         None => Err(refused("sign_in_required")),
-        // An app the operator no longer registers loses its credentials.
+        // A static app the operator no longer registers loses its credentials.
+        // Dynamically registered OAuth clients (`dcr_*`) are persisted in the store instead.
         Some(device)
-            if device
-                .app_id
-                .as_deref()
-                .is_some_and(|app| state.login.app(app).is_none()) =>
+            if device.app_id.as_deref().is_some_and(|app| {
+                !is_dynamic_oauth_client(app) && state.login.app(app).is_none()
+            }) =>
         {
             Err(refused("sign_in_required"))
         }
@@ -262,6 +262,7 @@ pub(super) async fn issue(
     user: &User,
     request: DeviceRequest,
     app: Option<&str>,
+    mcp_write: bool,
 ) -> ApiResult<Value> {
     let name = match request.name {
         Some(name) => name,
@@ -290,12 +291,13 @@ pub(super) async fn issue(
         };
         // Replacing revokes agent tokens, so it waits for native actions as revocation does.
         let operation = || {
-            store.insert_device(
+            store.insert_device_with_mcp_write(
                 &owner,
                 &stored,
                 &digest,
                 replaced.as_deref(),
                 app.as_deref(),
+                mcp_write,
                 now,
             )
         };
@@ -335,12 +337,18 @@ pub(super) async fn record_refusal(state: &HubState, user: &User, reason: &str, 
 
 fn device_json(device: &Device, current: Option<&str>) -> Value {
     json!({"id": device.id, "name": device.name, "kind": device.kind.as_str(),
-        "allowed_repositories": device.allowed_repositories,
-        "created_at": device.created_at,
-        "last_used_at": device.last_used_at, "revoked_at": device.revoked_at,
-        "current": current == Some(device.id.as_str()), "repositories": device.repositories,
-        // A connected app's credential is named after its app, and keeps that name.
-        "app": device.app_id.as_ref().map(|id| json!({"id": id, "name": device.name}))})
+    "allowed_repositories": device.allowed_repositories,
+    "created_at": device.created_at,
+    "last_used_at": device.last_used_at, "revoked_at": device.revoked_at,
+    "current": current == Some(device.id.as_str()), "repositories": device.repositories,
+    // A connected app's credential is named after its app, and keeps that name.
+    "app": device.app_id.as_ref().map(|id| {
+        if is_dynamic_oauth_client(id) {
+            json!({"id": id, "name": device.name, "mcp_write": device.mcp_write})
+        } else {
+            json!({"id": id, "name": device.name})
+        }
+    })})
 }
 
 async fn status(DeviceOrApp(device): DeviceOrApp) -> Json<Value> {
@@ -469,7 +477,7 @@ async fn enroll(
             ),
         );
     }
-    let device = issue(&state, &human.user, body, None).await?;
+    let device = issue(&state, &human.user, body, None, false).await?;
     // The session now came with this computer: it cannot enroll another, and revoking this one
     // ends it.
     if let Some((_, session)) = state.login.pending().sessions.0.get_mut(&human.key) {

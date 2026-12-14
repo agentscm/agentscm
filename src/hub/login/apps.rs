@@ -7,11 +7,13 @@
 //! the person's agents. An app registered `read_only` only reads: every answer refuses it. Every
 //! other route refuses it.
 use std::collections::HashMap;
-use std::net::IpAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::path::{Path, PathBuf};
 
 use axum::Router;
-use axum::extract::{FromRequest, FromRequestParts, RawQuery, Request, State};
+use axum::extract::{
+    ConnectInfo, Extension, FromRequest, FromRequestParts, RawQuery, Request, State,
+};
 use axum::http::request::Parts;
 use axum::http::{HeaderMap, HeaderValue, Method, StatusCode, header};
 use axum::response::{Html, IntoResponse, Response};
@@ -22,18 +24,19 @@ use serde::Deserialize;
 use serde_json::json;
 use sha2::{Digest, Sha256};
 
-use super::super::device::validate_device_name;
+use super::super::device::{OAuthClient, is_dynamic_oauth_client, validate_device_name};
 use super::super::handoff::Via;
-use super::super::http::ApiError;
+use super::super::http::{ApiError, blocking};
 use super::super::store::{User, unix_now};
 use super::super::sync::escape;
 use super::super::{HubError, HubState, Result};
 use super::devices::{self, DeviceRequest};
-use super::{ApiResult, CSRF_HEADER, HumanSession, Login, not_found, pkce_challenge, random_hex};
+use super::{ApiResult, CSRF_HEADER, HumanSession, not_found, pkce_challenge, random_hex};
 use crate::hmac::constant_time_eq;
 
 pub const APPS_FILE_ENV: &str = "AGENTSCM_HUB_APPS_FILE";
 const AUTHORIZE: &str = "/v1/hub/apps/authorize";
+const REGISTER: &str = "/v1/hub/oauth/register";
 const MAX_APPS: usize = 16;
 const MAX_FILE_BYTES: u64 = 64 * 1024;
 const MIN_SECRET_BYTES: usize = 32;
@@ -41,8 +44,16 @@ const CODE_SECONDS: i64 = 60;
 /// Codes one person may have waiting, so one person cannot fill the table.
 const MAX_CODES_PER_USER: usize = 8;
 const MAX_STATE_BYTES: usize = 512;
-/// The longest approval URL a sign-in returns to.
-const MAX_RETURN_BYTES: usize = 2048;
+/// The longest approval URL a sign-in returns to (covers worst-case percent-encoded redirect_uri + state + scope).
+const MAX_RETURN_BYTES: usize = 4096;
+/// Maximum redirect URIs accepted in a single RFC 7591 dynamic registration request.
+const MAX_DCR_REDIRECT_URIS: usize = 8;
+const MAX_REDIRECT_URI_BYTES: usize = 512;
+/// Maximum unauthenticated RFC 7591 client registrations accepted per client IP per minute.
+const MAX_DCR_PER_IP_PER_MINUTE: usize = 15;
+/// Hub-wide ceiling on unauthenticated RFC 7591 client registrations per minute.
+const MAX_DCR_PER_MINUTE: usize = 120;
+const DCR_WINDOW_SECONDS: i64 = 60;
 
 /// A registered app. Only a digest of its client secret is kept.
 #[derive(Debug)]
@@ -174,8 +185,58 @@ fn valid_redirect(uri: &str) -> bool {
         && url.as_str() == uri
 }
 
+/// Redirect URI rule for RFC 7591 dynamic public MCP clients: exact `https://` URL, or `http://`
+/// on a loopback IP (`127.0.0.1`, `[::1]`) or `localhost` (RFC 8252 / MCP OAuth 2.1), without
+/// userinfo, query or fragment.
+fn valid_dcr_redirect(uri: &str) -> bool {
+    if uri.len() > MAX_REDIRECT_URI_BYTES {
+        return false;
+    }
+    let Ok(url) = Url::parse(uri) else {
+        return false;
+    };
+    let loopback = url.host_str().is_some_and(|host| {
+        host == "localhost"
+            || host
+                .trim_matches(['[', ']'])
+                .parse::<IpAddr>()
+                .is_ok_and(|ip| ip.is_loopback())
+    });
+    (url.scheme() == "https" || (url.scheme() == "http" && loopback))
+        && url.host_str().is_some()
+        && url.username().is_empty()
+        && url.password().is_none()
+        && url.query().is_none()
+        && url.fragment().is_none()
+        && url.as_str() == uri
+}
+
+/// Parses optional space-delimited MCP OAuth scopes (`mcp:read`, `mcp:write`).
+/// Returns `(mcp_write, normalized_scope)`.
+fn parse_mcp_scope(raw: &str) -> std::result::Result<(bool, Option<String>), &'static str> {
+    let mut saw_any = false;
+    let mut mcp_write = false;
+    for token in raw.split_ascii_whitespace() {
+        saw_any = true;
+        match token {
+            "mcp:read" => {}
+            "mcp:write" => mcp_write = true,
+            _ => return Err("This app requested an unsupported scope."),
+        }
+    }
+    if !saw_any {
+        return Ok((false, None));
+    }
+    let normalized = if mcp_write {
+        "mcp:read mcp:write".to_owned()
+    } else {
+        "mcp:read".to_owned()
+    };
+    Ok((mcp_write, Some(normalized)))
+}
+
 /// The approval page as a web sign-in's `return_to`: that one path with a form-encoded query.
-pub(super) fn return_path(path: &str) -> bool {
+pub(in crate::hub) fn return_path(path: &str) -> bool {
     path.len() <= MAX_RETURN_BYTES
         && path
             .strip_prefix(AUTHORIZE)
@@ -193,36 +254,195 @@ pub(super) struct Code {
     redirect_uri: String,
     challenge: String,
     user: User,
+    mcp_write: bool,
 }
 
 pub(super) fn routes() -> Router<HubState> {
     Router::new()
         .route(AUTHORIZE, get(authorize).post(decide))
         .route("/v1/hub/apps/token", post(token))
+        .route(REGISTER, post(register))
 }
 
-/// A valid authorization request: a registered app, its exact redirect, a state and PKCE S256.
-struct Grant<'a> {
-    app: &'a App,
+fn oauth_enabled(state: &HubState) -> bool {
+    !state.login.config.apps.is_empty() || state.login.public_url().is_some()
+}
+
+/// RFC 7591 Dynamic Client Registration request for public PKCE MCP clients.
+#[derive(Deserialize)]
+struct DcrRequest {
+    #[serde(default)]
+    client_name: Option<String>,
+    #[serde(default)]
+    redirect_uris: Vec<String>,
+    #[serde(default)]
+    grant_types: Option<Vec<String>>,
+    #[serde(default)]
+    response_types: Option<Vec<String>>,
+    #[serde(default)]
+    token_endpoint_auth_method: Option<String>,
+    #[serde(default)]
+    scope: Option<String>,
+}
+
+/// RFC 7591 Dynamic Client Registration (`POST /v1/hub/oauth/register`).
+/// Registers a public PKCE (`token_endpoint_auth_method: "none"`) client for remote `/mcp`.
+async fn register(
+    State(state): State<HubState>,
+    peer: Option<Extension<ConnectInfo<SocketAddr>>>,
+    headers: HeaderMap,
+    Json(body): Json<DcrRequest>,
+) -> ApiResult<Response> {
+    if state.login.public_url().is_none() {
+        return Err(not_found());
+    }
+    if body.redirect_uris.is_empty() || body.redirect_uris.len() > MAX_DCR_REDIRECT_URIS {
+        return Err(oauth("invalid_redirect_uri"));
+    }
+    let mut redirect_uris = Vec::with_capacity(body.redirect_uris.len());
+    for uri in body.redirect_uris {
+        if !valid_dcr_redirect(&uri) {
+            return Err(oauth("invalid_redirect_uri"));
+        }
+        if !redirect_uris.contains(&uri) {
+            redirect_uris.push(uri);
+        }
+    }
+    let client_name = match body.client_name.as_deref().map(str::trim) {
+        Some(name) if !name.is_empty() => name.to_owned(),
+        _ => "MCP Client".to_owned(),
+    };
+    if validate_device_name(&client_name).is_err() {
+        return Err(oauth("invalid_client_metadata"));
+    }
+    if let Some(grant_types) = body.grant_types.as_deref()
+        && (grant_types.is_empty() || grant_types.iter().any(|g| g != "authorization_code"))
+    {
+        return Err(oauth("invalid_client_metadata"));
+    }
+    if let Some(response_types) = body.response_types.as_deref()
+        && (response_types.is_empty() || response_types.iter().any(|r| r != "code"))
+    {
+        return Err(oauth("invalid_client_metadata"));
+    }
+    if let Some(method) = body.token_endpoint_auth_method.as_deref()
+        && method != "none"
+    {
+        return Err(oauth("invalid_client_metadata"));
+    }
+    let validated_scope = match body.scope.as_deref() {
+        Some(scope) => {
+            parse_mcp_scope(scope)
+                .map_err(|_| oauth("invalid_client_metadata"))?
+                .1
+        }
+        None => None,
+    };
+    let ip = super::client_ip(peer, &headers);
+    let now = unix_now();
+    {
+        let mut pending = state.login.pending();
+        let cutoff = now - DCR_WINDOW_SECONDS;
+        pending.dcr_registrations.retain(|_, entries| {
+            entries.retain(|&ts| ts > cutoff);
+            !entries.is_empty()
+        });
+        let total: usize = pending.dcr_registrations.values().map(Vec::len).sum();
+        let per_ip = pending.dcr_registrations.get(&ip).map_or(0, Vec::len);
+        if per_ip >= MAX_DCR_PER_IP_PER_MINUTE || total >= MAX_DCR_PER_MINUTE {
+            return Err(ApiError::new(StatusCode::TOO_MANY_REQUESTS, "rate_limited"));
+        }
+        pending.dcr_registrations.entry(ip).or_default().push(now);
+    }
+    let store = state.store.clone();
+    let name_for_store = client_name.clone();
+    let uris_for_store = redirect_uris.clone();
+    let created = blocking(&state, move || {
+        store.register_oauth_client(&name_for_store, &uris_for_store, now)
+    })
+    .await?;
+    let Some(client) = created else {
+        return Err(ApiError::new(StatusCode::TOO_MANY_REQUESTS, "rate_limited"));
+    };
+    let mut reply = json!({
+        "client_id": client.id,
+        "client_id_issued_at": client.created_at,
+        "client_name": client.name,
+        "redirect_uris": client.redirect_uris,
+        "grant_types": ["authorization_code"],
+        "response_types": ["code"],
+        "token_endpoint_auth_method": "none",
+    });
+    if let Some(scope) = validated_scope {
+        reply["scope"] = json!(scope);
+    }
+    let mut response = (StatusCode::CREATED, Json(reply)).into_response();
+    response
+        .headers_mut()
+        .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    Ok(response)
+}
+
+enum ResolvedClient<'a> {
+    Static(&'a App),
+    Dynamic(OAuthClient),
+}
+
+async fn resolve_client<'a>(
+    state: &'a HubState,
+    client_id: &str,
+) -> ApiResult<Option<ResolvedClient<'a>>> {
+    if let Some(app) = state.login.app(client_id) {
+        return Ok(Some(ResolvedClient::Static(app)));
+    }
+    if !is_dynamic_oauth_client(client_id) {
+        return Ok(None);
+    }
+    let store = state.store.clone();
+    let id = client_id.to_owned();
+    let found = blocking(state, move || store.oauth_client(&id, false, unix_now())).await?;
+    Ok(found.map(ResolvedClient::Dynamic))
+}
+
+enum GrantKind {
+    Static { via: Option<(Via, &'static str)> },
+    Dynamic,
+}
+
+/// A valid authorization request: a registered static or dynamic client, its exact redirect,
+/// a state, PKCE S256, and optional validated MCP scope.
+struct Grant {
+    client_id: String,
+    client_name: String,
+    redirect_uri: String,
     state: String,
     challenge: String,
+    scope: Option<String>,
+    mcp_write: bool,
+    kind: GrantKind,
 }
 
-impl Grant<'_> {
+impl Grant {
     /// The request's own parameters, form-encoded.
     fn query(&self) -> ApiResult<String> {
         let mut url = Url::parse("http://page.invalid/").map_err(|_| ApiError::invalid())?;
-        url.query_pairs_mut()
-            .append_pair("client_id", &self.app.id)
-            .append_pair("redirect_uri", &self.app.redirect_uri)
-            .append_pair("state", &self.state)
-            .append_pair("code_challenge", &self.challenge)
-            .append_pair("code_challenge_method", "S256");
+        {
+            let mut pairs = url.query_pairs_mut();
+            pairs
+                .append_pair("client_id", &self.client_id)
+                .append_pair("redirect_uri", &self.redirect_uri)
+                .append_pair("state", &self.state)
+                .append_pair("code_challenge", &self.challenge)
+                .append_pair("code_challenge_method", "S256");
+            if let Some(scope) = self.scope.as_deref() {
+                pairs.append_pair("scope", scope);
+            }
+        }
         Ok(url.query().unwrap_or_default().to_owned())
     }
 
     fn back(&self, pairs: &[(&str, &str)]) -> ApiResult<Response> {
-        let mut to = Url::parse(&self.app.redirect_uri).map_err(|_| ApiError::invalid())?;
+        let mut to = Url::parse(&self.redirect_uri).map_err(|_| ApiError::invalid())?;
         to.query_pairs_mut()
             .extend_pairs(pairs)
             .append_pair("state", &self.state);
@@ -241,23 +461,64 @@ impl Grant<'_> {
     }
 }
 
-fn grant<'a>(
-    login: &'a Login,
+async fn grant(
+    state: &HubState,
     params: &HashMap<String, String>,
-) -> std::result::Result<Grant<'a>, &'static str> {
+) -> ApiResult<std::result::Result<Grant, &'static str>> {
     let field = |name: &str| params.get(name).map_or("", String::as_str);
-    let app = login
-        .app(field("client_id"))
-        .ok_or("This app is not registered on this Hub.")?;
-    if field("redirect_uri") != app.redirect_uri {
-        return Err("This app's return address is not the one registered on this Hub.");
-    }
-    let state = field("state");
-    if state.is_empty()
-        || state.len() > MAX_STATE_BYTES
-        || !state.bytes().all(|b| b.is_ascii_graphic())
+    let Some(client) = resolve_client(state, field("client_id")).await? else {
+        return Ok(Err("This app is not registered on this Hub."));
+    };
+    let redirect_uri = field("redirect_uri");
+    let (client_id, client_name, kind, mcp_write, scope) = match client {
+        ResolvedClient::Static(app) => {
+            if redirect_uri != app.redirect_uri {
+                return Ok(Err(
+                    "This app's return address is not the one registered on this Hub.",
+                ));
+            }
+            let raw_scope = field("scope");
+            let (wants_write, normalized) = match parse_mcp_scope(raw_scope) {
+                Ok(parsed) => parsed,
+                Err(why) => return Ok(Err(why)),
+            };
+            if wants_write {
+                return Ok(Err("Static connected apps cannot request mcp:write."));
+            }
+            (
+                app.id.clone(),
+                app.name.clone(),
+                GrantKind::Static { via: app.via },
+                false,
+                normalized,
+            )
+        }
+        ResolvedClient::Dynamic(client) => {
+            if !client.redirect_uris.iter().any(|uri| uri == redirect_uri) {
+                return Ok(Err(
+                    "This app's return address is not registered for this client.",
+                ));
+            }
+            let raw_scope = field("scope");
+            let (mcp_write, normalized) = match parse_mcp_scope(raw_scope) {
+                Ok(parsed) => parsed,
+                Err(why) => return Ok(Err(why)),
+            };
+            (
+                client.id,
+                client.name,
+                GrantKind::Dynamic,
+                mcp_write,
+                normalized,
+            )
+        }
+    };
+    let req_state = field("state");
+    if req_state.is_empty()
+        || req_state.len() > MAX_STATE_BYTES
+        || !req_state.bytes().all(|b| b.is_ascii_graphic())
     {
-        return Err("This app sent an invalid sign-in request (state).");
+        return Ok(Err("This app sent an invalid sign-in request (state)."));
     }
     let challenge = field("code_challenge");
     if field("code_challenge_method") != "S256"
@@ -266,13 +527,20 @@ fn grant<'a>(
             .bytes()
             .all(|b| b.is_ascii_alphanumeric() || b"-_".contains(&b))
     {
-        return Err("This app sent an invalid sign-in request (PKCE S256 is required).");
+        return Ok(Err(
+            "This app sent an invalid sign-in request (PKCE S256 is required).",
+        ));
     }
-    Ok(Grant {
-        app,
-        state: state.to_owned(),
+    Ok(Ok(Grant {
+        client_id,
+        client_name,
+        redirect_uri: redirect_uri.to_owned(),
+        state: req_state.to_owned(),
         challenge: challenge.to_owned(),
-    })
+        scope,
+        mcp_write,
+        kind,
+    }))
 }
 
 /// A server-rendered page: no script, framed by nobody, never stored. Forms may post only here,
@@ -324,15 +592,15 @@ async fn authorize(
     session: std::result::Result<HumanSession, ApiError>,
     RawQuery(raw): RawQuery,
 ) -> ApiResult<Response> {
-    if state.login.config.apps.is_empty() {
+    if !oauth_enabled(&state) {
         return Err(not_found());
     }
     let params = super::query(raw);
-    let grant = match grant(&state.login, &params) {
+    let grant = match grant(&state, &params).await? {
         Ok(grant) => grant,
         Err(why) => return Ok(refused(StatusCode::BAD_REQUEST, why)),
     };
-    let name = escape(&grant.app.name);
+    let name = escape(&grant.client_name);
     let signed_in = session.and_then(|session| {
         let csrf = session.0.browser.as_ref().map(|b| b.csrf.clone());
         session
@@ -385,24 +653,30 @@ async fn authorize(
             return Ok(refused(StatusCode::FORBIDDEN, message));
         }
     };
-    let hidden: String = [
+    let mut fields: Vec<(&str, &str)> = vec![
         ("csrf", csrf.as_str()),
-        ("client_id", grant.app.id.as_str()),
-        ("redirect_uri", grant.app.redirect_uri.as_str()),
+        ("client_id", grant.client_id.as_str()),
+        ("redirect_uri", grant.redirect_uri.as_str()),
         ("state", grant.state.as_str()),
         ("code_challenge", grant.challenge.as_str()),
         ("code_challenge_method", "S256"),
-    ]
-    .iter()
-    .map(|(field, value)| {
-        format!(
-            "<input type=\"hidden\" name=\"{field}\" value=\"{}\">",
-            escape(value)
-        )
-    })
-    .collect();
-    let can = match grant.app.via {
-        Some((_, via)) => format!(
+    ];
+    if let Some(scope) = grant.scope.as_deref() {
+        fields.push(("scope", scope));
+    }
+    let hidden: String = fields
+        .iter()
+        .map(|(field, value)| {
+            format!(
+                "<input type=\"hidden\" name=\"{field}\" value=\"{}\">",
+                escape(value)
+            )
+        })
+        .collect();
+    let can = match grant.kind {
+        GrantKind::Static {
+            via: Some((_, via)),
+        } => format!(
             "<p>{name} will be able to:</p><ul>\
              <li>read your work across the repositories you can read on this Hub;</li>\
              <li>answer coordination requests and file requests for you, shown as \u{201c}via {via}\u{201d};</li>\
@@ -410,9 +684,23 @@ async fn authorize(
              pick one of its \u{201c}don't ask again\u{201d} choices, and send it the reason or answer you give.</li></ul>\
              <p>It can't write code or start your agents itself, or change Work; what it allows, your agent runs.</p>"
         ),
-        None => "<p>It can see which repositories you can read on this Hub, and read your agents' \
-                 permission prompts and questions there; it can't answer for you or change anything.</p>"
-            .to_owned(),
+        GrantKind::Static { via: None } => {
+            "<p>It can see which repositories you can read on this Hub, and read your agents' \
+             permission prompts and questions there; it can't answer for you or change anything.</p>"
+                .to_owned()
+        }
+        GrantKind::Dynamic if grant.mcp_write => format!(
+            "<p>{name} is requesting <strong>read and write MCP access</strong> (<code>mcp:write</code>). \
+             It will be able to:</p><ul>\
+             <li>read your work across the repositories you can read on this Hub;</li>\
+             <li>start, checkpoint, reserve, hand off, and complete Work on repositories where you have write access on this Hub via remote MCP.</li></ul>\
+             <p>It can't mint computer credentials, change your Hub settings, or answer permission prompts for you.</p>"
+        ),
+        GrantKind::Dynamic => format!(
+            "<p>{name} is requesting <strong>read-only MCP access</strong> (<code>mcp:read</code>). \
+             It can see which repositories you can read on this Hub and read Work via remote MCP; \
+             it can't change Work or answer for you.</p>"
+        ),
     };
     let body = format!(
         "<h1>Connect {name}?</h1>\
@@ -423,12 +711,12 @@ async fn authorize(
          <button type=\"submit\" name=\"decision\" value=\"deny\">Deny</button></form>",
         login = escape(&user.login),
     );
-    let origin = Url::parse(&grant.app.redirect_uri)
+    let origin = Url::parse(&grant.redirect_uri)
         .map(|url| url.origin().ascii_serialization())
         .map_err(|_| ApiError::invalid())?;
     Ok(page(
         StatusCode::OK,
-        &format!("Connect {}", grant.app.name),
+        &format!("Connect {}", grant.client_name),
         &body,
         Some(&origin),
     ))
@@ -441,10 +729,10 @@ async fn decide(
     headers: HeaderMap,
     Form(form): Form<HashMap<String, String>>,
 ) -> ApiResult<Response> {
-    if state.login.config.apps.is_empty() {
+    if !oauth_enabled(&state) {
         return Err(not_found());
     }
-    let grant = match grant(&state.login, &form) {
+    let grant = match grant(&state, &form).await? {
         Ok(grant) => grant,
         Err(why) => return Ok(refused(StatusCode::BAD_REQUEST, why)),
     };
@@ -483,10 +771,11 @@ async fn decide(
                 ));
             }
             let waiting = Code {
-                client_id: grant.app.id.clone(),
-                redirect_uri: grant.app.redirect_uri.clone(),
+                client_id: grant.client_id.clone(),
+                redirect_uri: grant.redirect_uri.clone(),
                 challenge: grant.challenge.clone(),
                 user,
+                mcp_write: grant.mcp_write,
             };
             pending
                 .app_codes
@@ -505,7 +794,8 @@ struct TokenRequest {
     code: String,
     redirect_uri: String,
     client_id: String,
-    client_secret: String,
+    #[serde(default)]
+    client_secret: Option<String>,
     code_verifier: String,
     #[serde(default)]
     resource: Option<String>,
@@ -527,7 +817,7 @@ fn valid_verifier(verifier: &str) -> bool {
 /// was issued to (checked under the same lock), so another app cannot use it up; it goes on any
 /// use by its own app after that.
 async fn token(State(state): State<HubState>, request: Request) -> ApiResult<Response> {
-    if state.login.config.apps.is_empty() {
+    if !oauth_enabled(&state) {
         return Err(not_found());
     }
     let json = request
@@ -556,17 +846,32 @@ async fn token(State(state): State<HubState>, request: Request) -> ApiResult<Res
             return Err(oauth("invalid_target"));
         }
     }
-    let app = state
-        .login
-        .app(&body.client_id)
-        .filter(|app| app.secret_matches(&body.client_secret))
-        .ok_or_else(|| oauth("invalid_client"))?;
-    // Spent under one lock, and only by the app it was issued to.
+    let (client_id, client_name, is_dynamic) = match resolve_client(&state, &body.client_id).await?
+    {
+        Some(ResolvedClient::Static(app)) => {
+            if !body
+                .client_secret
+                .as_deref()
+                .is_some_and(|secret| app.secret_matches(secret))
+            {
+                return Err(oauth("invalid_client"));
+            }
+            (app.id.clone(), app.name.clone(), false)
+        }
+        Some(ResolvedClient::Dynamic(client)) => {
+            if !body.client_secret.as_deref().is_none_or(str::is_empty) {
+                return Err(oauth("invalid_client"));
+            }
+            (client.id, client.name, true)
+        }
+        None => return Err(oauth("invalid_client")),
+    };
+    // Spent under one lock, and only by the client it was issued to.
     let code = state
         .login
         .pending()
         .app_codes
-        .take_if(&body.code, unix_now(), |code| code.client_id == app.id);
+        .take_if(&body.code, unix_now(), |code| code.client_id == client_id);
     let code = code
         .filter(|code| {
             code.redirect_uri == body.redirect_uri
@@ -577,11 +882,17 @@ async fn token(State(state): State<HubState>, request: Request) -> ApiResult<Res
                 )
         })
         .ok_or_else(|| oauth("invalid_grant"))?;
+    let mcp_write = is_dynamic && code.mcp_write;
+    if is_dynamic {
+        let store = state.store.clone();
+        let id = client_id.clone();
+        let _ = blocking(&state, move || store.oauth_client(&id, true, unix_now())).await?;
+    }
     let request = DeviceRequest {
-        name: Some(app.name.clone()),
+        name: Some(client_name),
         replaces: None,
     };
-    let issued = devices::issue(&state, &code.user, request, Some(&app.id))
+    let issued = devices::issue(&state, &code.user, request, Some(&client_id), mcp_write)
         .await
         .map_err(|error| match error.code() {
             // The person was disabled after approving.
@@ -589,7 +900,7 @@ async fn token(State(state): State<HubState>, request: Request) -> ApiResult<Res
             _ => error,
         })?;
     let identity = &code.user.identity;
-    let reply = json!({
+    let mut reply = json!({
         "access_token": issued["secret"],
         "token_type": "Bearer",
         "expires_in": super::super::device::DEVICE_IDLE_SECONDS,
@@ -598,6 +909,13 @@ async fn token(State(state): State<HubState>, request: Request) -> ApiResult<Res
         "owner": {"provider": identity.provider, "host": identity.host,
             "user_id": identity.user_id, "login": code.user.login}
     });
+    if is_dynamic {
+        reply["scope"] = json!(if mcp_write {
+            "mcp:read mcp:write"
+        } else {
+            "mcp:read"
+        });
+    }
     let mut response = Json(reply).into_response();
     response
         .headers_mut()
@@ -722,5 +1040,45 @@ mod tests {
         assert!(!valid_verifier(&"a".repeat(42)));
         assert!(!valid_verifier(&"a".repeat(129)));
         assert!(!valid_verifier(&format!("{}+", "a".repeat(43))));
+    }
+
+    #[test]
+    fn dcr_redirects_and_scopes_are_validated() {
+        for ok in [
+            "https://app.example.com/callback",
+            "http://127.0.0.1:8080/cb",
+            "http://[::1]:8080/cb",
+            "http://localhost:8765/callback",
+            "http://localhost/callback",
+        ] {
+            assert!(valid_dcr_redirect(ok), "{ok}");
+        }
+        for bad in [
+            "http://app.example.com/callback",
+            "https://app.example.com/callback?x=1",
+            "https://app.example.com/callback#frag",
+            "https://user@app.example.com/callback",
+            "javascript:alert(1)",
+            "/callback",
+        ] {
+            assert!(!valid_dcr_redirect(bad), "{bad}");
+        }
+
+        assert_eq!(parse_mcp_scope(""), Ok((false, None)));
+        assert_eq!(parse_mcp_scope("   "), Ok((false, None)));
+        assert_eq!(
+            parse_mcp_scope("mcp:read"),
+            Ok((false, Some("mcp:read".to_owned())))
+        );
+        assert_eq!(
+            parse_mcp_scope("mcp:write"),
+            Ok((true, Some("mcp:read mcp:write".to_owned())))
+        );
+        assert_eq!(
+            parse_mcp_scope("mcp:read mcp:write"),
+            Ok((true, Some("mcp:read mcp:write".to_owned())))
+        );
+        assert!(parse_mcp_scope("mcp:admin").is_err());
+        assert!(parse_mcp_scope("mcp:read other").is_err());
     }
 }

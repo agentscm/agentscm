@@ -21,6 +21,19 @@ pub(super) const MAX_REFUSALS: i64 = 200;
 pub(super) const REFUSAL_SECONDS: i64 = 30 * 24 * 60 * 60;
 /// Computers listed per owner (or for an administrator).
 pub(super) const MAX_DEVICES: i64 = 100;
+/// Prefix for dynamically registered RFC 7591 OAuth clients; distinct from static app IDs.
+pub const OAUTH_CLIENT_PREFIX: &str = "dcr_";
+/// Unactivated dynamically registered OAuth clients expire quickly until a user approves a token.
+pub const OAUTH_CLIENT_UNACTIVATED_TTL_SECONDS: i64 = 30 * 60;
+/// Activated dynamically registered OAuth clients unused this long expire and are pruned.
+pub const OAUTH_CLIENT_TTL_SECONDS: i64 = 90 * 24 * 60 * 60;
+/// Maximum number of active dynamically registered OAuth clients retained per Hub.
+pub const MAX_OAUTH_CLIENTS: i64 = 1000;
+
+/// True when `app_id` identifies a dynamically registered RFC 7591 OAuth client.
+pub fn is_dynamic_oauth_client(app_id: &str) -> bool {
+    app_id.starts_with(OAUTH_CLIENT_PREFIX)
+}
 
 /// Kind of persistent credential stored in `hub_devices`.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -63,6 +76,18 @@ pub fn validate_device_name(name: &str) -> Result<()> {
         ));
     }
     Ok(())
+}
+
+/// A dynamically registered public OAuth 2.1 client (RFC 7591) for remote MCP.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct OAuthClient {
+    /// `dcr_` + 32 lowercase hex.
+    pub id: String,
+    pub name: String,
+    pub redirect_uris: Vec<String>,
+    pub created_at: i64,
+    pub last_used_at: Option<i64>,
+    pub expires_at: i64,
 }
 
 /// Validates and deduplicates an explicit repository allowlist for a cloud credential.
@@ -139,6 +164,8 @@ pub struct Device {
     pub repositories: Vec<String>,
     /// The connected app this credential was issued to; None for a computer or cloud credential.
     pub app_id: Option<String>,
+    /// True when the user explicitly consented to `mcp:write` for a remote MCP OAuth client.
+    pub mcp_write: bool,
 }
 
 /// An authenticated computer, cloud, or connected-app credential.
@@ -154,6 +181,8 @@ pub struct DevicePrincipal {
     pub owner: User,
     /// The connected app this credential was issued to; None for a computer or cloud credential.
     pub app_id: Option<String>,
+    /// True when the user explicitly consented to `mcp:write` for a remote MCP OAuth client.
+    pub mcp_write: bool,
 }
 
 impl DevicePrincipal {
@@ -201,6 +230,7 @@ impl Event {
         owner: &str,
         name: &str,
         app_id: Option<&str>,
+        mcp_write: bool,
     ) -> Result<Self> {
         let kind = if app_id.is_some() {
             DeviceKind::App
@@ -210,7 +240,7 @@ impl Event {
         Self::new(
             "device_created",
             device,
-            json!({"owner": owner, "name": name, "kind": kind.as_str(), "app_id": app_id}),
+            json!({"owner": owner, "name": name, "kind": kind.as_str(), "app_id": app_id, "mcp_write": mcp_write}),
         )
     }
 

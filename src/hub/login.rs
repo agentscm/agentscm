@@ -584,6 +584,8 @@ struct Pending {
     no_device: std::collections::BTreeSet<String>,
     /// Connected-app authorization codes, by code: single use, 60 seconds.
     app_codes: Table<apps::Code>,
+    /// Recent RFC 7591 dynamic client registration timestamps per client IP (60-second window).
+    dcr_registrations: HashMap<IpAddr, Vec<i64>>,
 }
 
 pub struct Login {
@@ -951,7 +953,10 @@ fn device_confirm_cookie_matches(headers: &HeaderMap, nonce: &str) -> bool {
 /// The caller's address. Behind a reverse proxy on a loopback or private peer the last
 /// `X-Forwarded-For` entry (the one the proxy appended) is used; anyone else cannot choose
 /// their own key.
-fn client_ip(peer: Option<Extension<ConnectInfo<SocketAddr>>>, headers: &HeaderMap) -> IpAddr {
+pub(super) fn client_ip(
+    peer: Option<Extension<ConnectInfo<SocketAddr>>>,
+    headers: &HeaderMap,
+) -> IpAddr {
     let peer = peer.map_or(
         IpAddr::V4(Ipv4Addr::UNSPECIFIED),
         |Extension(ConnectInfo(a))| a.ip(),
@@ -1798,7 +1803,7 @@ async fn signed_reply(
 ) -> ApiResult<Value> {
     let mut out = signed.json();
     if let Some(device) = device {
-        let issued = devices::issue(state, &signed.user, device, None).await?;
+        let issued = devices::issue(state, &signed.user, device, None, false).await?;
         let key = session_digest(&signed.secret)?;
         if let Some((_, human)) = state.login.pending().sessions.0.get_mut(&key) {
             human.device = issued["id"].as_str().map(str::to_owned);

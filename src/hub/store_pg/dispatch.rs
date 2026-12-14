@@ -305,16 +305,30 @@ impl Store for PgStore {
         PgStore::authenticate(self, digest, now)
     }
 
-    fn insert_device(
+    fn insert_device_with_mcp_write(
         &self,
         owner: &str,
         name: &str,
         digest: &TokenDigest,
         replaces: Option<&str>,
         app: Option<&str>,
+        mcp_write: bool,
         now: i64,
     ) -> Result<String> {
-        PgStore::insert_device(self, owner, name, digest, replaces, app, now)
+        PgStore::insert_device(self, owner, name, digest, replaces, app, mcp_write, now)
+    }
+
+    fn register_oauth_client(
+        &self,
+        name: &str,
+        redirect_uris: &[String],
+        now: i64,
+    ) -> Result<Option<OAuthClient>> {
+        PgStore::register_oauth_client(self, name, redirect_uris, now)
+    }
+
+    fn oauth_client(&self, id: &str, activate: bool, now: i64) -> Result<Option<OAuthClient>> {
+        PgStore::oauth_client(self, id, activate, now)
     }
 
     fn insert_cloud_credential(

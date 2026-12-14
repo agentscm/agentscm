@@ -5259,6 +5259,101 @@ fn work_payload_used_reads_the_charged_bytes(db: &Db) {
     assert_eq!(store.work_payload_used(&other_host).unwrap(), 0);
 }
 
+fn oauth_dcr_and_mcp_write(db: &Db) {
+    use agentscm::hub::device::{OAUTH_CLIENT_TTL_SECONDS, OAUTH_CLIENT_UNACTIVATED_TTL_SECONDS};
+    use store::device_digest;
+
+    let store = db.open();
+    let now = 1_700_000_000;
+    let alice = store.upsert_user(&identity(501), "alice").unwrap();
+
+    // Unactivated client gets short TTL (30m) and `last_used_at: None`.
+    let registered = store
+        .register_oauth_client(
+            "Cloud IDE",
+            &["http://localhost:8765/callback".to_owned()],
+            now,
+        )
+        .unwrap()
+        .expect("DCR client should register");
+    assert!(registered.id.starts_with("dcr_"));
+    assert_eq!(registered.last_used_at, None);
+    assert_eq!(
+        registered.expires_at,
+        now + OAUTH_CLIENT_UNACTIVATED_TTL_SECONDS
+    );
+
+    // Non-activating lookup does not promote TTL.
+    let looked_up = store
+        .oauth_client(&registered.id, false, now + 60)
+        .unwrap()
+        .unwrap();
+    assert_eq!(looked_up.last_used_at, None);
+    assert_eq!(looked_up.expires_at, registered.expires_at);
+
+    // Activating lookup promotes TTL to 90 days.
+    let activated = store
+        .oauth_client(&registered.id, true, now + 120)
+        .unwrap()
+        .unwrap();
+    assert_eq!(activated.last_used_at, Some(now + 120));
+    assert_eq!(activated.expires_at, now + 120 + OAUTH_CLIENT_TTL_SECONDS);
+
+    // `insert_device_with_mcp_write` round-trips `mcp_write` through `authenticate_device` and `devices`.
+    let rw_digest = device_digest(&"1".repeat(64)).unwrap();
+    let rw_id = store
+        .insert_device_with_mcp_write(
+            &alice.id,
+            "Cloud IDE",
+            &rw_digest,
+            None,
+            Some(&registered.id),
+            true,
+            now + 120,
+        )
+        .unwrap();
+    let static_digest = device_digest(&"2".repeat(64)).unwrap();
+    let _static_id = store
+        .insert_device(
+            &alice.id,
+            "Static App",
+            &static_digest,
+            None,
+            Some("dcr-static"),
+            now + 120,
+        )
+        .unwrap();
+
+    let rw_principal = store
+        .authenticate_device(&rw_digest, now + 120, true)
+        .unwrap()
+        .unwrap();
+    assert!(rw_principal.mcp_write);
+    assert_eq!(rw_principal.app_id.as_deref(), Some(registered.id.as_str()));
+
+    let listed = store.devices(Some(&alice.id), now + 120).unwrap();
+    assert!(listed.iter().any(|d| d.id == rw_id && d.mcp_write));
+
+    // `revoke_unregistered_apps` revokes non-`dcr_` static apps (including `dcr-static`)
+    // while preserving dynamic `dcr_*` clients.
+    let revoked = store
+        .revoke_unregistered_apps(&[], "hub", now + 200)
+        .unwrap();
+    assert_eq!(revoked, 1);
+    assert!(
+        store
+            .authenticate_device(&rw_digest, now + 200, true)
+            .unwrap()
+            .is_some()
+    );
+    assert!(
+        store
+            .authenticate_device(&static_digest, now + 200, true)
+            .unwrap()
+            .is_none()
+    );
+}
+
 conformance!(
     token_lookup,
     repository_memory,
@@ -5305,6 +5400,7 @@ conformance!(
     repository_settings_scope_refuses_unproven_writers,
     repository_settings_scope_refuses_conflicting_scoped_values,
     devices_and_refusals,
+    oauth_dcr_and_mcp_write,
     browser_sessions,
     local_ci_enroll_read_list_and_advance,
     local_ci_replay_and_conflicts,

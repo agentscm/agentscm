@@ -115,6 +115,7 @@ fn local_ci_finish(
 }
 
 impl SqliteStore {
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn insert_device(
         &self,
         owner: &str,
@@ -122,6 +123,7 @@ impl SqliteStore {
         digest: &TokenDigest,
         replaces: Option<&str>,
         app: Option<&str>,
+        mcp_write: bool,
         now: i64,
     ) -> Result<String> {
         validate_device_name(name)?;
@@ -134,9 +136,9 @@ impl SqliteStore {
         let mut conn = self.conn();
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let inserted = tx.execute(
-            "INSERT INTO hub_devices (id, owner, name, digest, created_at, last_used_at, app_id, kind)
-             SELECT ?1, id, ?3, ?4, ?5, ?5, ?6, ?7 FROM hub_users WHERE id = ?2 AND disabled = 0",
-            params![id, owner, name, digest.as_str(), now, app, kind.as_str()],
+            "INSERT INTO hub_devices (id, owner, name, digest, created_at, last_used_at, app_id, kind, mcp_write)
+             SELECT ?1, id, ?3, ?4, ?5, ?5, ?6, ?7, ?8 FROM hub_users WHERE id = ?2 AND disabled = 0",
+            params![id, owner, name, digest.as_str(), now, app, kind.as_str(), i64::from(mcp_write)],
         )?;
         if inserted == 0 {
             return Err(HubError::Invalid("unknown or disabled owner".into()));
@@ -157,9 +159,124 @@ impl SqliteStore {
                 revoke_device_in(&tx, &old, Some(owner), owner, now)?;
             }
         }
-        append(&tx, &Event::device_created(&id, owner, name, app)?)?;
+        append(
+            &tx,
+            &Event::device_created(&id, owner, name, app, mcp_write)?,
+        )?;
         tx.commit()?;
         Ok(id)
+    }
+
+    pub(super) fn register_oauth_client(
+        &self,
+        name: &str,
+        redirect_uris: &[String],
+        now: i64,
+    ) -> Result<Option<OAuthClient>> {
+        validate_device_name(name)?;
+        if redirect_uris.is_empty() {
+            return Err(HubError::Invalid("redirect_uris must not be empty".into()));
+        }
+        let redirect_uris_json = serde_json::to_string(redirect_uris)
+            .map_err(|e| HubError::Invalid(format!("encode redirect_uris: {e}")))?;
+        let id = new_id("dcr")?;
+        let expires_at = now + OAUTH_CLIENT_UNACTIVATED_TTL_SECONDS;
+        let mut conn = self.conn();
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        tx.execute(
+            "DELETE FROM hub_oauth_clients WHERE expires_at <= ?1",
+            params![now],
+        )?;
+        let count: i64 = tx.query_row("SELECT COUNT(*) FROM hub_oauth_clients", [], |row| {
+            row.get(0)
+        })?;
+        if count >= MAX_OAUTH_CLIENTS {
+            // Evict the oldest unactivated registration before refusing, so unauthenticated
+            // floods cannot lock out legitimate clients or evict activated ones.
+            let evicted = tx.execute(
+                "DELETE FROM hub_oauth_clients WHERE id IN (
+                     SELECT id FROM hub_oauth_clients
+                     WHERE last_used_at IS NULL
+                     ORDER BY created_at ASC, id ASC
+                     LIMIT 1
+                 )",
+                [],
+            )?;
+            if evicted == 0 {
+                tx.commit()?;
+                return Ok(None);
+            }
+        }
+        tx.execute(
+            "INSERT INTO hub_oauth_clients (id, name, redirect_uris_json, created_at, last_used_at, expires_at)
+             VALUES (?1, ?2, ?3, ?4, NULL, ?5)",
+            params![id, name, redirect_uris_json, now, expires_at],
+        )?;
+        tx.commit()?;
+        Ok(Some(OAuthClient {
+            id,
+            name: name.to_owned(),
+            redirect_uris: redirect_uris.to_vec(),
+            created_at: now,
+            last_used_at: None,
+            expires_at,
+        }))
+    }
+
+    pub(super) fn oauth_client(
+        &self,
+        id: &str,
+        activate: bool,
+        now: i64,
+    ) -> Result<Option<OAuthClient>> {
+        let conn = self.conn();
+        let row = conn
+            .query_row(
+                "SELECT id, name, redirect_uris_json, created_at, last_used_at, expires_at
+                 FROM hub_oauth_clients
+                 WHERE id = ?1 AND expires_at > ?2",
+                params![id, now],
+                |row| {
+                    Ok((
+                        row.get::<_, String>(0)?,
+                        row.get::<_, String>(1)?,
+                        row.get::<_, String>(2)?,
+                        row.get::<_, i64>(3)?,
+                        row.get::<_, Option<i64>>(4)?,
+                        row.get::<_, i64>(5)?,
+                    ))
+                },
+            )
+            .optional()?;
+        let Some((id, name, raw_uris, created_at, last_used_at, expires_at)) = row else {
+            return Ok(None);
+        };
+        let redirect_uris: Vec<String> = serde_json::from_str(&raw_uris)
+            .map_err(|_| HubError::Unavailable("corrupt oauth client redirect_uris".into()))?;
+        if redirect_uris.is_empty() {
+            return Err(HubError::Unavailable(
+                "corrupt oauth client redirect_uris".into(),
+            ));
+        }
+        let mut updated_last_used = last_used_at;
+        let mut updated_expires = expires_at;
+        if activate && last_used_at.is_none_or(|at| at <= now - DEVICE_TOUCH_SECONDS) {
+            let next_expires = now + OAUTH_CLIENT_TTL_SECONDS;
+            conn.execute(
+                "UPDATE hub_oauth_clients SET last_used_at = ?2, expires_at = ?3 WHERE id = ?1",
+                params![id, now, next_expires],
+            )?;
+            updated_last_used = Some(now);
+            updated_expires = next_expires;
+        }
+        Ok(Some(OAuthClient {
+            id,
+            name,
+            redirect_uris,
+            created_at,
+            last_used_at: updated_last_used,
+            expires_at: updated_expires,
+        }))
     }
 
     pub(super) fn insert_cloud_credential(
@@ -368,7 +485,7 @@ impl SqliteStore {
             .query_row(
                 "SELECT d.id, d.name, d.created_at, d.last_used_at,
                         u.id, u.provider, u.host, u.forge_user_id, u.login, u.disabled,
-                        d.app_id, d.kind, d.allowed_repositories
+                        d.app_id, d.kind, d.allowed_repositories, d.mcp_write
                  FROM hub_devices d JOIN hub_users u ON u.id = d.owner
                  WHERE d.digest = ?1 AND d.revoked_at IS NULL
                    AND COALESCE(d.last_used_at, d.created_at) > ?2",
@@ -377,6 +494,7 @@ impl SqliteStore {
                     let app_id: Option<String> = row.get(10)?;
                     let kind_raw: String = row.get(11)?;
                     let allowed_raw: Option<String> = row.get(12)?;
+                    let mcp_write = row.get::<_, i64>(13)? != 0;
                     Ok((
                         DevicePrincipal {
                             device_id: row.get(0)?,
@@ -400,6 +518,7 @@ impl SqliteStore {
                                 disabled: row.get(9)?,
                             },
                             app_id,
+                            mcp_write,
                         },
                         allowed_raw,
                     ))
@@ -434,7 +553,7 @@ impl SqliteStore {
             .prepare(
                 "SELECT d.id, d.name, d.created_at, d.last_used_at, d.revoked_at,
                         u.id, u.provider, u.host, u.forge_user_id, u.login, u.disabled,
-                        d.app_id, d.kind, d.allowed_repositories
+                        d.app_id, d.kind, d.allowed_repositories, d.mcp_write
                  FROM hub_devices d JOIN hub_users u ON u.id = d.owner
                  WHERE (?1 IS NULL OR d.owner = ?1)
                    AND (d.revoked_at IS NULL OR d.revoked_at > ?3)
@@ -444,6 +563,7 @@ impl SqliteStore {
                 let app_id: Option<String> = row.get(11)?;
                 let kind_raw: String = row.get(12)?;
                 let allowed_raw: Option<String> = row.get(13)?;
+                let mcp_write = row.get::<_, i64>(14)? != 0;
                 Ok((
                     Device {
                         id: row.get(0)?,
@@ -466,6 +586,7 @@ impl SqliteStore {
                         },
                         repositories: Vec::new(),
                         app_id,
+                        mcp_write,
                     },
                     allowed_raw,
                 ))
@@ -518,7 +639,10 @@ impl SqliteStore {
             .collect::<std::result::Result<Vec<_>, _>>()?;
         let mut revoked = 0;
         for (id, app) in stale {
-            if !registered.contains(&app) && revoke_device_in(&tx, &id, None, by, now)? {
+            if !is_dynamic_oauth_client(&app)
+                && !registered.contains(&app)
+                && revoke_device_in(&tx, &id, None, by, now)?
+            {
                 revoked += 1;
             }
         }

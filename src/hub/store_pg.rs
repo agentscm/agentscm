@@ -54,8 +54,10 @@ use super::coordination::{
     parse_status, pickup_changes, response_kind_name, status_name, with_released, with_via,
 };
 use super::device::{
-    DEVICE_IDLE_SECONDS, DEVICE_TOUCH_SECONDS, Device, DevicePrincipal, MAX_DEVICES, MAX_REFUSALS,
-    REFUSAL_SECONDS, Refusal, RepositoryUsage, validate_device_name,
+    DEVICE_IDLE_SECONDS, DEVICE_TOUCH_SECONDS, Device, DevicePrincipal, MAX_DEVICES,
+    MAX_OAUTH_CLIENTS, MAX_REFUSALS, OAUTH_CLIENT_TTL_SECONDS,
+    OAUTH_CLIENT_UNACTIVATED_TTL_SECONDS, OAuthClient, REFUSAL_SECONDS, Refusal, RepositoryUsage,
+    validate_device_name,
 };
 use super::external_runs::{
     EXTERNAL_RUN_COLUMNS, ExternalKind, ExternalObserved, ExternalOutcome, ExternalRun,
@@ -246,6 +248,8 @@ const WORK_CAPACITY_LOCK_CLASS: i32 = 0x6167_6579;
 /// Serializes app connects per person and app, so a reconnect always sees the credential
 /// it retires.
 const APP_CONNECT_LOCK_CLASS: i32 = 0x6167_6561;
+/// Serializes RFC 7591 dynamic OAuth client registration prune/count/evict/insert.
+const OAUTH_CLIENT_REGISTER_LOCK_CLASS: i32 = 0x6167_6564;
 /// Serializes records of which session started a session per owner, so no two close a loop.
 const SESSION_START_LOCK_CLASS: i32 = 0x6167_6573;
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);

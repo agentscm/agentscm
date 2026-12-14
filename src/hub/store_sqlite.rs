@@ -52,8 +52,10 @@ use super::coordination::{
     parse_status, pickup_changes, response_kind_name, status_name, with_released, with_via,
 };
 use super::device::{
-    DEVICE_IDLE_SECONDS, DEVICE_TOUCH_SECONDS, Device, DevicePrincipal, MAX_DEVICES, MAX_REFUSALS,
-    REFUSAL_SECONDS, Refusal, RepositoryUsage, validate_device_name,
+    DEVICE_IDLE_SECONDS, DEVICE_TOUCH_SECONDS, Device, DevicePrincipal, MAX_DEVICES,
+    MAX_OAUTH_CLIENTS, MAX_REFUSALS, OAUTH_CLIENT_TTL_SECONDS,
+    OAUTH_CLIENT_UNACTIVATED_TTL_SECONDS, OAuthClient, REFUSAL_SECONDS, Refusal, RepositoryUsage,
+    is_dynamic_oauth_client, validate_device_name,
 };
 use super::external_runs::{
     EXTERNAL_RUN_COLUMNS, ExternalKind, ExternalObserved, ExternalOutcome, ExternalRun,

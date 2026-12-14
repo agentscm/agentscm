@@ -504,7 +504,7 @@ async fn mcp(
     };
     let params = message.get("params");
     let multi_repo = auth.is_multi_repo();
-    let connected_app = auth.is_connected_app();
+    let connected_app = auth.is_read_only_connected_app();
     let mut response_session_id: Option<String> = None;
     let outcome = match method {
         "initialize" => Ok({

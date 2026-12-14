@@ -45,10 +45,12 @@ async fn well_known(
             "issuer": base,
             "authorization_endpoint": format!("{base}/v1/hub/apps/authorize"),
             "token_endpoint": format!("{base}/v1/hub/apps/token"),
+            "registration_endpoint": format!("{base}/v1/hub/oauth/register"),
             "response_types_supported": ["code"],
             "grant_types_supported": ["authorization_code"],
             "code_challenge_methods_supported": ["S256"],
-            "token_endpoint_auth_methods_supported": ["client_secret_post"],
+            "token_endpoint_auth_methods_supported": ["client_secret_post", "none"],
+            "scopes_supported": ["mcp:read", "mcp:write"],
         }),
         _ => return Err(ApiError::not_found()),
     };
@@ -87,14 +89,14 @@ impl McpAuth {
     pub(super) fn read_only_default(&self) -> bool {
         match self {
             Self::Token(principal) => principal.read_only,
-            // Connected app credentials are always read-only on POST /mcp until an explicit MCP
-            // write-app capability with matching user consent exists.
-            Self::Device(device) => device.app_id.is_some(),
+            // Connected app credentials are read-only on POST /mcp unless the user explicitly
+            // consented to `mcp:write` for a remote MCP OAuth client.
+            Self::Device(device) => device.app_id.is_some() && !device.mcp_write,
         }
     }
 
-    pub(super) fn is_connected_app(&self) -> bool {
-        matches!(self, Self::Device(device) if device.app_id.is_some())
+    pub(super) fn is_read_only_connected_app(&self) -> bool {
+        matches!(self, Self::Device(device) if device.app_id.is_some() && !device.mcp_write)
     }
 
     pub(super) fn is_multi_repo(&self) -> bool {
@@ -249,7 +251,7 @@ pub(super) async fn resolve_device_principal(
         );
     }
     let (repo, level) = devices::mint_level(state, &device.owner, repo_name, "mcp").await?;
-    let read_only = device.app_id.is_some() || level == Level::Read;
+    let read_only = (device.app_id.is_some() && !device.mcp_write) || level == Level::Read;
     let token_name = format!("mcp-{}", device.device_id);
     let owner_id = device.owner.id.clone();
     let device_id = device.device_id.clone();

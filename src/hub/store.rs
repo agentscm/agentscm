@@ -25,7 +25,7 @@ use super::coordination::{
     CoordinationAck, CoordinationInbox, CoordinationInboxQuery, CoordinationListQuery,
     CoordinationReply, CoordinationRequest, CoordinationResolve, CoordinationWithdraw,
 };
-use super::device::{Device, DevicePrincipal, Refusal, RepositoryUsage};
+use super::device::{Device, DevicePrincipal, OAuthClient, Refusal, RepositoryUsage};
 use super::external_runs::{ExternalKind, ExternalObserved, ExternalRun};
 use super::handoff::{Answered, Asked, HandoffView, Via};
 use super::insights::{
@@ -345,7 +345,6 @@ pub trait Store: Send + Sync + std::any::Any {
     /// A new computer for an enabled `owner`. `replaces` (a computer `owner` owns) is revoked
     /// with its agent tokens in the same transaction. `app` marks a connected app's credential.
     /// Returns the `dev_` id.
-    #[allow(clippy::too_many_arguments)]
     fn insert_device(
         &self,
         owner: &str,
@@ -354,7 +353,32 @@ pub trait Store: Send + Sync + std::any::Any {
         replaces: Option<&str>,
         app: Option<&str>,
         now: i64,
+    ) -> Result<String> {
+        self.insert_device_with_mcp_write(owner, name, digest, replaces, app, false, now)
+    }
+    #[allow(clippy::too_many_arguments)]
+    fn insert_device_with_mcp_write(
+        &self,
+        owner: &str,
+        name: &str,
+        digest: &TokenDigest,
+        replaces: Option<&str>,
+        app: Option<&str>,
+        mcp_write: bool,
+        now: i64,
     ) -> Result<String>;
+    /// Registers a public RFC 7591 OAuth client after pruning expired rows. Returns `Ok(None)`
+    /// when `MAX_OAUTH_CLIENTS` active clients are already stored.
+    fn register_oauth_client(
+        &self,
+        name: &str,
+        redirect_uris: &[String],
+        now: i64,
+    ) -> Result<Option<OAuthClient>>;
+    /// Looks up a live dynamically registered OAuth client by id. When `activate` is true (on
+    /// authorization code exchange), promotes the client's expiry to `OAUTH_CLIENT_TTL_SECONDS`
+    /// and updates `last_used_at`. A corrupt stored redirect URI list is an error, never a default.
+    fn oauth_client(&self, id: &str, activate: bool, now: i64) -> Result<Option<OAuthClient>>;
     /// A new cloud credential (`kind = 'cloud'`) for an enabled `owner`, optionally restricted to
     /// `allowed_repositories`. Returns the `dev_` id.
     fn insert_cloud_credential(
@@ -383,8 +407,9 @@ pub trait Store: Send + Sync + std::any::Any {
     /// Revokes a live computer (only `owner`'s when Some) and every agent token it minted.
     /// True if it was live.
     fn revoke_device(&self, device: &str, owner: Option<&str>, by: &str, now: i64) -> Result<bool>;
-    /// Revokes every live connected-app credential whose app is not in `registered`, with the
-    /// agent tokens each minted. Returns how many were revoked.
+    /// Revokes every live static connected-app credential whose app is not in `registered`, with
+    /// the agent tokens each minted. Dynamically registered OAuth clients (`dcr_*`) are preserved.
+    /// Returns how many were revoked.
     fn revoke_unregistered_apps(&self, registered: &[String], by: &str, now: i64) -> Result<usize>;
     /// True if `owner`'s live computer was renamed.
     fn rename_device(&self, device: &str, owner: &str, name: &str) -> Result<bool>;

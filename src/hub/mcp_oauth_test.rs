@@ -209,12 +209,21 @@ async fn well_known_discovery_serves_rfc9728_and_rfc8414_metadata() {
         authz["token_endpoint"],
         format!("{PUBLIC_URL}/v1/hub/apps/token")
     );
+    assert_eq!(
+        authz["registration_endpoint"],
+        format!("{PUBLIC_URL}/v1/hub/oauth/register")
+    );
     assert_eq!(authz["response_types_supported"], json!(["code"]));
     assert_eq!(
         authz["grant_types_supported"],
         json!(["authorization_code"])
     );
     assert_eq!(authz["code_challenge_methods_supported"], json!(["S256"]));
+    assert_eq!(
+        authz["token_endpoint_auth_methods_supported"],
+        json!(["client_secret_post", "none"])
+    );
+    assert_eq!(authz["scopes_supported"], json!(["mcp:read", "mcp:write"]));
 
     // Unknown well-known document returns 404.
     let (status, _, _) = fixture
@@ -1041,12 +1050,494 @@ async fn client_name_header_filters_invalid_values_and_falls_back_to_initialized
     }
 }
 
-#[cfg(unix)]
+#[tokio::test]
+async fn dcr_public_pkce_flow_enforces_read_only_vs_explicit_mcp_write_consent() {
+    use base64::Engine as _;
+    use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+    use sha2::{Digest as _, Sha256};
+
+    // Works with NO static AGENTSCM_HUB_APPS_FILE — only public_url configured.
+    let fixture = Fixture::new(true);
+
+    // 1. Invalid redirect URI rejected with RFC 7591 `invalid_redirect_uri`.
+    let (status, _, bad_redirect) = fixture
+        .send(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/v1/hub/oauth/register")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    json!({
+                        "client_name": "Bad Client",
+                        "redirect_uris": ["http://evil.example.com/callback"]
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{bad_redirect}");
+    assert_eq!(bad_redirect["error"], "invalid_redirect_uri");
+
+    // 2. Non-public auth method rejected with `invalid_client_metadata`.
+    let (status, _, bad_meta) = fixture
+        .send(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/v1/hub/oauth/register")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    json!({
+                        "client_name": "Confidential Client",
+                        "redirect_uris": ["http://localhost:8765/callback"],
+                        "token_endpoint_auth_method": "client_secret_post"
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{bad_meta}");
+    assert_eq!(bad_meta["error"], "invalid_client_metadata");
+
+    // 3. Valid public PKCE registration succeeds (201 Created, no-store, dcr_ prefix).
+    let redirect_uri = "http://localhost:8765/callback";
+    let (status, headers, registered) = fixture
+        .send(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/v1/hub/oauth/register")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    json!({
+                        "client_name": "Antigravity Cloud IDE",
+                        "redirect_uris": [redirect_uri],
+                        "grant_types": ["authorization_code"],
+                        "response_types": ["code"],
+                        "token_endpoint_auth_method": "none",
+                        "software_id": "antigravity-cloud"
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CREATED, "{registered}");
+    assert_eq!(headers[header::CACHE_CONTROL], "no-store");
+    let client_id = registered["client_id"].as_str().unwrap().to_owned();
+    assert!(client_id.starts_with("dcr_"), "{client_id}");
+    assert_eq!(registered["token_endpoint_auth_method"], "none");
+
+    // Seed a browser session for alice.
+    let browser_secret = "c".repeat(64);
+    let browser_digest = store::browser_session_digest(&browser_secret).unwrap();
+    fixture
+        .state
+        .store
+        .insert_browser_session(
+            &fixture.user.id,
+            &browser_digest,
+            unix_now() + 3600,
+            unix_now(),
+        )
+        .unwrap();
+    let cookie = format!("__Host-agentscm_session={browser_secret}");
+
+    // Helper to run GET authorize -> POST decide -> POST token (no client_secret).
+    let run_oauth = |scope: Option<&str>, expected_consent_snippet: &str| {
+        let fixture = &fixture;
+        let client_id = client_id.clone();
+        let cookie = cookie.clone();
+        let scope = scope.map(str::to_owned);
+        let expected_consent_snippet = expected_consent_snippet.to_owned();
+        async move {
+            let verifier = "w".repeat(43);
+            let challenge = URL_SAFE_NO_PAD.encode(Sha256::digest(verifier.as_bytes()));
+            let encoded_redirect = redirect_uri.replace(':', "%3A").replace('/', "%2F");
+            let mut query = format!(
+                "client_id={client_id}&redirect_uri={encoded_redirect}&state=st-dcr&code_challenge={challenge}&code_challenge_method=S256"
+            );
+            if let Some(scope) = scope.as_deref() {
+                query.push_str(&format!(
+                    "&scope={}",
+                    scope.replace(':', "%3A").replace(' ', "+")
+                ));
+            }
+            let response = router(fixture.state.clone())
+                .oneshot_or_call(
+                    Request::builder()
+                        .method(Method::GET)
+                        .uri(format!("/v1/hub/apps/authorize?{query}"))
+                        .header(header::COOKIE, &cookie)
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await;
+            assert_eq!(response.status(), StatusCode::OK);
+            let html = String::from_utf8(
+                to_bytes(response.into_body(), usize::MAX)
+                    .await
+                    .unwrap()
+                    .to_vec(),
+            )
+            .unwrap();
+            assert!(
+                html.contains(&expected_consent_snippet),
+                "expected {expected_consent_snippet:?} in consent HTML: {html}"
+            );
+            let csrf = html
+                .split("name=\"csrf\" value=\"")
+                .nth(1)
+                .and_then(|rest| rest.split('"').next())
+                .unwrap()
+                .to_owned();
+
+            let mut form = format!(
+                "csrf={csrf}&client_id={client_id}&redirect_uri={encoded_redirect}&state=st-dcr&code_challenge={challenge}&code_challenge_method=S256&decision=allow"
+            );
+            if let Some(scope) = scope.as_deref() {
+                form.push_str(&format!(
+                    "&scope={}",
+                    scope.replace(':', "%3A").replace(' ', "+")
+                ));
+            }
+            let (status, headers, _) = fixture
+                .send(
+                    Request::builder()
+                        .method(Method::POST)
+                        .uri("/v1/hub/apps/authorize")
+                        .header(header::COOKIE, &cookie)
+                        .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+                        .body(Body::from(form))
+                        .unwrap(),
+                )
+                .await;
+            assert_eq!(status, StatusCode::SEE_OTHER);
+            let location = headers[header::LOCATION].to_str().unwrap();
+            let code = reqwest::Url::parse(location)
+                .unwrap()
+                .query_pairs()
+                .find(|(k, _)| k == "code")
+                .map(|(_, v)| v.into_owned())
+                .unwrap();
+
+            let (status, _, issued) = fixture
+                .send(
+                    Request::builder()
+                        .method(Method::POST)
+                        .uri("/v1/hub/apps/token")
+                        .header(header::CONTENT_TYPE, "application/json")
+                        .body(Body::from(
+                            json!({
+                                "grant_type": "authorization_code",
+                                "code": code,
+                                "redirect_uri": redirect_uri,
+                                "client_id": client_id,
+                                "code_verifier": verifier,
+                                "resource": format!("{PUBLIC_URL}/mcp")
+                            })
+                            .to_string(),
+                        ))
+                        .unwrap(),
+                )
+                .await;
+            assert_eq!(status, StatusCode::OK, "{issued}");
+            issued
+        }
+    };
+
+    // 4. Default (omitted scope) issues a read-only MCP credential.
+    let ro_issued = run_oauth(None, "read-only MCP access").await;
+    assert_eq!(ro_issued["scope"], "mcp:read");
+    let ro_token = ro_issued["access_token"].as_str().unwrap().to_owned();
+
+    let (status, _, ro_tools) = fixture
+        .mcp_post(
+            Some(&ro_token),
+            &[],
+            json!({"jsonrpc": "2.0", "id": 1, "method": "tools/list"}),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{ro_tools}");
+    let tool_names: Vec<&str> = ro_tools["result"]["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|t| t["name"].as_str())
+        .collect();
+    assert!(!tool_names.contains(&"agentscm_start"), "{tool_names:?}");
+
+    // Read-only DCR token cannot call write MCP tools.
+    let (status, _, ro_write) = fixture
+        .mcp_post(
+            Some(&ro_token),
+            &[],
+            json!({
+                "jsonrpc": "2.0",
+                "id": 2,
+                "method": "tools/call",
+                "params": {
+                    "name": "agentscm_start",
+                    "arguments": {"repo": "acme/alpha", "task": "should fail", "paths": ["src/a.rs"]}
+                }
+            }),
+        )
+        .await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{ro_write}");
+    assert_eq!(ro_write["error"], "read_only");
+
+    // DCR credential cannot mint agent tokens or act as a computer.
+    let (status, _, mint_denied) = fixture
+        .send(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/v1/hub/device/tokens")
+                .header(header::AUTHORIZATION, format!("Bearer {ro_token}"))
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    json!({"name": "a", "repository": "acme/alpha", "read_only": true}).to_string(),
+                ))
+                .unwrap(),
+        )
+        .await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{mint_denied}");
+    assert_eq!(mint_denied["error"], "app_cannot_answer");
+
+    let (status, _, computer_denied) = fixture
+        .send(
+            Request::builder()
+                .method(Method::GET)
+                .uri("/v1/hub/devices")
+                .header(header::AUTHORIZATION, format!("Bearer {ro_token}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{computer_denied}");
+    assert_eq!(computer_denied["error"], "app_not_allowed");
+
+    // 5. Unauthenticated GET /v1/hub/apps/authorize with scope=mcp:read+mcp:write renders a
+    // sign-in redirect preserving `scope` in a valid `return_to` path.
+    {
+        let encoded_redirect = redirect_uri.replace(':', "%3A").replace('/', "%2F");
+        let challenge = "a".repeat(43);
+        let unauth_resp = router(fixture.state.clone())
+            .oneshot_or_call(
+                Request::builder()
+                    .method(Method::GET)
+                    .uri(format!(
+                        "/v1/hub/apps/authorize?client_id={client_id}&redirect_uri={encoded_redirect}&state=st-hop&code_challenge={challenge}&code_challenge_method=S256&scope=mcp%3Aread+mcp%3Awrite"
+                    ))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await;
+        assert_eq!(unauth_resp.status(), StatusCode::OK);
+        let html = String::from_utf8(
+            to_bytes(unauth_resp.into_body(), usize::MAX)
+                .await
+                .unwrap()
+                .to_vec(),
+        )
+        .unwrap();
+        assert!(html.contains("Sign in to connect"), "{html}");
+        let hop_href = html
+            .split("href=\"")
+            .nth(1)
+            .and_then(|rest| rest.split('"').next())
+            .expect("hop link should exist")
+            .replace("&amp;", "&");
+        assert!(
+            hop_href.contains("scope=mcp%3Aread+mcp%3Awrite"),
+            "{hop_href}"
+        );
+        assert!(
+            crate::hub::login::apps::return_path(&hop_href),
+            "hop link should be a valid return_to path: {hop_href}"
+        );
+    }
+
+    // 6. Explicit `scope=mcp:write` consent grants write access on POST /mcp and surfaces
+    // `mcp_write: true` in `GET /v1/hub/devices`.
+    let rw_issued = run_oauth(Some("mcp:write"), "read and write MCP access").await;
+    assert_eq!(rw_issued["scope"], "mcp:read mcp:write");
+    let rw_token = rw_issued["access_token"].as_str().unwrap().to_owned();
+    let rw_device_id = rw_issued["device"]["id"].as_str().unwrap().to_owned();
+
+    let (status, _, devices_list) = fixture
+        .send(
+            Request::builder()
+                .method(Method::GET)
+                .uri("/v1/hub/devices")
+                .header(
+                    header::AUTHORIZATION,
+                    format!("Bearer {}", fixture.device_secret),
+                )
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{devices_list}");
+    let listed_rw = devices_list["devices"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|d| d["id"] == rw_device_id)
+        .expect("DCR device should appear in GET /v1/hub/devices");
+    assert_eq!(
+        listed_rw["app"],
+        json!({"id": client_id, "name": "Antigravity Cloud IDE", "mcp_write": true})
+    );
+
+    let (status, _, rw_tools) = fixture
+        .mcp_post(
+            Some(&rw_token),
+            &[],
+            json!({"jsonrpc": "2.0", "id": 3, "method": "tools/list"}),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{rw_tools}");
+    let rw_tool_names: Vec<&str> = rw_tools["result"]["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|t| t["name"].as_str())
+        .collect();
+    assert!(
+        rw_tool_names.contains(&"agentscm_start"),
+        "{rw_tool_names:?}"
+    );
+
+    let (status, headers, init) = fixture
+        .mcp_post(
+            Some(&rw_token),
+            &[],
+            json!({
+                "jsonrpc": "2.0",
+                "id": 4,
+                "method": "initialize",
+                "params": {"protocolVersion": "2025-11-25", "clientInfo": {"name": "antigravity", "version": "1.0"}}
+            }),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{init}");
+    let session_id = headers["mcp-session-id"].to_str().unwrap().to_owned();
+
+    let (status, _, started) = fixture
+        .mcp_post(
+            Some(&rw_token),
+            &[("mcp-session-id", &session_id)],
+            json!({
+                "jsonrpc": "2.0",
+                "id": 5,
+                "method": "tools/call",
+                "params": {
+                    "name": "agentscm_start",
+                    "arguments": {"repo": "acme/alpha", "task": "oauth mcp write task", "paths": ["src/oauth.rs"]}
+                }
+            }),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{started}");
+    assert_ne!(started["result"]["isError"], true, "{started}");
+
+    // Hub startup `revoke_unregistered_apps` must preserve DCR credentials.
+    let revoked_count = fixture
+        .state
+        .store
+        .revoke_unregistered_apps(&[], "hub", unix_now())
+        .unwrap();
+    assert_eq!(revoked_count, 0);
+
+    // Explicit device revocation immediately invalidates the DCR credential.
+    assert!(
+        fixture
+            .state
+            .store
+            .revoke_device(
+                &rw_device_id,
+                Some(&fixture.user.id),
+                &fixture.user.id,
+                unix_now()
+            )
+            .unwrap()
+    );
+    let (status, _, _) = fixture
+        .mcp_post(
+            Some(&rw_token),
+            &[],
+            json!({"jsonrpc": "2.0", "id": 6, "method": "ping"}),
+        )
+        .await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+}
+
+#[tokio::test]
+async fn dcr_rate_limits_per_ip_and_404s_when_unconfigured() {
+    // Unconfigured Hub (no public_url and no apps file): DCR and OAuth routes return 404.
+    let unconfigured = Fixture::new(false);
+    let (status, _, _) = unconfigured
+        .send(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/v1/hub/oauth/register")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    json!({"redirect_uris": ["http://localhost:8765/cb"]}).to_string(),
+                ))
+                .unwrap(),
+        )
+        .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    let (status, _, _) = unconfigured
+        .send(
+            Request::builder()
+                .method(Method::GET)
+                .uri("/v1/hub/apps/authorize?client_id=example-app")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+
+    // Configured Hub: 15 registrations from one client IP succeed, 16th returns 429 rate_limited.
+    let fixture = Fixture::new(true);
+    let payload = json!({
+        "client_name": "Rate Test",
+        "redirect_uris": ["http://localhost:8765/cb"]
+    })
+    .to_string();
+    for i in 0..15 {
+        let (status, _, body) = fixture
+            .send(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/v1/hub/oauth/register")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(payload.clone()))
+                    .unwrap(),
+            )
+            .await;
+        assert_eq!(status, StatusCode::CREATED, "attempt {i}: {body}");
+    }
+    let (status, _, limited) = fixture
+        .send(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/v1/hub/oauth/register")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(payload))
+                .unwrap(),
+        )
+        .await;
+    assert_eq!(status, StatusCode::TOO_MANY_REQUESTS, "{limited}");
+    assert_eq!(limited["error"], "rate_limited");
+}
+
 trait RouterCallExt {
     async fn oneshot_or_call(self, request: Request<Body>) -> axum::response::Response;
 }
 
-#[cfg(unix)]
 impl RouterCallExt for axum::Router {
     async fn oneshot_or_call(mut self, request: Request<Body>) -> axum::response::Response {
         self.call(request).await.unwrap()

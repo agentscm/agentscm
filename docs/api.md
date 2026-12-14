@@ -100,28 +100,34 @@ the bodies, replies and rules. Requests live in the memory of one Hub process.
 | `GET /v1/hub/session/permissions?repository=…` | Web sign-in, or a connected app's credential | `{"requests": [...]}`: the person's own requests there (in every repository without `repository`) that a prompt on screen confirmed, each with its `repository` and what of it is not shown; for a connected app, only in repositories the person can read now |
 | `POST /v1/hub/session/permissions/answer` | Web sign-in with `x-csrf-token`, or a connected app's credential (403 `app_cannot_answer` for a read-only app) | Body `{"repository", "request_id", "decision"}`; `allow` or `deny`, for any pending request the list shows |
 
-## Hub: connected apps
+## Hub: connected apps and remote MCP OAuth
 
-An app registered in `AGENTSCM_HUB_APPS_FILE` connects to one person's account; see
-[Connected apps](hub.md#connected-apps) for the config, the flow and the limits. Every route
-here is 404 when no app is registered.
+An app registered in `AGENTSCM_HUB_APPS_FILE` or dynamically registered for remote MCP via
+RFC 7591 (`POST /v1/hub/oauth/register`) connects to one person's account; see
+[Connected apps](hub.md#connected-apps) for the config, the flow and the limits. The dynamic
+registration route and `/.well-known/oauth-*` discovery require `public_url` to be configured;
+the authorize and token routes are 404 when neither `AGENTSCM_HUB_APPS_FILE` nor `public_url`
+is configured.
 
 | Route | Caller | Effect |
 |---|---|---|
-| `GET /v1/hub/apps/authorize?client_id&redirect_uri&state&code_challenge&code_challenge_method=S256` | Browser | The approval page (HTML), or the sign-in that returns to it; an error page, never a redirect, for an unknown app, a different redirect or no PKCE |
+| `POST /v1/hub/oauth/register` | Remote MCP OAuth client (JSON) | RFC 7591 Dynamic Client Registration for public PKCE (`token_endpoint_auth_method: "none"`) clients. Body `{"client_name", "redirect_uris", ...}` (exact `https://` or loopback `http://127.0.0.1` / `[::1]` / `localhost` URIs; optional `scope` validated against `mcp:read`/`mcp:write` and echoed, with actual scope consent enforced at `/authorize`) → 201 `{"client_id": "dcr_…", "client_id_issued_at", "client_name", "redirect_uris", "grant_types": ["authorization_code"], "response_types": ["code"], "token_endpoint_auth_method": "none"}`. 400 `invalid_redirect_uri` or `invalid_client_metadata`, 429 `rate_limited` |
+| `GET /v1/hub/apps/authorize?client_id&redirect_uri&state&code_challenge&code_challenge_method=S256[&scope]` | Browser | The approval page (HTML), or the sign-in that returns to it; an error page, never a redirect, for an unknown client, a different redirect, an unsupported scope or no PKCE. Dynamically registered clients may request `scope=mcp:read` (default) or `scope=mcp:write` (shown explicitly on the consent page); static apps cannot request `mcp:write` |
 | `POST /v1/hub/apps/authorize` | Browser: web sign-in plus a `csrf` form field | `decision=allow`: 303 to `redirect_uri?code&state` (code single use, 60 s). `decision=deny`: 303 to `redirect_uri?error=access_denied&state`. 403 page on a CSRF or sign-in failure, 429 page past 8 waiting codes |
-| `POST /v1/hub/apps/token` | The app (form or JSON) | `grant_type=authorization_code`, `code`, `redirect_uri`, `client_id`, `client_secret`, `code_verifier` → `{"credential", "device": {"id", "name"}, "owner": {"provider", "host", "user_id", "login"}}`. 400 `invalid_request`, `invalid_client` or `invalid_grant` |
+| `POST /v1/hub/apps/token` | The app or dynamic client (form or JSON) | `grant_type=authorization_code`, `code`, `redirect_uri`, `client_id`, `code_verifier` (plus `client_secret` for static apps; omitted/empty for dynamic `dcr_…` public clients; optional `resource`) → `{"access_token", "token_type": "Bearer", "expires_in", "credential", "device": {"id", "name"}, "owner": {"provider", "host", "user_id", "login"}}` (plus `"scope"` for dynamic clients). 400 `invalid_request`, `invalid_client`, `invalid_grant` or `invalid_target` |
 
 The credential (`Authorization: Bearer <credential>`) works on `GET` and `DELETE /v1/hub/device`,
-`GET /v1/hub/device/repositories`, `POST /v1/hub/device/tokens` with `"read_only": true` (403
-`app_read_only` otherwise), and `POST /v1/hub/session/coordination/reply` and
-`POST /v1/hub/session/handoff/answer`, where it acts for its person with the app's `via`, and
-`GET /v1/hub/session/permissions` and `POST /v1/hub/session/permissions/answer`, where it lists
-and answers its person's permission prompts and questions: it can allow what their agent asks
-to run, with one of the session's own choices, or deny it, and send the agent a typed reason or
-answer. Other
-computer routes are 403 `app_not_allowed`; every other route is 401. It is listed in
-`GET /v1/hub/devices` with `"app": {"id", "name"}`.
+`GET /v1/hub/device/repositories`, `POST /mcp`, and (for static apps with `via`)
+`POST /v1/hub/device/tokens` with `"read_only": true` (403 `app_read_only` otherwise; read-only
+static apps and dynamic MCP clients get 403 `app_cannot_answer`),
+`POST /v1/hub/session/coordination/reply`, `POST /v1/hub/session/handoff/answer`,
+`GET /v1/hub/session/permissions`, and `POST /v1/hub/session/permissions/answer`. Dynamically
+registered MCP OAuth clients are read-only on `POST /mcp` unless the user explicitly approved
+`mcp:write`, get 403 `app_cannot_answer` on `POST /v1/hub/device/tokens`, and get 401
+`unauthorized` on person-answer and permissions routes. Other computer routes are 403
+`app_not_allowed`; every other route is 401. It is listed in `GET /v1/hub/devices` with
+`"app": {"id", "name"}` for static apps and `"app": {"id", "name", "mcp_write"}` for dynamic
+`dcr_…` MCP clients.
 
 An app registered with `"read_only": true` reads the same way, `GET /v1/hub/session/permissions`
 included, mints no agent token and answers nothing: `POST /v1/hub/device/tokens`,
@@ -808,6 +814,8 @@ An incomplete catch-up continuation returns `catchup_continuation_incomplete`. S
 | `invalid_client` | 400 | no | `contact_operator` |
 | `invalid_grant` | 400 | no | `sign_in` |
 | `invalid_target` | 400 | no | `provide_field` |
+| `invalid_redirect_uri` | 400 | no | `provide_field` |
+| `invalid_client_metadata` | 400 | no | `provide_field` |
 | `promise_conflict` | 409 | no | `inspect_work` |
 | `too_many_publications` | 429 | no | `contact_operator` |
 | `already_connected` | 409 | no | `none` |

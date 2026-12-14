@@ -120,6 +120,7 @@ fn local_ci_finish(
 }
 
 impl PgStore {
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn insert_device(
         &self,
         owner: &str,
@@ -127,6 +128,7 @@ impl PgStore {
         digest: &TokenDigest,
         replaces: Option<&str>,
         app: Option<&str>,
+        mcp_write: bool,
         now: i64,
     ) -> Result<String> {
         validate_device_name(name)?;
@@ -148,10 +150,10 @@ impl PgStore {
                 )?;
             }
             let inserted = tx.execute(
-                "INSERT INTO hub_devices (id, owner, name, digest, created_at, last_used_at, app_id, kind)
-                 SELECT $1, id, $3, $4, $5, $5, $6, $7 FROM hub_users WHERE id = $2 AND NOT disabled
+                "INSERT INTO hub_devices (id, owner, name, digest, created_at, last_used_at, app_id, kind, mcp_write)
+                 SELECT $1, id, $3, $4, $5, $5, $6, $7, $8 FROM hub_users WHERE id = $2 AND NOT disabled
                  FOR SHARE",
-                &[&id, &owner, &name, &digest.as_str(), &now, &app, &kind_str],
+                &[&id, &owner, &name, &digest.as_str(), &now, &app, &kind_str, &mcp_write],
             )?;
             if inserted == 0 {
                 return Err(HubError::Invalid("unknown or disabled owner".into()));
@@ -177,9 +179,122 @@ impl PgStore {
                     revoke_device_in(&mut tx, &old, Some(owner), owner, now)?;
                 }
             }
-            append(&mut tx, &Event::device_created(&id, owner, name, app)?)?;
+            append(
+                &mut tx,
+                &Event::device_created(&id, owner, name, app, mcp_write)?,
+            )?;
             tx.commit()?;
             Ok(id.clone())
+        })
+    }
+
+    pub(super) fn register_oauth_client(
+        &self,
+        name: &str,
+        redirect_uris: &[String],
+        now: i64,
+    ) -> Result<Option<OAuthClient>> {
+        validate_device_name(name)?;
+        if redirect_uris.is_empty() {
+            return Err(HubError::Invalid("redirect_uris must not be empty".into()));
+        }
+        let redirect_uris_json = serde_json::to_string(redirect_uris)
+            .map_err(|e| HubError::Invalid(format!("encode redirect_uris: {e}")))?;
+        let id = new_id("dcr")?;
+        let expires_at = now + OAUTH_CLIENT_UNACTIVATED_TTL_SECONDS;
+        self.run(false, |client| {
+            let mut tx = client.transaction()?;
+            tx.execute(
+                "SELECT pg_advisory_xact_lock($1, 0)",
+                &[&OAUTH_CLIENT_REGISTER_LOCK_CLASS],
+            )?;
+            tx.execute(
+                "DELETE FROM hub_oauth_clients WHERE expires_at <= $1",
+                &[&now],
+            )?;
+            let count: i64 = tx
+                .query_one("SELECT COUNT(*) FROM hub_oauth_clients", &[])?
+                .get(0);
+            if count >= MAX_OAUTH_CLIENTS {
+                let evicted = tx.execute(
+                    "DELETE FROM hub_oauth_clients WHERE id IN (
+                         SELECT id FROM hub_oauth_clients
+                         WHERE last_used_at IS NULL
+                         ORDER BY created_at ASC, id ASC
+                         LIMIT 1
+                     )",
+                    &[],
+                )?;
+                if evicted == 0 {
+                    tx.commit()?;
+                    return Ok(None);
+                }
+            }
+            tx.execute(
+                "INSERT INTO hub_oauth_clients (id, name, redirect_uris_json, created_at, last_used_at, expires_at)
+                 VALUES ($1, $2, $3, $4, NULL, $5)",
+                &[&id, &name, &redirect_uris_json, &now, &expires_at],
+            )?;
+            tx.commit()?;
+            Ok(Some(OAuthClient {
+                id: id.clone(),
+                name: name.to_owned(),
+                redirect_uris: redirect_uris.to_vec(),
+                created_at: now,
+                last_used_at: None,
+                expires_at,
+            }))
+        })
+    }
+
+    pub(super) fn oauth_client(
+        &self,
+        id: &str,
+        activate: bool,
+        now: i64,
+    ) -> Result<Option<OAuthClient>> {
+        self.run(false, |client| {
+            let row = client.query_opt(
+                "SELECT id, name, redirect_uris_json, created_at, last_used_at, expires_at
+                 FROM hub_oauth_clients
+                 WHERE id = $1 AND expires_at > $2",
+                &[&id, &now],
+            )?;
+            let Some(row) = row else {
+                return Ok(None);
+            };
+            let id: String = row.get(0);
+            let name: String = row.get(1);
+            let raw_uris: String = row.get(2);
+            let created_at: i64 = row.get(3);
+            let last_used_at: Option<i64> = row.get(4);
+            let expires_at: i64 = row.get(5);
+            let redirect_uris: Vec<String> = serde_json::from_str(&raw_uris)
+                .map_err(|_| HubError::Unavailable("corrupt oauth client redirect_uris".into()))?;
+            if redirect_uris.is_empty() {
+                return Err(HubError::Unavailable(
+                    "corrupt oauth client redirect_uris".into(),
+                ));
+            }
+            let mut updated_last_used = last_used_at;
+            let mut updated_expires = expires_at;
+            if activate && last_used_at.is_none_or(|at| at <= now - DEVICE_TOUCH_SECONDS) {
+                let next_expires = now + OAUTH_CLIENT_TTL_SECONDS;
+                client.execute(
+                    "UPDATE hub_oauth_clients SET last_used_at = $2, expires_at = $3 WHERE id = $1",
+                    &[&id, &now, &next_expires],
+                )?;
+                updated_last_used = Some(now);
+                updated_expires = next_expires;
+            }
+            Ok(Some(OAuthClient {
+                id,
+                name,
+                redirect_uris,
+                created_at,
+                last_used_at: updated_last_used,
+                expires_at: updated_expires,
+            }))
         })
     }
 
@@ -406,7 +521,7 @@ impl PgStore {
                 .query_opt(
                     "SELECT d.id, d.name, d.created_at, d.last_used_at,
                             u.id, u.provider, u.host, u.forge_user_id, u.login, u.disabled,
-                            d.app_id, d.kind, d.allowed_repositories
+                            d.app_id, d.kind, d.allowed_repositories, d.mcp_write
                      FROM hub_devices d JOIN hub_users u ON u.id = d.owner
                      WHERE d.digest = $1 AND d.revoked_at IS NULL
                        AND COALESCE(d.last_used_at, d.created_at) > $2",
@@ -416,6 +531,7 @@ impl PgStore {
                     let app_id: Option<String> = row.get(10);
                     let kind_raw: String = row.get(11);
                     let allowed_raw: Option<String> = row.get(12);
+                    let mcp_write: bool = row.get(13);
                     Ok(DevicePrincipal {
                         device_id: row.get(0),
                         name: row.get(1),
@@ -437,6 +553,7 @@ impl PgStore {
                             disabled: row.get(9),
                         },
                         app_id,
+                        mcp_write,
                     })
                 })
                 .transpose()?;
@@ -465,7 +582,7 @@ impl PgStore {
                             WHERE t.device_id = d.id AND NOT t.revoked AND t.expires_at > $3
                               AND NOT t.read_only
                             ORDER BY t.repository), '{}'),
-                        d.app_id, d.kind, d.allowed_repositories
+                        d.app_id, d.kind, d.allowed_repositories, d.mcp_write
                  FROM hub_devices d JOIN hub_users u ON u.id = d.owner
                  WHERE ($1::text IS NULL OR d.owner = $1)
                    AND (d.revoked_at IS NULL OR d.revoked_at > $4)
@@ -477,6 +594,7 @@ impl PgStore {
                     let app_id: Option<String> = row.get(12);
                     let kind_raw: String = row.get(13);
                     let allowed_raw: Option<String> = row.get(14);
+                    let mcp_write: bool = row.get(15);
                     Ok(Device {
                         id: row.get(0),
                         name: row.get(1),
@@ -500,6 +618,7 @@ impl PgStore {
                         },
                         repositories: row.get(11),
                         app_id,
+                        mcp_write,
                     })
                 })
                 .collect()
@@ -532,7 +651,10 @@ impl PgStore {
             let stale: Vec<String> = tx
                 .query(
                     "SELECT id FROM hub_devices
-                     WHERE app_id IS NOT NULL AND revoked_at IS NULL AND NOT (app_id = ANY($1))
+                     WHERE app_id IS NOT NULL
+                       AND app_id NOT LIKE 'dcr\\_%' ESCAPE '\\'
+                       AND revoked_at IS NULL
+                       AND NOT (app_id = ANY($1))
                      ORDER BY id",
                     &[&registered],
                 )?

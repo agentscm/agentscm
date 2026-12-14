@@ -6034,12 +6034,15 @@ async fn connect_app(env: &Env, alice: &Page) -> String {
 
 #[tokio::test]
 async fn a_connected_app_is_approved_through_sign_in_consent_and_a_single_use_pkce_code() {
-    // No apps file: every app route is 404.
+    // No apps file, but public_url is configured (dynamic MCP OAuth is enabled): an unregistered
+    // static client gets 400 on authorize (error page) and 400 invalid_client on token.
     let plain = Env::start("github").await;
     let query = authorize_query("example-app", APP_REDIRECT);
-    assert_eq!(authorize_page(&plain, &query, None).await.0, 404);
+    assert_eq!(authorize_page(&plain, &query, None).await.0, 400);
     let fields = token_fields("x", APP_SECRET, VERIFIER);
-    assert_eq!(exchange(&plain, false, &fields).await.0, 404);
+    let (token_status, token_body) = exchange(&plain, false, &fields).await;
+    assert_eq!(token_status, 400, "{token_body}");
+    assert_eq!(token_body["error"], "invalid_client");
 
     let env = apps_env_with(&[("notifier", true)]).await;
     // An unknown app, a different redirect or no PKCE gets an error page and never a redirect.
