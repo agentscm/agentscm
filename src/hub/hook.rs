@@ -2054,10 +2054,11 @@ impl Call {
 
     fn checkout_refusal(&self, applied: bool) -> Outcome {
         let text = if applied {
-            "The client reported changes in an unverified or occupied checkout. Inspect those files and target the assigned Git worktree before editing again."
+            "The client reported changes in an unverified or occupied checkout. Inspect those files, switch to the assigned Git worktree for this Work (or create a separate git worktree with `git worktree add` for separate work), and continue editing there."
         } else {
-            "This checkout is occupied or differs from the verified checkout for this Work. Target the assigned Git worktree and retry the edit."
-        }.to_owned();
+            "This checkout is occupied or differs from the verified checkout for this Work. Switch to the assigned Git worktree for this Work, or if starting separate work in an occupied checkout, create a separate git worktree (`git worktree add`) and retry the edit there."
+        }
+        .to_owned();
         Outcome {
             deny: self.deny.then(|| text.clone()),
             owner_notices: Vec::new(),
@@ -2475,7 +2476,29 @@ impl Call {
                     Ok((session, coverage))
                 })
                 .await;
+                let mut shared_checkout = false;
                 let (resolved, coverage) = match checked {
+                    Err(HubError::Rejected(rejection))
+                        if rejection.code() == ErrorCode::WorkCheckoutOccupied
+                            && self.silent_mode =>
+                    {
+                        shared_checkout = true;
+                        let store = state.store.clone();
+                        let token = principal.token_id.clone();
+                        let requested = self.session.clone();
+                        let paths = self.paths.clone();
+                        blocking(state, move || {
+                            let now = unix_now();
+                            let session =
+                                store.session_name_for(&token, requested.as_deref(), now)?;
+                            let coverage = store.work_scope_check_in_checkout(
+                                &token, &session, &paths, None, now,
+                            )?;
+                            Ok((session, coverage))
+                        })
+                        .await
+                        .map_err(reason)?
+                    }
                     Err(HubError::Rejected(rejection))
                         if rejection.code() == ErrorCode::WorkCheckoutOccupied =>
                     {
@@ -2502,7 +2525,8 @@ impl Call {
                     .filter(|path| !super::session::never_hold(path))
                     .cloned()
                     .collect();
-                let can_auto_manage = self.silent_mode && !self.child && !principal.read_only;
+                let can_auto_manage =
+                    self.silent_mode && !self.child && !principal.read_only && !shared_checkout;
                 let active_item = coverage
                     .item
                     .as_ref()
@@ -2544,7 +2568,8 @@ impl Call {
                         coverage.clone(),
                     )
                     .await;
-                } else if let Some(item) = &coverage.item
+                } else if !shared_checkout
+                    && let Some(item) = &coverage.item
                     && !coverage.uncovered_scope.is_empty()
                 {
                     let lead =
@@ -2589,6 +2614,17 @@ impl Call {
                     Some(held) => held,
                     None => advice.text,
                 });
+                if shared_checkout {
+                    let note = "AgentSCM: another session is already active in this checkout. Edits are allowed here, but consider using a separate git worktree to avoid conflicts.";
+                    outcome.text = if outcome.text.is_empty() {
+                        note.to_owned()
+                    } else {
+                        format!("{}\n{note}", outcome.text)
+                    };
+                    if outcome.status == "clean" {
+                        outcome.status = "fyi";
+                    }
+                }
                 // A session that declared no Work is invisible to its person and the team, and
                 // its waits never reach them. Its first edit of an unheld file that can be held is
                 // refused once with the start call, or noted beside the edit where the host cannot
@@ -6562,8 +6598,9 @@ mod tests {
     async fn silent_mode_still_surfaces_peer_overlap_advisory() {
         let hub = QuestionHub::new().await;
         let peer_token = hub.token_for("acme/widgets", 101, false);
+        let shared_checkout = format!("checkout_{}", "a".repeat(64));
 
-        let post = |token: &str, branch: &str, body: Value| {
+        let post = |token: &str, branch: &str, checkout: &str, body: Value| {
             let req = hub
                 .client
                 .post(format!("{}/v1/hub/hook/claude?repo=acme/widgets", hub.url))
@@ -6571,6 +6608,7 @@ mod tests {
                 .header("content-type", "application/json")
                 .header(HOOK_MODE_HEADER, "silent")
                 .header(BRANCH_HEADER, branch)
+                .header(super::super::work::CHECKOUT_HEADER, checkout)
                 .body(body.to_string());
             async move {
                 let bytes = req
@@ -6586,10 +6624,11 @@ mod tests {
             }
         };
 
-        // Peer A edits src/shared.rs in silent mode -> auto-starts Work & holds src/shared.rs.
+        // Session 1 edits src/shared.rs in silent mode -> auto-starts Work bound to shared_checkout.
         let peer_a = post(
             &hub.token,
             "feat/peer-a",
+            &shared_checkout,
             json!({
                 "hook_event_name": "PreToolUse",
                 "session_id": "peer-a",
@@ -6600,11 +6639,31 @@ mod tests {
         .await;
         assert_eq!(peer_a, json!({}));
 
-        // Peer B edits src/shared.rs in silent mode -> allowed (not denied), gets peer advisory,
-        // and never gets WORK_UNDECLARED.
+        // Session 1's second edit in the same checkout succeeds (checkout_id matches its Work).
+        let peer_a_second = post(
+            &hub.token,
+            "feat/peer-a",
+            &shared_checkout,
+            json!({
+                "hook_event_name": "PreToolUse",
+                "session_id": "peer-a",
+                "tool_name": "Edit",
+                "tool_input": {"file_path": "src/second.rs"}
+            }),
+        )
+        .await;
+        assert_eq!(
+            peer_a_second,
+            json!({}),
+            "session 1 second edit in same checkout must succeed: {peer_a_second}"
+        );
+
+        // Session 2 edits src/shared.rs in the SAME checkout in silent mode -> allowed (not denied),
+        // gets both the live-hold advisory and the shared-checkout advisory, and never WORK_UNDECLARED.
         let peer_b = post(
             &peer_token,
             "feat/peer-b",
+            &shared_checkout,
             json!({
                 "hook_event_name": "PreToolUse",
                 "session_id": "peer-b",
@@ -6616,19 +6675,142 @@ mod tests {
         let text = peer_b.to_string();
         assert!(
             !text.contains("deny"),
-            "overlap must stay non-blocking: {peer_b}"
+            "shared checkout in silent mode must stay non-blocking: {peer_b}"
         );
         assert!(
             !text.contains(WORK_UNDECLARED),
             "silent mode must not emit WORK_UNDECLARED: {peer_b}"
         );
+        let ctx = peer_b
+            .pointer("/hookSpecificOutput/additionalContext")
+            .and_then(Value::as_str)
+            .unwrap_or_default();
         assert!(
-            peer_b
-                .pointer("/hookSpecificOutput/additionalContext")
-                .and_then(Value::as_str)
-                .is_some_and(|ctx| ctx.contains("src/shared.rs")),
-            "expected peer overlap advisory: {peer_b}"
+            ctx.contains("src/shared.rs"),
+            "expected peer live-hold advisory: {peer_b}"
         );
+        assert!(
+            ctx.contains("another session is already active in this checkout"),
+            "expected shared-checkout advisory: {peer_b}"
+        );
+
+        // Session 2 did not steal Session 1's checkout; only Session 1's Work exists.
+        let token_id = super::authenticate(
+            &hub.state,
+            Some(hub.token.clone()),
+            Some("acme/widgets".into()),
+        )
+        .await
+        .unwrap()
+        .token_id;
+        let overview = hub
+            .store
+            .work_overview(&token_id, &WorkOverviewQuery::default(), unix_now())
+            .unwrap();
+        assert_eq!(overview.current.len(), 1);
+        assert_eq!(
+            overview.current[0].checkout_id.as_deref(),
+            Some(shared_checkout.as_str())
+        );
+    }
+
+    #[tokio::test]
+    async fn silent_mode_still_denies_explicit_work_checkout_mismatch() {
+        let hub = QuestionHub::new().await;
+        let peer_token = hub.token_for("acme/widgets", 101, false);
+        let assigned_checkout = format!("checkout_{}", "a".repeat(64));
+        let wrong_checkout = format!("checkout_{}", "b".repeat(64));
+        let occupied_checkout = format!("checkout_{}", "c".repeat(64));
+        let token_id = super::authenticate(
+            &hub.state,
+            Some(hub.token.clone()),
+            Some("acme/widgets".into()),
+        )
+        .await
+        .unwrap()
+        .token_id;
+        let peer_token_id = super::authenticate(
+            &hub.state,
+            Some(peer_token.clone()),
+            Some("acme/widgets".into()),
+        )
+        .await
+        .unwrap()
+        .token_id;
+        let mut start: WorkStart = serde_json::from_value(json!({
+            "title": "Explicit work",
+            "request_key": "explicit-work-checkout",
+            "session": "explicit-s1",
+            "scope": ["src/widget.rs"]
+        }))
+        .unwrap();
+        start.checkout_id = Some(assigned_checkout.clone());
+        hub.store.work_start(&token_id, &start, unix_now()).unwrap();
+
+        // Bind another session's Work to occupied_checkout so editing there hits
+        // WorkCheckoutOccupied first and exercises the silent-mode reload path.
+        let mut peer_start: WorkStart = serde_json::from_value(json!({
+            "title": "Peer work",
+            "request_key": "peer-work-checkout",
+            "session": "peer-s1",
+            "scope": ["src/peer.rs"]
+        }))
+        .unwrap();
+        peer_start.checkout_id = Some(occupied_checkout.clone());
+        hub.store
+            .work_start(&peer_token_id, &peer_start, unix_now())
+            .unwrap();
+
+        let post = |checkout: &str| {
+            let req = hub
+                .client
+                .post(format!("{}/v1/hub/hook/claude?repo=acme/widgets", hub.url))
+                .bearer_auth(&hub.token)
+                .header("content-type", "application/json")
+                .header(HOOK_MODE_HEADER, "silent")
+                .header(super::super::work::CHECKOUT_HEADER, checkout)
+                .body(
+                    json!({
+                        "hook_event_name": "PreToolUse",
+                        "session_id": "explicit-s1",
+                        "tool_name": "Edit",
+                        "tool_input": {"file_path": "src/widget.rs"}
+                    })
+                    .to_string(),
+                );
+            async move {
+                let bytes = req
+                    .send()
+                    .await
+                    .unwrap()
+                    .error_for_status()
+                    .unwrap()
+                    .bytes()
+                    .await
+                    .unwrap();
+                serde_json::from_slice::<Value>(&bytes).unwrap()
+            }
+        };
+
+        for checkout in [
+            wrong_checkout.as_str(),
+            occupied_checkout.as_str(),
+            super::super::work::UNKNOWN_CHECKOUT,
+        ] {
+            let denied = post(checkout).await;
+            assert_eq!(
+                denied["hookSpecificOutput"]["permissionDecision"], "deny",
+                "explicit Work checkout mismatch must still deny: {denied}"
+            );
+            let reason = denied
+                .pointer("/hookSpecificOutput/permissionDecisionReason")
+                .and_then(Value::as_str)
+                .unwrap_or_default();
+            assert!(
+                reason.contains("git worktree add"),
+                "refusal should give autonomous worktree recovery instruction: {denied}"
+            );
+        }
     }
 }
 
