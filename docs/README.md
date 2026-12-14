@@ -7,9 +7,12 @@ title: "Documentation"
 AgentSCM shows people and their coding agents who is working on what, what changed and what needs
 attention next, alongside your existing Git repositories and GitHub or GitLab.
 
-> The Community Edition is in public beta. CLI, APIs and storage may change between releases. See the [project README](../README.md) for
-> current status and the [changelog](../CHANGELOG.md) for known limits. For a managed Hub with a
-> web UI, see [AgentSCM Hosted](https://agentscm.ai).
+> The Community Edition is in public beta (`0.x`). No repository migration is required (default
+> quickstart writes nothing to your repos), hooks fail open if the Hub is unreachable, and Hub
+> database migrations run automatically on startup (back up before upgrading). CLI flags and HTTP
+> APIs may evolve between `0.x` releases; see the [project README](../README.md) and
+> [changelog](../CHANGELOG.md). For a managed Hub with a web UI, see
+> [AgentSCM Hosted](https://agentscm.ai/hosted/) (private, closed beta).
 
 ## Start here
 

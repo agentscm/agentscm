@@ -5,22 +5,26 @@
   </picture>
 </h1>
 
-**Catch up on shared agent work. Review changes with their source and evidence.**
+**Catch Git rework and merge conflicts across parallel coding agents.**
 
-AgentSCM gives people and coding agents a shared place to see who is working on what,
-what changed, what checks were recorded, and what needs attention next. Use it alongside
-**your existing Git repositories, coding agents and GitHub or GitLab workflow**.
+AgentSCM gives developers and coding agents (Claude Code, Codex, Cursor, GitHub Copilot, and MCP
+clients) advisory overlap warnings (pre-edit where hooks support it), branch and worktree collision
+checks, and a shared view of who is working on what—alongside **your existing Git repositories and
+GitHub or GitLab workflow**.
 
 A self-hosted Hub holds coordination and shared records. Your computer can connect local
 source and saved agent conversations to that view. Experimental native workflows add
 revision-bound checks, review and explicit human approval; adopting coordination does
 not require migrating your repository.
 
-> **Community Edition public beta.** Production security and scale are not qualified, and CLI, APIs and storage may change without
-> automatic migration. Git and your forge retain their merge authority; optional native landing
-> requirements do not protect raw Git pushes or forge merges.
+> **Community Edition (public beta, `0.x`).** AgentSCM runs alongside your existing Git repositories
+> and forge with no repository migration (default quickstart writes nothing to your repos); hooks
+> fail open if the Hub is unreachable, and Hub database schema migrations run automatically on
+> startup (back up before upgrading; downgrades are not supported). CLI flags and HTTP APIs may
+> evolve between `0.x` releases, and you own scale and security qualification for self-hosted
+> deployments. Git and your forge retain merge authority.
 
-[Install](docs/install.md) · [Supported agents](docs/agents.md) ·
+[Website](https://agentscm.ai) · [Install](docs/install.md) · [Supported agents](docs/agents.md) ·
 [Documentation](docs/README.md) · [Releases](https://github.com/agentscm/agentscm/releases)
 
 [![npm downloads per week](https://img.shields.io/npm/dw/agentscm?label=npm)](https://npm-stat.com/charts.html?package=agentscm) [![npm downloads per month](https://img.shields.io/npm/dm/agentscm?label=npm)](https://npm-stat.com/charts.html?package=agentscm) [![npm downloads in the last 18 months](https://img.shields.io/npm/d18m/agentscm?label=npm%2018mo)](https://npm-stat.com/charts.html?package=agentscm)

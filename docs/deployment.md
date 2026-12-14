@@ -4,7 +4,7 @@ title: "Deployment"
 
 # Deployment
 
-> APIs, CLI, storage and schemas may change between releases. See the [README](../README.md) for status and the [changelog](../CHANGELOG.md) for known limits.
+> Community Edition is in public beta (`0.x`). Hub database migrations run automatically on startup (back up before upgrading; downgrades are not supported), and CLI flags or HTTP APIs may evolve between releases. See the [README](../README.md) for status and the [changelog](../CHANGELOG.md) for release notes.
 
 AgentSCM can run as a native process or an OCI container. The two server commands are different products: `agentscm hub serve` is the authenticated coordination and Community workspace service, while `agentscm serve` is an unauthenticated read-only native source API. Never expose the latter as if it were the Hub. General Hub database, object-store, forge and credential configuration is documented in the [Hub guide](hub.md); this page defines the selected local Community workspace pilot and the boundary of the stock image.
 

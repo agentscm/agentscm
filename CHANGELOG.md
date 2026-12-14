@@ -1,6 +1,6 @@
 # Changelog
 
-All notable changes are listed here, newest first. The AgentSCM Community Edition is in public beta: any release may change the CLI, the HTTP API, storage and schemas without a migration.
+All notable changes are listed here, newest first. The AgentSCM Community Edition is in public beta (`0.x`): Hub database migrations run automatically on startup (back up before upgrading; downgrades are not supported), and CLI flags or HTTP APIs may evolve between `0.x` releases.
 
 ## [0.16.0](https://github.com/agentscm/agentscm/compare/v0.15.0...v0.16.0) - 2026-12-14
 

@@ -1,6 +1,6 @@
 # Security policy
 
-AgentSCM is under active development and has had no independent security audit. Only the latest release (or the current `main`) receives security fixes, and responses are best effort.
+Security fixes are shipped on `main` and the latest `0.x` Community Edition release. Release binaries are SHA-256 verified and container images carry signed build-provenance attestations (see [Verifying images](#verifying-images)). AgentSCM is in active `0.x` public beta and has not yet undergone an independent third-party security audit; vulnerability responses are best effort.
 
 ## Reporting a vulnerability
 

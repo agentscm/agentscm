@@ -4,7 +4,7 @@ title: "Multi-user coordination hub"
 
 # Multi-user coordination hub
 
-> APIs, CLI, storage and schemas may change between releases. See the [README](../README.md) for status and the [changelog](../CHANGELOG.md) for known limits.
+> Community Edition is in public beta (`0.x`). Hub database migrations run automatically on startup (back up before upgrading; downgrades are not supported), and CLI flags or HTTP APIs may evolve between releases. See the [README](../README.md) for status and the [changelog](../CHANGELOG.md) for release notes.
 
 `agentscm hub serve` runs the shared coordination service for several people
 and their agents. It provides storage, sign-in with GitHub or GitLab, agent
