@@ -302,7 +302,9 @@ impl Hook {
             assert!(context.contains("synthetic Hub reply"), "{reply}");
         } else {
             assert!(
-                context.contains("coordination unknown (hub unreachable;"),
+                context.contains("coordination unknown (hub http://127.0.0.1:")
+                    && (context.contains(" unreachable (hub request failed);")
+                        || context.contains(" unreachable (timed out);")),
                 "{reply}"
             );
             assert!(
@@ -435,7 +437,7 @@ async fn accepted_then_dead_is_not_resent_and_wedged_calls_keep_the_hook_deadlin
     for (event, kill, budget) in [
         ("PreToolUse", true, Duration::from_millis(2500)),
         ("PreToolUse", false, Duration::from_millis(2500)),
-        ("SessionStart", false, Duration::from_millis(4500)),
+        ("SessionStart", false, Duration::from_millis(3500)),
     ] {
         let fixture = Fixture::new().await;
         let mut host = fixture.host();
