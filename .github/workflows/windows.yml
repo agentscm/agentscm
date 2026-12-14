@@ -1,10 +1,22 @@
 name: Windows
 
 on:
-  # Pull requests run the `check` job, and the full build and tests too when they change src/client*. Those also run nightly and on dispatch.
+  # Pull requests run the `check` job, and the full build and tests too when they change Windows client/hook or test-config paths.
+  # Qualifying pushes to main, nightly runs, and manual dispatch also run the full build and tests.
   pull_request:
     branches: [main]
     types: [opened, synchronize, reopened, ready_for_review]
+  push:
+    branches: [main]
+    paths:
+      - "src/client*"
+      - "src/hook_relay*"
+      - "crates/client/**"
+      - "Cargo.toml"
+      - "Cargo.lock"
+      - "rust-toolchain.toml"
+      - ".config/nextest.toml"
+      - ".github/workflows/windows.yml"
   workflow_dispatch:
   schedule:
     - cron: '43 7 * * *'
@@ -21,7 +33,7 @@ env:
 
 jobs:
   # Proves the crate compiles on Windows on every pull request. Type checking without codegen or linking
-  # finishes well inside the Linux tests job; the `windows` job below still builds, links and tests.
+  # finishes well inside the Linux tests job; the full suite below still builds, links and tests.
   check:
     runs-on: windows-2025
     timeout-minutes: 20
@@ -35,14 +47,14 @@ jobs:
       - run: rustup toolchain install # reads rust-toolchain.toml
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
-          # Only main (the nightly run) saves, so every pull request restores one shared cache and none evicts another.
+          # Only main saves, so every pull request restores one shared cache and none evicts another.
           save-if: ${{ github.ref == 'refs/heads/main' }}
-      # The same targets the `windows` job tests; the other integration tests use Unix-only APIs.
+      # The same targets the full Windows suite tests; the other integration tests use Unix-only APIs.
       - run: cargo check --locked --lib --bin agentscm --test integration --test hub --test hub_client
-      # The `#[cfg(test)]` unit-test modules in src/, which `cargo test` compiles in the `windows` job.
+      # The `#[cfg(test)]` unit-test modules in src/, which nextest compiles in `test-build`.
       - run: cargo check --locked --profile test --lib --bin agentscm
 
-  # Client code has Windows-only paths that type checking cannot catch (#636), so its pull requests run the full tests.
+  # Client and hook relay code have Windows-only paths that type checking cannot catch (#636), so their pull requests run the full tests.
   changes:
     if: ${{ github.event_name == 'pull_request' }}
     runs-on: ubuntu-24.04
@@ -59,29 +71,113 @@ jobs:
           PR: ${{ github.event.pull_request.number }}
         run: |
           files=$(gh pr diff "$PR" --repo "$GITHUB_REPOSITORY" --name-only)
-          if grep -q '^src/client' <<< "$files"; then
+          if grep -qE '^(src/client|src/hook_relay|crates/client/|Cargo\.(toml|lock)$|rust-toolchain\.toml$|\.config/nextest\.toml$|\.github/workflows/windows\.yml$)' <<< "$files"; then
             echo client=true >> "$GITHUB_OUTPUT"
           fi
 
-  windows:
+  release-smoke:
     needs: changes
-    if: ${{ !cancelled() && (github.event_name != 'pull_request' || needs.changes.outputs.client == 'true') }}
+    if: ${{ always() && !cancelled() && (github.event_name != 'pull_request' || needs.changes.outputs.client == 'true') }}
     runs-on: windows-2025
-    timeout-minutes: 40
+    timeout-minutes: 25
     defaults:
       run:
-        shell: bash # Git Bash on the Windows runner
+        shell: bash
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
       - run: rustup toolchain install # reads rust-toolchain.toml
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-      - run: cargo build --locked --release
-      - run: target/release/agentscm.exe --version
-      - name: Test
-        env:
-          # This job has no PostgreSQL: the postgres variants skip instead of failing under CI=true.
-          CI: "false"
-        # Each integration target selects Windows-compatible modules with cfg attributes.
-        run: cargo test --locked --no-fail-fast --lib --bin agentscm --test integration --test hub --test hub_client
+        with:
+          shared-key: windows-release
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      - run: cargo build --locked --release --bin agentscm
+      - run: |
+          target/release/agentscm.exe --version
+          target/release/agentscm.exe --help >/dev/null
+
+  test-build:
+    needs: changes
+    if: ${{ always() && !cancelled() && (github.event_name != 'pull_request' || needs.changes.outputs.client == 'true') }}
+    runs-on: windows-2025
+    timeout-minutes: 25
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: rustup toolchain install # reads rust-toolchain.toml
+      - uses: taiki-e/install-action@43dc658ea8a4fa76c68a84c0acd17c34169b6e2a # v2.90.12
+        with:
+          tool: nextest@0.9.148
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          shared-key: windows-test
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      # Each integration target selects Windows-compatible modules with cfg attributes.
+      - run: cargo nextest archive --locked --lib --bin agentscm --test integration --test hub --test hub_client --archive-file "$RUNNER_TEMP/windows-nextest.tar.zst"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: windows-nextest-archive
+          path: ${{ runner.temp }}/windows-nextest.tar.zst
+          compression-level: 0
+          retention-days: 1
+          if-no-files-found: error
+
+  test-shard:
+    name: test shard ${{ matrix.shard }}/3
+    needs: test-build
+    runs-on: windows-2025
+    timeout-minutes: 20
+    defaults:
+      run:
+        shell: bash
+    strategy:
+      fail-fast: true
+      matrix:
+        shard: [1, 2, 3]
+    env:
+      # This job has no PostgreSQL: the postgres variants skip instead of failing under CI=true.
+      CI: "false"
+      SHARD: ${{ matrix.shard }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: rustup toolchain install # reads rust-toolchain.toml
+      - uses: taiki-e/install-action@43dc658ea8a4fa76c68a84c0acd17c34169b6e2a # v2.90.12
+        with:
+          tool: nextest@0.9.148
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: windows-nextest-archive
+          path: ${{ runner.temp }}
+      # Short-circuit daemon/pipe/hook regressions (#951) on shard 1 so fail-fast cancels all shards in ~1-2m.
+      - name: Fast short-circuit client and hook tests
+        if: ${{ matrix.shard == 1 }}
+        run: cargo nextest run --profile nightly --archive-file "$RUNNER_TEMP/windows-nextest.tar.zst" --extract-to "$GITHUB_WORKSPACE" --fail-fast -E 'test(/^(client|hook)/)'
+      # Nextest filters `-E` before `--partition`, so excluding `client|hook` on every shard partitions the remaining tests cleanly.
+      - name: Run test shard
+        run: cargo nextest run --profile nightly --archive-file "$RUNNER_TEMP/windows-nextest.tar.zst" --extract-to "$GITHUB_WORKSPACE" --extract-overwrite --fail-fast --partition "count:$SHARD/3" -E 'not test(/^(client|hook)/)'
+
+  windows:
+    if: ${{ always() }}
+    needs: [changes, release-smoke, test-build, test-shard]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 2
+    steps:
+      - env:
+          EVENT: ${{ github.event_name }}
+          CHANGES: ${{ needs.changes.result }}
+          CLIENT: ${{ needs.changes.outputs.client }}
+          SMOKE: ${{ needs.release-smoke.result }}
+          BUILD: ${{ needs.test-build.result }}
+          SHARDS: ${{ needs.test-shard.result }}
+        run: |
+          if [ "$EVENT" = pull_request ] && [ "$CHANGES" = success ] && [ "$CLIENT" != true ]; then
+            exit 0
+          fi
+          test "$SMOKE" = success && test "$BUILD" = success && test "$SHARDS" = success

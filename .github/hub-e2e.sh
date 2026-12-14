@@ -68,6 +68,8 @@ local_release() (
   else
     date -u +%Y-%m-%dT%H:%M:%SZ >"$evidence/build.finished_utc"
     timeout_status "$evidence/build.log" >"$evidence/build.status"
+    printf '=== build.log (last 40 lines) ===\n' >&2
+    tail -n 40 "$evidence/build.log" >&2 || true
     return 1
   fi
   runtime=$(cat "$evidence/runtime.iid")
@@ -110,6 +112,8 @@ EOF
       printf 'pass\n' >"$evidence/$stage.status"
     else
       timeout_status "$evidence/$stage.log" >"$evidence/$stage.status"
+      printf '=== %s.log (last 40 lines) ===\n' "$stage" >&2
+      tail -n 40 "$evidence/$stage.log" >&2 || true
       result=1
     fi
     date -u +%Y-%m-%dT%H:%M:%SZ >"$evidence/$stage.finished_utc"
@@ -208,12 +212,26 @@ edit() {
 # check_b SESSION: bob's agent edits the file alice's agent holds; prints the hook reply.
 check_b() { edit laptop-b b "$1"; }
 denied() { grep -q '"permissionDecision":"deny"' <<<"$1"; }
-allowed() { if denied "$1"; then return 1; fi; }
+allowed() {
+  if denied "$1"; then
+    printf 'Expected hook reply to allow edit, got deny: %s\n' "$1" >&2
+    return 1
+  fi
+}
 assert_live_noted() {
-  allowed "$1"
-  grep -q 'another session is working on src/billing.rs; this edit is allowed' <<<"$1"
-  grep -q "alice's Claude Code session" <<<"$1"
-  grep -q 'Fix invoice rounding' <<<"$1"
+  local needle
+  if ! allowed "$1"; then
+    return 1
+  fi
+  for needle in \
+    'another session is working on src/billing.rs; this edit is allowed' \
+    "alice's Claude Code session" \
+    'Fix invoice rounding'; do
+    if ! grep -qF "$needle" <<<"$1"; then
+      printf 'Expected live-hold note (%s) in hook reply: %s\n' "$needle" "$1" >&2
+      return 1
+    fi
+  done
 }
 
 if [ -z "${AGENTSCM_E2E_OVERRIDE:-}" ]; then

@@ -4,6 +4,8 @@ on:
   push:
     branches: [main]
   workflow_dispatch:
+  schedule:
+    - cron: '53 7 * * *'
 
 permissions:
   contents: read
@@ -79,3 +81,46 @@ jobs:
           path: dist/
           if-no-files-found: error
           retention-days: 7
+
+  hub-e2e:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - name: Run synthetic orchestration checks
+        run: bash .github/hub-e2e-test.sh
+      - name: Check whether full hub-e2e is in scope
+        id: scope
+        env:
+          EVENT: ${{ github.event_name }}
+          BEFORE: ${{ github.event.before }}
+          AFTER: ${{ github.sha }}
+        run: |
+          pattern='^(src/hub/|src/hook|Dockerfile$|\.dockerignore$|compose\.hub\.yaml$|examples/hub_seed\.rs$|\.github/hub-e2e|\.github/compose\.e2e\.yaml$|\.github/workflows/container\.yml$)'
+          if [ "$EVENT" = push ]; then
+            if [ -n "$BEFORE" ] && ! [[ "$BEFORE" =~ ^0+$ ]] && git cat-file -e "$BEFORE^{commit}" 2>/dev/null; then
+              changed=$(git diff --no-renames --name-only "$BEFORE" "$AFTER")
+              if grep -qE "$pattern" <<<"$changed"; then
+                echo "run=true" >> "$GITHUB_OUTPUT"
+              else
+                echo "run=false" >> "$GITHUB_OUTPUT"
+              fi
+            else
+              echo "run=true" >> "$GITHUB_OUTPUT"
+            fi
+          else
+            echo "run=true" >> "$GITHUB_OUTPUT"
+          fi
+      - name: Qualify locally built Hub profiles
+        if: ${{ steps.scope.outputs.run == 'true' }}
+        run: .github/hub-e2e.sh local-release "$RUNNER_TEMP/hub-e2e"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: ${{ !cancelled() && steps.scope.outputs.run == 'true' }}
+        with:
+          name: hub-e2e-evidence
+          path: ${{ runner.temp }}/hub-e2e
+          retention-days: 7
+          if-no-files-found: error

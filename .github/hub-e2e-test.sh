@@ -59,7 +59,9 @@ elif args[0] == 'compose':
         print('TIMEOUT: synthetic stage deadline', file=sys.stderr)
         sys.exit(124)
     if 'up' in args and mode == profile + '-fail': sys.exit(1)
-    if 'down' in args and mode == profile + '-cleanup-fail': sys.exit(1)
+    if 'down' in args:
+        (root / ('seen-' + profile)).unlink(missing_ok=True)
+        if mode == profile + '-cleanup-fail': sys.exit(1)
     if 'restart' in args and mode != 'legacy':
         portfile = root / 'port'
         portfile.write_text(str(int(portfile.read_text()) + 1))
@@ -68,9 +70,20 @@ elif args[0] == 'compose':
         port = int(portfile.read_text()) + 1 if portfile.exists() else 49999
         portfile.write_text(str(port))
         print('127.0.0.1:' + str(port))
+    if 'run' in args and 'AGENTSCM_MACHINE=laptop-a' in args:
+        print('{"claim_status":"active"}' if 'agentscm work start' in args[-1] else '{"hookEventName":"PreToolUse"}')
     if 'run' in args and 'AGENTSCM_MACHINE=laptop-b' in args:
-        if mode != 'incomplete':
-            print(''' + repr('alice\'s agent (claude-a) on laptop-a is already working on src/billing.rs\nFix invoice rounding\n{"hookEventName":"PreToolUse"}') + ''')
+        sid = json.load(sys.stdin)['session_id']
+        seen = root / ('seen-' + profile)
+        sessions = seen.read_text().splitlines() if seen.exists() else []
+        if mode == 'deny-reply':
+            print('{"hookSpecificOutput":{"hookEventName":"PreToolUse","permissionDecision":"deny","permissionDecisionReason":"This checkout is occupied"}}')
+        elif mode != 'incomplete':
+            if sid not in sessions:
+                seen.write_text('\\n'.join([*sessions, sid]) + '\\n')
+                print(''' + repr("another session is working on src/billing.rs; this edit is allowed\nalice's Claude Code session ... Fix invoice rounding\n{\"hookEventName\":\"PreToolUse\"}") + ''')
+            else:
+                print('{"hookEventName":"PreToolUse"}')
 ''')
     docker.chmod(0o755)
     curl = binaries / 'curl'
@@ -87,12 +100,14 @@ print('{"status":"ok"}')
     def prepare(mode):
         (root / 'mode').write_text(mode)
         (root / 'calls').write_text('')
+        for p in root.glob('seen-*'): p.unlink()
         return root / ('evidence-' + mode)
     def run(mode, expected):
         evidence = prepare(mode)
         result = subprocess.run(['bash', str(repo / '.github/hub-e2e.sh'), 'local-release', str(evidence)],
                                 env=environment, text=True, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
         assert (result.returncode == 0) == expected, (mode, result.stdout)
+        run.out = result.stdout
         calls = [json.loads(line) for line in (root / 'calls').read_text().splitlines()]
         return evidence, calls
     for profile in ['default', 'postgres']:
@@ -126,6 +141,9 @@ print('{"status":"ok"}')
         evidence, calls = run(mode, False)
         assert (evidence / 'result').read_text() == 'fail\n'
         assert any(c[0] == 'compose' and c[c.index('--profile') + 1] == 'postgres' for c in calls)
+    evidence, _ = run('deny-reply', False)
+    for text in [run.out, (evidence / 'default.log').read_text()]:
+        assert 'permissionDecision":"deny' in text and 'This checkout is occupied' in text, text
     evidence, calls = run('default-timeout', False)
     assert (evidence / 'default.status').read_text() == 'timeout\n'
     assert (evidence / 'postgres.status').read_text() == 'pass\n'
@@ -181,5 +199,5 @@ time.sleep(60)
         if process.poll() is None:
             os.killpg(process.pid, signal.SIGKILL)
             process.wait()
-    print('PASS synthetic Hub release orchestration (16 scenarios)')
+    print('PASS synthetic Hub release orchestration (17 scenarios)')
 PY
