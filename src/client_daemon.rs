@@ -171,24 +171,229 @@ pub(crate) fn spawn(address: &Address, hub: &str) {
     if superseded(key, Some(key), installed.as_deref()) {
         return;
     }
-    let mut command = std::process::Command::new(exe);
-    command
-        // Windows locks a process's cwd: never pin the hook's checkout or the config tree.
-        .current_dir(&home)
-        .args(["--no-telemetry", "client", "run", "--on-demand", hub])
-        .stdin(std::process::Stdio::null())
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null());
     #[cfg(unix)]
-    std::os::unix::process::CommandExt::process_group(&mut command, 0);
-    #[cfg(unix)]
-    let _ = command.spawn();
+    {
+        let mut command = std::process::Command::new(exe);
+        command
+            .current_dir(&home)
+            .args(["--no-telemetry", "client", "run", "--on-demand", hub])
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null());
+        std::os::unix::process::CommandExt::process_group(&mut command, 0);
+        let _ = command.spawn();
+    }
+    // `std::process::Command::spawn` on Windows passes `bInheritHandles = TRUE`, so a detached
+    // daemon would inherit the hook's piped stdout/stderr and block the host until `IDLE` expires.
+    #[cfg(windows)]
+    spawn_detached_windows(&exe, &home, hub);
+}
+
+#[cfg(any(windows, test))]
+fn windows_daemon_command_line(exe: &[u16], hub: &str) -> Option<Vec<u16>> {
+    if exe.is_empty()
+        || exe.contains(&0)
+        || exe.contains(&(b'"' as u16))
+        || exe.last() == Some(&(b'\\' as u16))
+        || hub.is_empty()
+        || hub
+            .chars()
+            .any(|c| c.is_whitespace() || matches!(c, '"' | '\\' | '\0'))
+    {
+        return None;
+    }
+    let mut cmd = Vec::with_capacity(exe.len() + hub.len() + 64);
+    cmd.push(b'"' as u16);
+    cmd.extend_from_slice(exe);
+    cmd.push(b'"' as u16);
+    cmd.extend(" --no-telemetry client run --on-demand \"".encode_utf16());
+    cmd.extend(hub.encode_utf16());
+    cmd.push(b'"' as u16);
+    cmd.push(0);
+    Some(cmd)
+}
+
+#[cfg(any(windows, test))]
+fn windows_cwd_wide(home: &[u16]) -> Option<Vec<u16>> {
+    if home.is_empty() || home.contains(&0) {
+        return None;
+    }
+    // `CreateProcessW` rejects verbatim `\\?\` paths in `lpCurrentDirectory`.
+    const VERBATIM_UNC: [u16; 8] = [
+        b'\\' as u16,
+        b'\\' as u16,
+        b'?' as u16,
+        b'\\' as u16,
+        b'U' as u16,
+        b'N' as u16,
+        b'C' as u16,
+        b'\\' as u16,
+    ];
+    const VERBATIM: [u16; 4] = [b'\\' as u16, b'\\' as u16, b'?' as u16, b'\\' as u16];
+    // Stripping the prefix turns on Win32 normalization, so strip it only when that cannot change
+    // the directory: otherwise skip the best-effort spawn (the hook still sends directly).
+    let mut out = if let Some(unc) = home.strip_prefix(&VERBATIM_UNC) {
+        let root = unc.strip_suffix(&[b'\\' as u16]).unwrap_or(unc);
+        let mut parts = root.split(|&c| c == b'\\' as u16);
+        let (server, share) = (parts.next(), parts.next());
+        if server.is_none_or(<[u16]>::is_empty)
+            || share.is_none_or(<[u16]>::is_empty)
+            || !normalization_safe(unc)
+        {
+            return None;
+        }
+        let mut wide = Vec::with_capacity(2 + unc.len() + 1);
+        wide.extend_from_slice(&[b'\\' as u16, b'\\' as u16]);
+        wide.extend_from_slice(unc);
+        wide
+    } else if let Some(rest) = home.strip_prefix(&VERBATIM) {
+        if rest.len() < 3
+            || !u8::try_from(rest[0]).is_ok_and(|c| c.is_ascii_alphabetic())
+            || rest[1] != b':' as u16
+            || rest[2] != b'\\' as u16
+            || !normalization_safe(&rest[3..])
+        {
+            return None;
+        }
+        rest.to_vec()
+    } else {
+        home.to_vec()
+    };
+    out.push(0);
+    Some(out)
+}
+
+/// Whether Win32 normalization leaves these `\`-separated components unchanged: no `/` (a
+/// literal in verbatim paths), no empty, `.` or `..` component, and none ending in `.` or a
+/// space (normalization trims those). One trailing `\` is allowed.
+#[cfg(any(windows, test))]
+fn normalization_safe(path: &[u16]) -> bool {
+    let path = path.strip_suffix(&[b'\\' as u16]).unwrap_or(path);
+    !path.contains(&(b'/' as u16))
+        && (path.is_empty()
+            || path.split(|&c| c == b'\\' as u16).all(|part| {
+                !part.is_empty()
+                    && part != [b'.' as u16]
+                    && part != [b'.' as u16, b'.' as u16]
+                    && !matches!(part.last(), Some(&c) if c == b'.' as u16 || c == b' ' as u16)
+            }))
+}
+
+#[cfg(windows)]
+fn spawn_detached_windows(exe: &Path, home: &Path, hub: &str) {
+    use std::ffi::c_void;
+    use std::os::windows::ffi::OsStrExt;
+    use std::ptr;
+
+    #[repr(C)]
+    struct StartupInfoW {
+        cb: u32,
+        lp_reserved: *mut u16,
+        lp_desktop: *mut u16,
+        lp_title: *mut u16,
+        dw_x: u32,
+        dw_y: u32,
+        dw_x_size: u32,
+        dw_y_size: u32,
+        dw_x_count_chars: u32,
+        dw_y_count_chars: u32,
+        dw_fill_attribute: u32,
+        dw_flags: u32,
+        w_show_window: u16,
+        cb_reserved2: u16,
+        lp_reserved2: *mut u8,
+        h_std_input: *mut c_void,
+        h_std_output: *mut c_void,
+        h_std_error: *mut c_void,
+    }
+
+    #[repr(C)]
+    struct ProcessInformation {
+        h_process: *mut c_void,
+        h_thread: *mut c_void,
+        dw_process_id: u32,
+        dw_thread_id: u32,
+    }
+
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn CreateProcessW(
+            lp_application_name: *const u16,
+            lp_command_line: *mut u16,
+            lp_process_attributes: *const c_void,
+            lp_thread_attributes: *const c_void,
+            b_inherit_handles: i32,
+            dw_creation_flags: u32,
+            lp_environment: *const c_void,
+            lp_current_directory: *const u16,
+            lp_startup_info: *const StartupInfoW,
+            lp_process_information: *mut ProcessInformation,
+        ) -> i32;
+        fn CloseHandle(h_object: *mut c_void) -> i32;
+        fn GetFullPathNameW(
+            lp_file_name: *const u16,
+            n_buffer_length: u32,
+            lp_buffer: *mut u16,
+            lp_file_part: *mut *mut u16,
+        ) -> u32;
+    }
+
+    const CREATE_UNICODE_ENVIRONMENT: u32 = 0x0000_0400;
+    let exe_wide: Vec<u16> = exe.as_os_str().encode_wide().collect();
+    let Some(cmd_template) = windows_daemon_command_line(&exe_wide, hub) else {
+        return;
+    };
+    let mut app = exe_wide;
+    app.push(0);
+    let home_wide: Vec<u16> = home.as_os_str().encode_wide().collect();
+    let Some(cwd) = windows_cwd_wide(&home_wide) else {
+        return;
+    };
+    // A stripped verbatim prefix must still resolve to the same directory (as std checks).
+    if cwd[..cwd.len() - 1] != home_wide[..] {
+        let mut full = vec![0u16; cwd.len() + 1];
+        // SAFETY: `cwd` is NUL-terminated and `full` has `full.len()` writable u16s.
+        let written = unsafe {
+            GetFullPathNameW(
+                cwd.as_ptr(),
+                u32::try_from(full.len()).unwrap_or(0),
+                full.as_mut_ptr(),
+                ptr::null_mut(),
+            )
+        };
+        if usize::try_from(written).ok() != Some(cwd.len() - 1) || full[..cwd.len()] != cwd[..] {
+            return;
+        }
+    }
+    let mut startup: StartupInfoW = unsafe { std::mem::zeroed() };
+    startup.cb = u32::try_from(size_of::<StartupInfoW>()).unwrap_or(0);
     // DETACHED_PROCESS (no console), first with CREATE_BREAKAWAY_FROM_JOB so a host's
     // kill-on-close job cannot end it; a job that forbids breakaway refuses that, so retry.
-    #[cfg(windows)]
     for flags in [0x0100_0008, 0x0000_0008] {
-        std::os::windows::process::CommandExt::creation_flags(&mut command, flags);
-        if command.spawn().is_ok() {
+        let mut cmd = cmd_template.clone();
+        let mut info: ProcessInformation = unsafe { std::mem::zeroed() };
+        // SAFETY: `app`, `cmd`, and `cwd` are NUL-terminated UTF-16 buffers alive for the call,
+        // `b_inherit_handles` is FALSE (0) so no caller pipe or file handle leaks into the
+        // detached daemon, and returned process/thread handles are closed immediately on success.
+        let ok = unsafe {
+            CreateProcessW(
+                app.as_ptr(),
+                cmd.as_mut_ptr(),
+                ptr::null(),
+                ptr::null(),
+                0,
+                flags | CREATE_UNICODE_ENVIRONMENT,
+                ptr::null(),
+                cwd.as_ptr(),
+                &startup,
+                &mut info,
+            )
+        };
+        if ok != 0 {
+            unsafe {
+                CloseHandle(info.h_process);
+                CloseHandle(info.h_thread);
+            }
             break;
         }
     }

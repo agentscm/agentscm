@@ -2205,6 +2205,8 @@ fn session_start_warns_when_hub_is_newer_even_in_silent_mode_and_strips_version(
             ])
             .current_dir(dir.path())
             .env_clear()
+            // Windows sockets fail to start without SystemRoot.
+            .envs(std::env::var_os("SystemRoot").map(|v| ("SystemRoot", v)))
             .env("HOME", dir.path())
             .env("XDG_CONFIG_HOME", dir.path().join("config"))
             .env("APPDATA", dir.path().join("config"))

@@ -809,7 +809,16 @@ async fn a_managed_install_hook_spawns_the_daemon_that_later_hooks_reach() {
         );
         serde_json::from_slice(&output.stdout).unwrap()
     };
-    hook().finish(true);
+    // This hook spawns the daemon. Bound its wait: a daemon that inherited the hook's pipes
+    // would hold them open until its 10-minute idle exit.
+    let first = hook();
+    let (done, finished) = mpsc::channel();
+    std::thread::spawn(move || {
+        let _ = done.send(first.finish(true));
+    });
+    finished
+        .recv_timeout(Duration::from_secs(60))
+        .expect("the spawning hook must exit without waiting on the daemon");
     let direct = fixture.only_hook().peer;
     let started = Instant::now();
     let mut previous = None;
