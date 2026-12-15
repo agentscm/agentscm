@@ -130,6 +130,9 @@ jobs:
   test-shard:
     name: test shard ${{ matrix.shard }}/3
     needs: test-build
+    # Explicit condition: `changes` is skipped on push/schedule/dispatch, which makes the
+    # implicit `success()` check over transitive ancestors skip `test-shard` even when `test-build` succeeded.
+    if: ${{ always() && !cancelled() && needs.test-build.result == 'success' }}
     runs-on: windows-2025
     timeout-minutes: 20
     defaults:
