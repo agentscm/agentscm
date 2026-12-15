@@ -36,6 +36,9 @@ const MAX_REF_BYTES: usize = 1024;
 const MAX_REPOSITORY_ID_BYTES: usize = 256;
 const MAX_REFS: usize = 100;
 const MAX_FILE_BYTES: u64 = 1024 * 1024;
+const BATCH_BLOB_CHUNK_FILES: usize = 64;
+const BATCH_BLOB_CHUNK_BYTES: u64 = 8 * 1024 * 1024;
+const BATCH_BLOB_HEADER_ALLOWANCE: u64 = 128;
 const MAX_PATCH_BYTES: usize = 2 * 1024 * 1024;
 const MAX_JSON_CONTENT_BYTES: usize = 2 * 1024 * 1024;
 const MAX_SEARCH_TEXT_BYTES: usize = 16 * 1024;
@@ -1143,18 +1146,73 @@ impl GitExplorer {
     }
 
     fn blob(&self, oid: &str, deadline: Instant) -> Result<Option<Vec<u8>>> {
-        validate_oid(oid, self.object_format)?;
-        let out = self.run_complete(
-            &["cat-file", "blob", "--", oid],
-            None,
-            MAX_FILE_BYTES + 1,
-            deadline,
-            &[0, 1, 128],
-        )?;
-        if out.code != Some(0) || out.output_limited {
-            return Ok(None);
+        Ok(self
+            .blobs_batch(&[(oid, MAX_FILE_BYTES)], MAX_FILE_BYTES, deadline)?
+            .pop()
+            .flatten())
+    }
+
+    /// Read known blob OIDs in bounded chunks through `git cat-file --batch`, preserving input
+    /// order (including duplicates). Missing or oversized blobs yield `None`; malformed or
+    /// interrupted output returns an error.
+    fn blobs_batch(
+        &self,
+        requests: &[(&str, u64)],
+        max_blob_bytes: u64,
+        deadline: Instant,
+    ) -> Result<Vec<Option<Vec<u8>>>> {
+        for &(oid, _) in requests {
+            validate_oid(oid, self.object_format)?;
         }
-        Ok(Some(out.stdout))
+        let mut results = vec![None; requests.len()];
+        let eligible: Vec<(usize, &str, u64)> = requests
+            .iter()
+            .enumerate()
+            .filter(|(_, (_, size))| *size <= max_blob_bytes)
+            .map(|(i, &(oid, size))| (i, oid, size))
+            .collect();
+        let mut start = 0;
+        while start < eligible.len() {
+            let mut end = start;
+            let mut chunk_bytes = 0u64;
+            while end < eligible.len()
+                && end - start < BATCH_BLOB_CHUNK_FILES
+                && (end == start || chunk_bytes + eligible[end].2 <= BATCH_BLOB_CHUNK_BYTES)
+            {
+                chunk_bytes += eligible[end].2;
+                end += 1;
+            }
+            let chunk = &eligible[start..end];
+            let input: String = chunk.iter().map(|(_, oid, _)| format!("{oid}\n")).collect();
+            let budget = chunk_bytes + chunk.len() as u64 * BATCH_BLOB_HEADER_ALLOWANCE + 4096;
+            let out = self.run_complete(
+                &["cat-file", "--batch"],
+                Some(input.into_bytes()),
+                budget,
+                deadline,
+                &[0],
+            )?;
+            if out.output_limited {
+                return Err(Error::Limit(
+                    "repository batch blob read exceeded its byte budget".into(),
+                ));
+            }
+            let expected_oids: Vec<&str> = chunk.iter().map(|(_, oid, _)| *oid).collect();
+            let parsed = crate::git_export::parse_cat_file_batch_blobs(
+                &out.stdout,
+                &expected_oids,
+                max_blob_bytes,
+            )?;
+            for ((idx, _, _), item) in chunk.iter().zip(parsed) {
+                results[*idx] = match item {
+                    crate::git_export::BatchBlob::Found(bytes) => Some(bytes),
+                    crate::git_export::BatchBlob::Missing
+                    | crate::git_export::BatchBlob::Oversized(_) => None,
+                };
+            }
+            start = end;
+        }
+        Ok(results)
     }
 
     fn patch(&self, left: &str, right: &str, path: &str, deadline: Instant) -> Result<GitPatchV1> {
@@ -1178,15 +1236,25 @@ impl GitExplorer {
         {
             return Ok(patch_state(GitPatchStateV1::TooLarge));
         }
+        let mut batch_reqs = Vec::with_capacity(2);
+        if let Some(entry) = &left_entry {
+            batch_reqs.push((entry.oid.as_str(), entry.size.unwrap_or(MAX_FILE_BYTES)));
+        }
+        if let Some(entry) = &right_entry {
+            batch_reqs.push((entry.oid.as_str(), entry.size.unwrap_or(MAX_FILE_BYTES)));
+        }
+        let mut fetched = self
+            .blobs_batch(&batch_reqs, MAX_FILE_BYTES, deadline)?
+            .into_iter();
         let left_bytes = match left_entry {
-            Some(entry) => match self.blob(&entry.oid, deadline)? {
+            Some(_) => match fetched.next().flatten() {
                 Some(bytes) => bytes,
                 None => return Ok(patch_state(GitPatchStateV1::Unavailable)),
             },
             None => Vec::new(),
         };
         let right_bytes = match right_entry {
-            Some(entry) => match self.blob(&entry.oid, deadline)? {
+            Some(_) => match fetched.next().flatten() {
                 Some(bytes) => bytes,
                 None => return Ok(patch_state(GitPatchStateV1::Unavailable)),
             },

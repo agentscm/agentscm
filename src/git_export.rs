@@ -9,6 +9,7 @@ mod seed;
 mod tree;
 #[cfg(unix)]
 pub(crate) use tree::native_tree_oid;
+pub(crate) use tree::{BatchBlob, parse_cat_file_batch_blobs};
 
 use std::fs;
 use std::path::{Path, PathBuf};

@@ -143,6 +143,29 @@ impl GitExplorer {
             },
         };
         let mut read_bytes = 0;
+        let mut to_read: Vec<(usize, &str, u64)> = Vec::new();
+        for (index, entry) in entries.iter().enumerate() {
+            if matches!(
+                entry.kind,
+                GitEntryKindV1::File | GitEntryKindV1::Executable
+            ) && language(&entry.path).is_some()
+            {
+                let size = entry.size.unwrap_or(u64::MAX);
+                if size <= MAX_FILE_BYTES
+                    && to_read.len() < MAX_READS
+                    && read_bytes + size <= MAX_READ_BYTES
+                {
+                    read_bytes += size;
+                    to_read.push((index, entry.oid.as_str(), size));
+                }
+            }
+        }
+        let batch_reqs: Vec<(&str, u64)> =
+            to_read.iter().map(|&(_, oid, size)| (oid, size)).collect();
+        let mut fetched_blobs = self
+            .blobs_batch(&batch_reqs, MAX_FILE_BYTES, until)?
+            .into_iter();
+        let mut next_read_pos = 0;
         for (index, entry) in entries.iter().enumerate() {
             let language = language(&entry.path);
             let mut file = MapFile {
@@ -159,14 +182,15 @@ impl GitExplorer {
                 let size = entry.size.unwrap_or(u64::MAX);
                 file.inspection = if size > MAX_FILE_BYTES {
                     "too_large"
-                } else if snapshot.coverage.inspected_files >= MAX_READS
-                    || read_bytes + size > MAX_READ_BYTES
+                } else if to_read
+                    .get(next_read_pos)
+                    .is_none_or(|&(i, _, _)| i != index)
                 {
                     "not_inspected"
                 } else {
-                    read_bytes += size;
+                    next_read_pos += 1;
                     snapshot.coverage.inspected_files += 1;
-                    match self.blob(&entry.oid, until)? {
+                    match fetched_blobs.next().flatten() {
                         None => "unavailable",
                         Some(bytes) if bytes.contains(&0) => "binary",
                         Some(bytes) => match std::str::from_utf8(&bytes) {

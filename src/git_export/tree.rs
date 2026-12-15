@@ -11,6 +11,9 @@ use crate::{Error, Result};
 
 const MAX_ENTRIES: usize = 100_000;
 const MAX_DEPTH: usize = 128;
+const BLOB_CHUNK_FILES: usize = 64;
+const BLOB_CHUNK_BYTES: u64 = 16 * 1024 * 1024;
+const BLOB_HEADER_ALLOWANCE: u64 = 128;
 const TREE_OUTPUT: u64 = 128 * 1024 * 1024;
 
 #[derive(Default)]
@@ -178,6 +181,123 @@ pub(crate) fn native_tree_oid(engine: &Engine, revision: &str) -> Result<String>
     directory.oid()
 }
 
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum BatchBlob {
+    Found(Vec<u8>),
+    Missing,
+    Oversized(u64),
+}
+
+/// Parse `git cat-file --batch` stdout for `expected_oids` in exact input order
+/// (including duplicates). Rejects truncated, malformed, mismatched-OID, non-blob,
+/// or trailing output.
+pub(crate) fn parse_cat_file_batch_blobs(
+    output: &[u8],
+    expected_oids: &[&str],
+    max_size: u64,
+) -> Result<Vec<BatchBlob>> {
+    let mut rest = output;
+    let mut out = Vec::with_capacity(expected_oids.len());
+    for &expected_oid in expected_oids {
+        let bad = || Error::Invalid(format!("malformed cat-file output for {expected_oid}"));
+        let newline = rest.iter().position(|b| *b == b'\n').ok_or_else(bad)?;
+        let header = std::str::from_utf8(&rest[..newline]).map_err(|_| bad())?;
+        let mut fields = header.split(' ');
+        let oid = fields.next().ok_or_else(bad)?;
+        let kind_or_missing = fields.next().ok_or_else(bad)?;
+        if oid == expected_oid && kind_or_missing == "missing" && fields.next().is_none() {
+            rest = &rest[newline + 1..];
+            out.push(BatchBlob::Missing);
+            continue;
+        }
+        let size_str = fields.next().ok_or_else(bad)?;
+        if fields.next().is_some() || oid != expected_oid || kind_or_missing != "blob" {
+            return Err(bad());
+        }
+        let size = size_str.parse::<u64>().map_err(|_| bad())?;
+        let size_usize = usize::try_from(size).map_err(|_| bad())?;
+        let start = newline + 1;
+        let end = start.checked_add(size_usize).ok_or_else(bad)?;
+        let next = end.checked_add(1).ok_or_else(bad)?;
+        if rest.len() < next || rest[end] != b'\n' {
+            return Err(bad());
+        }
+        let item = if size > max_size {
+            BatchBlob::Oversized(size)
+        } else {
+            BatchBlob::Found(rest[start..end].to_vec())
+        };
+        rest = &rest[next..];
+        out.push(item);
+    }
+    if !rest.is_empty() {
+        return Err(Error::Invalid(
+            "cat-file returned unexpected extra output".into(),
+        ));
+    }
+    Ok(out)
+}
+
+/// Read known blob OIDs in bounded chunks via `git cat-file --batch`, passing each chunk's
+/// verified blobs to `on_blob` before fetching the next chunk so memory stays bounded per chunk.
+fn visit_batch_blobs(
+    git: &Git,
+    entries: &[(&str, u64)],
+    mut on_blob: impl FnMut(usize, Vec<u8>) -> Result<()>,
+) -> Result<()> {
+    let mut start = 0;
+    while start < entries.len() {
+        let mut end = start;
+        let mut chunk_bytes = 0u64;
+        while end < entries.len()
+            && end - start < BLOB_CHUNK_FILES
+            && (end == start || chunk_bytes + entries[end].1 <= BLOB_CHUNK_BYTES)
+        {
+            if entries[end].1 > MAX_FILE_BYTES as u64 {
+                return Err(Error::Limit(format!(
+                    "blob {} exceeds MAX_FILE_BYTES",
+                    entries[end].0
+                )));
+            }
+            chunk_bytes += entries[end].1;
+            end += 1;
+        }
+        let chunk = &entries[start..end];
+        let input: String = chunk.iter().map(|(oid, _)| format!("{oid}\n")).collect();
+        let budget = chunk_bytes + chunk.len() as u64 * BLOB_HEADER_ALLOWANCE + 4096;
+        let out = git.run(&["cat-file", "--batch"], Some(input.into_bytes()), budget)?;
+        let expected_oids: Vec<&str> = chunk.iter().map(|(oid, _)| *oid).collect();
+        for (offset, (&(oid, expected_size), item)) in chunk
+            .iter()
+            .zip(parse_cat_file_batch_blobs(
+                &out,
+                &expected_oids,
+                MAX_FILE_BYTES as u64,
+            )?)
+            .enumerate()
+        {
+            match item {
+                BatchBlob::Found(bytes) if bytes.len() as u64 == expected_size => {
+                    on_blob(start + offset, bytes)?;
+                }
+                BatchBlob::Found(_) => {
+                    return Err(Error::Conflict(format!(
+                        "exported Git blob size differs for {oid}"
+                    )));
+                }
+                BatchBlob::Missing => return Err(Error::MissingObject(oid.to_owned())),
+                BatchBlob::Oversized(_) => {
+                    return Err(Error::Limit(format!(
+                        "cat-file blob {oid} exceeds byte limit"
+                    )));
+                }
+            }
+        }
+        start = end;
+    }
+    Ok(())
+}
+
 /// No index, checkout, attributes, filters or source commands are involved.
 /// The complete listing is compared, then every blob is read back byte for byte.
 pub(super) fn build_and_verify(
@@ -191,7 +311,10 @@ pub(super) fn build_and_verify(
     walk_entries(engine, revision, profile, |path, mode, bytes| {
         let oid = git.write_object("blob", bytes)?;
         directory.insert(path, mode, oid.clone())?;
-        if manifest.insert(path.to_owned(), (mode, oid)).is_some() {
+        if manifest
+            .insert(path.to_owned(), (mode, oid, bytes.len() as u64))
+            .is_some()
+        {
             return Err(Error::Invalid("duplicate native path".into()));
         }
         Ok(())
@@ -203,7 +326,7 @@ pub(super) fn build_and_verify(
         TREE_OUTPUT,
     )?;
     let mut expected = Vec::new();
-    for (path, (mode, oid)) in &manifest {
+    for (path, (mode, oid, _)) in &manifest {
         expected.extend_from_slice(format!("{mode} blob {oid}\t{path}\0").as_bytes());
     }
     if listing != expected {
@@ -211,20 +334,26 @@ pub(super) fn build_and_verify(
             "complete Git tree differs from native manifest".into(),
         ));
     }
-    for (path, (_, oid)) in &manifest {
-        let bytes = git.run(
-            &["cat-file", "blob", oid],
-            None,
-            MAX_FILE_BYTES as u64 + 4096,
-        )?;
+    let ordered: Vec<(&str, &str, u64)> = manifest
+        .iter()
+        .map(|(path, (_, oid, size))| (path.as_str(), oid.as_str(), *size))
+        .collect();
+    let requests: Vec<(&str, u64)> = ordered.iter().map(|&(_, oid, size)| (oid, size)).collect();
+    visit_batch_blobs(git, &requests, |index, bytes| {
+        let path = ordered[index].0;
         if bytes != engine.read_file(revision, path)? {
             return Err(Error::Conflict(format!(
                 "exported Git bytes differ at {path}"
             )));
         }
-    }
+        Ok(())
+    })?;
     Ok(tree)
 }
+
+#[cfg(test)]
+#[path = "tree_batch_test.rs"]
+mod tree_batch_test;
 
 #[cfg(test)]
 mod tests {
