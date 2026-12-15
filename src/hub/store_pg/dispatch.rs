@@ -1,4 +1,5 @@
 use super::*;
+use crate::hub::store::{HumanSessionKind, StoredHumanSession};
 
 impl Store for PgStore {
     fn owner_notice_invalidation_put(
@@ -455,27 +456,30 @@ impl Store for PgStore {
         PgStore::repository_usage(self, now)
     }
 
-    fn insert_browser_session(
+    fn upsert_human_session(
         &self,
         owner: &str,
         digest: &TokenDigest,
+        kind: HumanSessionKind,
+        device_id: Option<&str>,
         expires_at: i64,
         now: i64,
     ) -> Result<()> {
-        PgStore::insert_browser_session(self, owner, digest, expires_at, now)
+        PgStore::upsert_human_session(self, owner, digest, kind, device_id, expires_at, now)
     }
 
-    fn browser_session(
+    fn human_session(
         &self,
         digest: &TokenDigest,
+        kind: HumanSessionKind,
         now: i64,
         slide_to: i64,
-    ) -> Result<Option<(User, i64)>> {
-        PgStore::browser_session(self, digest, now, slide_to)
+    ) -> Result<Option<StoredHumanSession>> {
+        PgStore::human_session(self, digest, kind, now, slide_to)
     }
 
-    fn delete_browser_session(&self, digest: &TokenDigest) -> Result<bool> {
-        PgStore::delete_browser_session(self, digest)
+    fn delete_human_session(&self, digest: &TokenDigest) -> Result<bool> {
+        PgStore::delete_human_session(self, digest)
     }
 
     fn touch_session_named_with_transport(

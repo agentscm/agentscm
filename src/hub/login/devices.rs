@@ -31,7 +31,7 @@ use super::super::store::{
 use super::super::sync::find_repository;
 use super::super::work::WorkOverviewQuery;
 use super::super::{HubError, HubState};
-use super::{ApiResult, Human, Login, random_hex, session_digest};
+use super::{ApiResult, Human, Login, bearer_human_session, bind_bearer_session, random_hex};
 use crate::team::auth::generate_secret;
 
 pub(super) fn routes() -> Router<HubState> {
@@ -230,11 +230,11 @@ impl FromRequestParts<HubState> for Owner {
                 .map(|super::HumanSession(human)| Self::Human(human));
         }
         let raw = bearer(parts)?;
-        if let Some(human) = session_digest(raw)
-            .ok()
-            .and_then(|digest| state.login.session(&digest))
-        {
-            return Ok(Self::Human(human));
+        match bearer_human_session(state, raw).await {
+            Ok(Some(human)) => return Ok(Self::Human(human)),
+            Ok(None) => {}
+            Err(error) if error.envelope().status == 401 => {}
+            Err(error) => return Err(error),
         }
         DeviceAuth::from_request_parts(parts, state)
             .await
@@ -477,12 +477,11 @@ async fn enroll(
             ),
         );
     }
+    let digest = human.digest.as_ref().ok_or_else(ApiError::unauthorized)?;
     let device = issue(&state, &human.user, body, None, false).await?;
     // The session now came with this computer: it cannot enroll another, and revoking this one
     // ends it.
-    if let Some((_, session)) = state.login.pending().sessions.0.get_mut(&human.key) {
-        session.device = device["id"].as_str().map(str::to_owned);
-    }
+    bind_bearer_session(&state, &human.user.id, digest, human.expires_at, &device).await?;
     Ok((StatusCode::CREATED, Json(json!({"device": device}))).into_response())
 }
 
@@ -500,7 +499,7 @@ async fn list(State(state): State<HubState>, owner: Owner) -> ApiResult<Json<Val
     Ok(Json(json!({"devices": devices})))
 }
 
-async fn revoke_device(
+pub(super) async fn revoke_device(
     state: &HubState,
     device: String,
     owner: Option<String>,
@@ -2260,9 +2259,11 @@ mod tests {
         let cookie_secret = random_hex().unwrap();
         let now = unix_now();
         store
-            .insert_browser_session(
+            .upsert_human_session(
                 &user.id,
                 &crate::hub::store::browser_session_digest(&cookie_secret).unwrap(),
+                crate::hub::store::HumanSessionKind::Browser,
+                None,
                 now + 3600,
                 now,
             )

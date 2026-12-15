@@ -13,9 +13,9 @@ use agentscm::hub::external_runs::{
 };
 use agentscm::hub::skills::{EvidenceRow, SkillAdoption};
 use agentscm::hub::store::{
-    self, ForgeIdentity, LocalCiDevice, LocalCiDeviceWrite, LocalCiRefusal, LocalCiRequest,
-    MAX_AGENT_TOKEN_TTL_SECONDS, NewAgentToken, Store, agent_token_digest, mint_agent_token,
-    mint_bound_agent_token, new_connection_id, unix_now,
+    self, ForgeIdentity, HumanSessionKind, LocalCiDevice, LocalCiDeviceWrite, LocalCiRefusal,
+    LocalCiRequest, MAX_AGENT_TOKEN_TTL_SECONDS, NewAgentToken, Store, agent_token_digest,
+    mint_agent_token, mint_bound_agent_token, new_connection_id, unix_now,
 };
 use agentscm::local_ci::{DeviceAuthorization, DeviceKey, OwnerIdentity};
 use agentscm::policy::issuers::issuer_key_id;
@@ -261,9 +261,20 @@ fn display_name_is_stored_and_cleared(db: &Db) {
     let digest = store::browser_session_digest(&format!("{:064}", 1)).unwrap();
     let now = unix_now();
     store
-        .insert_browser_session(&alice.id, &digest, now + 60, now)
+        .upsert_human_session(
+            &alice.id,
+            &digest,
+            HumanSessionKind::Browser,
+            None,
+            now + 60,
+            now,
+        )
         .unwrap();
-    let restored = store.browser_session(&digest, now, now).unwrap().unwrap().0;
+    let restored = store
+        .human_session(&digest, HumanSessionKind::Browser, now, now)
+        .unwrap()
+        .unwrap()
+        .user;
     assert_eq!(restored.name, named);
     for bad in ["", " padded", "a\nb", &"x".repeat(101)] {
         assert!(
@@ -1150,72 +1161,295 @@ fn browser_sessions(db: &Db) {
     let store = db.open();
     let alice = store.upsert_user(&identity(7), "alice").unwrap();
     let now = unix_now();
+    let kind = HumanSessionKind::Browser;
     let digest = |n: usize| browser_session_digest(&format!("{n:064}")).unwrap();
     store
-        .insert_browser_session(&alice.id, &digest(0), now + 100, now)
+        .upsert_human_session(&alice.id, &digest(0), kind, None, now + 100, now)
         .unwrap();
-    let (user, expires) = store
-        .browser_session(&digest(0), now, now)
+    let session = store
+        .human_session(&digest(0), kind, now, now)
         .unwrap()
         .unwrap();
-    assert_eq!((user.id.as_str(), expires), (alice.id.as_str(), now + 100));
+    assert_eq!(
+        (session.user.id.as_str(), session.expires_at),
+        (alice.id.as_str(), now + 100)
+    );
     // The expiry slides only by a real step, so most requests write nothing.
-    let (_, expires) = store
-        .browser_session(&digest(0), now, now + 100 + SLIDE_STEP_SECONDS - 1)
+    let expires = store
+        .human_session(&digest(0), kind, now, now + 100 + SLIDE_STEP_SECONDS - 1)
         .unwrap()
-        .unwrap();
+        .unwrap()
+        .expires_at;
     assert_eq!(expires, now + 100);
     let later = now + 100 + SLIDE_STEP_SECONDS + 1;
     assert_eq!(
         store
-            .browser_session(&digest(0), now, later)
+            .human_session(&digest(0), kind, now, later)
             .unwrap()
             .unwrap()
-            .1,
+            .expires_at,
         later
     );
     assert_eq!(
-        store.browser_session(&digest(0), later, later).unwrap(),
+        store.human_session(&digest(0), kind, later, later).unwrap(),
         None
     );
     // However often it is used, a sign-in ends a week after it began.
     let old = now - BROWSER_SESSION_MAX_SECONDS;
     store
-        .insert_browser_session(&alice.id, &digest(20), now + 100, old)
+        .upsert_human_session(&alice.id, &digest(20), kind, None, now + 100, old)
         .unwrap();
-    assert_eq!(store.browser_session(&digest(20), now, now).unwrap(), None);
+    assert_eq!(
+        store.human_session(&digest(20), kind, now, now).unwrap(),
+        None
+    );
     // Disabling the owner deletes their sign-ins, so enabling them again brings none back; a
     // disabled owner cannot get a new one.
     store.set_user_disabled(&alice.id, true).unwrap();
     assert_eq!(db.count("SELECT COUNT(*) FROM hub_browser_sessions"), 0);
     assert!(
         store
-            .insert_browser_session(&alice.id, &digest(1), now + 100, now)
+            .upsert_human_session(&alice.id, &digest(1), kind, None, now + 100, now)
             .is_err()
     );
     store.set_user_disabled(&alice.id, false).unwrap();
-    assert_eq!(store.browser_session(&digest(0), now, now).unwrap(), None);
+    assert_eq!(
+        store.human_session(&digest(0), kind, now, now).unwrap(),
+        None
+    );
     // At most eight per person: the oldest go first.
     for n in 1..=MAX_BROWSER_SESSIONS as usize + 1 {
         store
-            .insert_browser_session(&alice.id, &digest(n), now + 1000, now + n as i64)
+            .upsert_human_session(
+                &alice.id,
+                &digest(n),
+                kind,
+                None,
+                now + 1000,
+                now + n as i64,
+            )
             .unwrap();
     }
     assert_eq!(
         db.count("SELECT COUNT(*) FROM hub_browser_sessions"),
         MAX_BROWSER_SESSIONS
     );
-    assert_eq!(store.browser_session(&digest(1), now, now).unwrap(), None);
-    assert!(store.delete_browser_session(&digest(9)).unwrap());
-    assert!(!store.delete_browser_session(&digest(9)).unwrap());
+    assert_eq!(
+        store.human_session(&digest(1), kind, now, now).unwrap(),
+        None
+    );
+    assert!(store.delete_human_session(&digest(9)).unwrap());
+    assert!(!store.delete_human_session(&digest(9)).unwrap());
     // A restart keeps them.
     drop(store);
     assert!(
         db.open()
-            .browser_session(&digest(8), now, now)
+            .human_session(&digest(8), kind, now, now)
             .unwrap()
             .is_some()
     );
+}
+
+fn bearer_sessions(db: &Db) {
+    use store::{HUMAN_SESSION_MAX_SECONDS, StoredHumanSession, human_session_digest};
+
+    let store = db.open();
+    let alice = store.upsert_user(&identity(7), "alice").unwrap();
+    let now = unix_now();
+    let expires_at = now + 100;
+    let digest = human_session_digest(&"a".repeat(64)).unwrap();
+    let kind = HumanSessionKind::Bearer;
+    store
+        .upsert_human_session(&alice.id, &digest, kind, None, expires_at, now)
+        .unwrap();
+    drop(store);
+
+    let store = db.open();
+    assert_eq!(
+        store.human_session(&digest, kind, now, now + 3600).unwrap(),
+        Some(StoredHumanSession {
+            user: alice.clone(),
+            expires_at,
+            device_id: None,
+        })
+    );
+    assert_eq!(
+        store
+            .human_session(&digest, kind, expires_at, expires_at + 3600)
+            .unwrap(),
+        None
+    );
+    assert_eq!(
+        store
+            .human_session(&digest, HumanSessionKind::Browser, now, now)
+            .unwrap(),
+        None
+    );
+    let browser_digest = store::browser_session_digest(&"a".repeat(64)).unwrap();
+    store
+        .upsert_human_session(
+            &alice.id,
+            &browser_digest,
+            HumanSessionKind::Browser,
+            None,
+            expires_at,
+            now,
+        )
+        .unwrap();
+    assert_eq!(
+        store
+            .human_session(&browser_digest, kind, now, now)
+            .unwrap(),
+        None
+    );
+
+    let old = human_session_digest(&"b".repeat(64)).unwrap();
+    store
+        .upsert_human_session(
+            &alice.id,
+            &old,
+            kind,
+            None,
+            expires_at,
+            now - HUMAN_SESSION_MAX_SECONDS,
+        )
+        .unwrap();
+    assert!(
+        store
+            .human_session(&old, kind, now - 1, now)
+            .unwrap()
+            .is_some()
+    );
+    assert_eq!(store.human_session(&old, kind, now, now).unwrap(), None);
+}
+
+fn human_session_caps(db: &Db) {
+    use store::{MAX_BROWSER_SESSIONS, browser_session_digest, human_session_digest};
+
+    let store = db.open();
+    let alice = store.upsert_user(&identity(7), "alice").unwrap();
+    let bob = store.upsert_user(&identity(8), "bob").unwrap();
+    let now = unix_now();
+    for kind in [HumanSessionKind::Browser, HumanSessionKind::Bearer] {
+        let digest = |n: i64| {
+            let raw = format!("{n:064}");
+            match kind {
+                HumanSessionKind::Browser => browser_session_digest(&raw),
+                HumanSessionKind::Bearer => human_session_digest(&raw),
+            }
+            .unwrap()
+        };
+        for offset in 0..=MAX_BROWSER_SESSIONS {
+            store
+                .upsert_human_session(
+                    &alice.id,
+                    &digest(offset),
+                    kind,
+                    None,
+                    now + 3600,
+                    now + offset,
+                )
+                .unwrap();
+        }
+        store
+            .upsert_human_session(&bob.id, &digest(20), kind, None, now + 3600, now)
+            .unwrap();
+        assert_eq!(
+            store.human_session(&digest(0), kind, now, now).unwrap(),
+            None
+        );
+    }
+    for kind in ["browser", "bearer"] {
+        assert_eq!(
+            db.count(&format!(
+                "SELECT COUNT(*) FROM hub_browser_sessions WHERE kind = '{kind}'"
+            )),
+            MAX_BROWSER_SESSIONS + 1
+        );
+    }
+}
+
+fn device_bound_human_sessions(db: &Db) {
+    use store::{device_digest, human_session_digest};
+
+    let store = db.open();
+    let alice = store.upsert_user(&identity(7), "alice").unwrap();
+    let now = unix_now();
+    let expires_at = now + 100;
+    let kind = HumanSessionKind::Bearer;
+    for (index, replace) in [false, true].into_iter().enumerate() {
+        let device = store
+            .insert_device(
+                &alice.id,
+                "laptop",
+                &device_digest(&format!("{index:064}")).unwrap(),
+                None,
+                None,
+                now,
+            )
+            .unwrap();
+        let digest = human_session_digest(&format!("{index:064}")).unwrap();
+        store
+            .upsert_human_session(&alice.id, &digest, kind, None, expires_at, now)
+            .unwrap();
+        store
+            .upsert_human_session(&alice.id, &digest, kind, Some(&device), now + 3600, now + 1)
+            .unwrap();
+        assert!(matches!(
+            store.upsert_human_session(
+                &alice.id,
+                &digest,
+                kind,
+                Some(&device),
+                now + 3600,
+                now + 2
+            ),
+            Err(agentscm::hub::HubError::Unauthorized)
+        ));
+        let bound = store
+            .human_session(&digest, kind, now + 2, now + 3600)
+            .unwrap()
+            .unwrap();
+        assert_eq!(bound.device_id.as_deref(), Some(device.as_str()));
+        assert_eq!(bound.expires_at, expires_at);
+
+        if replace {
+            store
+                .insert_device(
+                    &alice.id,
+                    "replacement",
+                    &device_digest(&"d".repeat(64)).unwrap(),
+                    Some(&device),
+                    None,
+                    now + 3,
+                )
+                .unwrap();
+        } else {
+            assert!(
+                store
+                    .revoke_device(&device, Some(&alice.id), &alice.id, now + 3)
+                    .unwrap()
+            );
+        }
+        assert!(matches!(
+            store.upsert_human_session(
+                &alice.id,
+                &digest,
+                kind,
+                Some(&device),
+                now + 3600,
+                now + 3
+            ),
+            Err(agentscm::hub::HubError::Unauthorized)
+        ));
+        assert_eq!(
+            store
+                .human_session(&digest, kind, now + 3, now + 3)
+                .unwrap(),
+            None
+        );
+        assert_eq!(db.count("SELECT COUNT(*) FROM hub_browser_sessions"), 0);
+    }
 }
 
 fn app(host: &str) -> NewConnection {
@@ -5402,6 +5636,9 @@ conformance!(
     devices_and_refusals,
     oauth_dcr_and_mcp_write,
     browser_sessions,
+    bearer_sessions,
+    human_session_caps,
+    device_bound_human_sessions,
     local_ci_enroll_read_list_and_advance,
     local_ci_replay_and_conflicts,
     local_ci_keys_are_enrolled_once_ever,

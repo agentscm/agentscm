@@ -759,9 +759,11 @@ async fn oauth_token_exchange_returns_standard_fields_and_validates_resource() {
     fixture
         .state
         .store
-        .insert_browser_session(
+        .upsert_human_session(
             &fixture.user.id,
             &browser_digest,
+            store::HumanSessionKind::Browser,
+            None,
             unix_now() + 3600,
             unix_now(),
         )
@@ -1134,9 +1136,11 @@ async fn dcr_public_pkce_flow_enforces_read_only_vs_explicit_mcp_write_consent()
     fixture
         .state
         .store
-        .insert_browser_session(
+        .upsert_human_session(
             &fixture.user.id,
             &browser_digest,
+            store::HumanSessionKind::Browser,
+            None,
             unix_now() + 3600,
             unix_now(),
         )

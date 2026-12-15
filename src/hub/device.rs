@@ -207,7 +207,7 @@ pub struct Refusal {
     pub forge_user_id: i64,
     pub login: String,
     pub reason: String,
-    /// `sign_in` or `device_mint`.
+    /// `sign_in`, `device_mint`, `cli_token`, `web_token`, `web_read_token`, or another route check.
     pub via: String,
     pub at: i64,
     pub count: i64,

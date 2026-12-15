@@ -1,4 +1,5 @@
 use super::*;
+use crate::hub::store::{HUMAN_SESSION_MAX_SECONDS, HumanSessionKind, StoredHumanSession};
 
 fn user_from_row(row: &postgres::Row) -> User {
     User {
@@ -208,46 +209,74 @@ impl PgStore {
         })
     }
 
-    pub(super) fn insert_browser_session(
+    pub(super) fn upsert_human_session(
         &self,
         owner: &str,
         digest: &TokenDigest,
+        kind: HumanSessionKind,
+        device_id: Option<&str>,
         expires_at: i64,
         now: i64,
     ) -> Result<()> {
-        let insert_sql = store_sql::browser_session_insert(store_sql::SqlDialect::Postgres);
+        if let Some(device_id) = device_id {
+            let bind_sql = store_sql::human_session_bind_device(store_sql::SqlDialect::Postgres);
+            return self.run(false, |client| {
+                let updated = client.execute(
+                    &bind_sql,
+                    &[&digest.as_str(), &owner, &device_id, &kind.as_str(), &now],
+                )?;
+                if updated == 0 {
+                    return Err(HubError::Unauthorized);
+                }
+                Ok(())
+            });
+        }
+        let insert_sql = store_sql::human_session_insert(store_sql::SqlDialect::Postgres);
         self.run(false, |client| {
             let mut tx = client.transaction()?;
-            tx.execute(store_sql::BROWSER_SESSION_PRUNE_EXPIRED, &[&now])?;
-            let inserted =
-                tx.execute(&insert_sql, &[&digest.as_str(), &owner, &now, &expires_at])?;
+            // Serialize inserts against their cap for each owner and kind.
+            let lock_key = format!("human-session:{owner}:{}", kind.as_str());
+            tx.execute(
+                "SELECT pg_advisory_xact_lock(hashtextextended($1, 0))",
+                &[&lock_key],
+            )?;
+            tx.execute(store_sql::HUMAN_SESSION_PRUNE_EXPIRED, &[&now])?;
+            let inserted = tx.execute(
+                &insert_sql,
+                &[&digest.as_str(), &owner, &now, &expires_at, &kind.as_str()],
+            )?;
             if inserted == 0 {
                 return Err(HubError::Invalid("unknown or disabled owner".into()));
             }
             tx.execute(
-                store_sql::BROWSER_SESSION_PRUNE_EXCESS,
-                &[&owner, &MAX_BROWSER_SESSIONS],
+                store_sql::HUMAN_SESSION_PRUNE_EXCESS,
+                &[&owner, &kind.as_str(), &MAX_BROWSER_SESSIONS],
             )?;
             tx.commit()?;
             Ok(())
         })
     }
 
-    pub(super) fn browser_session(
+    pub(super) fn human_session(
         &self,
         digest: &TokenDigest,
+        kind: HumanSessionKind,
         now: i64,
         slide_to: i64,
-    ) -> Result<Option<(User, i64)>> {
+    ) -> Result<Option<StoredHumanSession>> {
+        let max_age = match kind {
+            HumanSessionKind::Browser => BROWSER_SESSION_MAX_SECONDS,
+            HumanSessionKind::Bearer => HUMAN_SESSION_MAX_SECONDS,
+        };
         self.run(false, |client| {
             let Some(row) = client.query_opt(
-                store_sql::BROWSER_SESSION_SELECT,
-                &[&digest.as_str(), &now, &(now - BROWSER_SESSION_MAX_SECONDS)],
+                store_sql::HUMAN_SESSION_SELECT,
+                &[&digest.as_str(), &kind.as_str(), &now, &(now - max_age)],
             )?
             else {
                 return Ok(None);
             };
-            let expires_at: i64 = row.get(6);
+            let mut expires_at: i64 = row.get(6);
             let user = User {
                 id: row.get(0),
                 identity: ForgeIdentity {
@@ -259,20 +288,24 @@ impl PgStore {
                 name: row.get(7),
                 disabled: row.get(5),
             };
-            if slide_to <= expires_at + SLIDE_STEP_SECONDS {
-                return Ok(Some((user, expires_at)));
+            if kind == HumanSessionKind::Browser && slide_to > expires_at + SLIDE_STEP_SECONDS {
+                client.execute(
+                    store_sql::HUMAN_SESSION_SLIDE,
+                    &[&digest.as_str(), &slide_to],
+                )?;
+                expires_at = slide_to;
             }
-            client.execute(
-                store_sql::BROWSER_SESSION_SLIDE,
-                &[&digest.as_str(), &slide_to],
-            )?;
-            Ok(Some((user, slide_to)))
+            Ok(Some(StoredHumanSession {
+                user,
+                expires_at,
+                device_id: row.get(8),
+            }))
         })
     }
 
-    pub(super) fn delete_browser_session(&self, digest: &TokenDigest) -> Result<bool> {
+    pub(super) fn delete_human_session(&self, digest: &TokenDigest) -> Result<bool> {
         self.run(false, |client| {
-            Ok(client.execute(store_sql::BROWSER_SESSION_DELETE, &[&digest.as_str()])? > 0)
+            Ok(client.execute(store_sql::HUMAN_SESSION_DELETE, &[&digest.as_str()])? > 0)
         })
     }
 }

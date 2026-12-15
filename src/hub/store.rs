@@ -95,9 +95,31 @@ pub struct User {
     pub identity: ForgeIdentity,
     pub login: String,
     /// The forge profile name, cached and refreshed at each sign-in. Read by the user lookups,
-    /// `list_users` and `browser_session`; `None` in the owner joins of other records.
+    /// `list_users` and `human_session`; `None` in the owner joins of other records.
     pub name: Option<String>,
     pub disabled: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum HumanSessionKind {
+    Browser,
+    Bearer,
+}
+
+impl HumanSessionKind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Browser => "browser",
+            Self::Bearer => "bearer",
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct StoredHumanSession {
+    pub user: User,
+    pub expires_at: i64,
+    pub device_id: Option<String>,
 }
 
 /// Digest of an agent token secret. The only constructor is
@@ -470,26 +492,28 @@ pub trait Store: Send + Sync + std::any::Any {
     fn capacity_refusals(&self, now: i64) -> Result<Vec<CapacityRefusal>>;
     /// Connected repositories with the computers and live agent tokens using each.
     fn repository_usage(&self, now: i64) -> Result<Vec<RepositoryUsage>>;
-    /// A web-page sign-in for an enabled `owner`, until `expires_at`. Expired rows go, and a
-    /// person keeps at most `MAX_BROWSER_SESSIONS` (the oldest go first).
-    fn insert_browser_session(
+    /// Store a sign-in for an enabled owner or bind its live digest to a device without
+    /// changing its expiry. Prune expired rows and keep the newest sessions per owner and kind.
+    fn upsert_human_session(
         &self,
         owner: &str,
         digest: &TokenDigest,
+        kind: HumanSessionKind,
+        device_id: Option<&str>,
         expires_at: i64,
         now: i64,
     ) -> Result<()>;
-    /// The owner of a live web-page sign-in (with `disabled` set when they were disabled) and its
-    /// expiry, moved to `slide_to` when that is `SLIDE_STEP_SECONDS` later. None when unknown,
-    /// expired, or begun `BROWSER_SESSION_MAX_SECONDS` ago.
-    fn browser_session(
+    /// Look up a live sign-in of the given kind within its maximum age. Browser expiry may
+    /// slide by more than `SLIDE_STEP_SECONDS`. A bound session requires a live device.
+    fn human_session(
         &self,
         digest: &TokenDigest,
+        kind: HumanSessionKind,
         now: i64,
         slide_to: i64,
-    ) -> Result<Option<(User, i64)>>;
-    /// True if the web-page sign-in existed.
-    fn delete_browser_session(&self, digest: &TokenDigest) -> Result<bool>;
+    ) -> Result<Option<StoredHumanSession>>;
+    /// True if the sign-in existed.
+    fn delete_human_session(&self, digest: &TokenDigest) -> Result<bool>;
     /// Upsert the session and add `call.paths` to what it holds: the Work it holds its files
     /// through, or else its intent (creating a fresh one when it has none, or it was released,
     /// renewed to now + `SESSION_TTL_SECONDS`). Collects new overlaps and notices.
@@ -2182,18 +2206,28 @@ pub fn web_read_token_digest(raw: &str) -> Result<TokenDigest> {
 }
 
 const BROWSER_SESSION_DIGEST_DOMAIN: &[u8] = b"agentscm.hub.browser-session.v1\0";
+const HUMAN_SESSION_DIGEST_DOMAIN: &[u8] = b"agentscm.hub.session.v1\0";
 
-/// A person keeps at most this many web-page sign-ins.
+/// A person keeps at most this many sign-ins of each kind.
 pub const MAX_BROWSER_SESSIONS: i64 = 8;
 /// A web-page sign-in's expiry is moved forward only by at least this much, so every request
 /// does not write.
 pub const SLIDE_STEP_SECONDS: i64 = 5 * 60;
 /// A web-page sign-in ends this long after it began, however often it is used.
 pub const BROWSER_SESSION_MAX_SECONDS: i64 = 7 * 24 * 60 * 60;
+/// A CLI bearer sign-in ends this long after it began.
+pub const HUMAN_SESSION_MAX_SECONDS: i64 = 8 * 60 * 60;
 
 /// Digest of a web-page sign-in's cookie secret, domain-separated from every other credential.
 pub fn browser_session_digest(raw: &str) -> Result<TokenDigest> {
     token_digest(BROWSER_SESSION_DIGEST_DOMAIN, raw)
+        .map(TokenDigest)
+        .map_err(|_| HubError::Unauthorized)
+}
+
+/// Digest of a CLI bearer session secret.
+pub fn human_session_digest(raw: &str) -> Result<TokenDigest> {
+    token_digest(HUMAN_SESSION_DIGEST_DOMAIN, raw)
         .map(TokenDigest)
         .map_err(|_| HubError::Unauthorized)
 }

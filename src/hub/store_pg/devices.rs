@@ -1,6 +1,6 @@
 use super::*;
 
-/// Revokes a live computer and every agent token it minted, in `tx`.
+/// Revokes a live computer, its agent tokens, and the human sessions bound to it, in `tx`.
 fn revoke_device_in(
     tx: &mut postgres::Transaction<'_>,
     device: &str,
@@ -16,6 +16,10 @@ fn revoke_device_in(
     if changed == 0 {
         return Ok(false);
     }
+    tx.execute(
+        "DELETE FROM hub_browser_sessions WHERE device_id = $1",
+        &[&device],
+    )?;
     append(tx, &Event::device_revoked(device, by)?)?;
     let tokens: Vec<String> = tx
         .query(

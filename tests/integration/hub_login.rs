@@ -6,9 +6,10 @@ use std::process::{Command, Stdio};
 use std::sync::{Arc, Mutex};
 
 use agentscm::backend::LocalBackend;
-use agentscm::hub::connection::NewConnection;
+use agentscm::hub::access::{Access, Grant as RepoGrant, Level};
+use agentscm::hub::connection::{ConnectedRepository, NewConnection};
 use agentscm::hub::login::{Login, LoginConfig};
-use agentscm::hub::store::{self, Store, agent_token_digest, new_connection_id, unix_now};
+use agentscm::hub::store::{self, Store, User, agent_token_digest, new_connection_id, unix_now};
 use agentscm::hub::{HubState, router};
 use axum::extract::{Path, Query, State};
 use axum::http::{HeaderMap, StatusCode, header};
@@ -281,6 +282,7 @@ async fn start_fake() -> (Shared, String) {
 
 struct Env {
     hub: SocketAddr,
+    server: tokio::task::JoinHandle<std::io::Result<()>>,
     fake: Shared,
     store: Arc<dyn Store>,
     /// The fake's identity host, and the connection that holds its repositories.
@@ -369,9 +371,10 @@ impl Env {
         )
         .with_login(Login::new(config).unwrap());
         let app = router(state).into_make_service_with_connect_info::<SocketAddr>();
-        tokio::spawn(async move { axum::serve(listener, app).await });
+        let server = tokio::spawn(async move { axum::serve(listener, app).await });
         let env = Self {
             hub,
+            server,
             fake,
             store,
             host,
@@ -389,6 +392,28 @@ impl Env {
             env.grant_repo(user, "acme/signin", 9999);
         }
         env
+    }
+
+    async fn restart(&mut self, access: Arc<dyn Access>) {
+        self.server.abort();
+        assert!((&mut self.server).await.unwrap_err().is_cancelled());
+        self.store = store::open(&format!(
+            "sqlite://{}",
+            self._dir.path().join("hub.sqlite").display()
+        ))
+        .unwrap();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        self.hub = listener.local_addr().unwrap();
+        let vars = lookup(&self.fake.lock().unwrap().base, "", "");
+        let config = LoginConfig::from_lookup(&self.url(), |name| vars.get(name).cloned()).unwrap();
+        let state = HubState::new(
+            self.store.clone(),
+            Arc::new(LocalBackend::open(self._dir.path().join("objects")).unwrap()),
+        )
+        .with_login(Login::new(config).unwrap())
+        .with_access(access);
+        let app = router(state).into_make_service_with_connect_info::<SocketAddr>();
+        self.server = tokio::spawn(async move { axum::serve(listener, app).await });
     }
 
     fn url(&self) -> String {
@@ -530,6 +555,10 @@ impl Env {
     }
 
     async fn device_login(&self, provider: &str, user: i64) -> Value {
+        self.device_login_with(provider, user, None).await
+    }
+
+    async fn device_login_with(&self, provider: &str, user: i64, device: Option<Value>) -> Value {
         self.fake
             .lock()
             .unwrap()
@@ -543,7 +572,7 @@ impl Env {
             .post(
                 "/v1/hub/login/device/poll",
                 None,
-                json!({"handle": started["handle"]}),
+                json!({"handle": started["handle"], "device": device}),
             )
             .await;
         assert_eq!(status, 200);
@@ -614,6 +643,157 @@ async fn poll(env: &Env, handle: &Value) -> (u16, Value) {
 
 fn secret(signed: &Value) -> String {
     signed["session"].as_str().unwrap().to_owned()
+}
+
+// ---- saved CLI sessions ----
+
+struct Member {
+    repository: ConnectedRepository,
+    level: Mutex<Option<Level>>,
+}
+
+impl Access for Member {
+    fn grants(&self, user: &User) -> agentscm::hub::Result<Option<Vec<RepoGrant>>> {
+        Ok(self
+            .level
+            .lock()
+            .unwrap()
+            .filter(|_| user.identity.user_id == 7 && user.identity.host == self.repository.host)
+            .map(|level| {
+                vec![RepoGrant {
+                    repository: self.repository.clone(),
+                    level,
+                }]
+            }))
+    }
+}
+
+async fn member_hub() -> (Env, Arc<Member>) {
+    let mut env = Env::start("").await;
+    let member = Arc::new(Member {
+        repository: env
+            .store
+            .repository_named(&env.host, "acme/signin")
+            .unwrap()
+            .unwrap(),
+        level: Mutex::new(Some(Level::Contribute)),
+    });
+    env.restart(member.clone()).await;
+    (env, member)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn saved_cli_session_uses_current_member_grants_after_restart() {
+    let (mut env, member) = member_hub().await;
+    let signed = env
+        .device_login_with("github", 7, Some(json!({"name": "laptop"})))
+        .await;
+    let session = secret(&signed);
+    env.restart(member.clone()).await;
+
+    let (status, restored) = env.get("/v1/hub/session", Some(&session)).await;
+    assert_eq!(status, 200, "{restored}");
+    assert_eq!(restored["user"]["login"], "alice");
+    assert_eq!(restored["expires_at"], signed["expires_at"]);
+    let (status, devices) = env.get("/v1/hub/devices", Some(&session)).await;
+    assert_eq!(status, 200, "{devices}");
+    assert_eq!(devices["devices"][0]["id"], signed["device"]["id"]);
+    let (status, minted) = env.create_token(&session, "acme/signin").await;
+    assert_eq!(status, 201, "{minted}");
+    let (status, listed) = env.get("/v1/hub/tokens", Some(&session)).await;
+    assert_eq!(status, 200, "{listed}");
+    assert_eq!(listed["tokens"][0]["id"], minted["id"]);
+
+    *member.level.lock().unwrap() = Some(Level::Read);
+    let (status, denied) = env.create_token(&session, "acme/signin").await;
+    assert_eq!((status, denied["error"].as_str()), (403, Some("read_only")));
+    let (status, read) = env
+        .post(
+            "/v1/hub/tokens",
+            Some(&session),
+            json!({
+                "name": "viewer", "repository": "acme/signin", "ttl_seconds": 600, "read_only": true
+            }),
+        )
+        .await;
+    assert_eq!(status, 201, "{read}");
+    assert_eq!(read["read_only"], true);
+
+    *member.level.lock().unwrap() = None;
+    for path in ["/v1/hub/session", "/v1/hub/tokens", "/v1/hub/devices"] {
+        let (status, denied) = env.get(path, Some(&session)).await;
+        assert_eq!(
+            (status, denied["error"].as_str()),
+            (403, Some("not_allowed")),
+            "{path}"
+        );
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn saved_cli_session_ends_with_its_computer_or_logout() {
+    let (mut env, member) = member_hub().await;
+    let session = secret(&env.browser_login("github", 7).await);
+    env.restart(member.clone()).await;
+    let (status, enrolled) = env
+        .post("/v1/hub/devices", Some(&session), json!({"name": "laptop"}))
+        .await;
+    assert_eq!(status, 201, "{enrolled}");
+    env.restart(member.clone()).await;
+    let (status, denied) = env.post("/v1/hub/devices", Some(&session), json!({})).await;
+    assert_eq!(
+        (status, denied["error"].as_str()),
+        (403, Some("device_revoked"))
+    );
+
+    let replacement = env
+        .device_login_with(
+            "github",
+            7,
+            Some(json!({
+                "name": "new laptop", "replaces": enrolled["device"]["secret"]
+            })),
+        )
+        .await;
+    let replacement_session = secret(&replacement);
+    env.restart(member.clone()).await;
+    assert_eq!(env.get("/v1/hub/session", Some(&session)).await.0, 401);
+    let path = format!(
+        "{}/v1/hub/devices/{}",
+        env.url(),
+        replacement["device"]["id"].as_str().unwrap()
+    );
+    assert_eq!(
+        env.send(
+            Method::DELETE,
+            &path,
+            Some(&replacement_session),
+            None,
+            None
+        )
+        .await
+        .0,
+        204
+    );
+    env.restart(member.clone()).await;
+    assert_eq!(
+        env.get("/v1/hub/session", Some(&replacement_session))
+            .await
+            .0,
+        401
+    );
+
+    let session = secret(&env.device_login("github", 7).await);
+    env.restart(member.clone()).await;
+    let path = format!("{}/v1/hub/session", env.url());
+    assert_eq!(
+        env.send(Method::DELETE, &path, Some(&session), None, None)
+            .await
+            .0,
+        204
+    );
+    env.restart(member).await;
+    assert_eq!(env.get("/v1/hub/session", Some(&session)).await.0, 401);
 }
 
 // ---- browser flow ----
@@ -1882,13 +2062,27 @@ async fn forge_tokens_and_client_secrets_never_leave_the_hub() {
         .map(|e| e.data.clone())
         .collect();
     let bodies = env.log.lock().unwrap().join("\n");
+    let database = std::fs::read(env._dir.path().join("hub.sqlite")).unwrap();
+    let wal = env._dir.path().join("hub.sqlite-wal");
+    let wal = if wal.exists() {
+        std::fs::read(wal).unwrap()
+    } else {
+        Vec::new()
+    };
     for needle in forge_tokens
         .iter()
         .map(String::as_str)
         .chain([CLIENT_SECRET])
     {
         assert!(
-            !bodies.contains(needle) && !events.contains(needle),
+            !bodies.contains(needle)
+                && !events.contains(needle)
+                && !database
+                    .windows(needle.len())
+                    .any(|bytes| bytes == needle.as_bytes())
+                && !wal
+                    .windows(needle.len())
+                    .any(|bytes| bytes == needle.as_bytes()),
             "{needle}"
         );
     }

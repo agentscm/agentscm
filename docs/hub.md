@@ -354,8 +354,9 @@ the Hub. The self-hosted Hub serves one [read-only local page](local-page.md) at
   does not return conversation bodies or agent tokens. An overlap row's text names the contested
   files, and for a pull request its number, title, author and state, as the
   [shared status](api.md) words them.
-- Sessions from `hub login` (`Authorization: Bearer`) still live in Hub memory for 8 hours; the
-  CLI and agents rely on the [computer credential](#computer-credentials) instead.
+- Sessions from `hub login` (`Authorization: Bearer`) are stored by digest in `hub_browser_sessions`
+  with a fixed 8-hour expiry and survive a restart; long-lived CLI commands and agents rely on the
+  [computer credential](#computer-credentials).
 
 ## Computer credentials
 
@@ -416,7 +417,7 @@ status shown; clients show `message` as is.
   live agent token minted through it). `DELETE /v1/hub/devices/{id}`: the owner revokes one of
   their computers or cloud credentials (a credential cannot name itself, 400), an administrator's session revokes
   anyone's; 204 or 404. Revoking a computer or cloud credential revokes every agent token it minted in the same
-  transaction, and ends this Hub process's session from the sign-in that signed it in.
+  transaction, and ends any session from the sign-in that signed it in.
 - `POST /v1/hub/cloud-credentials` (human session or web cookie with CSRF): creates a dedicated
   `kind = "cloud"` credential (`{"name", "repositories"?: ["owner/name", ...] | null}`, 201 with
   `id`, `name`, `kind`, `allowed_repositories`, `credential` shown once, `created_at`, `Cache-Control: no-store`).
@@ -429,7 +430,7 @@ status shown; clients show `message` as is.
   `GET /v1/hub/admin/repositories` (each connected repository, with its `rep_` `id`, the number of
   computers and live agent tokens using it) and `GET /v1/hub/admin/sign-in-refusals`: refused sign-ins and
   computer mints within 30 days, at most 200, one row per person and reason (`at`, `count`,
-  `provider`, `host`, `login`, `forge_user_id`, `reason`, `via` `sign_in`, `device_mint` or
+  `provider`, `host`, `login`, `forge_user_id`, `reason`, `via` `sign_in`, `device_mint`, `cli_token`, `web_token` or
   `web_read_token`; a
   repeat bumps `count`), and `GET /v1/hub/admin/capacity-refusals`: agent writes a full store
   limit refused within 30 days, at most 200, one row per repository and limit (`limit`
@@ -2269,13 +2270,7 @@ The container test does not include a forge. Pull-request overlaps (webhook and 
   [its limits](memory.md#limits)).
 - After a repository is renamed, intents still match by the name they were made under:
   re-mint tokens after a rename.
-- Pending sign-ins and `hub login` sessions live in hub memory, so a restart or a second
-  hub replica drops them; signed-in computers (`hub_devices`) and web sign-ins
-  (`hub_browser_sessions`) are stored by digest and survive a restart. Each in-memory table holds at most 1024 entries and,
-  when full, drops expired entries and then the earliest-expiring one; a person
-  keeps at most 8 live sessions. Sessions are not rechecked per request: a user
-  disabled by other means keeps an existing session until it expires and can
-  still list and revoke their tokens, though not mint.
+- Pending sign-in codes and handoffs live in Hub memory and are lost on restart. Each in-memory table holds at most 1024 entries and, when full, drops expired entries and then the earliest-expiring one. Completed `hub login` and web sign-ins (`hub_browser_sessions`) and signed-in computers (`hub_devices`) survive a restart. Each person keeps at most eight stored sessions of each kind. The Hub checks restored sessions against the user's enabled status, the current allowlist or embedder access policy, and the revocation status of any linked computer.
 - Polled external CI and deployment outcomes are GitHub only (no webhook hints), tested only
   against an in-process fake and not live-verified; the GitHub App manifest requests
   `deployments: write` and `actions: read`, so an older installation reads workflow runs only
@@ -2457,11 +2452,7 @@ What the hub keeps, in its database and object store:
   above, and the session id the agent sent.
 - `GET /v1/hub/repos/{repo}/activity` reads this data and stores nothing of its own: it returns live sessions and recent events,
   leaves session ids out of its reply, and writes no row or event.
-- Pending sign-ins and `hub login` sessions are kept in memory only and end when the hub
-  restarts. Web sign-ins (`hub_browser_sessions`) and signed-in computers (`hub_devices`:
-  name, a one-way credential digest, when created and last used, revocation) are stored.
-  GitHub App credentials are files in the secrets directory, not in the
-  database.
+- Pending sign-in codes and handoffs live in Hub memory. The database stores `hub login` sessions by one-way digest with a fixed expiry and an optional computer link, alongside web sign-ins in `hub_browser_sessions`. It also stores signed-in computers in `hub_devices` with their name, one-way credential digest, creation and last-use times, and revocation status. Forge tokens from human sign-in stay in Hub memory. GitHub App credentials live in the secrets directory.
 
 Current limits:
 

@@ -1,4 +1,4 @@
-//! Human sign-in through GitHub or GitLab, in-memory sessions, and the routes
+//! Human sign-in through GitHub or GitLab, sessions, and the routes
 //! that let a signed-in person mint, list and revoke agent tokens.
 use std::collections::HashMap;
 use std::fmt;
@@ -24,8 +24,9 @@ use super::access::{self, Decision};
 use super::forge_http::{Forge, check_base_url};
 use super::http::{ApiError, JsonBody, Reader, bearer, blocking};
 use super::store::{
-    ForgeIdentity, MAX_AGENT_TOKEN_TTL_SECONDS, User, clean_display_name, mint_bound_agent_token,
-    unix_now, validate_agent_name, validate_login, validate_repository,
+    ForgeIdentity, HumanSessionKind, MAX_AGENT_TOKEN_TTL_SECONDS, StoredHumanSession, TokenDigest,
+    User, clean_display_name, human_session_digest, mint_bound_agent_token, unix_now,
+    validate_agent_name, validate_login, validate_repository,
 };
 use super::sync::escape;
 use super::{HubError, HubState, Result};
@@ -34,7 +35,6 @@ use crate::team::auth::{generate_secret, token_digest};
 pub(super) mod apps;
 pub(super) mod devices;
 
-const SESSION_DIGEST_DOMAIN: &[u8] = b"agentscm.hub.session.v1\0";
 const COOKIE: &str = "__Host-agentscm_login";
 const DEVICE_CONFIRM_COOKIE: &str = "agentscm_device_confirm";
 /// The web pages' sign-in. The secret is only in this HttpOnly cookie; the Hub keeps its digest.
@@ -57,7 +57,7 @@ const MAX_SIGN_IN_PROBES: usize = 200;
 const GITLAB_REPORTER: i64 = 20;
 const GITLAB_DEVELOPER: i64 = 30;
 
-// shortcut: sessions and pending logins live in hub memory, so a restart or a second hub replica signs everyone out; move them to the store when the hub runs replicated
+// shortcut: pending logins and forge OAuth tokens live in hub memory, so a restart or a second hub replica drops unfinished sign-in handoffs and falls back to Hub-connection role checks for token minting (stored session rows are authoritative on every bearer request); move pending logins to the store when the hub runs replicated
 
 struct Provider {
     name: &'static str,
@@ -516,8 +516,8 @@ struct Handoff {
 /// A signed-in person. The forge token is only used server-side.
 #[derive(Clone)]
 pub(super) struct Human {
-    /// Digest of the session secret: its key in the table.
-    key: String,
+    /// Digest of the bearer session secret, when this is a bearer sign-in.
+    digest: Option<TokenDigest>,
     pub(super) user: User,
     admin: bool,
     forge_token: String,
@@ -721,10 +721,6 @@ pub(super) fn random_hex() -> Result<String> {
         .map_err(|_| HubError::Unavailable("random source".into()))
 }
 
-fn session_digest(raw: &str) -> Result<String> {
-    token_digest(SESSION_DIGEST_DOMAIN, raw).map_err(|_| HubError::Unauthorized)
-}
-
 fn pkce_challenge(verifier: &str) -> String {
     URL_SAFE_NO_PAD.encode(Sha256::digest(verifier.as_bytes()))
 }
@@ -745,6 +741,64 @@ fn not_found() -> ApiError {
 /// tokens never match here, and sessions never authenticate as agents.
 pub struct HumanSession(Human);
 
+pub(super) async fn bearer_human_session(state: &HubState, raw: &str) -> ApiResult<Option<Human>> {
+    let digest = human_session_digest(raw)?;
+    let (store, key) = (state.store.clone(), digest.clone());
+    let now = unix_now();
+    let found = blocking(state, move || {
+        store.human_session(&key, HumanSessionKind::Bearer, now, now)
+    })
+    .await?;
+    let Some(StoredHumanSession {
+        user,
+        expires_at,
+        device_id,
+    }) = found
+    else {
+        state.login.pending().sessions.0.remove(digest.as_str());
+        return Ok(None);
+    };
+    let admin = persisted_session_admin(state, &user).await?;
+    let forge_token = state
+        .login
+        .session(digest.as_str())
+        .filter(|cached| cached.user.id == user.id)
+        .map(|cached| cached.forge_token)
+        .unwrap_or_default();
+    Ok(Some(Human {
+        digest: Some(digest),
+        user,
+        admin,
+        forge_token,
+        expires_at,
+        device: device_id,
+        browser: None,
+    }))
+}
+
+/// Recheck current Hub admission for sessions loaded from the database.
+async fn persisted_session_admin(state: &HubState, user: &User) -> ApiResult<bool> {
+    if user.disabled {
+        return Err(ApiError::new(StatusCode::FORBIDDEN, "user_disabled").with_message(DISABLED));
+    }
+    let login = &state.login;
+    let admin = login.is_admin_user(user);
+    if !admin {
+        let allowed = match access::decide(state, user).await? {
+            Decision::HubRules => {
+                !login.has_allow_list()
+                    || login.is_allowed(&user.identity.provider, user.identity.user_id, &user.login)
+            }
+            Decision::Refused => false,
+            Decision::Granted(_) => true,
+        };
+        if !allowed {
+            return Err(not_allowed());
+        }
+    }
+    Ok(admin)
+}
+
 impl FromRequestParts<HubState> for HumanSession {
     type Rejection = ApiError;
 
@@ -753,17 +807,10 @@ impl FromRequestParts<HubState> for HumanSession {
         state: &HubState,
     ) -> std::result::Result<Self, ApiError> {
         if parts.headers.contains_key(header::AUTHORIZATION) {
-            let digest = session_digest(bearer(parts)?)?;
-            let human = state
-                .login
-                .session(&digest)
-                .ok_or_else(ApiError::unauthorized)?;
-            if !human.admin
-                && matches!(access::decide(state, &human.user).await?, Decision::Refused)
-            {
-                return Err(not_allowed());
-            }
-            return Ok(Self(human));
+            return bearer_human_session(state, bearer(parts)?)
+                .await?
+                .map(Self)
+                .ok_or_else(ApiError::unauthorized);
         }
         let secret = browser_cookie(&parts.headers).ok_or_else(ApiError::unauthorized)?;
         let digest = super::store::browser_session_digest(secret)?;
@@ -782,39 +829,18 @@ impl FromRequestParts<HubState> for HumanSession {
         let (store, key) = (state.store.clone(), digest.clone());
         let now = unix_now();
         let found = blocking(state, move || {
-            store.browser_session(&key, now, now + SESSION_SECONDS)
+            store.human_session(&key, HumanSessionKind::Browser, now, now + SESSION_SECONDS)
         })
         .await?;
-        let Some((user, expires_at)) = found else {
+        let Some(StoredHumanSession {
+            user, expires_at, ..
+        }) = found
+        else {
             return Err(ApiError::unauthorized());
         };
-        if user.disabled {
-            return Err(
-                ApiError::new(StatusCode::FORBIDDEN, "user_disabled").with_message(DISABLED)
-            );
-        }
-        // This sign-in outlives restarts, so leaving the allow list must end it too.
-        let login = &state.login;
-        let admin = login.is_admin_user(&user);
-        if !admin {
-            let allowed = match access::decide(state, &user).await? {
-                Decision::HubRules => {
-                    !login.has_allow_list()
-                        || login.is_allowed(
-                            &user.identity.provider,
-                            user.identity.user_id,
-                            &user.login,
-                        )
-                }
-                Decision::Refused => false,
-                Decision::Granted(_) => true,
-            };
-            if !allowed {
-                return Err(not_allowed());
-            }
-        }
+        let admin = persisted_session_admin(state, &user).await?;
         Ok(Self(Human {
-            key: String::new(),
+            digest: None,
             admin,
             user,
             forge_token: String::new(),
@@ -1291,14 +1317,17 @@ async fn callback_inner(
     } else {
         "browser"
     };
-    let signed = match sign_in(state, provider, forge, method, !pending.web, &body).await {
+    let remember = !pending.web && !pending.workspace;
+    let signed = match sign_in(state, provider, forge, method, remember, &body).await {
         Ok(signed) => signed,
         Err(error) => return refuse(error),
     };
     if let Some(handle) = pending.device_handle {
         let now = unix_now();
-        let mut table = state.login.pending();
-        let approved = table
+        let digest = human_session_digest(&signed.secret)?;
+        let approved = state
+            .login
+            .pending()
             .device
             .0
             .get_mut(&handle)
@@ -1312,8 +1341,9 @@ async fn callback_inner(
                 }
                 _ => false,
             });
-        drop(table);
         if !approved {
+            state.login.pending().sessions.0.remove(digest.as_str());
+            delete_bearer_session(state, &digest).await?;
             return Ok(device_page(
                 StatusCode::BAD_REQUEST,
                 DevicePageKind::Err,
@@ -1342,12 +1372,6 @@ async fn callback_inner(
     if pending.workspace {
         // The browser receives a separate short-lived HttpOnly cookie, never the
         // CLI human bearer or an agent token. Forge credentials stay server-side.
-        state
-            .login
-            .pending()
-            .sessions
-            .0
-            .remove(&session_digest(&signed.secret)?);
         let workspace = state.workspace.clone().ok_or_else(not_found)?;
         let cookie = blocking(state, move || workspace.issue_session(&signed.user))
             .await
@@ -1541,7 +1565,7 @@ async fn sign_in(
     provider: &Provider,
     forge: &Forge,
     method: &'static str,
-    // False for a web-page sign-in, which lives in the database instead of this process.
+    // Only CLI sign-ins use a bearer session.
     remember: bool,
     grant: &Value,
 ) -> ApiResult<Signed> {
@@ -1635,17 +1659,30 @@ async fn sign_in(
         .filter(|seconds| *seconds > 0)
         .map_or(SESSION_SECONDS, |seconds| seconds.min(SESSION_SECONDS));
     let (secret, expires_at) = (random_hex()?, now + lifetime);
-    let key = session_digest(&secret)?;
-    let human = Human {
-        key: key.clone(),
-        user: user.clone(),
-        admin,
-        forge_token: token.to_owned(),
-        expires_at,
-        device: None,
-        browser: None,
-    };
     if remember {
+        let digest = human_session_digest(&secret)?;
+        let (store, owner, stored_digest) = (state.store.clone(), user.id.clone(), digest.clone());
+        blocking(state, move || {
+            store.upsert_human_session(
+                &owner,
+                &stored_digest,
+                HumanSessionKind::Bearer,
+                None,
+                expires_at,
+                now,
+            )
+        })
+        .await?;
+        let key = digest.as_str().to_owned();
+        let human = Human {
+            digest: Some(digest),
+            user: user.clone(),
+            admin,
+            forge_token: token.to_owned(),
+            expires_at,
+            device: None,
+            browser: None,
+        };
         state
             .login
             .pending()
@@ -1691,7 +1728,14 @@ async fn add_browser_session(
     let digest = super::store::browser_session_digest(&secret)?;
     let (store, owner, now) = (state.store.clone(), owner.to_owned(), unix_now());
     blocking(state, move || {
-        store.insert_browser_session(&owner, &digest, now + SESSION_SECONDS, now)
+        store.upsert_human_session(
+            &owner,
+            &digest,
+            HumanSessionKind::Browser,
+            None,
+            now + SESSION_SECONDS,
+            now,
+        )
     })
     .await?;
     response.headers_mut().append(
@@ -1804,13 +1848,58 @@ async fn signed_reply(
     let mut out = signed.json();
     if let Some(device) = device {
         let issued = devices::issue(state, &signed.user, device, None, false).await?;
-        let key = session_digest(&signed.secret)?;
-        if let Some((_, human)) = state.login.pending().sessions.0.get_mut(&key) {
-            human.device = issued["id"].as_str().map(str::to_owned);
-        }
+        let digest = human_session_digest(&signed.secret)?;
+        bind_bearer_session(state, &signed.user.id, &digest, signed.expires_at, &issued).await?;
         out["device"] = issued;
     }
     Ok(out)
+}
+
+async fn bind_bearer_session(
+    state: &HubState,
+    owner: &str,
+    digest: &TokenDigest,
+    expires_at: i64,
+    issued: &Value,
+) -> ApiResult<()> {
+    let id = issued["id"].as_str().ok_or_else(ApiError::invalid)?;
+    let (store, owner_id, key, device) = (
+        state.store.clone(),
+        owner.to_owned(),
+        digest.clone(),
+        id.to_owned(),
+    );
+    let bound = blocking(state, move || {
+        store.upsert_human_session(
+            &owner_id,
+            &key,
+            HumanSessionKind::Bearer,
+            Some(&device),
+            expires_at,
+            unix_now(),
+        )
+    })
+    .await;
+    if let Err(error) = bound {
+        let _ = devices::revoke_device(
+            state,
+            id.to_owned(),
+            Some(owner.to_owned()),
+            owner.to_owned(),
+        )
+        .await;
+        return Err(error.into());
+    }
+    if let Some((_, human)) = state.login.pending().sessions.0.get_mut(digest.as_str()) {
+        human.device = Some(id.to_owned());
+    }
+    Ok(())
+}
+
+async fn delete_bearer_session(state: &HubState, digest: &TokenDigest) -> ApiResult<()> {
+    let (store, key) = (state.store.clone(), digest.clone());
+    blocking(state, move || store.delete_human_session(&key)).await?;
+    Ok(())
 }
 
 async fn device_start(
@@ -2071,14 +2160,13 @@ async fn logout(
 ) -> ApiResult<Response> {
     devices::forget_role_checks(&state.login, &human.user.id);
     let Some(browser) = human.browser else {
-        state.login.pending().sessions.0.remove(&human.key);
+        let digest = human.digest.as_ref().ok_or_else(ApiError::unauthorized)?;
+        delete_bearer_session(&state, digest).await?;
+        state.login.pending().sessions.0.remove(digest.as_str());
         return Ok(StatusCode::NO_CONTENT.into_response());
     };
     let store = state.store.clone();
-    blocking(&state, move || {
-        store.delete_browser_session(&browser.digest)
-    })
-    .await?;
+    blocking(&state, move || store.delete_human_session(&browser.digest)).await?;
     let cookie = HeaderValue::from_str(&browser_cookie_attributes("", 0))
         .map_err(|_| ApiError::invalid())?;
     let mut response = StatusCode::NO_CONTENT.into_response();
@@ -2106,14 +2194,19 @@ async fn create_token(
     if !(1..=MAX_AGENT_TOKEN_TTL_SECONDS).contains(&body.ttl_seconds) {
         return Err(ApiError::invalid());
     }
-    let (repository_id, repository) = if human.browser.is_some() {
+    let (repository_id, repository) = if human.browser.is_some() || human.forge_token.is_empty() {
         let need = if body.read_only {
             access::Level::Read
         } else {
             access::Level::Contribute
         };
+        let via = if human.browser.is_some() {
+            "web_token"
+        } else {
+            "cli_token"
+        };
         let connected =
-            devices::mint_check(&state, &human.user, &body.repository, "web_token", need).await?;
+            devices::mint_check(&state, &human.user, &body.repository, via, need).await?;
         (connected.repository_id, connected.full_name)
     } else {
         let (provider, forge) = state
@@ -2385,10 +2478,16 @@ mod tests {
             })
             .unwrap();
         let digest = super::super::store::browser_session_digest(&secret).unwrap();
-        let (user, _) = store
-            .browser_session(&digest, unix_now(), unix_now() + SESSION_SECONDS)
+        let user = store
+            .human_session(
+                &digest,
+                HumanSessionKind::Browser,
+                unix_now(),
+                unix_now() + SESSION_SECONDS,
+            )
             .unwrap()
-            .unwrap();
+            .unwrap()
+            .user;
         assert_eq!(
             (user.login.as_str(), user.name.as_deref()),
             ("maya", Some("Maya"))
@@ -2437,7 +2536,7 @@ mod tests {
 
     fn human(user: &str) -> Human {
         Human {
-            key: String::new(),
+            digest: None,
             user: User {
                 id: user.into(),
                 identity: ForgeIdentity {

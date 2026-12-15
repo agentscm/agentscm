@@ -180,9 +180,11 @@ async fn hub_web_session_cannot_replace_workspace_promise_session_or_csrf() {
     let hub_secret = generate_secret().unwrap();
     let now = unix_now();
     env.store
-        .insert_browser_session(
+        .upsert_human_session(
             owner,
             &browser_session_digest(hub_secret.expose()).unwrap(),
+            store::HumanSessionKind::Browser,
+            None,
             now + 3600,
             now,
         )

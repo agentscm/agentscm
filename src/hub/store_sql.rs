@@ -96,17 +96,19 @@ pub const USER_BY_IDENTITY: &str = "SELECT id, provider, host, forge_user_id, lo
 pub const AGENT_TOKEN_LIST: &str = "SELECT id, name, repository, repository_id, expires_at, revoked, created_at, read_only \
      FROM hub_agent_tokens WHERE owner = $1 \
      ORDER BY created_at DESC, id DESC LIMIT $2";
-pub const BROWSER_SESSION_PRUNE_EXPIRED: &str =
+pub const HUMAN_SESSION_PRUNE_EXPIRED: &str =
     "DELETE FROM hub_browser_sessions WHERE expires_at <= $1";
-pub const BROWSER_SESSION_PRUNE_EXCESS: &str = "DELETE FROM hub_browser_sessions WHERE owner = $1 AND digest NOT IN \
-     (SELECT digest FROM hub_browser_sessions WHERE owner = $1 \
-      ORDER BY created_at DESC, digest LIMIT $2)";
-pub const BROWSER_SESSION_SELECT: &str = "SELECT u.id, u.provider, u.host, u.forge_user_id, u.login, u.disabled, s.expires_at, u.display_name \
+pub const HUMAN_SESSION_PRUNE_EXCESS: &str = "DELETE FROM hub_browser_sessions WHERE owner = $1 AND kind = $2 AND digest NOT IN \
+     (SELECT digest FROM hub_browser_sessions WHERE owner = $1 AND kind = $2 \
+      ORDER BY created_at DESC, digest LIMIT $3)";
+pub const HUMAN_SESSION_SELECT: &str = "SELECT u.id, u.provider, u.host, u.forge_user_id, u.login, u.disabled, s.expires_at, u.display_name, s.device_id \
      FROM hub_browser_sessions s JOIN hub_users u ON u.id = s.owner \
-     WHERE s.digest = $1 AND s.expires_at > $2 AND s.created_at > $3";
-pub const BROWSER_SESSION_SLIDE: &str =
-    "UPDATE hub_browser_sessions SET expires_at = $2 WHERE digest = $1";
-pub const BROWSER_SESSION_DELETE: &str = "DELETE FROM hub_browser_sessions WHERE digest = $1";
+     LEFT JOIN hub_devices d ON d.id = s.device_id \
+     WHERE s.digest = $1 AND s.kind = $2 AND s.expires_at > $3 AND s.created_at > $4 \
+     AND (s.device_id IS NULL OR (d.id IS NOT NULL AND d.revoked_at IS NULL))";
+pub const HUMAN_SESSION_SLIDE: &str =
+    "UPDATE hub_browser_sessions SET expires_at = $2 WHERE digest = $1 AND kind = 'browser'";
+pub const HUMAN_SESSION_DELETE: &str = "DELETE FROM hub_browser_sessions WHERE digest = $1";
 
 pub const SHARED_BODY_COLUMNS: &str = "work,digest,size_bytes,session_id,generation,event_id,sequence,\
      declared_token,declared_at,state,uploaded_at,expires_at,deleted_at,deleted_by,physical_deleted_at,\
@@ -381,12 +383,22 @@ pub fn authenticate_select(dialect: SqlDialect) -> String {
     dialect.render(&sql).into_owned()
 }
 
-pub fn browser_session_insert(dialect: SqlDialect) -> String {
+pub fn human_session_insert(dialect: SqlDialect) -> String {
     let active = dialect.is_false("disabled");
     let sql = format!(
-        "INSERT INTO hub_browser_sessions (digest, owner, created_at, expires_at) \
-         SELECT $1, id, $3, $4 FROM hub_users WHERE id = $2 AND {active}{}",
+        "INSERT INTO hub_browser_sessions (digest, owner, created_at, expires_at, kind, device_id) \
+         SELECT $1, id, $3, $4, $5, NULL FROM hub_users WHERE id = $2 AND {active}{}",
         dialect.for_share()
+    );
+    dialect.render(&sql).into_owned()
+}
+
+pub fn human_session_bind_device(dialect: SqlDialect) -> String {
+    let active = dialect.is_false("disabled");
+    let sql = format!(
+        "UPDATE hub_browser_sessions SET device_id = $3 \
+         WHERE digest = $1 AND owner = $2 AND kind = $4 AND device_id IS NULL AND expires_at > $5 \
+         AND EXISTS (SELECT 1 FROM hub_users WHERE id = $2 AND {active})"
     );
     dialect.render(&sql).into_owned()
 }
@@ -837,27 +849,29 @@ mod tests {
                  ORDER BY created_at DESC, id DESC LIMIT ?2",
             ),
             (
-                BROWSER_SESSION_PRUNE_EXPIRED,
+                HUMAN_SESSION_PRUNE_EXPIRED,
                 "DELETE FROM hub_browser_sessions WHERE expires_at <= ?1",
             ),
             (
-                BROWSER_SESSION_PRUNE_EXCESS,
-                "DELETE FROM hub_browser_sessions WHERE owner = ?1 AND digest NOT IN
-                     (SELECT digest FROM hub_browser_sessions WHERE owner = ?1
-                      ORDER BY created_at DESC, digest LIMIT ?2)",
+                HUMAN_SESSION_PRUNE_EXCESS,
+                "DELETE FROM hub_browser_sessions WHERE owner = ?1 AND kind = ?2 AND digest NOT IN
+                     (SELECT digest FROM hub_browser_sessions WHERE owner = ?1 AND kind = ?2
+                      ORDER BY created_at DESC, digest LIMIT ?3)",
             ),
             (
-                BROWSER_SESSION_SELECT,
-                "SELECT u.id, u.provider, u.host, u.forge_user_id, u.login, u.disabled, s.expires_at, u.display_name
+                HUMAN_SESSION_SELECT,
+                "SELECT u.id, u.provider, u.host, u.forge_user_id, u.login, u.disabled, s.expires_at, u.display_name, s.device_id
                  FROM hub_browser_sessions s JOIN hub_users u ON u.id = s.owner
-                 WHERE s.digest = ?1 AND s.expires_at > ?2 AND s.created_at > ?3",
+                 LEFT JOIN hub_devices d ON d.id = s.device_id
+                 WHERE s.digest = ?1 AND s.kind = ?2 AND s.expires_at > ?3 AND s.created_at > ?4
+                 AND (s.device_id IS NULL OR (d.id IS NOT NULL AND d.revoked_at IS NULL))",
             ),
             (
-                BROWSER_SESSION_SLIDE,
-                "UPDATE hub_browser_sessions SET expires_at = ?2 WHERE digest = ?1",
+                HUMAN_SESSION_SLIDE,
+                "UPDATE hub_browser_sessions SET expires_at = ?2 WHERE digest = ?1 AND kind = 'browser'",
             ),
             (
-                BROWSER_SESSION_DELETE,
+                HUMAN_SESSION_DELETE,
                 "DELETE FROM hub_browser_sessions WHERE digest = ?1",
             ),
             (
@@ -1063,12 +1077,22 @@ mod tests {
                  WHERE t.digest = $1 AND NOT t.revoked AND t.expires_at > $2 AND NOT u.disabled",
             ),
             (
-                browser_session_insert(SqlDialect::Sqlite),
-                "INSERT INTO hub_browser_sessions (digest, owner, created_at, expires_at)
-                 SELECT ?1, id, ?3, ?4 FROM hub_users WHERE id = ?2 AND disabled = 0",
-                browser_session_insert(SqlDialect::Postgres),
-                "INSERT INTO hub_browser_sessions (digest, owner, created_at, expires_at)
-                 SELECT $1, id, $3, $4 FROM hub_users WHERE id = $2 AND NOT disabled FOR SHARE",
+                human_session_insert(SqlDialect::Sqlite),
+                "INSERT INTO hub_browser_sessions (digest, owner, created_at, expires_at, kind, device_id)
+                 SELECT ?1, id, ?3, ?4, ?5, NULL FROM hub_users WHERE id = ?2 AND disabled = 0",
+                human_session_insert(SqlDialect::Postgres),
+                "INSERT INTO hub_browser_sessions (digest, owner, created_at, expires_at, kind, device_id)
+                 SELECT $1, id, $3, $4, $5, NULL FROM hub_users WHERE id = $2 AND NOT disabled FOR SHARE",
+            ),
+            (
+                human_session_bind_device(SqlDialect::Sqlite),
+                "UPDATE hub_browser_sessions SET device_id = ?3
+                 WHERE digest = ?1 AND owner = ?2 AND kind = ?4 AND device_id IS NULL AND expires_at > ?5
+                 AND EXISTS (SELECT 1 FROM hub_users WHERE id = ?2 AND disabled = 0)",
+                human_session_bind_device(SqlDialect::Postgres),
+                "UPDATE hub_browser_sessions SET device_id = $3
+                 WHERE digest = $1 AND owner = $2 AND kind = $4 AND device_id IS NULL AND expires_at > $5
+                 AND EXISTS (SELECT 1 FROM hub_users WHERE id = $2 AND NOT disabled)",
             ),
             (
                 change_session_select(SqlDialect::Sqlite),

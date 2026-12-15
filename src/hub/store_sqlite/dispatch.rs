@@ -1,4 +1,5 @@
 use super::*;
+use crate::hub::store::{HumanSessionKind, StoredHumanSession};
 
 impl Store for SqliteStore {
     fn owner_notice_invalidation_put(
@@ -462,27 +463,30 @@ impl Store for SqliteStore {
         SqliteStore::repository_usage(self, now)
     }
 
-    fn insert_browser_session(
+    fn upsert_human_session(
         &self,
         owner: &str,
         digest: &TokenDigest,
+        kind: HumanSessionKind,
+        device_id: Option<&str>,
         expires_at: i64,
         now: i64,
     ) -> Result<()> {
-        SqliteStore::insert_browser_session(self, owner, digest, expires_at, now)
+        SqliteStore::upsert_human_session(self, owner, digest, kind, device_id, expires_at, now)
     }
 
-    fn browser_session(
+    fn human_session(
         &self,
         digest: &TokenDigest,
+        kind: HumanSessionKind,
         now: i64,
         slide_to: i64,
-    ) -> Result<Option<(User, i64)>> {
-        SqliteStore::browser_session(self, digest, now, slide_to)
+    ) -> Result<Option<StoredHumanSession>> {
+        SqliteStore::human_session(self, digest, kind, now, slide_to)
     }
 
-    fn delete_browser_session(&self, digest: &TokenDigest) -> Result<bool> {
-        SqliteStore::delete_browser_session(self, digest)
+    fn delete_human_session(&self, digest: &TokenDigest) -> Result<bool> {
+        SqliteStore::delete_human_session(self, digest)
     }
 
     fn touch_session_named_with_transport(

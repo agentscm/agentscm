@@ -919,11 +919,13 @@ async fn signing_in_again_replaces_only_the_presented_computer() {
 #[tokio::test]
 async fn computers_survive_a_restart_and_follow_the_allow_list_and_disabling() {
     let env = Env::start("github").await;
-    let (_, device, _) = env.sign_in(ALICE, "laptop").await;
-    let (_, bob_device, _) = env.sign_in(BOB, "bob's").await;
+    let (alice_session, device, _) = env.sign_in(ALICE, "laptop").await;
+    let (bob_session, bob_device, _) = env.sign_in(BOB, "bob's").await;
     assert_eq!(env.mint(&device).await.0, 201);
 
-    // A restarted Hub that drops alice from its allow list refuses her next renewal.
+    // A restarted Hub that drops alice from its allow list refuses her next renewal and her
+    // persisted CLI bearer session, while bob's persisted CLI session still mints through the
+    // Hub's connection credential without an embedder Access policy or in-memory forge token.
     let restarted = env.serve("github:#8").await;
     let (status, refused) = env
         .mint_at(
@@ -936,16 +938,52 @@ async fn computers_survive_a_restart_and_follow_the_allow_list_and_disabling() {
         (status, refused["error"].as_str()),
         (403, Some("not_allowed"))
     );
+    let (status, refused_session) = env
+        .call(
+            &restarted,
+            Method::GET,
+            "/v1/hub/session",
+            Some(&alice_session),
+            None,
+        )
+        .await;
+    assert_eq!(
+        (status, refused_session["error"].as_str()),
+        (403, Some("not_allowed"))
+    );
     let body = json!({"name": "client-laptop", "repository": REPO});
     assert_eq!(
         env.mint_at(&restarted, &bob_device, body.clone()).await.0,
         201
     );
+    let (status, bob_restored) = env
+        .call(
+            &restarted,
+            Method::GET,
+            "/v1/hub/session",
+            Some(&bob_session),
+            None,
+        )
+        .await;
+    assert_eq!(status, 200, "{bob_restored}");
+    assert_eq!(bob_restored["user"]["login"], "bob");
+    let (status, bob_minted) = env
+        .call(
+            &restarted,
+            Method::POST,
+            "/v1/hub/tokens",
+            Some(&bob_session),
+            Some(json!({"name": "cli-after-restart", "repository": REPO, "ttl_seconds": 600})),
+        )
+        .await;
+    assert_eq!(status, 201, "{bob_minted}");
 
-    // Disabling stops the credential with its own reason.
+    // Disabling stops the credential with its own reason and deletes persisted sessions even on
+    // the original Hub process that still cached alice in memory.
     let alice = env.store.list_users().unwrap();
     let alice = alice.iter().find(|u| u.login == "alice").unwrap();
     env.store.set_user_disabled(&alice.id, true).unwrap();
+    assert_eq!(env.get("/v1/hub/session", &alice_session).await.0, 401);
     let (status, refused) = env.mint(&device).await;
     assert_eq!(
         (status, refused["error"].as_str()),

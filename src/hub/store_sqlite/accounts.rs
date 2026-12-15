@@ -1,4 +1,5 @@
 use super::*;
+use crate::hub::store::{HUMAN_SESSION_MAX_SECONDS, HumanSessionKind, StoredHumanSession};
 
 fn user_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<User> {
     Ok(User {
@@ -228,48 +229,66 @@ impl SqliteStore {
             .optional()?)
     }
 
-    pub(super) fn insert_browser_session(
+    pub(super) fn upsert_human_session(
         &self,
         owner: &str,
         digest: &TokenDigest,
+        kind: HumanSessionKind,
+        device_id: Option<&str>,
         expires_at: i64,
         now: i64,
     ) -> Result<()> {
         let mut conn = self.conn();
+        if let Some(device_id) = device_id {
+            let bind_sql = store_sql::human_session_bind_device(store_sql::SqlDialect::Sqlite);
+            let updated = conn.execute(
+                &bind_sql,
+                params![digest.as_str(), owner, device_id, kind.as_str(), now],
+            )?;
+            if updated == 0 {
+                return Err(HubError::Unauthorized);
+            }
+            return Ok(());
+        }
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         tx.execute(
-            &store_sql::sqlite(store_sql::BROWSER_SESSION_PRUNE_EXPIRED),
+            &store_sql::sqlite(store_sql::HUMAN_SESSION_PRUNE_EXPIRED),
             [now],
         )?;
-        let insert_sql = store_sql::browser_session_insert(store_sql::SqlDialect::Sqlite);
+        let insert_sql = store_sql::human_session_insert(store_sql::SqlDialect::Sqlite);
         let inserted = tx.execute(
             &insert_sql,
-            params![digest.as_str(), owner, now, expires_at],
+            params![digest.as_str(), owner, now, expires_at, kind.as_str()],
         )?;
         if inserted == 0 {
             return Err(HubError::Invalid("unknown or disabled owner".into()));
         }
         tx.execute(
-            &store_sql::sqlite(store_sql::BROWSER_SESSION_PRUNE_EXCESS),
-            params![owner, MAX_BROWSER_SESSIONS],
+            &store_sql::sqlite(store_sql::HUMAN_SESSION_PRUNE_EXCESS),
+            params![owner, kind.as_str(), MAX_BROWSER_SESSIONS],
         )?;
         Ok(tx.commit()?)
     }
 
-    pub(super) fn browser_session(
+    pub(super) fn human_session(
         &self,
         digest: &TokenDigest,
+        kind: HumanSessionKind,
         now: i64,
         slide_to: i64,
-    ) -> Result<Option<(User, i64)>> {
+    ) -> Result<Option<StoredHumanSession>> {
+        let max_age = match kind {
+            HumanSessionKind::Browser => BROWSER_SESSION_MAX_SECONDS,
+            HumanSessionKind::Bearer => HUMAN_SESSION_MAX_SECONDS,
+        };
         let conn = self.conn();
         let found = conn
             .query_row(
-                &store_sql::sqlite(store_sql::BROWSER_SESSION_SELECT),
-                params![digest.as_str(), now, now - BROWSER_SESSION_MAX_SECONDS],
+                &store_sql::sqlite(store_sql::HUMAN_SESSION_SELECT),
+                params![digest.as_str(), kind.as_str(), now, now - max_age],
                 |row| {
-                    Ok((
-                        User {
+                    Ok(StoredHumanSession {
+                        user: User {
                             id: row.get(0)?,
                             identity: ForgeIdentity {
                                 provider: row.get(1)?,
@@ -280,27 +299,28 @@ impl SqliteStore {
                             name: row.get(7)?,
                             disabled: row.get(5)?,
                         },
-                        row.get::<_, i64>(6)?,
-                    ))
+                        expires_at: row.get(6)?,
+                        device_id: row.get(8)?,
+                    })
                 },
             )
             .optional()?;
-        let Some((user, expires_at)) = found else {
+        let Some(mut session) = found else {
             return Ok(None);
         };
-        if slide_to <= expires_at + SLIDE_STEP_SECONDS {
-            return Ok(Some((user, expires_at)));
+        if kind == HumanSessionKind::Browser && slide_to > session.expires_at + SLIDE_STEP_SECONDS {
+            conn.execute(
+                &store_sql::sqlite(store_sql::HUMAN_SESSION_SLIDE),
+                params![digest.as_str(), slide_to],
+            )?;
+            session.expires_at = slide_to;
         }
-        conn.execute(
-            &store_sql::sqlite(store_sql::BROWSER_SESSION_SLIDE),
-            params![digest.as_str(), slide_to],
-        )?;
-        Ok(Some((user, slide_to)))
+        Ok(Some(session))
     }
 
-    pub(super) fn delete_browser_session(&self, digest: &TokenDigest) -> Result<bool> {
+    pub(super) fn delete_human_session(&self, digest: &TokenDigest) -> Result<bool> {
         Ok(self.conn().execute(
-            &store_sql::sqlite(store_sql::BROWSER_SESSION_DELETE),
+            &store_sql::sqlite(store_sql::HUMAN_SESSION_DELETE),
             [digest.as_str()],
         )? > 0)
     }
