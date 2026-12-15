@@ -582,3 +582,65 @@ fn update_help_hides_internal_flags_and_unmanaged_binary_fails_with_invalid_json
     assert_eq!(err["ok"], false);
     assert_eq!(err["error_kind"], "invalid");
 }
+
+#[cfg(unix)]
+#[test]
+fn local_validation_companion_dispatch_strips_global_flags_and_bounds_redispatch_cycles() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let home = TempDir::new().unwrap();
+    let bin_dir = home.path().join(".agentscm").join("bin");
+    fs::create_dir_all(&bin_dir).unwrap();
+    let companion = bin_dir.join("agentscm-local-validation");
+
+    // 1. Companion missing -> exit 2 naming `agentscm-local-validation`.
+    let missing = Command::new(env!("CARGO_BIN_EXE_agentscm"))
+        .args(["local-validation", "--help"])
+        .env("HOME", home.path())
+        .env("PATH", "/usr/bin:/bin")
+        .output()
+        .unwrap();
+    assert_eq!(missing.status.code(), Some(2));
+    assert!(
+        String::from_utf8_lossy(&missing.stderr).contains("agentscm-local-validation"),
+        "{missing:?}"
+    );
+
+    // 2. Companion present -> legacy global flags placed after `local-validation` are stripped.
+    fs::write(&companion, "#!/bin/sh\nprintf '%s\\n' \"$@\"\n").unwrap();
+    fs::set_permissions(&companion, fs::Permissions::from_mode(0o755)).unwrap();
+    let dispatched = Command::new(env!("CARGO_BIN_EXE_agentscm"))
+        .args([
+            "local-validation",
+            "--no-telemetry",
+            "run",
+            "--data-dir",
+            "/tmp/d",
+            "--repo",
+            ".",
+        ])
+        .env("HOME", home.path())
+        .env("PATH", "/usr/bin:/bin")
+        .output()
+        .unwrap();
+    assert!(dispatched.status.success(), "{dispatched:?}");
+    assert_eq!(
+        String::from_utf8_lossy(&dispatched.stdout),
+        "local-validation\nrun\n--repo\n.\n"
+    );
+
+    // 3. Companion wrapper that re-invokes `agentscm local-validation` terminates with exit 2.
+    let loop_script = format!(
+        "#!/bin/sh\nexec '{}' local-validation \"$@\"\n",
+        env!("CARGO_BIN_EXE_agentscm")
+    );
+    fs::write(&companion, loop_script).unwrap();
+    fs::set_permissions(&companion, fs::Permissions::from_mode(0o755)).unwrap();
+    let cycle = Command::new(env!("CARGO_BIN_EXE_agentscm"))
+        .args(["local-validation", "--help"])
+        .env("HOME", home.path())
+        .env("PATH", "/usr/bin:/bin")
+        .output()
+        .unwrap();
+    assert_eq!(cycle.status.code(), Some(2), "{cycle:?}");
+}

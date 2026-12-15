@@ -270,6 +270,146 @@ fn runtime(builder: &mut tokio::runtime::Builder) -> tokio::runtime::Runtime {
     builder.enable_all().build().expect("tokio runtime")
 }
 
+fn skip_global_flag(argv: &[OsString], i: usize) -> Option<usize> {
+    let b = argv.get(i)?.as_encoded_bytes();
+    if b == b"--no-telemetry" || b.starts_with(b"--data-dir=") {
+        Some(1)
+    } else if b == b"--data-dir" && i + 1 < argv.len() {
+        Some(2)
+    } else {
+        None
+    }
+}
+
+/// Recognize `agentscm [global-opts] local-validation [args...]` and `help local-validation`,
+/// stripping legacy `--no-telemetry`/`--data-dir` placed before `--` so older companions work too.
+fn local_validation_invocation(argv: &[OsString]) -> Option<Vec<OsString>> {
+    let mut i = 1;
+    while let Some(step) = skip_global_flag(argv, i) {
+        i += step;
+    }
+    match argv.get(i).and_then(|a| a.to_str()) {
+        Some("local-validation") => {
+            let tail = &argv[i..];
+            let (mut out, mut j) = (Vec::with_capacity(tail.len()), 0);
+            while j < tail.len() {
+                if tail[j].as_encoded_bytes() == b"--" {
+                    out.extend_from_slice(&tail[j..]);
+                    break;
+                } else if let Some(step) = skip_global_flag(tail, j) {
+                    j += step;
+                } else {
+                    out.push(tail[j].clone());
+                    j += 1;
+                }
+            }
+            Some(out)
+        }
+        Some("help")
+            if argv.len() == i + 2
+                && argv.get(i + 1).and_then(|a| a.to_str()) == Some("local-validation") =>
+        {
+            Some(vec!["local-validation".into(), "--help".into()])
+        }
+        _ => None,
+    }
+}
+
+const LOCAL_VALIDATION_BIN: &str = if cfg!(windows) {
+    "agentscm-local-validation.exe"
+} else {
+    "agentscm-local-validation"
+};
+const LV_DISPATCH_GUARD: &str = "AGENTSCM_INTERNAL_LV_DISPATCH";
+
+fn find_local_validation_binary(
+    current_exe: Option<&std::path::Path>,
+    home: Option<&std::path::Path>,
+    path_env: Option<&std::ffi::OsStr>,
+) -> Option<PathBuf> {
+    let self_meta = current_exe.and_then(|p| std::fs::metadata(p).ok());
+    let self_canon = current_exe.and_then(|p| p.canonicalize().ok());
+    let parent_of = |p: Option<&std::path::Path>| {
+        p.filter(|p| p.is_absolute())
+            .and_then(|p| p.parent().map(PathBuf::from))
+    };
+    parent_of(current_exe)
+        .into_iter()
+        .chain(parent_of(self_canon.as_deref()))
+        .chain(
+            home.filter(|p| p.is_absolute())
+                .map(|p| p.join(".agentscm").join("bin")),
+        )
+        .chain(
+            path_env
+                .into_iter()
+                .flat_map(std::env::split_paths)
+                .filter(|d| d.is_absolute()),
+        )
+        .map(|dir| dir.join(LOCAL_VALIDATION_BIN))
+        .find(|c| {
+            let Ok(meta) = std::fs::metadata(c) else {
+                return false;
+            };
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::{MetadataExt, PermissionsExt};
+                if meta.permissions().mode() & 0o111 == 0
+                    || self_meta
+                        .as_ref()
+                        .is_some_and(|u| (u.dev(), u.ino()) == (meta.dev(), meta.ino()))
+                {
+                    return false;
+                }
+            }
+            #[cfg(not(unix))]
+            let _ = &self_meta;
+            meta.is_file()
+                && self_canon
+                    .as_deref()
+                    .zip(c.canonicalize().ok())
+                    .is_none_or(|(us, them)| us != them)
+        })
+}
+
+fn exec_local_validation(forwarded: Vec<OsString>) -> ! {
+    let home = ["HOME", "USERPROFILE"].into_iter().find_map(|k| {
+        std::env::var_os(k)
+            .map(PathBuf::from)
+            .filter(|p| p.is_absolute())
+    });
+    let binary = std::env::var_os(LV_DISPATCH_GUARD).is_none().then(|| {
+        find_local_validation_binary(
+            std::env::current_exe().ok().as_deref(),
+            home.as_deref(),
+            std::env::var_os("PATH").as_deref(),
+        )
+    });
+    let Some(Some(binary)) = binary else {
+        eprintln!(
+            "error: 'agentscm local-validation' moved to the 'agentscm-local-validation' binary \
+             (AgentSCM Hosted), which was not found alongside agentscm, in ~/.agentscm/bin, or on PATH"
+        );
+        std::process::exit(2);
+    };
+    let mut cmd = std::process::Command::new(&binary);
+    cmd.args(&forwarded).env(LV_DISPATCH_GUARD, "1");
+    #[cfg(unix)]
+    {
+        let err = std::os::unix::process::CommandExt::exec(&mut cmd);
+        eprintln!("error: failed to execute {}: {err}", binary.display());
+        std::process::exit(1);
+    }
+    #[cfg(not(unix))]
+    match cmd.status() {
+        Ok(status) => std::process::exit(status.code().unwrap_or(1)),
+        Err(err) => {
+            eprintln!("error: failed to execute {}: {err}", binary.display());
+            std::process::exit(1);
+        }
+    }
+}
+
 fn main() {
     if std::env::args_os()
         .skip(1)
@@ -292,6 +432,9 @@ fn main() {
         // and only a parked worker drives the timer behind the deadline.
         runtime(tokio::runtime::Builder::new_multi_thread().worker_threads(2))
             .block_on(hook_cli::run_unparsed(args));
+    }
+    if let Some(forwarded) = local_validation_invocation(&std::env::args_os().collect::<Vec<_>>()) {
+        exec_local_validation(forwarded);
     }
     let cli = match parse_cli_on_bounded_stack() {
         Ok(ParsedCli::Run(cli)) => *cli,
@@ -477,6 +620,9 @@ fn render_error(error: &Error, kind: &str, terminal: bool) -> String {
         json!({"ok": false, "error": error.to_string(), "error_kind": kind}).to_string()
     }
 }
+
+#[cfg(all(test, unix))]
+mod companion_cli_test;
 
 #[cfg(all(test, unix))]
 mod tests {
