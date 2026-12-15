@@ -63,3 +63,35 @@ async fn emits_list_changed_when_hub_tools_differ_from_local_fallback() {
     );
     assert_eq!(replies[2], *TOOLS_CHANGED);
 }
+
+#[test]
+fn dormant_unconnected_serves_zero_tools_and_static_capabilities() {
+    let init = super::local_result(
+        &json!({"method": "initialize", "params": {"protocolVersion": "2025-06-18"}}),
+        super::NOT_CONNECTED,
+        true,
+    )
+    .unwrap();
+    assert_eq!(init["capabilities"]["tools"]["listChanged"], false);
+
+    let list =
+        super::local_result(&json!({"method": "tools/list"}), super::NOT_CONNECTED, true).unwrap();
+    assert_eq!(list["tools"], json!([]));
+}
+
+#[test]
+fn compaction_veto_warns_when_remaining_turns_do_not_amortize_cold_write() {
+    // 100k cached prefix compacted to 40k with only 2 turns left:
+    // warm = 2 * 100k * 0.10 = 20k; compacted = 40k * 1.25 + 1 * 40k * 0.10 = 54k -> veto.
+    let warning = super::compaction_veto_advisory(100_000, 40_000, 2);
+    assert!(
+        warning.is_some(),
+        "expected compaction veto advisory when cold write exceeds remaining warm reads"
+    );
+    assert!(warning.unwrap().contains("defer mid-session compaction"));
+
+    // 100k cached prefix compacted to 20k with 20 turns left:
+    // warm = 20 * 100k * 0.10 = 200k; compacted = 20k * 1.25 + 19 * 20k * 0.10 = 63k -> allow.
+    assert!(super::compaction_veto_advisory(100_000, 20_000, 20).is_none());
+    assert!(super::compaction_veto_advisory(0, 20_000, 5).is_none());
+}

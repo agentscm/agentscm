@@ -1062,7 +1062,7 @@ impl Client {
         }
         if reconnect_required(connection) {
             let reason = "The Hub sign-in changed. Run `agentscm client connect` in this checkout";
-            if let (Some(id), Some(result)) = (&id, local_result(&message, reason)) {
+            if let (Some(id), Some(result)) = (&id, local_result(&message, reason, false)) {
                 return write_json(writer, &json!({"jsonrpc":"2.0", "id":id, "result":result}));
             }
             return refuse(id.as_ref(), reason, writer);
@@ -1115,7 +1115,8 @@ impl Client {
         let why_unavailable =
             unavailable_reason(&connection.hub, &forwarded, local_recovery_failed);
         let reply = if elsewhere.is_none()
-            && let (Some(id), Some(mut result)) = (&id, local_result(&message, &why_unavailable))
+            && let (Some(id), Some(mut result)) =
+                (&id, local_result(&message, &why_unavailable, false))
             && !matches!(&forwarded, Ok((200, true, reply)) if valid_reply(reply, id))
         {
             if method == "initialize" {
@@ -1424,7 +1425,8 @@ fn unconnected_in<T>(
                 }
                 Err(mpsc::RecvTimeoutError::Timeout) => {
                     if let Ok(found) = find() {
-                        write_json(writer, &TOOLS_CHANGED)?;
+                        // Do not emit notifications/tools/list_changed mid-session: mutating the
+                        // tool list invalidates the prompt-cache prefix (#949).
                         // The read already under way is the first request to forward.
                         return match lines.recv() {
                             Ok(Ok(Some(line))) => Ok(Some(Waited::Connected(found, line))),
@@ -1437,7 +1439,6 @@ fn unconnected_in<T>(
             };
             let reason = match find() {
                 Ok(found) => {
-                    write_json(writer, &TOOLS_CHANGED)?;
                     return Ok(Some(Waited::Connected(found, line)));
                 }
                 Err(why) => why,
@@ -1458,7 +1459,8 @@ fn unconnected_in<T>(
             };
             let result = match message["method"].as_str() {
                 Some(method @ ("initialize" | "tools/list")) => {
-                    let mut result = local_result(&message, NOT_CONNECTED).unwrap_or_default();
+                    let mut result =
+                        local_result(&message, NOT_CONNECTED, true).unwrap_or_default();
                     if method == "initialize"
                         && let Some(dir) = start
                     {
@@ -1743,7 +1745,7 @@ static TOOLS_CHANGED: std::sync::LazyLock<Value> = std::sync::LazyLock::new(
     || json!({"jsonrpc": "2.0", "method": "notifications/tools/list_changed"}),
 );
 
-const NOT_CONNECTED: &str = "This checkout is not connected to an AgentSCM Hub yet. The tools are listed, and work once it connects; until then a call says why it cannot run.";
+const NOT_CONNECTED: &str = "This checkout is not connected to an AgentSCM Hub yet. Tools stay unlisted in dormant mode until you connect and restart your session (or set AGENTSCM_MCP_TOOLS=core).";
 
 fn mcp_unreachable_cause(error: &agentscm::Error) -> String {
     match error {
@@ -1803,11 +1805,25 @@ fn unavailable_reason(
 
 /// The server's own answer to `initialize` or `tools/list`, for when no Hub can give one; `None`
 /// for any other request. Required rules open the instructions, which a host reads only at `initialize`.
-fn local_result(message: &Value, why: &str) -> Option<Value> {
+///
+/// When `dormant` is true (unconnected/solo checkout), `initialize` advertises `listChanged: false`
+/// and `tools/list` returns an empty list by default so unconnected sessions pay zero MCP schema
+/// prefix overhead (#920) and never suffer mid-session cache busts (#949).
+fn local_result(message: &Value, why: &str, dormant: bool) -> Option<Value> {
+    let tools_env = std::env::var("AGENTSCM_MCP_TOOLS").ok();
+    local_result_with_env(message, why, dormant, tools_env.as_deref())
+}
+
+fn local_result_with_env(
+    message: &Value,
+    why: &str,
+    dormant: bool,
+    tools_env: Option<&str>,
+) -> Option<Value> {
     match message["method"].as_str()? {
         "initialize" => Some(json!({
             "protocolVersion": message["params"]["protocolVersion"].as_str().unwrap_or("2025-06-18"),
-            "capabilities": {"tools": {"listChanged": true}},
+            "capabilities": {"tools": {"listChanged": !dormant}},
             "serverInfo": {"name": "agentscm", "version": env!("CARGO_PKG_VERSION")},
             // Initialize happens once, so a session that connects later keeps these.
             "instructions": format!(
@@ -1820,15 +1836,51 @@ fn local_result(message: &Value, why: &str) -> Option<Value> {
             ),
         })),
         "tools/list" => {
-            let mut tools = if std::env::var("AGENTSCM_MCP_TOOLS").as_deref() == Ok("all") {
-                agentscm::hub::mcp::all_agent_tools()
-            } else {
-                agentscm::hub::mcp::agent_tools()
+            let mut tools = match tools_env {
+                Some("all") => agentscm::hub::mcp::all_agent_tools(),
+                Some("core") => agentscm::hub::mcp::agent_tools(),
+                _ if dormant => json!([]),
+                _ => agentscm::hub::mcp::agent_tools(),
             };
             with_root(&mut tools);
             Some(json!({"tools": tools}))
         }
         _ => None,
+    }
+}
+
+/// Evaluates whether a mid-session context compaction is net-negative given the remaining turn
+/// horizon and prompt-cache write/read pricing (#949).
+///
+/// Uses standard prompt-cache ratios (`1.25x` cold cache write, `0.10x` warm cache read). Returns
+/// a concise advisory warning when compacting now costs more cache-equivalent tokens than staying
+/// warm for the remaining turns.
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) fn compaction_veto_advisory(
+    cached_prefix_tokens: u64,
+    post_compaction_tokens: u64,
+    remaining_turns: u64,
+) -> Option<String> {
+    if cached_prefix_tokens == 0 || post_compaction_tokens == 0 || remaining_turns == 0 {
+        return None;
+    }
+    // Scale by 100 to stay in exact integer arithmetic (warm read = 10, cold write = 125).
+    let warm_cost = remaining_turns
+        .saturating_mul(cached_prefix_tokens)
+        .saturating_mul(10);
+    let cold_write = post_compaction_tokens.saturating_mul(125);
+    let post_reads = remaining_turns
+        .saturating_sub(1)
+        .saturating_mul(post_compaction_tokens)
+        .saturating_mul(10);
+    let compacted_cost = cold_write.saturating_add(post_reads);
+    if compacted_cost > warm_cost {
+        let penalty_pct = ((compacted_cost - warm_cost).saturating_mul(100)) / warm_cost.max(1);
+        Some(format!(
+            "AgentSCM cache advisory: defer mid-session compaction ({remaining_turns} turn(s) left does not amortize cold cache-write cost; ~+{penalty_pct}% modeled cache-token penalty)."
+        ))
+    } else {
+        None
     }
 }
 
@@ -2042,9 +2094,10 @@ mod tests {
             &Err(agentscm::Error::Invalid("could not connect".into())),
             false,
         );
-        for why in [super::NOT_CONNECTED, unreachable.as_str()] {
+        for (why, dormant) in [(super::NOT_CONNECTED, true), (unreachable.as_str(), false)] {
             let reply =
-                super::local_result(&serde_json::json!({"method":"initialize"}), why).unwrap();
+                super::local_result(&serde_json::json!({"method":"initialize"}), why, dormant)
+                    .unwrap();
             let text = reply["instructions"].as_str().unwrap();
             assert!(text.starts_with(&agent_rules::prose()));
             assert!(agent_rules::carries_all(text));
@@ -3791,15 +3844,13 @@ mod tests {
         assert_eq!(connection, "connection");
         assert!(String::from_utf8(line).unwrap().contains("\"id\":4"));
         let replies = replies(output);
-        assert_eq!(replies.len(), 6);
+        assert_eq!(replies.len(), 5);
         assert_eq!(replies[0]["result"]["protocolVersion"], "2025-03-26");
         assert_eq!(
             replies[0]["result"]["capabilities"]["tools"]["listChanged"],
-            true
+            false
         );
-        let mut tools = agentscm::hub::mcp::agent_tools();
-        with_root(&mut tools);
-        assert_eq!(replies[1]["result"]["tools"], tools);
+        assert_eq!(replies[1]["result"]["tools"], json!([]));
         assert_eq!(replies[2]["id"], 3);
         assert_eq!(replies[2]["result"]["isError"], true);
         assert_eq!(
@@ -3812,7 +3863,6 @@ mod tests {
             replies[4]["result"]["content"][0]["text"],
             "names an unconnected checkout"
         );
-        assert_eq!(replies[5]["method"], "notifications/tools/list_changed");
         let mut ended = Cursor::new(&b""[..]);
         assert!(
             unconnected(
@@ -3903,8 +3953,10 @@ mod tests {
         assert_eq!(value, 7);
         assert!(String::from_utf8(line).unwrap().contains("tools/list"));
         let replies = replies(output);
-        assert_eq!(replies.len(), 1);
-        assert_eq!(replies[0]["method"], "notifications/tools/list_changed");
+        assert!(
+            replies.is_empty(),
+            "late-connect must not emit cache-busting list_changed: {replies:?}"
+        );
     }
 
     #[test]

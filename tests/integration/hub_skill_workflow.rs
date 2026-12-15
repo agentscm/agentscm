@@ -218,9 +218,12 @@ impl Hub {
                 .await;
             assert_eq!(status, 200, "{name}: {body}");
             assert_eq!(body["result"]["isError"], false, "{name}: {body}");
-            let envelope: Value =
+            let envelope: Value = if !body["result"]["structuredContent"].is_null() {
+                body["result"]["structuredContent"].clone()
+            } else {
                 serde_json::from_str(body["result"]["content"][0]["text"].as_str().unwrap())
-                    .unwrap();
+                    .unwrap()
+            };
             assert_eq!(envelope["availability"], availability, "{name}: {envelope}");
             if availability == "unavailable" {
                 assert_eq!(envelope["reason"], "native_workflow_not_configured");

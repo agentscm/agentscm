@@ -143,3 +143,26 @@ async fn http_mcp_initialize_and_tools_list_stay_byte_identical_across_mutating_
         "HTTP /mcp tools/list must stay byte-identical after Hub state mutation"
     );
 }
+
+#[test]
+fn structured_payload_does_not_duplicate_large_json_in_text_content() {
+    let small = structured(&json!({"acknowledged": true}));
+    assert_eq!(small["structuredContent"], json!({"acknowledged": true}));
+    assert_eq!(small["content"][0]["text"], "{\"acknowledged\":true}");
+
+    let large_payload = json!({
+        "work_id": "wrk_synthetic",
+        "items": (0..20).map(|i| json!({"id": i, "summary": "synthetic item detail"})).collect::<Vec<_>>()
+    });
+    let full_json_len = serde_json::to_string(&large_payload).unwrap().len();
+    let reply = structured(&large_payload);
+    assert_eq!(reply["structuredContent"], large_payload);
+    let text = reply["content"][0]["text"].as_str().unwrap();
+    assert!(
+        text.len() < full_json_len / 4,
+        "expected compact summary without 2x JSON duplication, got {} bytes vs {} bytes: {text}",
+        text.len(),
+        full_json_len
+    );
+    assert!(text.contains("see structuredContent"), "{text}");
+}

@@ -4777,15 +4777,53 @@ async fn work_ack(state: &HubState, principal: &Principal, ack: BriefingAck) -> 
     }
 }
 
+struct BoundedJson(Vec<u8>, usize);
+
+impl std::io::Write for BoundedJson {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        if self.0.len().saturating_add(buf.len()) > self.1 {
+            return Err(std::io::Error::other("overflow"));
+        }
+        self.0.extend_from_slice(buf);
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+fn compact_structured_text(value: &Value) -> Option<String> {
+    let mut small = BoundedJson(Vec::with_capacity(128), 128);
+    if serde_json::to_writer(&mut small, value).is_ok() {
+        return String::from_utf8(small.0).ok();
+    }
+    let summary = match value {
+        Value::Object(map) => {
+            let keys: Vec<&str> = map.keys().take(6).map(String::as_str).collect();
+            let suffix = if map.len() > keys.len() { ", ..." } else { "" };
+            format!(
+                "ok ({} fields: {}{}; see structuredContent)",
+                map.len(),
+                keys.join(", "),
+                suffix
+            )
+        }
+        Value::Array(items) => format!("ok ({} items; see structuredContent)", items.len()),
+        _ => "ok (see structuredContent)".to_owned(),
+    };
+    Some(summary)
+}
+
 fn structured<T: Serialize>(value: &T) -> Value {
     match serde_json::to_value(value) {
-        Ok(value) => match serde_json::to_string(&value) {
-            Ok(text) => json!({
+        Ok(value) => match compact_structured_text(&value) {
+            Some(text) => json!({
                 "content": [{"type": "text", "text": text}],
                 "structuredContent": value,
                 "isError": false
             }),
-            Err(_) => refused("unavailable"),
+            None => refused("unavailable"),
         },
         Err(_) => refused("unavailable"),
     }
