@@ -5,6 +5,7 @@
 /// The commit this program was built from, or empty when the build knew none (see build.rs).
 pub const BUILD_COMMIT: &str = env!("AGENTSCM_BUILD_COMMIT");
 
+pub mod ast_merge;
 #[cfg(unix)]
 pub mod attached_worktree;
 pub use agentscm_native::authority;
