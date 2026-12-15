@@ -1236,7 +1236,12 @@ pub(crate) fn silent_hook_mode_with_env(agent: &str, env_value: Option<&str>) ->
             return false;
         }
     }
-    cfg!(unix) && agent.eq_ignore_ascii_case("claude")
+    cfg!(unix)
+        && (agent.eq_ignore_ascii_case("claude")
+            || agent.eq_ignore_ascii_case("codex")
+            || agent.eq_ignore_ascii_case("copilot")
+            || agent.eq_ignore_ascii_case("droid")
+            || agent.eq_ignore_ascii_case("antigravity"))
 }
 
 fn is_silent_clean_observation(seen: &Value) -> bool {

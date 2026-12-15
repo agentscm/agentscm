@@ -35,47 +35,56 @@ fn silent_clean_observation_accepts_complete_changed_sets_within_limit() {
 }
 
 #[test]
-fn silent_hook_mode_defaults_on_for_claude_unix_and_respects_opt_out() {
-    assert_eq!(silent_hook_mode_with_env("claude", None), cfg!(unix));
-    assert_eq!(silent_hook_mode_with_env("CLAUDE", None), cfg!(unix));
-    assert_eq!(silent_hook_mode_with_env("claude", Some("")), cfg!(unix));
-    assert_eq!(silent_hook_mode_with_env("claude", Some("   ")), cfg!(unix));
-
-    for opt_out in [
-        "verbose", "VERBOSE", "full", "legacy", "0", "false", "FALSE", "off", " off ",
-    ] {
-        assert!(
-            !silent_hook_mode_with_env("claude", Some(opt_out)),
-            "expected AGENTSCM_HOOK_MODE={opt_out:?} to disable silent mode for claude"
-        );
-    }
-
-    for opt_in in ["silent", "SILENT", "1", "true", "TRUE", "on", " on "] {
-        assert!(
-            silent_hook_mode_with_env("claude", Some(opt_in)),
-            "expected AGENTSCM_HOOK_MODE={opt_in:?} to enable silent mode for claude"
-        );
-    }
-
+fn silent_hook_mode_defaults_on_for_supported_unix_hosts_and_respects_overrides() {
     for agent in [
+        "claude",
+        "CLAUDE",
         "codex",
+        "CODEX",
         "copilot",
+        "COPILOT",
         "droid",
+        "DROID",
         "antigravity",
-        "gemini",
-        "cursor",
+        "ANTIGRAVITY",
     ] {
+        assert_eq!(
+            silent_hook_mode_with_env(agent, None),
+            cfg!(unix),
+            "expected default silent mode on Unix for {agent}"
+        );
+        assert_eq!(silent_hook_mode_with_env(agent, Some("")), cfg!(unix));
+        assert_eq!(silent_hook_mode_with_env(agent, Some("   ")), cfg!(unix));
+
+        for opt_out in [
+            "verbose", "VERBOSE", "full", "legacy", "0", "false", "FALSE", "off", " off ",
+        ] {
+            assert!(
+                !silent_hook_mode_with_env(agent, Some(opt_out)),
+                "expected AGENTSCM_HOOK_MODE={opt_out:?} to disable silent mode for {agent}"
+            );
+        }
+
+        for opt_in in ["silent", "SILENT", "1", "true", "TRUE", "on", " on "] {
+            assert!(
+                silent_hook_mode_with_env(agent, Some(opt_in)),
+                "expected AGENTSCM_HOOK_MODE={opt_in:?} to enable silent mode for {agent}"
+            );
+        }
+    }
+
+    for agent in ["gemini", "cursor", "custom-agent"] {
         assert!(
             !silent_hook_mode_with_env(agent, None),
-            "non-claude agent {agent} must stay opt-in when AGENTSCM_HOOK_MODE is unset"
+            "other agent {agent} must stay opt-in when AGENTSCM_HOOK_MODE is unset"
         );
         assert!(
             silent_hook_mode_with_env(agent, Some("silent")),
-            "non-claude agent {agent} must honor explicit AGENTSCM_HOOK_MODE=silent"
+            "other agent {agent} must honor explicit AGENTSCM_HOOK_MODE=silent"
         );
         assert!(
             !silent_hook_mode_with_env(agent, Some("verbose")),
-            "non-claude agent {agent} must honor explicit AGENTSCM_HOOK_MODE=verbose"
+            "other agent {agent} must honor explicit AGENTSCM_HOOK_MODE=verbose"
         );
     }
 }

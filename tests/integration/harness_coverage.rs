@@ -443,10 +443,17 @@ fn codex_gets_what_its_row_says() {
         )});
         edit
     };
-    carries_rules(
-        &bench.hook("codex", &pascal(&bench.root, "SessionStart")),
-        HOOK_CONTEXT,
-    );
+    let start = bench.hook("codex", &pascal(&bench.root, "SessionStart"));
+    if cfg!(unix) {
+        let ctx = start
+            .pointer(HOOK_CONTEXT)
+            .and_then(Value::as_str)
+            .unwrap_or_default();
+        assert!(!ctx.contains(SESSION), "{start}");
+        assert!(!ctx.contains("branch advisory"), "{start}");
+    } else {
+        carries_rules(&start, HOOK_CONTEXT);
+    }
     // The edit check runs before the patch is applied and lets it through with a live-hold note.
     bench.other_holds("src/held.rs");
     let noted = bench.hook("codex", &edit(&bench, "src/held.rs"));
@@ -466,7 +473,18 @@ fn codex_gets_what_its_row_says() {
     let bench = Bench::start();
     let request = bench.request();
     let started = bench.hook("codex", &pascal(&bench.root, "SessionStart"));
-    assert!(text(&started, HOOK_CONTEXT).contains(&request), "{started}");
+    if cfg!(unix) {
+        let ctx = started
+            .pointer(HOOK_CONTEXT)
+            .and_then(Value::as_str)
+            .unwrap_or_default();
+        assert!(
+            !ctx.contains(&request),
+            "silent SessionStart must not carry dynamic requests: {started}"
+        );
+    } else {
+        assert!(text(&started, HOOK_CONTEXT).contains(&request), "{started}");
+    }
     let noted = bench.hook("codex", &edit(&bench, LED));
     cannot_refuse(&noted);
     assert!(text(&noted, HOOK_CONTEXT).contains(&request), "{noted}");
@@ -596,7 +614,17 @@ fn github_copilot_gets_what_its_row_says() {
     };
     let mut start = event(&bench);
     start["source"] = json!("new");
-    carries_rules(&bench.hook("copilot", &start), "/additionalContext");
+    let started = bench.hook("copilot", &start);
+    if cfg!(unix) {
+        let ctx = started
+            .pointer("/additionalContext")
+            .and_then(Value::as_str)
+            .unwrap_or_default();
+        assert!(!ctx.contains(SESSION), "{started}");
+        assert!(!ctx.contains("branch advisory"), "{started}");
+    } else {
+        carries_rules(&started, "/additionalContext");
+    }
     // Copilot CLI's preToolUse has no non-denying note field, so a live hold lets the edit through
     // cleanly without refusing.
     bench.other_holds("src/held.rs");
@@ -621,10 +649,21 @@ fn github_copilot_gets_what_its_row_says() {
     let mut start = event(&bench);
     start["source"] = json!("new");
     let started = bench.hook("copilot", &start);
-    assert!(
-        text(&started, "/additionalContext").contains(&request),
-        "{started}"
-    );
+    if cfg!(unix) {
+        let ctx = started
+            .pointer("/additionalContext")
+            .and_then(Value::as_str)
+            .unwrap_or_default();
+        assert!(
+            !ctx.contains(&request),
+            "silent SessionStart must not carry dynamic requests: {started}"
+        );
+    } else {
+        assert!(
+            text(&started, "/additionalContext").contains(&request),
+            "{started}"
+        );
+    }
     let checked = bench.hook("copilot", &edit(&bench, LED));
     cannot_refuse(&checked);
     says_nothing(&checked);
@@ -841,7 +880,7 @@ fn table_agent_gets_what_its_row_says(agent: &str, note: Option<&str>, start: Op
 
 #[test]
 fn factory_droid_gets_what_its_row_says() {
-    table_agent_gets_what_its_row_says("droid", None, Some(HOOK_CONTEXT));
+    table_agent_gets_what_its_row_says("droid", None, (!cfg!(unix)).then_some(HOOK_CONTEXT));
 }
 
 #[test]
@@ -910,10 +949,17 @@ fn antigravity_gets_what_its_row_says() {
     };
     const STEP: &str = "/injectSteps/0/systemMessage/systemMessage";
     let bench = Bench::start();
-    carries_rules(
-        &bench.hook_in("antigravity", &payload(&bench, "SessionStart"), &bench.root),
-        STEP,
-    );
+    let started = bench.hook_in("antigravity", &payload(&bench, "SessionStart"), &bench.root);
+    if cfg!(unix) {
+        let ctx = started
+            .pointer(STEP)
+            .and_then(Value::as_str)
+            .unwrap_or_default();
+        assert!(!ctx.contains(SESSION), "{started}");
+        assert!(!ctx.contains("branch advisory"), "{started}");
+    } else {
+        carries_rules(&started, STEP);
+    }
     bench.other_holds("src/held.rs");
     // Its tool hook must always decide; `allow` hands the call to its own permission policy.
     let reply = bench.hook_in("antigravity", &edit(&bench, "src/held.rs"), &bench.root);
@@ -930,7 +976,18 @@ fn antigravity_gets_what_its_row_says() {
     let bench = Bench::start();
     let request = bench.request();
     let started = bench.hook_in("antigravity", &payload(&bench, "SessionStart"), &bench.root);
-    assert!(text(&started, STEP).contains(&request), "{started}");
+    if cfg!(unix) {
+        let ctx = started
+            .pointer(STEP)
+            .and_then(Value::as_str)
+            .unwrap_or_default();
+        assert!(
+            !ctx.contains(&request),
+            "silent SessionStart must not carry dynamic requests: {started}"
+        );
+    } else {
+        assert!(text(&started, STEP).contains(&request), "{started}");
+    }
     let noted = bench.hook_in("antigravity", &edit(&bench, LED), &bench.root);
     assert_eq!(noted["decision"], "allow", "{noted}");
     assert!(!noted.to_string().contains(&request), "{noted}");
