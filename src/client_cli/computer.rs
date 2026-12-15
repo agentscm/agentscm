@@ -22,7 +22,7 @@ use crate::hub_cli::{self, HubAuth, SavedDevice, call};
 /// A computer's agent token is renewed when less than this is left of its 24 hours.
 pub(crate) const RENEW_BEFORE_SECONDS: i64 = 12 * 60 * 60;
 /// A Hub that does not have a repository is not asked about it again for this long.
-const NOT_CONNECTED_FOR: Duration = Duration::from_secs(60 * 60);
+pub(crate) const NOT_CONNECTED_FOR: Duration = Duration::from_secs(5 * 60);
 const RETRY_AFTER: Duration = Duration::from_secs(10);
 
 fn attempt_lock(root: &Path, operation: &str) -> Result<std::fs::File> {
@@ -639,11 +639,29 @@ pub(crate) enum AutoConnect {
     Skipped,
 }
 
-fn not_connected_key(hub: &str, device: &str, host: &str, repo: &str) -> String {
+pub(crate) fn not_connected_key(hub: &str, device: &str, host: &str, repo: &str) -> String {
     format!(
         "not-connected\0{hub}\0{device}\0{host}\0{}",
         repo.to_ascii_lowercase()
     )
+}
+
+/// Remove a cached `not_connected` marker for `(hub, device, host, repo)` so a newly connected
+/// repository activates immediately on the next hook call without waiting for TTL expiry.
+pub(crate) fn clear_not_connected_marker_in(
+    config: &Path,
+    hub: &str,
+    device: &str,
+    host: &str,
+    repo: &str,
+) {
+    crate::hook_cli::clear_mark(config, &not_connected_key(hub, device, host, repo));
+}
+
+pub(crate) fn clear_not_connected_marker(hub: &str, host: &str, repo: &str) {
+    if let (Some(device), Ok(config)) = (device_generation(hub), hub_cli::config_dir()) {
+        clear_not_connected_marker_in(&config, hub, &device, host, repo);
+    }
 }
 
 /// Connects the checkout at `root` through the first Hub with auto-connect on that has its
@@ -733,6 +751,7 @@ async fn auto_connect(root: &Path, agent: Option<&str>) -> AutoConnect {
         }
         return match result {
             Ok(()) => {
+                clear_not_connected_marker_in(&config, &hub, &device, &host, &repo);
                 record_agent(root, agent);
                 AutoConnect::Connected(repo)
             }

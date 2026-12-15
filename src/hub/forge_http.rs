@@ -77,6 +77,13 @@ fn parse_pem_certs(pem: &[u8]) -> Vec<reqwest::Certificate> {
     certs
 }
 
+/// Idle pooled connections are dropped after this duration so long-lived proxies do not reuse
+/// half-open sockets after sleep/wake or Hub restarts.
+pub const POOL_IDLE_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// TCP keepalive interval for long-lived outbound connections.
+pub const TCP_KEEPALIVE: Duration = Duration::from_secs(30);
+
 /// The client for every outbound call, including the CLI's: no redirects (a
 /// forge must not bounce tokens elsewhere), short timeouts, JSON replies.
 pub fn client() -> Result<Client> {
@@ -88,6 +95,8 @@ pub fn client() -> Result<Client> {
         .redirect(Policy::none())
         .connect_timeout(Duration::from_secs(5))
         .timeout(Duration::from_secs(10))
+        .pool_idle_timeout(POOL_IDLE_TIMEOUT)
+        .tcp_keepalive(TCP_KEEPALIVE)
         .build()
         .map_err(|_| HubError::Unavailable("could not build HTTP client".into()))
 }
@@ -295,3 +304,7 @@ mod tests {
         }
     }
 }
+
+#[cfg(test)]
+#[path = "forge_http_test.rs"]
+mod forge_http_test;

@@ -1,7 +1,7 @@
 //! The existing native executable's optional per-user resident lifecycle, plus the advisory
 //! status records of on-demand daemons (`client_daemon`); no model.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{File, OpenOptions, TryLockError};
 use std::io::Read;
 use std::path::{Path, PathBuf};
@@ -22,9 +22,33 @@ const RECORD_LIMIT: u64 = 32 * 1024;
 const PRIVATE_FILE_RETRIES: usize = 5;
 const START_WAIT: Duration = Duration::from_secs(10);
 const CONTROL_WAIT: Duration = Duration::from_secs(10);
+#[cfg(not(target_os = "linux"))]
 const LABEL_PREFIX: &str = "dev.agentscm.client.";
+#[cfg(not(target_os = "linux"))]
 const HANDOFF_LABEL_PREFIX: &str = "dev.agentscm.client-update.";
+#[cfg(not(target_os = "linux"))]
 const LEGACY_LABEL_PREFIX: &str = "com.counterbranch.agentscm.client.";
+#[cfg(any(target_os = "linux", test))]
+const SYSTEMD_LABEL_PREFIX: &str = "agentscm-client-";
+#[cfg(any(target_os = "linux", test))]
+const SYSTEMD_HANDOFF_PREFIX: &str = "agentscm-client-update-";
+#[cfg(any(target_os = "linux", test))]
+const SYSTEMD_LEGACY_PREFIX: &str = "com.counterbranch.agentscm.client.";
+
+/// Proxy and custom CA environment variables propagated into managed resident service definitions
+/// so relay socket hashing and outbound TLS match terminal hooks behind corporate proxies.
+const PROPAGATED_ENV_VARS: &[&str] = &[
+    "HTTPS_PROXY",
+    "https_proxy",
+    "HTTP_PROXY",
+    "http_proxy",
+    "ALL_PROXY",
+    "all_proxy",
+    "NO_PROXY",
+    "no_proxy",
+    "SSL_CERT_FILE",
+];
+const MAX_ENV_VALUE_LEN: usize = 2048;
 
 #[derive(Debug, Subcommand)]
 pub enum AutoUpdateCommand {
@@ -128,6 +152,8 @@ struct Receipt {
     label: String,
     installed: bool,
     desired_running: bool,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    env: BTreeMap<String, String>,
 }
 
 #[derive(Deserialize, Serialize)]
@@ -173,15 +199,50 @@ impl Paths {
             return Err(invalid("resident paths must be absolute and normalized"));
         }
         let suffix = &sha_hex(config.as_os_str().as_encoded_bytes())[..16];
-        let label = format!("{LABEL_PREFIX}{suffix}");
-        let handoff_label = format!("{HANDOFF_LABEL_PREFIX}{suffix}");
-        let legacy_label = format!("{LEGACY_LABEL_PREFIX}{suffix}");
-        let launch_agents = home.join("Library/LaunchAgents");
+        #[cfg(target_os = "linux")]
+        let (service_dir, label, handoff_label, legacy_label, plist, handoff_plist, legacy_plist) = {
+            let service_dir = config.join("systemd/user");
+            let label = format!("{SYSTEMD_LABEL_PREFIX}{suffix}.service");
+            let handoff_label = format!("{SYSTEMD_HANDOFF_PREFIX}{suffix}.service");
+            let legacy_label = format!("{SYSTEMD_LEGACY_PREFIX}{suffix}.service");
+            let plist = service_dir.join(&label);
+            let handoff_plist = service_dir.join(&handoff_label);
+            let legacy_plist = service_dir.join(&legacy_label);
+            (
+                service_dir,
+                label,
+                handoff_label,
+                legacy_label,
+                plist,
+                handoff_plist,
+                legacy_plist,
+            )
+        };
+        #[cfg(not(target_os = "linux"))]
+        let (service_dir, label, handoff_label, legacy_label, plist, handoff_plist, legacy_plist) = {
+            let service_dir = home.join("Library/LaunchAgents");
+            let label = format!("{LABEL_PREFIX}{suffix}");
+            let handoff_label = format!("{HANDOFF_LABEL_PREFIX}{suffix}");
+            let legacy_label = format!("{LEGACY_LABEL_PREFIX}{suffix}");
+            let plist = service_dir.join(format!("{label}.plist"));
+            let handoff_plist = service_dir.join(format!("{handoff_label}.plist"));
+            let legacy_plist = service_dir.join(format!("{legacy_label}.plist"));
+            (
+                service_dir,
+                label,
+                handoff_label,
+                legacy_label,
+                plist,
+                handoff_plist,
+                legacy_plist,
+            )
+        };
+        let _ = service_dir;
         Ok(Self {
             dir: config.join("agentscm/client-service"),
-            plist: launch_agents.join(format!("{label}.plist")),
-            handoff_plist: launch_agents.join(format!("{handoff_label}.plist")),
-            legacy_plist: launch_agents.join(format!("{legacy_label}.plist")),
+            plist,
+            handoff_plist,
+            legacy_plist,
             config,
             home,
             label,
@@ -360,6 +421,37 @@ fn receipt(paths: &Paths) -> Result<Option<Receipt>> {
     Ok(saved)
 }
 
+fn is_systemd_label(label: &str) -> bool {
+    label.ends_with(".service")
+}
+
+fn valid_env(env: &BTreeMap<String, String>) -> bool {
+    env.iter().all(|(key, value)| {
+        PROPAGATED_ENV_VARS.contains(&key.as_str())
+            && !value.is_empty()
+            && value.len() <= MAX_ENV_VALUE_LEN
+            && !value.chars().any(char::is_control)
+    })
+}
+
+fn captured_proxy_env() -> BTreeMap<String, String> {
+    captured_proxy_env_with(|key| std::env::var(key).ok())
+}
+
+fn captured_proxy_env_with(get: impl Fn(&str) -> Option<String>) -> BTreeMap<String, String> {
+    let mut env = BTreeMap::new();
+    for &key in PROPAGATED_ENV_VARS {
+        if let Some(value) = get(key)
+            && !value.is_empty()
+            && value.len() <= MAX_ENV_VALUE_LEN
+            && !value.chars().any(char::is_control)
+        {
+            env.insert(key.to_owned(), value);
+        }
+    }
+    env
+}
+
 fn validate(paths: &Paths, saved: &Receipt) -> Result<()> {
     if saved.schema != SCHEMA
         || !paths.matches_identity(&saved.label, &saved.plist)
@@ -370,6 +462,7 @@ fn validate(paths: &Paths, saved: &Receipt) -> Result<()> {
         || saved.version.is_empty()
         || saved.version.len() > 128
         || saved.version.chars().any(char::is_control)
+        || !valid_env(&saved.env)
         || sha_hex(plist(paths, saved).as_bytes()) != saved.plist_sha256
     {
         return Err(invalid(
@@ -449,24 +542,79 @@ fn xml(value: &str) -> String {
         .replace('\'', "&apos;")
 }
 
+fn plist_env_entries(paths: &Paths, env: &BTreeMap<String, String>) -> String {
+    let mut out = format!(
+        "<key>XDG_CONFIG_HOME</key><string>{}</string><key>HOME</key><string>{}</string>",
+        xml(&paths.config.display().to_string()),
+        xml(&paths.home.display().to_string()),
+    );
+    for (key, value) in env {
+        out.push_str(&format!(
+            "<key>{}</key><string>{}</string>",
+            xml(key),
+            xml(value)
+        ));
+    }
+    out
+}
+
+fn systemd_escape(value: &str) -> String {
+    value
+        .replace('\\', "\\\\")
+        .replace('"', "\\\"")
+        .replace('%', "%%")
+}
+
+fn systemd_env_lines(paths: &Paths, env: &BTreeMap<String, String>) -> String {
+    let mut out = format!(
+        "Environment=\"XDG_CONFIG_HOME={}\"\nEnvironment=\"HOME={}\"\n",
+        systemd_escape(&paths.config.display().to_string()),
+        systemd_escape(&paths.home.display().to_string()),
+    );
+    for (key, value) in env {
+        out.push_str(&format!(
+            "Environment=\"{}={}\"\n",
+            systemd_escape(key),
+            systemd_escape(value),
+        ));
+    }
+    out
+}
+
 fn plist(paths: &Paths, saved: &Receipt) -> String {
+    if is_systemd_label(&saved.label) {
+        return format!(
+            "[Unit]\nDescription=AgentSCM local client resident\n\n[Service]\nType=simple\nExecStart=\"{}\" --no-telemetry client run\n{}Restart=on-failure\nRestartSec=10\nStandardOutput=null\nStandardError=null\n\n[Install]\nWantedBy=default.target\n",
+            systemd_escape(&saved.executable.display().to_string()),
+            systemd_env_lines(paths, &saved.env),
+        );
+    }
     format!(
-        "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n<plist version=\"1.0\"><dict>\n<key>Label</key><string>{}</string>\n<key>ProgramArguments</key><array><string>{}</string><string>--no-telemetry</string><string>client</string><string>run</string></array>\n<key>EnvironmentVariables</key><dict><key>XDG_CONFIG_HOME</key><string>{}</string><key>HOME</key><string>{}</string></dict>\n<key>RunAtLoad</key><true/>\n<key>KeepAlive</key><dict><key>SuccessfulExit</key><false/></dict>\n<key>ThrottleInterval</key><integer>10</integer>\n<key>ProcessType</key><string>Background</string>\n<key>StandardOutPath</key><string>/dev/null</string>\n<key>StandardErrorPath</key><string>/dev/null</string>\n</dict></plist>\n",
+        "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n<plist version=\"1.0\"><dict>\n<key>Label</key><string>{}</string>\n<key>ProgramArguments</key><array><string>{}</string><string>--no-telemetry</string><string>client</string><string>run</string></array>\n<key>EnvironmentVariables</key><dict>{}</dict>\n<key>RunAtLoad</key><true/>\n<key>KeepAlive</key><dict><key>SuccessfulExit</key><false/></dict>\n<key>ThrottleInterval</key><integer>10</integer>\n<key>ProcessType</key><string>Background</string>\n<key>StandardOutPath</key><string>/dev/null</string>\n<key>StandardErrorPath</key><string>/dev/null</string>\n</dict></plist>\n",
         xml(&saved.label),
         xml(&saved.executable.display().to_string()),
-        xml(&paths.config.display().to_string()),
-        xml(&paths.home.display().to_string())
+        plist_env_entries(paths, &saved.env),
     )
 }
 
-#[cfg(any(target_os = "macos", test))]
-fn handoff_plist_xml(paths: &Paths, executable: &Path) -> String {
+#[cfg(any(target_os = "macos", target_os = "linux", test))]
+fn handoff_service_file(
+    paths: &Paths,
+    executable: &Path,
+    env: &BTreeMap<String, String>,
+) -> String {
+    if is_systemd_label(&paths.handoff_label) {
+        return format!(
+            "[Unit]\nDescription=AgentSCM client resident update handoff\n\n[Service]\nType=oneshot\nExecStart=\"{}\" --no-telemetry client service start --handoff\n{}StandardOutput=null\nStandardError=null\n",
+            systemd_escape(&executable.display().to_string()),
+            systemd_env_lines(paths, env),
+        );
+    }
     format!(
-        "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n<plist version=\"1.0\"><dict>\n<key>Label</key><string>{}</string>\n<key>ProgramArguments</key><array><string>{}</string><string>--no-telemetry</string><string>client</string><string>service</string><string>start</string><string>--handoff</string></array>\n<key>EnvironmentVariables</key><dict><key>XDG_CONFIG_HOME</key><string>{}</string><key>HOME</key><string>{}</string></dict>\n<key>RunAtLoad</key><true/>\n<key>KeepAlive</key><false/>\n<key>ProcessType</key><string>Background</string>\n<key>StandardOutPath</key><string>/dev/null</string>\n<key>StandardErrorPath</key><string>/dev/null</string>\n</dict></plist>\n",
+        "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n<plist version=\"1.0\"><dict>\n<key>Label</key><string>{}</string>\n<key>ProgramArguments</key><array><string>{}</string><string>--no-telemetry</string><string>client</string><string>service</string><string>start</string><string>--handoff</string></array>\n<key>EnvironmentVariables</key><dict>{}</dict>\n<key>RunAtLoad</key><true/>\n<key>KeepAlive</key><false/>\n<key>ProcessType</key><string>Background</string>\n<key>StandardOutPath</key><string>/dev/null</string>\n<key>StandardErrorPath</key><string>/dev/null</string>\n</dict></plist>\n",
         xml(&paths.handoff_label),
         xml(&executable.display().to_string()),
-        xml(&paths.config.display().to_string()),
-        xml(&paths.home.display().to_string())
+        plist_env_entries(paths, env),
     )
 }
 
@@ -490,13 +638,57 @@ fn cleanup_handoff_agent_with(
         let _ = private_file(&paths.handoff_plist, false)?
             .ok_or_else(|| invalid("resident handoff plist is missing"))?;
     }
+    let expected_path = paths.handoff_plist.to_string_lossy();
+    if is_systemd_label(&paths.handoff_label) {
+        let output = run_manager(&[
+            "--user",
+            "show",
+            "--property=LoadState,ActiveState,FragmentPath",
+            &paths.handoff_label,
+        ])?;
+        if output.timed_out
+            || output.truncated
+            || output.incomplete
+            || !output.stdout_valid_utf8
+            || !output.success
+        {
+            return Err(invalid(
+                "resident handoff service status is incomplete; no service was altered",
+            ));
+        }
+        let prop = |key: &str| {
+            output
+                .stdout
+                .lines()
+                .find_map(|line| line.trim().strip_prefix(key))
+        };
+        let active = prop("LoadState=") != Some("not-found")
+            && matches!(
+                prop("ActiveState="),
+                Some("active" | "activating" | "reloading")
+            );
+        if active {
+            if prop("FragmentPath=") != Some(expected_path.as_ref()) {
+                return Err(invalid(
+                    "loaded handoff service identity differs; refusing to unload",
+                ));
+            }
+            let _ = run_manager(&["--user", "stop", &paths.handoff_label])?;
+        }
+        if paths.handoff_plist.symlink_metadata().is_ok() {
+            let _ = private_file(&paths.handoff_plist, false)?
+                .ok_or_else(|| invalid("resident handoff plist is missing"))?;
+            remove_file_if_present(&paths.handoff_plist)?;
+            let _ = run_manager(&["--user", "daemon-reload"]);
+        }
+        return Ok(());
+    }
     let output = run_manager(&["print", &target(&paths.handoff_label)?])?;
     if output.timed_out || output.truncated || output.incomplete || !output.stdout_valid_utf8 {
         return Err(invalid(
             "resident handoff service status is incomplete; no service was altered",
         ));
     }
-    let expected_path = paths.handoff_plist.to_string_lossy();
     if output.success {
         let loaded_path = output
             .stdout
@@ -526,15 +718,19 @@ fn cleanup_handoff_agent_with(
     Ok(())
 }
 
-/// Schedule a detached one-shot LaunchAgent to run `<new_executable> client service start --handoff`.
+/// Schedule a detached one-shot service (LaunchAgent on macOS, systemd user unit on Linux) to run
+/// `<new_executable> client service start --handoff`.
 /// Only schedules when an installed, desired-running resident receipt is present and no handoff is pending.
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 pub(crate) fn schedule_self_handoff(new_executable: &Path, expected_sha256: &str) -> Result<bool> {
+    if !managed_startup_supported() {
+        return Ok(false);
+    }
     let paths = Paths::new()?;
     schedule_self_handoff_in(&paths, new_executable, expected_sha256, &manager)
 }
 
-#[cfg(not(target_os = "macos"))]
+#[cfg(not(any(target_os = "macos", target_os = "linux")))]
 pub(crate) fn schedule_self_handoff(
     _new_executable: &Path,
     _expected_sha256: &str,
@@ -542,7 +738,7 @@ pub(crate) fn schedule_self_handoff(
     Ok(false)
 }
 
-#[cfg(any(target_os = "macos", all(test, unix)))]
+#[cfg(any(target_os = "macos", target_os = "linux", all(test, unix)))]
 fn schedule_self_handoff_in(
     paths: &Paths,
     new_executable: &Path,
@@ -575,10 +771,13 @@ fn schedule_self_handoff_in(
         paths
             .handoff_plist
             .parent()
-            .ok_or_else(|| invalid("LaunchAgents parent missing"))?,
+            .ok_or_else(|| invalid("resident service parent missing"))?,
         false,
     )?;
-    crate::hub_cli::write_private(&paths.handoff_plist, &handoff_plist_xml(paths, &candidate))?;
+    crate::hub_cli::write_private(
+        &paths.handoff_plist,
+        &handoff_service_file(paths, &candidate, &saved.env),
+    )?;
     start_loaded_with(&paths.handoff_label, &paths.handoff_plist, run_manager)?;
     crate::client_update::record_result_locked(&paths.config, "handoff_scheduled", None);
     Ok(true)
@@ -613,8 +812,37 @@ pub(crate) fn is_resident_running() -> bool {
         .is_some()
 }
 
+fn managed_startup_supported() -> bool {
+    #[cfg(target_os = "macos")]
+    {
+        true
+    }
+    #[cfg(target_os = "linux")]
+    {
+        systemd_user_available()
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    {
+        false
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn systemd_user_available() -> bool {
+    crate::quickstart::process::run(
+        Command::new("systemctl").args(["--user", "show-environment"]),
+        Duration::from_secs(2),
+    )
+    .is_ok_and(|out| out.success && !out.timed_out)
+}
+
 fn manager(args: &[&str]) -> Result<crate::quickstart::process::Output> {
-    crate::quickstart::process::run(Command::new("launchctl").args(args), CONTROL_WAIT)
+    let program = if args.first() == Some(&"--user") {
+        "systemctl"
+    } else {
+        "launchctl"
+    };
+    crate::quickstart::process::run(Command::new(program).args(args), CONTROL_WAIT)
         .map_err(|_| invalid("resident service manager could not be run"))
 }
 
@@ -628,7 +856,7 @@ fn target(label: &str) -> Result<String> {
     {
         let _ = label;
         Err(invalid(
-            "managed resident startup is supported only on macOS",
+            "managed resident startup is supported on macOS and Linux",
         ))
     }
 }
@@ -637,12 +865,79 @@ fn loaded(label: &str, plist_path: &Path, allowed: &[&Receipt]) -> Result<bool> 
     loaded_with(label, plist_path, allowed, &manager)
 }
 
+fn systemd_exec_matches(exec_start: Option<&str>, executable: &Path) -> bool {
+    let Some(raw) = exec_start else {
+        return false;
+    };
+    let display = executable.display().to_string();
+    raw.contains(&format!("path={display} "))
+        || raw.contains(&format!("path={display};"))
+        || raw == display
+}
+
+fn systemd_unit_state(
+    label: &str,
+    plist_path: &Path,
+    allowed: &[&Receipt],
+    run_manager: &dyn Fn(&[&str]) -> Result<crate::quickstart::process::Output>,
+) -> Result<(bool, bool)> {
+    let output = run_manager(&[
+        "--user",
+        "show",
+        "--property=LoadState,ActiveState,UnitFileState,FragmentPath,ExecStart",
+        label,
+    ])?;
+    if output.timed_out
+        || output.truncated
+        || output.incomplete
+        || !output.stdout_valid_utf8
+        || !output.success
+    {
+        return Err(invalid(
+            "resident service manager status is incomplete; no service was altered",
+        ));
+    }
+    let prop = |key: &str| {
+        output
+            .stdout
+            .lines()
+            .find_map(|line| line.trim().strip_prefix(key))
+    };
+    if prop("LoadState=") == Some("not-found") {
+        return Ok((false, false));
+    }
+    let active = matches!(
+        prop("ActiveState="),
+        Some("active" | "activating" | "reloading")
+    );
+    let enabled = prop("UnitFileState=") == Some("enabled");
+    if !active && !enabled {
+        return Ok((false, false));
+    }
+    if prop("FragmentPath=") != Some(plist_path.to_string_lossy().as_ref())
+        || !allowed.iter().any(|saved| {
+            saved.label == label
+                && saved.plist == plist_path
+                && systemd_exec_matches(prop("ExecStart="), &saved.executable)
+        })
+    {
+        return Err(invalid(
+            "loaded resident identity differs from its receipt; no process was stopped",
+        ));
+    }
+    Ok((active, enabled))
+}
+
 fn loaded_with(
     label: &str,
     plist_path: &Path,
     allowed: &[&Receipt],
     run_manager: &dyn Fn(&[&str]) -> Result<crate::quickstart::process::Output>,
 ) -> Result<bool> {
+    if is_systemd_label(label) {
+        let (active, _enabled) = systemd_unit_state(label, plist_path, allowed, run_manager)?;
+        return Ok(active);
+    }
     let output = run_manager(&["print", &target(label)?])?;
     if output.timed_out || output.truncated || output.incomplete || !output.stdout_valid_utf8 {
         return Err(invalid(
@@ -700,6 +995,21 @@ fn stop_loaded_with(
     allowed: &[&Receipt],
     run_manager: &dyn Fn(&[&str]) -> Result<crate::quickstart::process::Output>,
 ) -> Result<()> {
+    if is_systemd_label(label) {
+        let (active, enabled) = systemd_unit_state(label, plist_path, allowed, run_manager)?;
+        if active || enabled {
+            let _ = run_manager(&["--user", "disable", "--now", label])?;
+            let _ = run_manager(&["--user", "reset-failed", label]);
+            let (still_active, still_enabled) =
+                systemd_unit_state(label, plist_path, allowed, run_manager)?;
+            if still_active || still_enabled {
+                return Err(invalid(
+                    "resident did not stop; recovery receipt was retained",
+                ));
+            }
+        }
+        return Ok(());
+    }
     if loaded_with(label, plist_path, allowed, run_manager)? {
         let _ = run_manager(&["bootout", &target(label)?])?;
         if loaded_with(label, plist_path, allowed, run_manager)? {
@@ -720,6 +1030,25 @@ fn start_loaded_with(
     plist_path: &Path,
     run_manager: &dyn Fn(&[&str]) -> Result<crate::quickstart::process::Output>,
 ) -> Result<()> {
+    if is_systemd_label(label) {
+        if !run_manager(&["--user", "daemon-reload"])?.success {
+            return Err(invalid(
+                "resident service reload failed; recovery receipt was retained",
+            ));
+        }
+        let is_handoff = label.starts_with("agentscm-client-update-");
+        let started = if is_handoff {
+            run_manager(&["--user", "start", "--no-block", label])?
+        } else {
+            run_manager(&["--user", "enable", "--now", label])?
+        };
+        if !started.success {
+            return Err(invalid(
+                "resident startup failed; recovery receipt was retained",
+            ));
+        }
+        return Ok(());
+    }
     let domain = target(label)?
         .rsplit_once('/')
         .ok_or_else(|| invalid("bad resident service target"))?
@@ -902,7 +1231,7 @@ async fn recover(paths: &Paths) -> Result<()> {
 
 /// Called under quickstart's existing installer lease. Unsupported hosts keep foreground coverage.
 pub(crate) async fn setup(program: &Path) -> Result<SetupOutcome> {
-    if !cfg!(target_os = "macos") {
+    if !managed_startup_supported() {
         return Ok(SetupOutcome {
             managed_startup_supported: false,
             changed: false,
@@ -1074,12 +1403,14 @@ async fn setup_inner(
         })?;
     let executable = versioned.canonicalize()?;
     let executable_sha256 = executable_hash(&executable)?;
+    let env = captured_proxy_env();
     let desired_running =
         desired.unwrap_or_else(|| previous.as_ref().is_none_or(|saved| saved.desired_running));
     if let Some(previous) = &previous
         && paths.matches_current(&previous.label, &previous.plist)
         && previous.executable == executable
         && previous.executable_sha256 == executable_sha256
+        && previous.env == env
         && previous.installed
         && previous.desired_running == desired_running
         && (was_loaded || !desired_running)
@@ -1106,6 +1437,7 @@ async fn setup_inner(
         label: paths.label.clone(),
         installed: true,
         desired_running,
+        env,
     };
     candidate.plist_sha256 = sha_hex(plist(&paths, &candidate).as_bytes());
     apply_handoff(&paths, previous.as_ref(), &candidate, was_loaded).await?;
@@ -1293,7 +1625,7 @@ pub(crate) fn status() -> Result<Status> {
         crate::client_session::stale_mcp_proxies(&paths.home, &paths.config, installed)
     });
     Ok(Status {
-        managed_startup_supported: cfg!(target_os = "macos"),
+        managed_startup_supported: managed_startup_supported(),
         configured: saved.as_ref().is_some_and(|saved| saved.installed),
         desired_running: saved.as_ref().map(|saved| saved.desired_running),
         running: running.is_some(),
@@ -1348,9 +1680,9 @@ pub(crate) async fn run(command: ServiceCommand) -> Result<()> {
         }
         _ => {}
     }
-    if !cfg!(target_os = "macos") {
+    if !managed_startup_supported() {
         return Err(invalid(
-            "managed resident startup is supported only on macOS; on Unix run `agentscm client run` in the foreground",
+            "managed resident startup is supported on macOS (launchd) and Linux (systemd --user); on Unix run `agentscm client run` in the foreground",
         ));
     }
     let _installer = if matches!(command, ServiceCommand::Start { handoff: true }) {
@@ -1418,6 +1750,7 @@ pub(crate) async fn run(command: ServiceCommand) -> Result<()> {
                         label: paths.label.clone(),
                         installed: true,
                         desired_running: false,
+                        env: saved.env.clone(),
                     };
                     candidate.plist_sha256 = sha_hex(plist(&paths, &candidate).as_bytes());
                     apply_handoff(&paths, Some(&saved), &candidate, false).await?;
@@ -1439,7 +1772,7 @@ pub(crate) async fn run(command: ServiceCommand) -> Result<()> {
 
 /// Caller holds quickstart's lease; retain the stopped preference and all journal/data records.
 pub(crate) async fn uninstall() -> Result<()> {
-    if !cfg!(target_os = "macos") {
+    if !managed_startup_supported() {
         if let Ok(config) = crate::hub_cli::config_dir() {
             crate::client_update::clear_managed_versions_locked(&config)?;
         }
@@ -1650,6 +1983,7 @@ mod tests {
                 label: active_label,
                 installed: true,
                 desired_running,
+                env: BTreeMap::new(),
             };
             saved.plist_sha256 = sha_hex(plist(&paths, &saved).as_bytes());
             crate::hub_cli::write_private(&active_plist, &plist(&paths, &saved)).unwrap();
@@ -1743,24 +2077,40 @@ mod tests {
     fn paths_new_uses_dev_agentscm_prefix_and_recognizes_legacy_prefix() {
         crate::client_config::in_isolated_config_home(|_| {
             let paths = Paths::new().unwrap();
-            assert!(paths.label.starts_with("dev.agentscm.client."));
-            assert!(
-                paths
-                    .legacy_label
-                    .starts_with("com.counterbranch.agentscm.client.")
-            );
-            assert_eq!(
-                paths.label.strip_prefix("dev.agentscm.client."),
-                paths
-                    .legacy_label
-                    .strip_prefix("com.counterbranch.agentscm.client.")
-            );
-            assert!(paths.plist.ends_with(format!("{}.plist", paths.label)));
-            assert!(
-                paths
-                    .legacy_plist
-                    .ends_with(format!("{}.plist", paths.legacy_label))
-            );
+            #[cfg(target_os = "linux")]
+            {
+                assert!(paths.label.starts_with(SYSTEMD_LABEL_PREFIX));
+                assert!(paths.label.ends_with(".service"));
+                assert!(paths.legacy_label.starts_with(SYSTEMD_LEGACY_PREFIX));
+                assert!(paths.legacy_label.ends_with(".service"));
+                assert_eq!(
+                    paths.label.strip_prefix(SYSTEMD_LABEL_PREFIX),
+                    paths.legacy_label.strip_prefix(SYSTEMD_LEGACY_PREFIX)
+                );
+                assert!(paths.plist.ends_with(&paths.label));
+                assert!(paths.legacy_plist.ends_with(&paths.legacy_label));
+            }
+            #[cfg(not(target_os = "linux"))]
+            {
+                assert!(paths.label.starts_with("dev.agentscm.client."));
+                assert!(
+                    paths
+                        .legacy_label
+                        .starts_with("com.counterbranch.agentscm.client.")
+                );
+                assert_eq!(
+                    paths.label.strip_prefix("dev.agentscm.client."),
+                    paths
+                        .legacy_label
+                        .strip_prefix("com.counterbranch.agentscm.client.")
+                );
+                assert!(paths.plist.ends_with(format!("{}.plist", paths.label)));
+                assert!(
+                    paths
+                        .legacy_plist
+                        .ends_with(format!("{}.plist", paths.legacy_label))
+                );
+            }
         });
     }
 
@@ -1884,6 +2234,7 @@ mod tests {
                 label: paths.label.clone(),
                 installed: true,
                 desired_running: false,
+                env: BTreeMap::new(),
             };
             saved.plist_sha256 = sha_hex(plist(&paths, &saved).as_bytes());
             write(&paths.receipt(), &saved).unwrap();
@@ -1897,7 +2248,7 @@ mod tests {
     #[test]
     fn handoff_plist_xml_uses_run_at_load_without_keep_alive() {
         let fixture = Fixture::new(true);
-        let body = handoff_plist_xml(&fixture.paths, &fixture.executable);
+        let body = handoff_service_file(&fixture.paths, &fixture.executable, &BTreeMap::new());
         assert!(body.contains(&format!(
             "<key>Label</key><string>{}</string>",
             xml(&fixture.paths.handoff_label)

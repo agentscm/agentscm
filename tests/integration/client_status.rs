@@ -39,6 +39,8 @@ fn run(config: &Path, root: Option<&Path>, check: bool) -> std::process::Output 
     command.args(["client", "status", "--json"]);
     if check {
         command.arg("--check");
+    } else {
+        command.arg("--offline");
     }
     if let Some(root) = root {
         command.arg("--root").arg(root);
@@ -789,4 +791,65 @@ fn service_status_reports_live_stale_mcp_proxies_hermetically() {
 
     let cleared = service_status();
     assert_eq!(cleared["stale_mcp_proxies"], serde_json::json!([]));
+}
+
+#[test]
+fn default_status_runs_online_hub_check_unless_offline_is_passed() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = repo(temp.path(), "default-online");
+    let token = temp.path().join("token-file");
+    std::fs::write(&token, "synthetic-token\n").unwrap();
+    std::fs::set_permissions(&token, std::fs::Permissions::from_mode(0o600)).unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    drop(listener);
+    save(
+        temp.path(),
+        serde_json::json!([{
+            "root": root,
+            "origin_host": "github.com",
+            "hub": format!("http://{addr}"),
+            "repo": "acme/default-online",
+            "token_file": token,
+            "agents": ["codex"]
+        }]),
+    );
+
+    // Default (no --check, no --offline) performs the online Hub check and reports unreachable.
+    let default_out = Command::new(env!("CARGO_BIN_EXE_agentscm"))
+        .args(["client", "status", "--json", "--root"])
+        .arg(&root)
+        .env_clear()
+        .env("XDG_CONFIG_HOME", temp.path())
+        .env("HOME", temp.path())
+        .env("PATH", std::env::var_os("PATH").unwrap_or_default())
+        .output()
+        .unwrap();
+    assert!(
+        default_out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&default_out.stderr)
+    );
+    let default_json: serde_json::Value = serde_json::from_slice(&default_out.stdout).unwrap();
+    assert_eq!(
+        default_json["connections"][0]["hub_check"]["state"], "unavailable",
+        "default client status must run online Hub check: {default_json}"
+    );
+    assert_eq!(
+        default_json["connections"][0]["health"]["state"],
+        "unreachable"
+    );
+
+    // Explicit --offline skips the Hub check.
+    let offline_out = run(temp.path(), Some(&root), false);
+    assert!(offline_out.status.success());
+    let offline_json: serde_json::Value = serde_json::from_slice(&offline_out.stdout).unwrap();
+    assert_eq!(
+        offline_json["connections"][0]["hub_check"]["state"],
+        "skipped"
+    );
+    assert_eq!(
+        offline_json["connections"][0]["health"]["state"],
+        "configured"
+    );
 }

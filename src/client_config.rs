@@ -660,16 +660,25 @@ pub(crate) fn connection_for_checkout<'a>(
         return Some((connection, checkout));
     }
     let main = main_checkout(&checkout);
-    if main == checkout {
+    if main != checkout {
+        let common = common_dir(&checkout)?;
+        return connections
+            .iter()
+            .find(|connection| {
+                connection.root == main
+                    && common_dir(&connection.root).as_deref() == Some(common.as_path())
+            })
+            .map(|connection| (connection, checkout));
+    }
+    let (own, common) = git_dirs(&checkout)?;
+    if own == common || !is_bare_common_dir(&common) {
         return None;
     }
-    let common = common_dir(&checkout)?;
+    // Verified linked worktree of a bare repository (common_dir is not `<main>/.git`): inherit a
+    // connection registered on any sibling worktree sharing the exact same canonical common dir.
     connections
         .iter()
-        .find(|connection| {
-            connection.root == main
-                && common_dir(&connection.root).as_deref() == Some(common.as_path())
-        })
+        .find(|connection| common_dir(&connection.root).as_deref() == Some(common.as_path()))
         .map(|connection| (connection, checkout))
 }
 
@@ -690,12 +699,18 @@ pub fn credentials_for_checkout(dir: &Path) -> Result<(String, String, String)> 
 
 /// The main worktree of the checkout at `root`: its own root unless it is a verified linked
 /// worktree of a non-bare repository, whose shared Git directory is `<main>/.git`.
+/// For bare-repository worktrees, returns `root` so callers like `auto_connect` and `is_current`
+/// always receive a valid Git working tree.
 pub(crate) fn main_checkout(root: &Path) -> PathBuf {
     common_dir(root)
         .filter(|common| common.file_name().is_some_and(|name| name == ".git"))
         .and_then(|common| common.parent().map(Path::to_owned))
         .filter(|main| repo_root(main).as_deref() == Some(main.as_path()))
         .unwrap_or_else(|| root.to_owned())
+}
+
+fn is_bare_common_dir(common: &Path) -> bool {
+    common.join("HEAD").is_file() && common.join("worktrees").is_dir()
 }
 
 /// The Git directory every worktree of the checkout at `root` shares. A linked worktree's `.git`
@@ -1362,3 +1377,7 @@ mod tests {
         assert!(connection_for_checkout(&[stale], &third).is_some());
     }
 }
+
+#[cfg(test)]
+#[path = "client_config_bare_worktree_test.rs"]
+mod bare_worktree_test;

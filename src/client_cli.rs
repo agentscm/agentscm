@@ -16,7 +16,7 @@ use crate::client_config::{
 };
 use crate::hub_cli::{HubAuth, Provider, call, has_session, load_session, map_hub_error, sign_in};
 
-mod computer;
+pub(crate) mod computer;
 use crate::intent_cli::valid_repo;
 use crate::prompt::Ui;
 pub(crate) use computer::{
@@ -221,9 +221,12 @@ pub struct StatusArgs {
     /// Exact configured checkout selected from any existing path inside it.
     #[arg(long)]
     root: Option<PathBuf>,
-    /// Perform bounded authenticated Hub checks; omitted means local state only.
-    #[arg(long)]
+    /// Perform bounded authenticated Hub checks (default; kept for compatibility).
+    #[arg(long, conflicts_with = "offline")]
     check: bool,
+    /// Skip online Hub reachability and authentication checks; inspect local state only.
+    #[arg(long)]
+    offline: bool,
     /// Print the stable versioned JSON contract.
     #[arg(long)]
     json: bool,
@@ -386,7 +389,8 @@ async fn status(args: StatusArgs) -> Result<()> {
         .as_deref()
         .map(|root| connected_root(Some(root)))
         .transpose()?;
-    let snapshot = crate::client_status::snapshot_for(args.check, root.as_deref()).await?;
+    let _ = args.check;
+    let snapshot = crate::client_status::snapshot_for(!args.offline, root.as_deref()).await?;
     let resident = match crate::client_service::status() {
         Ok(status) => serde_json::to_value(status)?,
         Err(_) => {
@@ -1799,6 +1803,11 @@ async fn connect_inner(
         }
         return Err(error);
     }
+    computer::clear_not_connected_marker(
+        &connection.hub,
+        &connection.origin_host,
+        &connection.repo,
+    );
     if !quiet {
         report_connection(setup.as_ref(), &connection, &verified);
     }

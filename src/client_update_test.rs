@@ -1215,7 +1215,10 @@ fn refresh_integrations_tracks_codex_hooks_digest_preserves_across_versions_and_
         assert!(ran);
 
         let state = load_state(config).unwrap();
-        assert_eq!(state.refreshed_version.as_deref(), Some("0.15.0"));
+        assert_eq!(
+            state.refreshed_version, None,
+            "refreshed_version must not advance while any detected agent refresh failed"
+        );
         assert_eq!(
             state.codex_hooks_sha256.as_deref(),
             Some(sha_hex(hooks_v2).as_str())
@@ -1233,16 +1236,21 @@ fn refresh_integrations_tracks_codex_hooks_digest_preserves_across_versions_and_
                 && item.action.contains("/hooks")
         }));
 
-        // Version 0.15.1: Claude succeeds and Codex hooks.json stays unchanged ->
-        // stale refresh_failed is cleared, unacknowledged codex_hooks_changed is preserved!
-        let ran_next =
-            refresh_integrations_with(home, config, &link, "0.15.1", |_, _| Ok(())).unwrap();
-        assert!(ran_next);
+        // Retrying the SAME version 0.15.0 runs again because refreshed_version was not advanced;
+        // once all agents succeed, refreshed_version advances to 0.15.0, stale refresh_failed is
+        // cleared, and unacknowledged codex_hooks_changed is preserved!
+        let ran_retry =
+            refresh_integrations_with(home, config, &link, "0.15.0", |_, _| Ok(())).unwrap();
+        assert!(ran_retry);
         let next_state = load_state(config).unwrap();
-        assert_eq!(next_state.refreshed_version.as_deref(), Some("0.15.1"));
+        assert_eq!(next_state.refreshed_version.as_deref(), Some("0.15.0"));
         assert_eq!(next_state.manual_attention.len(), 1);
         assert_eq!(next_state.manual_attention[0].agent, "codex");
         assert_eq!(next_state.manual_attention[0].kind, "codex_hooks_changed");
+        // Now that all agents succeeded on 0.15.0, a subsequent call for 0.15.0 is a no-op.
+        let ran_again =
+            refresh_integrations_with(home, config, &link, "0.15.0", |_, _| Ok(())).unwrap();
+        assert!(!ran_again);
 
         // Calling clear_codex_hooks_changed_if_verified removes codex_hooks_changed once observed_at >= recorded_at.
         let recorded = next_state.manual_attention[0].recorded_at.unwrap();

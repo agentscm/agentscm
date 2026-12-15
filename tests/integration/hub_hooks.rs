@@ -216,7 +216,13 @@ fn claude_startup_warns_about_an_older_plugin_without_a_hub_connection() {
     };
     let setup = "agentscm client setup --agent claude";
     let baseline = hook("SessionStart", &["--client-connection"]);
-    assert!(baseline.get("systemMessage").is_none(), "{baseline}");
+    assert!(
+        baseline
+            .get("systemMessage")
+            .and_then(Value::as_str)
+            .is_none_or(|msg| !msg.contains(setup)),
+        "{baseline}"
+    );
     fs::write(&registry, &old).unwrap();
     let output = hook("SessionStart", &["--client-connection"]);
     let context = output["hookSpecificOutput"]["additionalContext"]
@@ -350,7 +356,11 @@ fn claude_startup_suppresses_stale_plugin_warning_after_auto_refresh_and_reports
     }));
     let refreshed_output = run_session_start();
     assert!(
-        refreshed_output.get("systemMessage").is_none(),
+        refreshed_output
+            .get("systemMessage")
+            .and_then(Value::as_str)
+            .is_none_or(|msg| !msg.contains("agentscm client setup --agent claude")
+                && !msg.contains("refresh")),
         "{refreshed_output}"
     );
 

@@ -186,7 +186,7 @@ impl Health {
     /// One line for a person: the state and, when there is one, what to do about it.
     pub(crate) fn summary(&self) -> String {
         match self {
-            Self::Configured => "configured; not checked with the Hub, so live coordination is not shown (pass --check)".into(),
+            Self::Configured => "configured; offline mode skipped the Hub check, so live coordination is not shown (omit --offline to verify)".into(),
             Self::NoUsableToken => "the saved token cannot be read; run client setup again".into(),
             Self::Authenticated => "authenticated; the Hub accepted the token".into(),
             Self::RenewalPending => "authenticated; the token is due for renewal, which the next hook call starts".into(),

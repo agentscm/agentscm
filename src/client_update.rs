@@ -15,7 +15,10 @@ pub(crate) const RELEASE_PUBLIC_KEY_HEX: &str =
 const SCHEMA: u8 = 1;
 const STATE_LIMIT_BYTES: u64 = 32 * 1024;
 const LAST_ERROR_CHARS: usize = 256;
-#[cfg_attr(not(any(target_os = "macos", test)), allow(dead_code))]
+#[cfg_attr(
+    not(any(target_os = "macos", target_os = "linux", test)),
+    allow(dead_code)
+)]
 pub(crate) const RESIDENT_CHECK_INTERVAL_SECS: i64 = 6 * 60 * 60;
 pub(crate) const CLI_CHECK_INTERVAL_SECS: i64 = 24 * 60 * 60;
 
@@ -347,6 +350,7 @@ pub(crate) fn refresh_integrations_with(
         .manual_attention
         .retain(|item| has_codex && item.agent == "codex" && item.kind == "codex_hooks_changed");
     let now = agentscm::hub::store::unix_now();
+    let mut all_succeeded = true;
     for agent in agents {
         let before_hooks = if agent == Agent::Codex {
             let before = state
@@ -387,6 +391,7 @@ pub(crate) fn refresh_integrations_with(
                 }
             }
             Err(err) => {
+                all_succeeded = false;
                 state.manual_attention.push(ManualAttention {
                     agent: agent.name().to_owned(),
                     kind: "refresh_failed".into(),
@@ -401,7 +406,9 @@ pub(crate) fn refresh_integrations_with(
             }
         }
     }
-    state.refreshed_version = Some(current_version.to_owned());
+    if all_succeeded {
+        state.refreshed_version = Some(current_version.to_owned());
+    }
     save_state(config, &state)?;
     Ok(true)
 }
@@ -560,7 +567,8 @@ pub(crate) fn maybe_spawn_background_maintenance() {
     };
     let now = agentscm::hub::store::unix_now();
     let env_off = env_disabled();
-    let resident_active = cfg!(target_os = "macos") && crate::client_service::is_resident_running();
+    let resident_active = cfg!(any(target_os = "macos", target_os = "linux"))
+        && crate::client_service::is_resident_running();
     let (spawn_exe, flag) = match plan_background_maintenance(
         &home,
         &config,
@@ -1825,7 +1833,7 @@ pub(crate) fn try_prune_when_settled() -> bool {
     }
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 pub(crate) async fn maybe_check_and_update() {
     if env_disabled() {
         return;
@@ -1872,7 +1880,7 @@ pub(crate) async fn maybe_check_and_update() {
     }
 }
 
-#[cfg(not(target_os = "macos"))]
+#[cfg(not(any(target_os = "macos", target_os = "linux")))]
 pub(crate) async fn maybe_check_and_update() {}
 
 fn update_summary(
@@ -2054,7 +2062,7 @@ pub(crate) async fn run_update(force: bool) -> Result<serde_json::Value> {
             #[cfg(not(unix))]
             let refreshed = false;
 
-            #[cfg(target_os = "macos")]
+            #[cfg(any(target_os = "macos", target_os = "linux"))]
             let handoff = if crate::client_service::is_resident_running()
                 && let Ok(svc_status) = crate::client_service::status()
                 && svc_status.running
@@ -2102,7 +2110,7 @@ pub(crate) async fn run_update(force: bool) -> Result<serde_json::Value> {
             } else {
                 false
             };
-            #[cfg(not(target_os = "macos"))]
+            #[cfg(not(any(target_os = "macos", target_os = "linux")))]
             let handoff = false;
 
             Ok(update_summary(
@@ -2139,8 +2147,8 @@ pub(crate) async fn run_cli(args: UpdateArgs) -> Result<()> {
         return Ok(());
     }
     if args.complete_swap {
-        let resident_active =
-            cfg!(target_os = "macos") && crate::client_service::is_resident_running();
+        let resident_active = cfg!(any(target_os = "macos", target_os = "linux"))
+            && crate::client_service::is_resident_running();
         if !env_disabled() && !resident_active {
             if let (Some(home), Ok(config)) = (home_dir(), crate::hub_cli::config_dir())
                 && matches!(complete_pending_locked_swap_in(&home, &config), Ok(true))
@@ -2160,8 +2168,8 @@ pub(crate) async fn run_cli(args: UpdateArgs) -> Result<()> {
         {
             let _ = tokio::task::spawn_blocking(refresh_integrations).await;
         }
-        let resident_active =
-            cfg!(target_os = "macos") && crate::client_service::is_resident_running();
+        let resident_active = cfg!(any(target_os = "macos", target_os = "linux"))
+            && crate::client_service::is_resident_running();
         if !env_disabled() && !resident_active {
             if let (Some(home), Ok(config)) = (home_dir(), crate::hub_cli::config_dir())
                 && matches!(complete_pending_locked_swap_in(&home, &config), Ok(true))

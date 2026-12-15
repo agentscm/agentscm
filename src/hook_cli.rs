@@ -444,15 +444,15 @@ async fn hook(
     if matches!(agent, "claude" | "cursor") && std::env::var_os("GROK_HOOK_EVENT").is_some() {
         return json!({});
     }
+    let table = table(agent);
     let started = Instant::now();
     let read = tokio::time::timeout(LIMIT, tokio::task::spawn_blocking(read_stdin)).await;
     let Ok(Ok(Some(body))) = read else {
-        return unknown_output(agent, &Value::Null, "payload unreadable");
+        return unreadable_payload_output(agent);
     };
     let mut payload: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
     let capture_payload = std::sync::Arc::new(payload.clone());
     // Recover start-only session identities before fencing an end, without an intervening await.
-    let table = table(agent);
     if let Some(table) = table {
         prepare_table_payload(table, &mut payload);
     }
@@ -460,8 +460,13 @@ async fn hook(
     // Known secret values load from the agent's checkout, not wherever the host started the hook.
     agentscm::known_secrets::set_root(&cwd_of(&payload));
     let decided = table.is_some_and(|table| {
+        let event = table_event(table, &payload);
         table.refusal == Refusal::DecisionRequired
-            && table_event(table, &payload) == Some(Event::PreTool)
+            && (event == Some(Event::PreTool)
+                || (event.is_none()
+                    && (!payload.is_object()
+                        || payload.get("tool_name").is_some()
+                        || payload.get("toolCall").is_some())))
     });
     let reply = answer(
         agent,
@@ -478,6 +483,17 @@ async fn hook(
     if decided { with_decision(reply) } else { reply }
 }
 
+/// Fail-open output when hook stdin timed out or could not be read. Agents whose tool hook must
+/// always emit a decision receive `{"decision": "allow"}` so an unreadable payload never fails closed.
+pub(crate) fn unreadable_payload_output(agent: &str) -> Value {
+    let reply = unknown_output(agent, &Value::Null, "payload unreadable");
+    if table(agent).is_some_and(|table| table.refusal == Refusal::DecisionRequired) {
+        with_decision(reply)
+    } else {
+        reply
+    }
+}
+
 /// An agent whose tool hook must always decide gets `allow` where AgentSCM refused nothing:
 /// the call goes on to the agent's next hook or its own permission policy.
 fn with_decision(mut reply: Value) -> Value {
@@ -488,20 +504,35 @@ fn with_decision(mut reply: Value) -> Value {
 }
 
 #[cfg(unix)]
-fn claude_plugin_warning_note(root: &Path, config: Option<&Path>) -> Option<String> {
+pub(crate) fn session_start_attention_note(
+    agent: &str,
+    root: &Path,
+    config: Option<&Path>,
+) -> Option<String> {
     if let Some(config) = config
         && let Ok(state) = crate::client_update::load_state(config)
         && let Some(attn) = state
             .manual_attention
             .iter()
-            .find(|item| item.agent == "claude")
+            .find(|item| item.agent.eq_ignore_ascii_case(agent))
     {
-        return Some(format!(
-            "AgentSCM: automatic Claude Code plugin refresh failed ({}). {}",
-            attn.summary, attn.action
-        ));
+        return Some(if attn.kind == "codex_hooks_changed" {
+            format!("AgentSCM: {} {}", attn.summary, attn.action)
+        } else if agent.eq_ignore_ascii_case("claude") {
+            format!(
+                "AgentSCM: automatic Claude Code plugin refresh failed ({}). {}",
+                attn.summary, attn.action
+            )
+        } else {
+            format!(
+                "AgentSCM: automatic {} integration refresh failed ({}). {}",
+                attn.agent, attn.summary, attn.action
+            )
+        });
     }
-    if crate::client_plugin::claude_plugin_is_older(root) == Some(true) {
+    if agent.eq_ignore_ascii_case("claude")
+        && crate::client_plugin::claude_plugin_is_older(root) == Some(true)
+    {
         Some("AgentSCM: the installed Claude Code plugin is older than this binary. Run `agentscm client setup --agent claude`, then restart Claude Code. This version also holds an agent to the steps of the workflow a repository adopted.".into())
     } else {
         None
@@ -600,14 +631,14 @@ async fn answer(
             CAPTURE_BUDGET
         };
     #[cfg(unix)]
-    let plugin_check =
-        (agent == "claude" && client_connection && session_start && !destination_args).then(|| {
-            let root = cwd_of(&payload);
-            let config = config_dir().ok();
-            tokio::task::spawn_blocking(move || {
-                claude_plugin_warning_note(&root, config.as_deref())
-            })
-        });
+    let attention_check = (client_connection && session_start && !destination_args).then(|| {
+        let root = cwd_of(&payload);
+        let config = config_dir().ok();
+        let agent = agent.to_owned();
+        tokio::task::spawn_blocking(move || {
+            session_start_attention_note(&agent, &root, config.as_deref())
+        })
+    });
     let host_session = host_session(agent, &payload, budget);
     #[cfg(unix)]
     let wants_capture = client_connection
@@ -739,17 +770,24 @@ async fn answer(
     #[cfg(unix)]
     let reply = {
         let mut reply = reply;
-        if let Some(check) = plugin_check
+        if let Some(check) = attention_check
             && let Ok(Ok(Some(note))) = tokio::time::timeout_at(budget.into(), check).await
-            && let Some(fields) = reply.as_object_mut()
         {
-            let message = match fields.get("systemMessage").and_then(Value::as_str) {
-                Some(existing) if !existing.is_empty() => format!("{note}\n\n{existing}"),
-                _ => note,
-            };
-            let fitted =
-                agentscm::hub::hook::fit_context(&message, agentscm::hub::hook::CONTEXT_LIMIT);
-            fields.insert("systemMessage".into(), json!(fitted));
+            if matches!(agent, "claude" | "codex" | "copilot" | "gemini") {
+                if let Some(fields) = reply.as_object_mut() {
+                    let message = match fields.get("systemMessage").and_then(Value::as_str) {
+                        Some(existing) if !existing.is_empty() => format!("{note}\n\n{existing}"),
+                        _ => note,
+                    };
+                    let fitted = agentscm::hub::hook::fit_context(
+                        &message,
+                        agentscm::hub::hook::CONTEXT_LIMIT,
+                    );
+                    fields.insert("systemMessage".into(), json!(fitted));
+                }
+            } else {
+                reply = within_context_limit(with_local_note(reply, agent, &payload, &note));
+            }
         }
         reply
     };
@@ -1445,6 +1483,7 @@ pub(crate) fn silent_hook_mode_for(agent: &str) -> bool {
 }
 
 pub(crate) fn silent_hook_mode_with_env(agent: &str, env_value: Option<&str>) -> bool {
+    let _ = agent;
     if let Some(raw) = env_value.map(str::trim).filter(|v| !v.is_empty()) {
         if raw.eq_ignore_ascii_case("silent")
             || raw == "1"
@@ -1464,11 +1503,6 @@ pub(crate) fn silent_hook_mode_with_env(agent: &str, env_value: Option<&str>) ->
         }
     }
     cfg!(unix)
-        && (agent.eq_ignore_ascii_case("claude")
-            || agent.eq_ignore_ascii_case("codex")
-            || agent.eq_ignore_ascii_case("copilot")
-            || agent.eq_ignore_ascii_case("droid")
-            || agent.eq_ignore_ascii_case("antigravity"))
 }
 
 fn is_silent_clean_observation(seen: &Value) -> bool {
@@ -4518,13 +4552,19 @@ fn unknown_failure(agent: &str, payload: &Value, failure: &HookFailure) -> Value
     if reason == NO_EDIT_CONNECTION {
         return fail_open(agent, payload, None);
     }
+    let has_visible_slot =
+        context_reply(agent, payload, reason) != context_reply_with(agent, payload, None);
     // An unplaced edit is about that one edit, so every one says so.
-    let note = is_session_start(agent, payload)
-        || reason == UNPLACED_EDIT
-        || match (session_of(payload), config_dir()) {
-            (Some(session), Ok(dir)) => first_note(&dir, agent, &failure.note_key(session)),
-            _ => true,
-        };
+    let note = if !has_visible_slot {
+        false
+    } else {
+        is_session_start(agent, payload)
+            || reason == UNPLACED_EDIT
+            || match (session_of(payload), config_dir()) {
+                (Some(session), Ok(dir)) => first_note(&dir, agent, &failure.note_key(session)),
+                _ => true,
+            }
+    };
     fail_open(agent, payload, note.then_some(reason))
 }
 
@@ -4536,16 +4576,30 @@ fn session_of(payload: &Value) -> Option<&str> {
         .find(|id| !id.is_empty())
 }
 
-/// Whether to print the note: true the first time this (agent, session) is seen. The marker is a
-/// file named by a hash, so no session id or agent text is written. Any filesystem error prints.
+/// How long a repeated hook failure note stays muted for the same `(agent, session, failure)`.
+pub(crate) const FAILURE_MUTE_WINDOW: Duration = Duration::from_secs(10 * 60);
+
+/// Whether to print the note: true the first time this `(agent, session)` is seen or once
+/// `FAILURE_MUTE_WINDOW` has elapsed since the last note. The marker is a file named by a hash,
+/// so no session id or agent text is written. Any filesystem error prints.
 fn first_note(config: &Path, agent: &str, session: &str) -> bool {
-    first_marker(config, &format!("{agent}\0{session}"))
+    first_note_within(config, agent, session, FAILURE_MUTE_WINDOW)
+}
+
+/// TTL-parameterized form of `first_note` for deterministic testing.
+pub(crate) fn first_note_within(config: &Path, agent: &str, session: &str, mute: Duration) -> bool {
+    let key = format!("{agent}\0{session}");
+    if marked_within(config, &key, mute) {
+        return false;
+    }
+    clear_mark(config, &key);
+    first_marker(config, &key)
 }
 
 /// True the first time `key` is seen, remembered as a marker file named by its hash.
 fn first_marker(config: &Path, key: &str) -> bool {
     use sha2::{Digest, Sha256};
-    const KEEP: Duration = Duration::from_secs(2 * 24 * 60 * 60);
+    const KEEP: Duration = Duration::from_secs(60 * 60);
     let hash = Sha256::digest(key);
     let dir = config.join("agentscm").join("hook-notes");
     let mut builder = std::fs::DirBuilder::new();
@@ -4591,17 +4645,20 @@ pub(crate) fn marked_within(config: &Path, key: &str, every: Duration) -> bool {
 
 /// Mark `key` now, replacing an older mark.
 pub(crate) fn mark(config: &Path, key: &str) {
-    let _ = std::fs::remove_file(marker_path(config, key));
+    clear_mark(config, key);
     first_marker(config, key);
+}
+
+/// Remove a previously recorded mark for `key`, if present.
+pub(crate) fn clear_mark(config: &Path, key: &str) {
+    let _ = std::fs::remove_file(marker_path(config, key));
 }
 
 /// The reply for an unreachable hub; `note` is the reason to show, or `None` for the silent form.
 fn fail_open(agent: &str, payload: &Value, note: Option<&str>) -> Value {
     match note {
-        Some(reason) => context_reply(
-            agent,
-            payload,
-            &(if reason == "hub unreachable"
+        Some(reason) => {
+            let message = (if reason == "hub unreachable"
                 || (reason.starts_with("hub ") && reason.contains(" unreachable"))
             {
                 let mut error = agentscm::hub::error_envelope::ErrorEnvelope::local(
@@ -4636,12 +4693,22 @@ fn fail_open(agent: &str, payload: &Value, note: Option<&str>) -> Value {
                 format!(
                     "AgentSCM: coordination unknown ({reason}). Other agents' work on these files is not visible."
                 )
-            } + if reason == UNPLACED_EDIT {
+            }) + if reason == UNPLACED_EDIT {
                 ""
             } else {
                 LATER_EDITS
-            }),
-        ),
+            };
+            // Always emit a sanitized human-visible warning on stderr so fail-open is never silent.
+            eprintln!("{message}");
+            let mut reply = context_reply(agent, payload, &message);
+            if matches!(agent, "claude" | "codex" | "copilot" | "gemini")
+                && let Some(top) = reply.as_object_mut()
+                && !top.is_empty()
+            {
+                top.entry("systemMessage").or_insert_with(|| json!(message));
+            }
+            reply
+        }
         None => context_reply_with(agent, payload, None),
     }
 }
@@ -7509,7 +7576,8 @@ mod tests {
                     error.message = "hub unreachable".into();
                     error.hook_note() + LATER_EDITS
                 });
-                assert_eq!(out.as_object().unwrap().len(), 1);
+                assert_eq!(out["systemMessage"], text);
+                assert_eq!(out.as_object().unwrap().len(), 2);
             }
             for other in [
                 event("SessionEnd"),

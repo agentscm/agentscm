@@ -35,23 +35,25 @@ fn silent_clean_observation_accepts_complete_changed_sets_within_limit() {
 }
 
 #[test]
-fn silent_hook_mode_defaults_on_for_supported_unix_hosts_and_respects_overrides() {
+fn silent_hook_mode_defaults_on_for_all_unix_harnesses_and_respects_opt_out() {
     for agent in [
         "claude",
         "CLAUDE",
         "codex",
-        "CODEX",
         "copilot",
-        "COPILOT",
         "droid",
-        "DROID",
         "antigravity",
-        "ANTIGRAVITY",
+        "gemini",
+        "cursor",
+        "qwen",
+        "junie",
+        "crush",
+        "grok",
     ] {
         assert_eq!(
             silent_hook_mode_with_env(agent, None),
             cfg!(unix),
-            "expected default silent mode on Unix for {agent}"
+            "expected {agent} to default to cfg!(unix) silent mode when AGENTSCM_HOOK_MODE is unset"
         );
         assert_eq!(silent_hook_mode_with_env(agent, Some("")), cfg!(unix));
         assert_eq!(silent_hook_mode_with_env(agent, Some("   ")), cfg!(unix));
@@ -72,21 +74,14 @@ fn silent_hook_mode_defaults_on_for_supported_unix_hosts_and_respects_overrides(
             );
         }
     }
+}
 
-    for agent in ["gemini", "cursor", "custom-agent"] {
-        assert!(
-            !silent_hook_mode_with_env(agent, None),
-            "other agent {agent} must stay opt-in when AGENTSCM_HOOK_MODE is unset"
-        );
-        assert!(
-            silent_hook_mode_with_env(agent, Some("silent")),
-            "other agent {agent} must honor explicit AGENTSCM_HOOK_MODE=silent"
-        );
-        assert!(
-            !silent_hook_mode_with_env(agent, Some("verbose")),
-            "other agent {agent} must honor explicit AGENTSCM_HOOK_MODE=verbose"
-        );
-    }
+#[test]
+fn antigravity_unreadable_payload_emits_allow_decision() {
+    let reply = super::unreadable_payload_output("antigravity");
+    assert_eq!(reply["decision"], "allow");
+    let claude = super::unreadable_payload_output("claude");
+    assert!(claude.get("decision").is_none());
 }
 
 #[test]
@@ -101,4 +96,133 @@ fn mcp_hooks_env_defaults_off_and_respects_explicit_opt_in_and_opt_out() {
     assert!(mcp_hooks_enabled_with_env(Some("true")));
     assert!(mcp_hooks_enabled_with_env(Some("TRUE")));
     assert!(mcp_hooks_enabled_with_env(Some("on")));
+}
+
+#[cfg(unix)]
+#[test]
+fn session_start_attention_note_surfaces_manual_attention_for_all_agents() {
+    let dir = tempfile::tempdir().unwrap();
+    let config = dir.path();
+    let state_path = crate::client_update::state_path(config);
+    std::fs::create_dir_all(state_path.parent().unwrap()).unwrap();
+    let state = crate::client_update::State {
+        manual_attention: vec![
+            crate::client_update::ManualAttention {
+                agent: "codex".into(),
+                kind: "codex_hooks_changed".into(),
+                summary: "Codex plugin hooks changed during automatic refresh.".into(),
+                action: "In Codex, run `/hooks` once to review and trust the updated AgentSCM hooks, then restart Codex sessions.".into(),
+                recorded_at: Some(100),
+            },
+            crate::client_update::ManualAttention {
+                agent: "cursor".into(),
+                kind: "refresh_failed".into(),
+                summary: "permission denied".into(),
+                action: "Run `agentscm client setup --agent cursor` in a terminal, then restart Cursor.".into(),
+                recorded_at: Some(101),
+            },
+        ],
+        ..Default::default()
+    };
+    crate::hub_cli::write_private(&state_path, &serde_json::to_string(&state).unwrap()).unwrap();
+
+    let codex_note = super::session_start_attention_note("codex", config, Some(config))
+        .expect("codex_hooks_changed must surface at SessionStart for codex");
+    assert!(codex_note.contains("/hooks"), "{codex_note}");
+    assert!(
+        codex_note.contains("Codex plugin hooks changed"),
+        "{codex_note}"
+    );
+
+    let cursor_note = super::session_start_attention_note("cursor", config, Some(config))
+        .expect("refresh_failed must surface at SessionStart for non-claude agents");
+    assert!(cursor_note.contains("permission denied"), "{cursor_note}");
+    assert!(
+        cursor_note.contains("agentscm client setup --agent cursor"),
+        "{cursor_note}"
+    );
+
+    assert!(
+        super::session_start_attention_note("gemini", config, Some(config)).is_none(),
+        "unrelated agents must not receive another agent's manual_attention"
+    );
+}
+
+#[test]
+fn failure_mute_window_is_short_and_expires_after_ttl() {
+    use std::time::Duration;
+
+    assert!(
+        super::FAILURE_MUTE_WINDOW <= Duration::from_secs(10 * 60),
+        "failure mute window must not stay muted for 48h"
+    );
+    let dir = tempfile::tempdir().unwrap();
+    assert!(super::first_note_within(
+        dir.path(),
+        "claude",
+        "sess-1",
+        Duration::from_secs(60)
+    ));
+    assert!(!super::first_note_within(
+        dir.path(),
+        "claude",
+        "sess-1",
+        Duration::from_secs(60)
+    ));
+    // Once the TTL elapses (Duration::ZERO), the note re-emits instead of staying muted forever.
+    assert!(super::first_note_within(
+        dir.path(),
+        "claude",
+        "sess-1",
+        Duration::ZERO
+    ));
+}
+
+#[test]
+fn fail_open_emits_human_visible_system_message_for_supported_harnesses() {
+    for agent in ["claude", "codex", "copilot", "gemini"] {
+        let start = json!({"hook_event_name": "SessionStart", "session_id": "s1"});
+        let reply = super::fail_open(agent, &start, Some("hub unreachable"));
+        assert!(
+            reply["systemMessage"]
+                .as_str()
+                .is_some_and(|msg| msg.contains("hub unreachable")),
+            "{agent} must emit human-visible systemMessage on fail-open: {reply}"
+        );
+    }
+}
+
+#[test]
+fn not_connected_cache_is_short_and_invalidates_immediately() {
+    use std::time::Duration;
+
+    assert!(
+        crate::client_cli::computer::NOT_CONNECTED_FOR <= Duration::from_secs(5 * 60),
+        "NOT_CONNECTED_FOR must be <= 5 minutes"
+    );
+    let dir = tempfile::tempdir().unwrap();
+    let key = crate::client_cli::computer::not_connected_key(
+        "https://hub.example",
+        "dev-1",
+        "github.com",
+        "acme/widgets",
+    );
+    super::mark(dir.path(), &key);
+    assert!(super::marked_within(
+        dir.path(),
+        &key,
+        crate::client_cli::computer::NOT_CONNECTED_FOR
+    ));
+    crate::client_cli::computer::clear_not_connected_marker_in(
+        dir.path(),
+        "https://hub.example",
+        "dev-1",
+        "github.com",
+        "acme/widgets",
+    );
+    assert!(!super::marked_within(
+        dir.path(),
+        &key,
+        crate::client_cli::computer::NOT_CONNECTED_FOR
+    ));
 }

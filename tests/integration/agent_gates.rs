@@ -313,14 +313,6 @@ const REGISTER: &[Gate] = &[
     },
     Gate {
         file: "src/hook_cli.rs",
-        item: "claude_plugin_warning_note",
-        agents: "claude",
-        reason: "host limit: Claude Code records installed user-scope plugin versions in \
-                 installed_plugins.json, so SessionStart can warn on older plugins or Claude \
-                 refresh errors",
-    },
-    Gate {
-        file: "src/hook_cli.rs",
         item: "context_reply_with",
         agents: "claude codex copilot cursor gemini",
         reason: "host limit: each host takes added context in its own reply field and events; \
@@ -333,7 +325,14 @@ const REGISTER: &[Gate] = &[
         reason: "host limit: Cursor separates reply and turn end, and may inherit Claude hooks beside \
                  its native registration; Claude Code, Codex and Copilot use PostToolUseFailure \
                  to close in-flight tool calls even when the event otherwise only captures; Gemini \
-                 attaches discovery slices on its user-turn hook",
+                 attaches discovery slices on its user-turn hook and surfaces SessionStart warnings",
+    },
+    Gate {
+        file: "src/hook_cli.rs",
+        item: "fail_open",
+        agents: "claude codex copilot gemini",
+        reason: "host limit: each host reads user-visible fail-open SessionStart warnings from its \
+                 own reply field (systemMessage or additionalContext)",
     },
     Gate {
         file: "src/hook_cli.rs",

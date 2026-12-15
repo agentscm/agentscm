@@ -145,6 +145,7 @@ fn handoff_paths_fixture(
         label: paths.label.clone(),
         installed,
         desired_running,
+        env: BTreeMap::new(),
     };
     saved.plist_sha256 = sha_hex(plist(&paths, &saved).as_bytes());
     if installed {
@@ -298,7 +299,7 @@ fn schedule_self_handoff_and_cleanup_handoff_agent_cover_launchctl_seams() {
     // cleanup_handoff_agent_with succeeds on 113 not-loaded and removes a leftover plist.
     crate::hub_cli::write_private(
         &paths.handoff_plist,
-        &handoff_plist_xml(&paths, &new_exe.canonicalize().unwrap()),
+        &handoff_service_file(&paths, &new_exe.canonicalize().unwrap(), &BTreeMap::new()),
     )
     .unwrap();
     cleanup_handoff_agent_with(&paths, &|args| {
@@ -470,4 +471,219 @@ async fn uninstall_clears_managed_versions_while_preserving_opt_out_preference()
     assert!(after.refreshed_version.is_none());
     assert!(after.codex_hooks_sha256.is_none());
     assert!(after.manual_attention.is_empty());
+}
+
+#[test]
+fn launchd_plist_propagates_proxy_and_ca_env_and_rejects_disallowed_vars() {
+    let (_root, paths, exe, mut saved) = handoff_paths_fixture(true, true);
+    let captured = captured_proxy_env_with(|key| match key {
+        "HTTPS_PROXY" => Some("http://proxy.corp:8443/?a=1&b=2".into()),
+        "HTTP_PROXY" => Some("http://proxy.corp:8080".into()),
+        "NO_PROXY" => Some("localhost,127.0.0.1".into()),
+        "SSL_CERT_FILE" => Some("/etc/ssl/corp-ca.pem".into()),
+        _ => None,
+    });
+    saved.env = captured.clone();
+    saved.plist_sha256 = sha_hex(plist(&paths, &saved).as_bytes());
+    validate(&paths, &saved).unwrap();
+
+    let xml_body = plist(&paths, &saved);
+    assert!(
+        xml_body
+            .contains("<key>HTTPS_PROXY</key><string>http://proxy.corp:8443/?a=1&amp;b=2</string>")
+    );
+    assert!(xml_body.contains("<key>HTTP_PROXY</key><string>http://proxy.corp:8080</string>"));
+    assert!(xml_body.contains("<key>NO_PROXY</key><string>localhost,127.0.0.1</string>"));
+    assert!(xml_body.contains("<key>SSL_CERT_FILE</key><string>/etc/ssl/corp-ca.pem</string>"));
+
+    let handoff_body = handoff_service_file(&paths, &exe, &saved.env);
+    assert!(handoff_body.contains("<key>HTTPS_PROXY</key>"));
+    assert!(handoff_body.contains("<key>SSL_CERT_FILE</key>"));
+
+    // Disallowed env vars (e.g. dynamic linker injection) must fail receipt validation.
+    saved
+        .env
+        .insert("DYLD_INSERT_LIBRARIES".into(), "/tmp/evil.dylib".into());
+    saved.plist_sha256 = sha_hex(plist(&paths, &saved).as_bytes());
+    assert!(validate(&paths, &saved).is_err());
+}
+
+#[test]
+fn systemd_user_unit_renders_and_manages_lifecycle() {
+    let root = tempfile::tempdir().unwrap();
+    let config = root.path().join("config");
+    let systemd_dir = config.join("systemd/user");
+    let label = format!("{SYSTEMD_LABEL_PREFIX}fixture.service");
+    let handoff_label = format!("{SYSTEMD_HANDOFF_PREFIX}fixture.service");
+    let legacy_label = format!("{SYSTEMD_LEGACY_PREFIX}fixture.service");
+    let paths = Paths {
+        home: root.path().to_owned(),
+        dir: config.join("agentscm/client-service"),
+        plist: systemd_dir.join(&label),
+        label: label.clone(),
+        handoff_plist: systemd_dir.join(&handoff_label),
+        handoff_label: handoff_label.clone(),
+        legacy_plist: systemd_dir.join(&legacy_label),
+        legacy_label,
+        config,
+    };
+    paths.ensure().unwrap();
+    directory(&systemd_dir, false).unwrap();
+    let exe = root.path().join("agentscm-0.17.0");
+    std::fs::write(&exe, b"linux-resident-binary").unwrap();
+    let exe = exe.canonicalize().unwrap();
+
+    let mut env = BTreeMap::new();
+    env.insert("HTTPS_PROXY".into(), "http://proxy.internal:3128".into());
+    env.insert("NO_PROXY".into(), "127.0.0.1".into());
+    env.insert("SSL_CERT_FILE".into(), "/etc/ssl/certs/ca.pem".into());
+
+    let mut saved = Receipt {
+        schema: SCHEMA,
+        generation: "b".repeat(32),
+        executable: exe.clone(),
+        executable_sha256: executable_hash(&exe).unwrap(),
+        version: "0.17.0".into(),
+        plist: paths.plist.clone(),
+        plist_sha256: String::new(),
+        label: paths.label.clone(),
+        installed: true,
+        desired_running: true,
+        env,
+    };
+    let unit = plist(&paths, &saved);
+    saved.plist_sha256 = sha_hex(unit.as_bytes());
+    crate::hub_cli::write_private(&paths.plist, &unit).unwrap();
+    write(&paths.receipt(), &saved).unwrap();
+    validate(&paths, &saved).unwrap();
+
+    assert!(unit.contains("[Unit]"));
+    assert!(unit.contains(&format!(
+        "ExecStart=\"{}\" --no-telemetry client run",
+        exe.display()
+    )));
+    assert!(unit.contains("Environment=\"HTTPS_PROXY=http://proxy.internal:3128\""));
+    assert!(unit.contains("Environment=\"NO_PROXY=127.0.0.1\""));
+    assert!(unit.contains("Environment=\"SSL_CERT_FILE=/etc/ssl/certs/ca.pem\""));
+    assert!(unit.contains("Restart=on-failure"));
+    assert!(unit.contains("WantedBy=default.target"));
+
+    // start_loaded_with runs daemon-reload + enable --now for resident service.
+    let calls = std::cell::RefCell::new(Vec::<Vec<String>>::new());
+    start_loaded_with(&paths.label, &paths.plist, &|args| {
+        calls
+            .borrow_mut()
+            .push(args.iter().map(|s| (*s).to_owned()).collect());
+        Ok(fake_output(true, Some(0), "", ""))
+    })
+    .unwrap();
+    assert_eq!(
+        *calls.borrow(),
+        vec![
+            vec!["--user", "daemon-reload"],
+            vec!["--user", "enable", "--now", &label],
+        ]
+    );
+
+    // loaded_with verifies FragmentPath + ExecStart identity.
+    let active_show = format!(
+        "LoadState=loaded\nActiveState=active\nUnitFileState=enabled\nFragmentPath={}\nExecStart={{ path={} ; argv[]={} --no-telemetry client run }}\n",
+        paths.plist.display(),
+        exe.display(),
+        exe.display(),
+    );
+    assert!(
+        loaded_with(&paths.label, &paths.plist, &[&saved], &|args| {
+            assert_eq!(args[0], "--user");
+            assert_eq!(args[1], "show");
+            Ok(fake_output(true, Some(0), &active_show, ""))
+        })
+        .unwrap()
+    );
+
+    // Mismatched ExecStart is refused without stopping anything.
+    let wrong_show = format!(
+        "LoadState=loaded\nActiveState=active\nUnitFileState=enabled\nFragmentPath={}\nExecStart={{ path=/usr/bin/other }}\n",
+        paths.plist.display(),
+    );
+    assert!(
+        loaded_with(&paths.label, &paths.plist, &[&saved], &|_| {
+            Ok(fake_output(true, Some(0), &wrong_show, ""))
+        })
+        .is_err()
+    );
+
+    // schedule_self_handoff_in writes oneshot systemd handoff unit and runs start --no-block.
+    let new_exe = root.path().join("agentscm-0.18.0");
+    std::fs::write(&new_exe, b"linux-resident-binary-new").unwrap();
+    let new_sha = executable_hash(&new_exe).unwrap();
+    let handoff_calls = std::cell::RefCell::new(Vec::<Vec<String>>::new());
+    let scheduled = schedule_self_handoff_in(&paths, &new_exe, &new_sha, &|args| {
+        handoff_calls
+            .borrow_mut()
+            .push(args.iter().map(|s| (*s).to_owned()).collect());
+        if args[1] == "show" {
+            return Ok(fake_output(
+                true,
+                Some(0),
+                "LoadState=not-found\nActiveState=inactive\nFragmentPath=\n",
+                "",
+            ));
+        }
+        Ok(fake_output(true, Some(0), "", ""))
+    })
+    .unwrap();
+    assert!(scheduled);
+    let handoff_unit = std::fs::read_to_string(&paths.handoff_plist).unwrap();
+    assert!(handoff_unit.contains("Type=oneshot"));
+    assert!(handoff_unit.contains("client service start --handoff"));
+    assert!(handoff_unit.contains("Environment=\"HTTPS_PROXY=http://proxy.internal:3128\""));
+    assert!(
+        handoff_calls
+            .borrow()
+            .iter()
+            .any(|cmd| cmd == &vec!["--user", "start", "--no-block", &handoff_label])
+    );
+
+    // An enabled-but-inactive systemd unit must report loaded_with == false (so setup_inner
+    // starts it instead of stalling in healthy()), while stop_loaded_with still runs disable --now.
+    let enabled_inactive = format!(
+        "LoadState=loaded\nActiveState=inactive\nUnitFileState=enabled\nFragmentPath={}\nExecStart={{ path={} ; argv[]={} --no-telemetry client run }}\n",
+        paths.plist.display(),
+        exe.display(),
+        exe.display(),
+    );
+    assert!(
+        !loaded_with(&paths.label, &paths.plist, &[&saved], &|_| {
+            Ok(fake_output(true, Some(0), &enabled_inactive, ""))
+        })
+        .unwrap()
+    );
+    let stopped_flag = std::cell::Cell::new(false);
+    let stop_calls = std::cell::RefCell::new(Vec::<Vec<String>>::new());
+    stop_loaded_with(&paths.label, &paths.plist, &[&saved], &|args| {
+        stop_calls
+            .borrow_mut()
+            .push(args.iter().map(|s| (*s).to_owned()).collect());
+        if args[1] == "disable" {
+            stopped_flag.set(true);
+            return Ok(fake_output(true, Some(0), "", ""));
+        }
+        if args[1] == "show" {
+            let out = if stopped_flag.get() {
+                "LoadState=loaded\nActiveState=inactive\nUnitFileState=disabled\nFragmentPath=\nExecStart=\n"
+            } else {
+                &enabled_inactive
+            };
+            return Ok(fake_output(true, Some(0), out, ""));
+        }
+        Ok(fake_output(true, Some(0), "", ""))
+    })
+    .unwrap();
+    assert!(
+        stop_calls
+            .borrow()
+            .iter()
+            .any(|cmd| cmd == &vec!["--user", "disable", "--now", &label])
+    );
 }
