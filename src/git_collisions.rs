@@ -2074,3 +2074,235 @@ mod tests {
         assert_eq!(short("HEAD"), "HEAD");
     }
 }
+
+/// Maximum number of stale-base Stop refusals allowed for the exact same `HEAD` commit (#883).
+pub const MAX_STALE_BASE_REFUSALS: u32 = 2;
+
+/// Default bounded timeout for `git fetch` during stale-base Stop checks.
+pub const DEFAULT_STALE_BASE_FETCH_TIMEOUT_MS: u64 = 3_000;
+
+/// Inputs for the opt-in stale-base `Stop` hook gate (#883 Slice 1).
+#[derive(Clone, Debug)]
+pub struct StaleBaseCheckRequest {
+    /// Absolute path to the `git` executable.
+    pub git: PathBuf,
+    /// Working tree root of the repository.
+    pub repository: PathBuf,
+    /// Remote name to fetch (default `"origin"`).
+    pub remote: String,
+    /// Default base branch name (default `"main"`).
+    pub default_branch: String,
+    /// Target branch of the current work (must match `default_branch` to enforce).
+    pub target_branch: String,
+    /// Whether the repository workflow explicitly enabled the stale-base gate (off by default).
+    pub enabled: bool,
+    /// Whether this session is driven interactively by a person (never refuse).
+    pub human_driven: bool,
+    /// Whether the host supports a `Stop` hook (if false, returns advisory `Unknown`).
+    pub host_has_stop_hook: bool,
+    /// Whether the only detected conflict is with an unmerged peer branch (never refuse).
+    pub peer_only_conflict: bool,
+    /// Number of times this exact `HEAD` commit has already been refused.
+    pub prior_refusals_for_head: u32,
+    /// Bounded time budget for the `git fetch` + `git merge-tree` check.
+    pub timeout: std::time::Duration,
+}
+
+/// Outcome of the stale-base `Stop` hook check.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "outcome", rename_all = "snake_case")]
+pub enum StaleBaseVerdict {
+    /// Branch cleanly merges with the fetched base or already contains it.
+    Clean,
+    /// Non-refusal guard fired (disabled, human session, cap reached, peer-only, resolving).
+    Allow { reason: &'static str },
+    /// Check could not complete (fetch failed/timed out, host lacks Stop hook); never refuse.
+    Unknown { reason: String },
+    /// Branch conflicts with the fetched base; refuse with one imperative line.
+    Refuse {
+        head_sha: String,
+        base_sha: String,
+        conflicted_paths: Vec<String>,
+        imperative_line: String,
+    },
+}
+
+/// Tracks per-`HEAD` refusal counts so the same commit is never refused more than twice (#883).
+#[derive(Clone, Debug, Default)]
+pub struct StaleBaseRefusalTracker {
+    counts: HashMap<String, u32>,
+}
+
+impl StaleBaseRefusalTracker {
+    pub fn count(&self, head_sha: &str) -> u32 {
+        self.counts.get(head_sha).copied().unwrap_or(0)
+    }
+
+    pub fn record_refusal(&mut self, head_sha: &str) -> u32 {
+        let entry = self.counts.entry(head_sha.to_owned()).or_insert(0);
+        *entry = entry.saturating_add(1);
+        *entry
+    }
+}
+
+/// Returns true only when the repository explicitly opted into the stale-base Stop gate
+/// via `.agentscm/stale-base-gate` (off by default in the public engine).
+pub fn stale_base_gate_enabled(repo_root: &Path) -> bool {
+    repo_root.join(".agentscm/stale-base-gate").is_file()
+}
+
+fn is_default_target(target: &str, default_branch: &str) -> bool {
+    let t = target.trim().trim_start_matches("refs/heads/");
+    let d = default_branch.trim().trim_start_matches("refs/heads/");
+    !d.is_empty() && t == d
+}
+
+fn format_stale_base_imperative(remote: &str, default_branch: &str, paths: &[String]) -> String {
+    let shown: Vec<&str> = paths.iter().take(5).map(String::as_str).collect();
+    let suffix = if paths.len() > shown.len() {
+        format!(" (+{} more)", paths.len() - shown.len())
+    } else {
+        String::new()
+    };
+    format!(
+        "Branch conflicts with {remote}/{default_branch} in {}{suffix}; run `git fetch {remote} {default_branch} && git merge {remote}/{default_branch}` before finishing.",
+        shown.join(", ")
+    )
+}
+
+/// Evaluates whether the current `HEAD` conflicts with the fetched default base branch (#883).
+///
+/// Reuses `merge_tree()` and `unmerged_paths()` from this module. Honors every non-refusal guard:
+/// disabled by default, human sessions, hosts without `Stop` hooks, non-default target branches,
+/// active conflict resolution, peer-only conflicts, 2-refusal cap per `HEAD`, and fetch timeouts.
+pub fn stale_base_stop_check(req: &StaleBaseCheckRequest) -> StaleBaseVerdict {
+    if !req.enabled {
+        return StaleBaseVerdict::Allow { reason: "disabled" };
+    }
+    if req.human_driven {
+        return StaleBaseVerdict::Allow {
+            reason: "human_driven",
+        };
+    }
+    if !req.host_has_stop_hook {
+        return StaleBaseVerdict::Unknown {
+            reason: "host_without_stop_hook".into(),
+        };
+    }
+    if !is_default_target(&req.target_branch, &req.default_branch) {
+        return StaleBaseVerdict::Allow {
+            reason: "non_default_target",
+        };
+    }
+    if req.peer_only_conflict {
+        return StaleBaseVerdict::Allow {
+            reason: "peer_only_conflict",
+        };
+    }
+    if req.prior_refusals_for_head >= MAX_STALE_BASE_REFUSALS {
+        return StaleBaseVerdict::Allow {
+            reason: "refusal_cap_reached",
+        };
+    }
+
+    let deadline = Instant::now() + req.timeout;
+    let git = Git {
+        exe: &req.git,
+        repository: &req.repository,
+        deadline: Some(deadline),
+    };
+    // Never refuse while the agent is actively resolving merge conflicts (unmerged index paths).
+    match git.run(
+        &["ls-files", "--unmerged", "-z"],
+        None,
+        ADVISORY_BYTES as u64,
+    ) {
+        Ok(listed) if !listed.is_empty() => {
+            return StaleBaseVerdict::Allow {
+                reason: "resolving_conflict",
+            };
+        }
+        Ok(_) => {}
+        Err(err) => {
+            return StaleBaseVerdict::Unknown {
+                reason: format!("unmerged_paths_check_failed: {err}"),
+            };
+        }
+    }
+    let Ok(head_sha) = resolve(&git, "HEAD") else {
+        return StaleBaseVerdict::Unknown {
+            reason: "head_unresolvable".into(),
+        };
+    };
+
+    // Fetch the remote default branch with a bounded deadline; any failure or timeout fails open.
+    let fetch_args = [
+        "fetch",
+        "--no-tags",
+        "--quiet",
+        "--end-of-options",
+        &req.remote,
+        &req.default_branch,
+    ];
+    if let Err(err) = git.run(&fetch_args, None, OUTPUT) {
+        return StaleBaseVerdict::Unknown {
+            reason: format!("fetch_failed: {err}"),
+        };
+    }
+
+    let base_ref = format!("{}/{}", req.remote, req.default_branch);
+    let Ok(base_sha) = resolve(&git, &base_ref) else {
+        return StaleBaseVerdict::Unknown {
+            reason: format!("base_ref_unresolvable: {base_ref}"),
+        };
+    };
+
+    // If HEAD already contains the fetched base commit, no stale-base conflict is possible.
+    if let Ok((0, _)) = git.run_code(
+        &[
+            "merge-base",
+            "--is-ancestor",
+            "--end-of-options",
+            &base_sha,
+            &head_sha,
+        ],
+        None,
+        OUTPUT,
+        true,
+    ) {
+        return StaleBaseVerdict::Clean;
+    }
+
+    let verdict = merge_tree(&git, &base_sha, &head_sha);
+    match verdict["result"].as_str() {
+        Some("clean") => StaleBaseVerdict::Clean,
+        Some("conflict") => {
+            let conflicted_paths: Vec<String> = verdict["conflicted_paths"]
+                .as_array()
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(|v| v.as_str().map(str::to_owned))
+                        .collect()
+                })
+                .unwrap_or_default();
+            let imperative_line =
+                format_stale_base_imperative(&req.remote, &req.default_branch, &conflicted_paths);
+            StaleBaseVerdict::Refuse {
+                head_sha,
+                base_sha,
+                conflicted_paths,
+                imperative_line,
+            }
+        }
+        _ => StaleBaseVerdict::Unknown {
+            reason: verdict["reason"]
+                .as_str()
+                .unwrap_or("merge_tree_error")
+                .to_owned(),
+        },
+    }
+}
+
+#[cfg(test)]
+#[path = "stale_base_gate_test.rs"]
+mod stale_base_gate_tests;
