@@ -569,7 +569,7 @@ fn acknowledged_usage_is_not_pending_and_compacts_with_replay_history() {
     assert!(inspection.pending.is_empty());
     assert_eq!(inspection.acknowledged_count.present, 1);
     assert!(spool.pending(10).unwrap().is_empty());
-    assert!(spool.delivery_page(10).unwrap().is_empty());
+    assert!(spool.delivery_page(10, 0).unwrap().is_empty());
     assert_eq!(spool.acknowledge(&usage).unwrap(), AppendOutcome::Duplicate);
 
     let outbox = fs::read_dir(root.join("outbox"))
@@ -631,7 +631,7 @@ fn inspection_and_compaction_do_not_trust_a_corrupt_acknowledgement() {
             .any(|issue| issue == "invalid acknowledgement marker")
     );
     assert!(spool.pending(10).is_err());
-    assert!(spool.delivery_page(10).is_err());
+    assert!(spool.delivery_page(10, 0).is_err());
     assert!(spool.acknowledge(&usage).is_err());
     assert!(spool.compact_acknowledged(10).is_err());
     assert_eq!(fs::read_dir(root.join("outbox")).unwrap().count(), 1);
@@ -677,7 +677,7 @@ fn runtime_does_not_trust_nonregular_acknowledgements() {
             );
         }
         assert!(spool.pending(10).is_err());
-        assert!(spool.delivery_page(10).is_err());
+        assert!(spool.delivery_page(10, 0).is_err());
         assert!(spool.acknowledge(&usage).is_err());
         assert!(spool.compact_acknowledged(10).is_err());
     }
@@ -723,7 +723,7 @@ fn compaction_recovery_repairs_cursor_at_every_deletion_boundary() {
         }
 
         let reopened = LocalSpool::open(&root).unwrap();
-        assert!(reopened.delivery_page(10).unwrap().is_empty());
+        assert!(reopened.delivery_page(10, 0).unwrap().is_empty());
         assert!(reopened.pending(10).unwrap().is_empty());
         assert_eq!(reopened.compact_acknowledged(10).unwrap().envelopes, 0);
         assert!(!cursor.exists());
@@ -784,19 +784,19 @@ fn delivery_cursor_traverses_multiple_blocked_pages_across_restart() {
             .unwrap();
     }
 
-    let first = spool.delivery_page(10).unwrap();
+    let first = spool.delivery_page(10, 0).unwrap();
     assert_eq!(first.len(), 10);
     for envelope in &first {
         spool.advance_delivery_cursor(envelope).unwrap();
     }
     let reopened = LocalSpool::open(&root).unwrap();
-    let second = reopened.delivery_page(10).unwrap();
+    let second = reopened.delivery_page(10, 0).unwrap();
     assert_eq!(second.len(), 10);
     assert!(second.iter().all(|value| !first.contains(value)));
     for envelope in &second {
         reopened.advance_delivery_cursor(envelope).unwrap();
     }
-    let third = reopened.delivery_page(10).unwrap();
+    let third = reopened.delivery_page(10, 0).unwrap();
     assert_eq!(third.len(), 10);
     assert_eq!(
         third[..5]
@@ -808,7 +808,7 @@ fn delivery_cursor_traverses_multiple_blocked_pages_across_restart() {
     for envelope in third.iter().take(5) {
         reopened.advance_delivery_cursor(envelope).unwrap();
     }
-    assert_eq!(reopened.delivery_page(10).unwrap(), first);
+    assert_eq!(reopened.delivery_page(10, 0).unwrap(), first);
     assert_eq!(reopened.pending(100).unwrap().len(), 25);
 }
 
@@ -825,11 +825,11 @@ fn delivery_cursor_rotates_an_unacknowledged_transient_attempt() {
             ))
             .unwrap();
     }
-    let initial = spool.delivery_page(3).unwrap();
+    let initial = spool.delivery_page(3, 0).unwrap();
     spool.advance_delivery_cursor(&initial[0]).unwrap();
 
     let reopened = LocalSpool::open(&root).unwrap();
-    let rotated = reopened.delivery_page(3).unwrap();
+    let rotated = reopened.delivery_page(3, 0).unwrap();
     assert_eq!(
         rotated,
         vec![initial[1].clone(), initial[2].clone(), initial[0].clone()]

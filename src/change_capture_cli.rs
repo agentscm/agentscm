@@ -232,7 +232,9 @@ async fn drain_delivery(
         // The shared delivery cursor advances past refusals. Traverse until it wraps, so a
         // blocked page cannot hide healthy later records or make this worker retry forever.
         // The final fixed-size page may include an already attempted tail after wrapping.
-        let page = spool.delivery_page(10).map_err(capture_error)?;
+        let page = spool
+            .delivery_page(10, change_capture_client::delivery_now_seconds())
+            .map_err(capture_error)?;
         let Some(first) = page.first() else {
             return Ok(None);
         };
@@ -256,10 +258,12 @@ async fn drain_delivery(
         // attempt count is known; the separate watchdog still bounds a stuck process.
         let report =
             change_capture_client::deliver_pending_with(&binding.root, &spool, &hub).await?;
-        if report.delivered > 0 && spool.usage().is_ok_and(|usage| usage.needs_upkeep()) {
+        if report.delivered + report.rejected > 0
+            && spool.usage().is_ok_and(|usage| usage.needs_upkeep())
+        {
             let _ = spool.upkeep(change_capture_client::delivery_now_seconds());
         }
-        let completed = report.delivered + report.blocked;
+        let completed = report.delivered + report.blocked + report.rejected;
         if completed == 0 {
             return Ok(None);
         }
@@ -1683,7 +1687,7 @@ mod tests {
     fn delivery_refusal_or_error_retains_records_without_self_chaining() {
         use super::*;
         crate::client_config::in_isolated_config_home(|config| {
-            for status in [401, 403, 500] {
+            for status in [401, 403, 409, 500] {
                 let (root, spool) = delivery_fixture(config, status, false);
                 let envelope = batch(1);
                 spool.append(&envelope).unwrap();
@@ -1699,7 +1703,8 @@ mod tests {
                         tokio::time::Instant::now() + Duration::from_secs(30),
                         None,
                     ));
-                assert_eq!(result.is_ok(), status != 500);
+                // 401/403 are credential faults and stop the pass; 409 backs the record off.
+                assert_eq!(result.is_ok(), status == 409);
                 assert!(!requested.exists());
                 assert_eq!(spool.pending(100).unwrap(), vec![envelope]);
             }
@@ -1721,7 +1726,7 @@ mod tests {
                             .unwrap()
                             .parse()
                             .unwrap();
-                        if number < blocked { 403 } else { 200 }
+                        if number < blocked { 409 } else { 200 }
                     });
                 for n in 0..25 {
                     let mut envelope = batch(n);
@@ -1751,7 +1756,8 @@ mod tests {
                     !requested.exists(),
                     "blocked leftovers must not schedule a successor"
                 );
-                // A final ten-record page can wrap into five refused records already tried.
+                // A final ten-record page can wrap into five refused records already tried; a
+                // first refusal is retried without delay.
                 assert_eq!(requests.load(Ordering::Relaxed), 30);
             }
         });
@@ -1763,9 +1769,9 @@ mod tests {
         crate::client_config::in_isolated_config_home(|config| {
             let requested = config.join("wake-during-pass");
             let fresh = requested.clone();
-            let (root, spool, _) = delivery_fixture_reply(config, 403, false, move |_| {
+            let (root, spool, _) = delivery_fixture_reply(config, 409, false, move |_| {
                 crate::hub_cli::write_private(&fresh, "").unwrap();
-                403
+                409
             });
             spool.append(&batch(1)).unwrap();
             crate::hub_cli::write_private(&requested, "").unwrap();
@@ -1805,7 +1811,7 @@ mod tests {
                             .unwrap()
                             .parse()
                             .unwrap();
-                        if number < blocked { 403 } else { 200 }
+                        if number < blocked { 409 } else { 200 }
                     });
                 for n in 0..25 {
                     let mut envelope = batch(n);

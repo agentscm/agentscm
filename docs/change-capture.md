@@ -241,9 +241,18 @@ A target lookup that runs out leaves a sanitized deferred fact instead of the ev
 Backlog delivery runs in a separate bounded process, with one worker per checkout and coalesced
 wake requests. It rechecks the saved connection, binding and sharing authorization on each pass.
 Completed attempts can schedule another bounded pass, with a finite allowance carried across
-workers. Refused records stay pending while the worker advances to later records; it stops when
-the cursor wraps, the allowance is spent, on error or without completed attempts, leaving
-unacknowledged records for a later hook. After acknowledging records on a spool past 80% of its
+workers. A refused record (400 or 409) is retried on the next pass, then backs off per record
+(60 seconds, doubling to an hour, never sooner than `retry_after_seconds`). Unless the Hub marks it
+`retryable: true`, its third refusal (refusals only: timeouts, 5xx and upload failures are not
+counted; counts live per record in `delivery-refusals-v1.json`) is final, unless the Hub's reply
+names request `fields`, which an older Hub sends for a shape it cannot parse and which keeps
+backing off until the Hub is upgraded. A final record is acknowledged and a bounded tombstone
+stays in the delivery status (`rejected_records`, `rejected_records_omitted`) for
+`change-capture inspect` and `status`. The free first retry covers order races such as a finish
+sent before its start. A 401, 403 or 404 is a credential or repository fault, not the
+record's: the pass stops and the record stays pending. The worker advances past refused records;
+it stops when the cursor wraps, the allowance is spent, on error or without completed attempts,
+leaving unacknowledged records for a later hook. After acknowledging records on a spool past 80% of its
 limit, the worker runs upkeep immediately. Delivery attempts, pass-level errors, and bounded
 per-envelope rejection reasons are persisted in `delivery-status-v1.json` at the spool root so
 `change-capture inspect` and `change-capture status` (`healthy` and `delivery.status`:
@@ -375,7 +384,8 @@ What leaves the machine, and when:
   command line, is covered only by the shape redaction above.
 - **Upgrade the Hub before clients.** The new event fields and kinds are rejected by an older Hub, so
   envelopes from an upgraded client stay pending until the Hub is upgraded; metadata for a Work that
-  ends first is lost. Before each upload the client asks the Hub which bodies it still lacks and sends
+  ends first is lost. Such a 400 names request `fields` and is never dropped: the record keeps
+  backing off until the Hub is upgraded. Before each upload the client asks the Hub which bodies it still lacks and sends
   only those.
 - **Bodies over 1 MiB stay local.** A body above the per-body cap is kept in the spool as
   work-local and is never uploaded.

@@ -50,6 +50,10 @@ const BODY_LEDGER: &str = "bodies-v1.log";
 const MAX_BODY_REMOVALS: usize = 500;
 const MAX_OBSERVATION_REMOVALS: usize = 500;
 const DELIVERY_STATUS_FILE: &str = "delivery-status-v1.json";
+/// Per-record refusal counts and backoff, kept apart from the 64-entry display list in the status
+/// file so every record in a full spool is tracked.
+const DELIVERY_REFUSALS_FILE: &str = "delivery-refusals-v1.json";
+const MAX_REFUSAL_BYTES_PER_RECORD: u64 = 256;
 const MAX_DELIVERY_FAILURE_ENTRIES: usize = 64;
 const MAX_DELIVERY_REASON_BYTES: usize = 256;
 /// The refusals of a spool with no room left, as opposed to any other bound.
@@ -367,6 +371,15 @@ pub struct DeliveryFailureV1 {
     pub last_attempted_at: i64,
 }
 
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+struct DeliveryRefusalV1 {
+    refusals: u32,
+    next_attempt_at: i64,
+}
+
+type DeliveryRefusals = BTreeMap<String, DeliveryRefusalV1>;
+
 #[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct SpoolDeliveryStatusV1 {
@@ -377,6 +390,10 @@ pub struct SpoolDeliveryStatusV1 {
     pub last_error_at: Option<i64>,
     pub failed_records: Vec<DeliveryFailureV1>,
     pub failed_records_omitted: usize,
+    #[serde(default)]
+    pub rejected_records: Vec<DeliveryFailureV1>,
+    #[serde(default)]
+    pub rejected_records_omitted: usize,
 }
 
 impl SpoolDeliveryStatusV1 {
@@ -2717,7 +2734,7 @@ impl LocalSpool {
     /// Run by the capture hook before it writes an event: past 80% of a limit, deletes deferred
     /// hooks nothing will read (`prune_deferred`) and claims that lost their other phase
     /// (`expire_claims`), compacts one page of envelopes the Hub has accepted
-    /// (`compact_acknowledged`, which never touches anything unaccepted), prunes unreferenced
+    /// or that were rejected for good (`compact_acknowledged`, which never touches anything else), prunes unreferenced
     /// observation files (`prune_observations`), and frees one page of shared bodies the Hub holds
     /// (`free_uploaded_bodies`). Answers whether the spool is still full afterwards. A failed step
     /// does not stop the later ones; the first error is returned after every step has run.
@@ -3531,7 +3548,7 @@ impl LocalSpool {
     /// Returns one bounded delivery page after the last durably attempted envelope. A page wraps
     /// once through the retained causal order and skips acknowledged records. Advancing the cursor
     /// is separate so callers can retain an exact blocked envelope without falsely acknowledging it.
-    pub fn delivery_page(&self, limit: usize) -> Result<Vec<CaptureEnvelopeV1>> {
+    pub fn delivery_page(&self, limit: usize, now: i64) -> Result<Vec<CaptureEnvelopeV1>> {
         if limit == 0 || limit > MAX_DELIVERY_PAGE {
             return Err(CaptureError::Invalid(format!(
                 "delivery limit must be 1..{MAX_DELIVERY_PAGE}"
@@ -3540,11 +3557,18 @@ impl LocalSpool {
         let _lock = self.lock()?;
         recover_spool_temps(&self.root, self.limits)?;
         let cursor = load_delivery_cursor(&self.root)?;
-        match self.delivery_page_from_index(limit, cursor.as_deref(), true)? {
+        // Records backing off after a Hub refusal are skipped, not counted, until
+        // `next_attempt_at`, so they cannot crowd due records out of the page.
+        let backing_off: BTreeSet<String> = load_delivery_refusals(&self.root, self.limits)
+            .into_iter()
+            .filter(|(_, refusal)| refusal.next_attempt_at > now)
+            .map(|(key, _)| key)
+            .collect();
+        match self.delivery_page_from_index(limit, cursor.as_deref(), true, &backing_off)? {
             Some(page) => Ok(page),
             // The derived index disagreed with a retained envelope or marker; rebuild it.
             None => self
-                .delivery_page_from_index(limit, cursor.as_deref(), false)?
+                .delivery_page_from_index(limit, cursor.as_deref(), false, &backing_off)?
                 .ok_or_else(|| {
                     CaptureError::Conflict(
                         "rebuilt delivery index disagrees with the outbox".into(),
@@ -3563,6 +3587,7 @@ impl LocalSpool {
         limit: usize,
         cursor: Option<&str>,
         trust_index: bool,
+        backing_off: &BTreeSet<String>,
     ) -> Result<Option<Vec<CaptureEnvelopeV1>>> {
         let entries = self.delivery_entries(trust_index)?;
         let start = match cursor {
@@ -3589,6 +3614,9 @@ impl LocalSpool {
                     ));
                 }
                 None => {}
+            }
+            if backing_off.contains(&entry.key) {
+                continue;
             }
             let envelope = read_outbox_envelope(&self.root, self.limits, &entry.key)?;
             if *entry != DeliveryIndexEntryV1::new(entry.key.clone(), &envelope)? {
@@ -3749,6 +3777,10 @@ impl LocalSpool {
         if status.failed_records.is_empty() {
             status.failed_records_omitted = 0;
         }
+        let mut refusals = load_delivery_refusals(&self.root, self.limits);
+        if refusals.remove(&key).is_some() {
+            persist_delivery_refusals(&self.root, &refusals)?;
+        }
         persist_delivery_status(&self.root, &status)
     }
 
@@ -3762,6 +3794,39 @@ impl LocalSpool {
         reason: &str,
         now: i64,
     ) -> Result<()> {
+        self.record_failure(envelope, http_status, reason, now, None)
+            .map(|_| ())
+    }
+
+    /// Like `record_delivery_failure` for a refusal by the Hub: also counts it against the record
+    /// and schedules the next attempt with backoff (none after the first refusal, then 60s
+    /// doubling to 1h), never sooner than the Hub's `retry_after` seconds. Returns the record's
+    /// refusal count; other failures (timeouts, 5xx, auth, blocked uploads) are not counted.
+    pub fn record_delivery_retry(
+        &self,
+        envelope: &CaptureEnvelopeV1,
+        http_status: u16,
+        reason: &str,
+        now: i64,
+        retry_after: Option<i64>,
+    ) -> Result<u32> {
+        self.record_failure(
+            envelope,
+            Some(http_status),
+            reason,
+            now,
+            Some(retry_after.unwrap_or(0)),
+        )
+    }
+
+    fn record_failure(
+        &self,
+        envelope: &CaptureEnvelopeV1,
+        http_status: Option<u16>,
+        reason: &str,
+        now: i64,
+        retry_after: Option<i64>,
+    ) -> Result<u32> {
         envelope
             .validate()
             .map_err(|error| CaptureError::Invalid(error.to_string()))?;
@@ -3771,6 +3836,17 @@ impl LocalSpool {
         let mut status = load_delivery_status_for_write(&self.root);
         prune_missing_delivery_failures(&self.root, &mut status);
         status.last_attempt_at = Some(now);
+        // The first refusal is retried on the next pass: a page that starts mid-rotation can send
+        // a finish before its start. Later refusals wait 60s, doubling to an hour.
+        let backoff = |attempts: u32| {
+            let base = match attempts {
+                0 | 1 => 0,
+                n => 60_i64 << (n - 2).min(6),
+            };
+            now.saturating_add(retry_after.unwrap_or(0).max(base.min(3600)))
+        };
+        let mut attempts = 1;
+        let mut refusal_count = 1;
         if let Some(existing) = status
             .failed_records
             .iter_mut()
@@ -3780,9 +3856,10 @@ impl LocalSpool {
             existing.reason = reason;
             existing.attempts = existing.attempts.saturating_add(1);
             existing.last_attempted_at = now;
+            attempts = existing.attempts;
         } else if status.failed_records.len() < MAX_DELIVERY_FAILURE_ENTRIES {
             status.failed_records.push(DeliveryFailureV1 {
-                envelope_key: key,
+                envelope_key: key.clone(),
                 status: http_status,
                 reason,
                 attempts: 1,
@@ -3791,6 +3868,64 @@ impl LocalSpool {
         } else {
             status.failed_records_omitted = status.failed_records_omitted.saturating_add(1);
         }
+        if retry_after.is_some() {
+            // ponytail: every refusal rewrites this whole file (at most `max_records` entries);
+            // a spool-wide flood of refusals costs one rewrite each.
+            let mut refusals = load_delivery_refusals(&self.root, self.limits);
+            prune_missing_delivery_refusals(&self.root, &mut refusals);
+            let tracked = refusals.contains_key(&key);
+            if tracked || refusals.len() < self.limits.max_records {
+                let entry = refusals.entry(key.clone()).or_insert(DeliveryRefusalV1 {
+                    refusals: 0,
+                    next_attempt_at: 0,
+                });
+                entry.refusals = entry.refusals.saturating_add(1);
+                refusal_count = entry.refusals;
+                entry.next_attempt_at = backoff(refusal_count);
+                persist_delivery_refusals(&self.root, &refusals)?;
+            }
+        }
+        persist_delivery_status(&self.root, &status)?;
+        Ok(if retry_after.is_some() {
+            refusal_count
+        } else {
+            attempts
+        })
+    }
+
+    /// Marks `envelope` permanently undeliverable because the Hub said it can never be accepted
+    /// (e.g. a non-retryable 4xx). It is acknowledged locally so it is no longer pending, offered
+    /// for delivery or retained by compaction, and a bounded tombstone keeps the reason visible.
+    pub fn reject(
+        &self,
+        envelope: &CaptureEnvelopeV1,
+        http_status: u16,
+        reason: &str,
+        now: i64,
+    ) -> Result<()> {
+        self.acknowledge(envelope)?;
+        let key = envelope_key(envelope);
+        let reason = sanitize_delivery_reason(reason);
+        let _lock = self.lock()?;
+        let mut status = load_delivery_status_for_write(&self.root);
+        status
+            .failed_records
+            .retain(|entry| entry.envelope_key != key);
+        let mut refusals = load_delivery_refusals(&self.root, self.limits);
+        let counted = refusals.remove(&key).map_or(1, |refusal| refusal.refusals);
+        persist_delivery_refusals(&self.root, &refusals)?;
+        if status.rejected_records.len() >= MAX_DELIVERY_FAILURE_ENTRIES {
+            status.rejected_records.remove(0);
+            status.rejected_records_omitted = status.rejected_records_omitted.saturating_add(1);
+        }
+        status.rejected_records.push(DeliveryFailureV1 {
+            envelope_key: key,
+            status: Some(http_status),
+            reason,
+            attempts: counted,
+            last_attempted_at: now,
+        });
+        status.last_attempt_at = Some(now);
         persist_delivery_status(&self.root, &status)
     }
 
@@ -5078,6 +5213,18 @@ pub fn inspect_spool(root: impl AsRef<Path>) -> Result<SpoolInspectionV1> {
             &mut issues_omitted,
             "unreadable delivery status",
         );
+    }
+    if let Some(status) = &delivery {
+        let dropped = status.rejected_records.len() + status.rejected_records_omitted;
+        if dropped > 0 {
+            push_issue(
+                &mut issues,
+                &mut issues_omitted,
+                &format!(
+                    "{dropped} capture records were dropped after the Hub refused them; see delivery.rejected_records"
+                ),
+            );
+        }
     }
     match SpoolDeliveryStatusV1::classify(delivery.as_ref(), pending_present) {
         "never_attempted" => push_issue(
@@ -6681,15 +6828,20 @@ fn sanitize_delivery_reason(reason: &str) -> String {
 fn valid_delivery_status(status: &SpoolDeliveryStatusV1) -> bool {
     status.version == 1
         && status.failed_records.len() <= MAX_DELIVERY_FAILURE_ENTRIES
+        && status.rejected_records.len() <= MAX_DELIVERY_FAILURE_ENTRIES
         && status
             .last_error
             .as_ref()
             .is_none_or(|reason| !reason.is_empty() && reason.len() <= MAX_DELIVERY_REASON_BYTES)
-        && status.failed_records.iter().all(|entry| {
-            valid_digest(&entry.envelope_key)
-                && !entry.reason.is_empty()
-                && entry.reason.len() <= MAX_DELIVERY_REASON_BYTES
-        })
+        && status
+            .failed_records
+            .iter()
+            .chain(&status.rejected_records)
+            .all(|entry| {
+                valid_digest(&entry.envelope_key)
+                    && !entry.reason.is_empty()
+                    && entry.reason.len() <= MAX_DELIVERY_REASON_BYTES
+            })
 }
 
 fn load_delivery_status_for_write(root: &Path) -> SpoolDeliveryStatusV1 {
@@ -6714,6 +6866,36 @@ fn prune_missing_delivery_failures(root: &Path, status: &mut SpoolDeliveryStatus
     if status.failed_records.is_empty() {
         status.failed_records_omitted = 0;
     }
+}
+
+/// Unreadable, oversized or invalid refusal state reads as empty: records then start counting
+/// again rather than wedging delivery.
+fn load_delivery_refusals(root: &Path, limits: SpoolLimits) -> DeliveryRefusals {
+    read_bounded(
+        &root.join(DELIVERY_REFUSALS_FILE),
+        (limits.max_records as u64).saturating_mul(MAX_REFUSAL_BYTES_PER_RECORD),
+    )
+    .ok()
+    .and_then(|bytes| serde_json::from_slice::<DeliveryRefusals>(&bytes).ok())
+    .filter(|refusals| {
+        refusals.len() <= limits.max_records && refusals.keys().all(|key| valid_digest(key))
+    })
+    .unwrap_or_default()
+}
+
+fn prune_missing_delivery_refusals(root: &Path, refusals: &mut DeliveryRefusals) {
+    let outbox = root.join("outbox");
+    let acknowledged = root.join("acknowledged");
+    refusals.retain(|key, _| {
+        outbox.join(format!("{key}.json")).exists() && !acknowledged.join(key).exists()
+    });
+}
+
+fn persist_delivery_refusals(root: &Path, refusals: &DeliveryRefusals) -> Result<()> {
+    atomic_replace(
+        &root.join(DELIVERY_REFUSALS_FILE),
+        &serde_json::to_vec(refusals)?,
+    )
 }
 
 fn persist_delivery_status(root: &Path, status: &SpoolDeliveryStatusV1) -> Result<()> {
@@ -8395,6 +8577,11 @@ fn valid_recovered_temp(
                 .ok()
                 .is_some_and(|status| valid_delivery_status(&status))
         }
+        None if target == DELIVERY_REFUSALS_FILE => {
+            serde_json::from_slice::<DeliveryRefusals>(bytes)
+                .ok()
+                .is_some_and(|refusals| refusals.keys().all(|key| valid_digest(key)))
+        }
         None if target == "compaction-v1.json" => {
             serde_json::from_slice::<CompactionStateV1>(bytes)
                 .ok()
@@ -8658,6 +8845,12 @@ fn recover_compacted_remainders(spool: &LocalSpool) -> Result<()> {
             let _ = persist_delivery_status(root, &delivery_status);
         }
     }
+    let mut refusals = load_delivery_refusals(root, limits);
+    let before = refusals.len();
+    refusals.retain(|key, _| !state.entries.contains_key(key));
+    if refusals.len() != before {
+        let _ = persist_delivery_refusals(root, &refusals);
+    }
     let order_path = root.join("order-v1.json");
     let mut order_state = load_observed_order_state(&order_path, limits.max_total_bytes)?;
     let mut reclaimed_orders = Vec::new();
@@ -8790,6 +8983,17 @@ fn usage_with_outbox(root: &Path) -> Result<(usize, u64, usize)> {
         if !metadata.file_type().is_file() || metadata.file_type().is_symlink() {
             return Err(CaptureError::Invalid(
                 "capture spool delivery status is not a regular file".into(),
+            ));
+        }
+        records = records.saturating_add(1);
+        bytes = bytes.saturating_add(metadata.len());
+    }
+    let delivery_refusals = root.join(DELIVERY_REFUSALS_FILE);
+    if delivery_refusals.exists() {
+        let metadata = fs::symlink_metadata(delivery_refusals)?;
+        if !metadata.file_type().is_file() || metadata.file_type().is_symlink() {
+            return Err(CaptureError::Invalid(
+                "capture spool delivery refusals is not a regular file".into(),
             ));
         }
         records = records.saturating_add(1);
@@ -10221,7 +10425,7 @@ mod tests {
             gap(2),
             gap(3),
         ];
-        assert_eq!(spool.delivery_page(10).unwrap(), causal);
+        assert_eq!(spool.delivery_page(10, 0).unwrap(), causal);
         let index = spool.root.join(DELIVERY_INDEX);
         let lines = || {
             let mut lines: Vec<Vec<u8>> = fs::read(&index)
@@ -10242,7 +10446,7 @@ mod tests {
         }
         let reads = || OUTBOX_ENVELOPE_READS.with(std::cell::Cell::get);
         let before = reads();
-        assert_eq!(spool.delivery_page(10).unwrap(), vec![gap(3)]);
+        assert_eq!(spool.delivery_page(10, 0).unwrap(), vec![gap(3)]);
         assert_eq!(reads() - before, 1);
 
         // Missing, torn and disagreeing indexes are rebuilt from the outbox.
@@ -10262,16 +10466,16 @@ mod tests {
                 None => fs::remove_file(&index).unwrap(),
                 Some(bytes) => fs::write(&index, bytes).unwrap(),
             }
-            assert_eq!(spool.delivery_page(10).unwrap(), vec![gap(3)]);
+            assert_eq!(spool.delivery_page(10, 0).unwrap(), vec![gap(3)]);
             assert_eq!(lines(), complete);
         }
 
         // A newly admitted envelope is indexed once; compacted ones leave the index.
         spool.append(&gap(4)).unwrap();
-        assert_eq!(spool.delivery_page(10).unwrap(), vec![gap(3), gap(4)]);
+        assert_eq!(spool.delivery_page(10, 0).unwrap(), vec![gap(3), gap(4)]);
         assert_eq!(lines().len(), 5);
         assert_eq!(spool.compact_acknowledged(10).unwrap().envelopes, 2);
-        assert_eq!(spool.delivery_page(10).unwrap(), vec![gap(3), gap(4)]);
+        assert_eq!(spool.delivery_page(10, 0).unwrap(), vec![gap(3), gap(4)]);
         assert_eq!(lines().len(), 3);
 
         // A marker that differs from the retained envelope still stops delivery after a rebuild.
@@ -10281,7 +10485,7 @@ mod tests {
             .join(envelope_key(&causal[0]));
         fs::write(&marker, "0".repeat(64)).unwrap();
         assert!(matches!(
-            spool.delivery_page(10),
+            spool.delivery_page(10, 0),
             Err(CaptureError::Conflict(_))
         ));
     }
@@ -10466,3 +10670,7 @@ mod tests {
         drop(managed_guard);
     }
 }
+
+#[cfg(test)]
+#[path = "spool_test.rs"]
+mod spool_test;

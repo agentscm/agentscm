@@ -1135,7 +1135,8 @@ fn capture_worker_checks_current_binding_and_authorization_before_acknowledging(
             .env("PATH", "/usr/bin:/bin")
             .output()
             .unwrap();
-        assert_eq!(output.status.success(), !changed);
+        // A moved checkout refuses to deliver; a 403 is a credential fault that stops the pass.
+        assert!(!output.status.success());
         assert_eq!(spool.pending(100).unwrap(), vec![envelope]);
         if changed {
             assert!(

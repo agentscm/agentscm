@@ -227,10 +227,14 @@ const fn enabled_by_default() -> bool {
     true
 }
 
+/// Refusals of one record (400/409 not marked retryable) before it is dropped as undeliverable.
+const REJECT_AFTER_ATTEMPTS: u32 = 3;
+
 #[derive(Clone, Copy, Debug, Serialize)]
 pub struct DeliveryReport {
     pub delivered: usize,
     pub blocked: usize,
+    pub rejected: usize,
 }
 
 struct ConfigLock(File);
@@ -1260,13 +1264,13 @@ fn extract_hub_error_reason(status: u16, value: &Value) -> String {
         .get("error")
         .and_then(|err| err.get("code"))
         .and_then(Value::as_str)
-        .or_else(|| value.get("code").and_then(Value::as_str));
+        .or_else(|| value.get("code").and_then(Value::as_str))
+        .or_else(|| value.get("error").and_then(Value::as_str));
     let message = value
         .get("error")
         .and_then(|err| err.get("message"))
         .and_then(Value::as_str)
-        .or_else(|| value.get("message").and_then(Value::as_str))
-        .or_else(|| value.get("error").and_then(Value::as_str));
+        .or_else(|| value.get("message").and_then(Value::as_str));
     match (code, message) {
         (Some(code), Some(message)) => format!("HTTP {status} ({code}): {message}"),
         (Some(code), None) => format!("HTTP {status} ({code})"),
@@ -1358,6 +1362,8 @@ pub async fn capture_status(root: &Path) -> Result<Value> {
         "last_error_at": delivery_record.and_then(|record| record.last_error_at),
         "failed_records": delivery_record.map(|record| record.failed_records.as_slice()).unwrap_or(&[]),
         "failed_records_omitted": delivery_record.map_or(0, |record| record.failed_records_omitted),
+        "rejected_records": delivery_record.map(|record| record.rejected_records.as_slice()).unwrap_or(&[]),
+        "rejected_records_omitted": delivery_record.map_or(0, |record| record.rejected_records_omitted),
     });
     let hub = checkout_hub(&root).ok();
     let answer = match &hub {
@@ -2115,12 +2121,13 @@ async fn deliver(
     }
     bind_spool_namespace(&binding, spool)?;
     let pending = spool
-        .delivery_page(DELIVERY_PAGE)
+        .delivery_page(DELIVERY_PAGE, delivery_now_seconds())
         .map_err(|error| invalid(format!("local capture: {error}")))?;
     if pending.is_empty() {
         return Ok(DeliveryReport {
             delivered: 0,
             blocked: 0,
+            rejected: 0,
         });
     }
     let built;
@@ -2138,6 +2145,7 @@ async fn deliver(
     let deadline = tokio::time::Instant::now() + DELIVERY_DEADLINE;
     let mut delivered = 0;
     let mut blocked = 0;
+    let mut rejected = 0;
     for envelope in &pending {
         let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
         if remaining.is_zero() {
@@ -2248,15 +2256,35 @@ async fn deliver(
                 .advance_delivery_cursor(envelope)
                 .map_err(|error| invalid(format!("local capture: {error}")))?;
             delivered += 1;
-        } else if matches!(status, 400 | 401 | 403 | 404 | 409) {
-            // A stale generation, revoked author or conflicting operation remains pending.
-            // Continue so an old record cannot prevent unrelated current-work receipts.
+        } else if matches!(status, 400 | 409) {
+            // The Hub refused this record, not the credential. Back off, and drop it on its third
+            // refusal unless the Hub says it is retryable or names request `fields` (an older Hub
+            // rejecting a shape it will accept once upgraded). Not on the first: the Hub's
+            // `retryable: false` also covers order races (a finish before its start) that a later
+            // pass delivers. Either way continue, so an old record cannot hide current receipts.
             let reason = extract_hub_error_reason(status, &reply_body);
-            let _ = spool.record_delivery_failure(envelope, Some(status), &reason, now);
+            let retryable = reply_body.get("retryable").and_then(Value::as_bool);
+            let retry_after = reply_body
+                .get("retry_after_seconds")
+                .and_then(Value::as_i64);
+            let shape_refusal = reply_body
+                .get("fields")
+                .and_then(Value::as_array)
+                .is_some_and(|fields| !fields.is_empty());
+            let refusals = spool
+                .record_delivery_retry(envelope, status, &reason, now, retry_after)
+                .map_err(|error| invalid(format!("local capture: {error}")))?;
+            if retryable != Some(true) && !shape_refusal && refusals >= REJECT_AFTER_ATTEMPTS {
+                spool
+                    .reject(envelope, status, &reason, now)
+                    .map_err(|error| invalid(format!("local capture: {error}")))?;
+                rejected += 1;
+            } else {
+                blocked += 1;
+            }
             spool
                 .advance_delivery_cursor(envelope)
                 .map_err(|error| invalid(format!("local capture: {error}")))?;
-            blocked += 1;
         } else {
             let reason = extract_hub_error_reason(status, &reply_body);
             let _ = spool.record_delivery_failure(envelope, Some(status), &reason, now);
@@ -2269,7 +2297,11 @@ async fn deliver(
             )));
         }
     }
-    Ok(DeliveryReport { delivered, blocked })
+    Ok(DeliveryReport {
+        delivered,
+        blocked,
+        rejected,
+    })
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]

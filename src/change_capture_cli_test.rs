@@ -5,12 +5,19 @@ use agentscm::change_capture::claude_code::{
     self, ActionRuleV1, CaptureRequest, NativeResultSourceV1,
 };
 use agentscm::change_capture::{LocalSpool, SpoolLimits};
-use agentscm::change_record::{ActionKindV1, AgentHarnessV1, CaptureModeV1, CoverageV1};
+use agentscm::change_record::{
+    ActionKindV1, AgentHarnessV1, CaptureBatchV1, CaptureEnvelopeV1, CaptureModeV1,
+    CapturedEventKindV1, CapturedEventV1, CoverageV1, SCHEMA_VERSION_V1, SessionIdentityV1,
+};
 use serde_json::json;
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
 use std::process::Command;
+use std::sync::{
+    Arc,
+    atomic::{AtomicUsize, Ordering},
+};
 use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
@@ -223,4 +230,162 @@ async fn concurrent_native_start_proofs_all_succeed() {
     for proof in proofs {
         assert!(proof.await.unwrap());
     }
+}
+
+#[test]
+fn stale_records_are_sent_at_most_three_times_then_never() {
+    const RECORDS: usize = 70;
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    client_config::in_isolated_config_home(|config| {
+        let requests = Arc::new(AtomicUsize::new(0));
+        let counted = Arc::clone(&requests);
+        let (hub_url, server) = rt.block_on(async {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let task = tokio::spawn(async move {
+                loop {
+                    let Ok((mut socket, _)) = listener.accept().await else {
+                        break;
+                    };
+                    let counted = Arc::clone(&counted);
+                    tokio::spawn(async move {
+                        let mut buf = vec![0u8; 65536];
+                        let n = socket.read(&mut buf).await.unwrap_or(0);
+                        let (status, body) = if String::from_utf8_lossy(&buf[..n])
+                            .contains("/change-records/")
+                        {
+                            counted.fetch_add(1, Ordering::SeqCst);
+                            (
+                                "400 Bad Request",
+                                r#"{"error":"invalid_request","message":"stale","retryable":false}"#,
+                            )
+                        } else {
+                            ("200 OK", r#"{"ok":true}"#)
+                        };
+                        let response = format!(
+                            "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                            body.len()
+                        );
+                        let _ = socket.write_all(response.as_bytes()).await;
+                    });
+                }
+            });
+            (format!("http://127.0.0.1:{}", addr.port()), task)
+        });
+
+        let root = init_git_repo(&config.join("repo"));
+        let agentscm_dir = config.join("agentscm");
+        fs::create_dir_all(&agentscm_dir).unwrap();
+        let token = agentscm_dir.join("token");
+        fs::write(&token, "agentscm_test_token\n").unwrap();
+        fs::set_permissions(&token, fs::Permissions::from_mode(0o600)).unwrap();
+        fs::write(
+            agentscm_dir.join("connections.json"),
+            json!({
+                "version": 1,
+                "connections": [{
+                    "root": root,
+                    "origin_host": "github.com",
+                    "hub": hub_url,
+                    "repo": "acme/widgets",
+                    "token_file": token,
+                }]
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let limits = SpoolLimits::default();
+        let spool = LocalSpool::open_with_limits(config.join("spool"), limits).unwrap();
+        let binding = CaptureBinding {
+            enabled: true,
+            root: root.clone(),
+            spool: spool.root().to_path_buf(),
+            spool_identity: Some(spool.identity()),
+            repository: "acme/widgets".into(),
+            hub: hub_url,
+            worktree_id: "checkout_test".into(),
+            base_ref: "main".into(),
+            setup_digest: "a".repeat(64),
+            capture_mode: CaptureModeV1::MetadataOnly,
+            claude_history_root: None,
+            claude_settings: None,
+            action_rules: vec![ActionRuleV1 {
+                native_tool: "Bash".into(),
+                kind: ActionKindV1::Execution,
+                coverage: CoverageV1::Partial,
+                result_source: NativeResultSourceV1::Unverified,
+                recipe_digest: None,
+            }],
+            configured_recipes: vec![],
+            spool_limits: limits,
+            follows_hub: false,
+        };
+        crate::hub_cli::write_private(
+            &config.join("agentscm/change-capture.json"),
+            &json!({"version": 5, "bindings": [binding]}).to_string(),
+        )
+        .unwrap();
+        for index in 0..RECORDS {
+            spool
+                .append(&CaptureEnvelopeV1::EventBatch(CaptureBatchV1 {
+                    schema_version: SCHEMA_VERSION_V1,
+                    operation_id: format!("op:stale:{index}"),
+                    work_id: "wrk_stale".into(),
+                    generation: 1,
+                    session: SessionIdentityV1 {
+                        harness: AgentHarnessV1::ClaudeCode,
+                        adapter_version: "1.0.0".into(),
+                        session_id: "session_stale".into(),
+                        parent_session_id: None,
+                        capture_mode: CaptureModeV1::MetadataOnly,
+                    },
+                    events: vec![CapturedEventV1 {
+                        event_id: format!("evt:stale:{index}"),
+                        sequence: 1,
+                        observed_at: 1_800_000_000,
+                        kind: CapturedEventKindV1::UserPrompt,
+                        tool: None,
+                        artifact: None,
+                        setup: None,
+                        gap: None,
+                        boundary: None,
+                        subagent: None,
+                    }],
+                }))
+                .unwrap();
+        }
+
+        let requested = config.join("delivery.requested");
+        // Every record is refused at most three times in all, then dropped: once the
+        // backoff has passed and the spool is empty, a drain sends nothing.
+        let refusals_path = spool.root().join("delivery-refusals-v1.json");
+        let drain = |waited: bool| {
+            if waited && let Ok(bytes) = fs::read(&refusals_path) {
+                let mut refusals: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+                for record in refusals.as_object_mut().unwrap().values_mut() {
+                    record["next_attempt_at"] = 0.into();
+                }
+                fs::write(&refusals_path, serde_json::to_vec(&refusals).unwrap()).unwrap();
+            }
+            fs::write(&requested, "").unwrap();
+            let before = requests.load(Ordering::SeqCst);
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+            rt.block_on(drain_delivery(&root, &requested, deadline, None))
+                .unwrap();
+            requests.load(Ordering::SeqCst) - before
+        };
+        let first = drain(false);
+        assert!(first > 0, "{first}");
+        for _ in 0..8 {
+            drain(false);
+            drain(true);
+        }
+        assert!(spool.pending(100).unwrap().is_empty());
+        assert_eq!(drain(true), 0);
+        assert!(requests.load(Ordering::SeqCst) <= 3 * RECORDS);
+        server.abort();
+    });
 }

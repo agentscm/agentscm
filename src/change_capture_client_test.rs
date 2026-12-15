@@ -199,6 +199,21 @@ fn make_binding(
     }
 }
 
+/// Makes every record backing off due again, as if its backoff had elapsed.
+fn clear_backoff(spool: &LocalSpool) {
+    let path = spool.root().join("delivery-refusals-v1.json");
+    let Ok(bytes) = fs::read(&path) else { return };
+    let mut refusals: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+    for record in refusals.as_object_mut().unwrap().values_mut() {
+        record["next_attempt_at"] = 0.into();
+    }
+    fs::write(&path, serde_json::to_vec(&refusals).unwrap()).unwrap();
+}
+
+fn capture_requests(requests: &Mutex<usize>) -> usize {
+    *requests.lock().unwrap()
+}
+
 #[test]
 fn delivery_failures_and_blocked_envelopes_record_reasons_for_inspect_and_status() {
     let rt = tokio::runtime::Builder::new_current_thread()
@@ -313,6 +328,7 @@ fn delivery_failures_and_blocked_envelopes_record_reasons_for_inspect_and_status
         );
 
         // 3. HTTP 500 records pass-level last_error and reports failing.
+        clear_backoff(&spool);
         *mode.lock().unwrap() = "500".into();
         assert!(rt.block_on(deliver_pending(&root, &spool)).is_err());
         let st_500 = rt.block_on(capture_status(&root)).unwrap();
@@ -327,6 +343,7 @@ fn delivery_failures_and_blocked_envelopes_record_reasons_for_inspect_and_status
         );
 
         // 4. Shared body upload 403 records body_upload_blocked reason.
+        clear_backoff(&spool);
         *mode.lock().unwrap() = "body_403".into();
         let report = rt.block_on(deliver_pending(&root, &spool)).unwrap();
         assert_eq!(report.blocked, 1);
@@ -342,6 +359,7 @@ fn delivery_failures_and_blocked_envelopes_record_reasons_for_inspect_and_status
         );
 
         // 5. Success clears failures and transitions status back to healthy.
+        clear_backoff(&spool);
         *mode.lock().unwrap() = "200".into();
         let report = rt.block_on(deliver_pending(&root, &spool)).unwrap();
         assert_eq!(report.delivered, 1);
@@ -598,5 +616,201 @@ fn end_to_end_multi_session_capture_and_delivery_stays_under_max_records() {
         assert_eq!(status["delivery"]["status"], "healthy", "{status}");
 
         server.abort();
+    });
+}
+
+/// Runs `passes` delivery passes against a mock Hub answering every capture POST with
+/// `status`/`body`; returns each pass's capture request count and the final spool. With
+/// `waited`, every backoff has expired before each pass.
+fn capture_passes(
+    config: &Path,
+    records: usize,
+    status: u16,
+    body: &'static str,
+    passes: usize,
+    waited: bool,
+    check: impl FnOnce(&tokio::runtime::Runtime, &Path, &LocalSpool, &[usize]),
+) {
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    {
+        let requests = Arc::new(Mutex::new(0));
+        let counted = Arc::clone(&requests);
+        let (hub_url, server) = rt.block_on(spawn_mock_hub(move |method, path| {
+            if path.contains("/sharing") {
+                return MockReply {
+                    status: 200,
+                    body: r#"{"enabled":true,"opted_out":false,"notified":true,"sharing":true}"#
+                        .into(),
+                };
+            }
+            if method == "POST" && path.contains("/change-records/") {
+                *counted.lock().unwrap() += 1;
+            }
+            MockReply {
+                status,
+                body: body.into(),
+            }
+        }));
+        let root = init_git_repo(&config.join("repo"));
+        write_connection(config, &root, &hub_url);
+        let limits = SpoolLimits::default();
+        let spool = LocalSpool::open_with_limits(config.join("spool"), limits).unwrap();
+        save(&[make_binding(
+            &root,
+            &spool,
+            &hub_url,
+            CaptureModeV1::MetadataOnly,
+            limits,
+        )])
+        .unwrap();
+        for index in 0..records {
+            let env = sample_event_envelope(
+                &format!("op:cap:{index}"),
+                &format!("evt:cap:{index}"),
+                None,
+            );
+            spool.append(&env).unwrap();
+        }
+        let mut counts = Vec::new();
+        for _ in 0..passes {
+            if waited && spool.root().join("delivery-status-v1.json").exists() {
+                clear_backoff(&spool);
+            }
+            let before = capture_requests(&requests);
+            let _ = rt.block_on(deliver_pending(&root, &spool));
+            counts.push(capture_requests(&requests) - before);
+        }
+        check(&rt, &root, &spool, &counts);
+        server.abort();
+    }
+}
+
+#[test]
+fn refused_record_is_tombstoned_on_its_third_refusal_and_never_resent() {
+    client_config::in_isolated_config_home(|config| {
+        capture_passes(
+            config,
+            1,
+            400,
+            r#"{"error":"invalid_request","message":"bad event","retryable":false}"#,
+            4,
+            true,
+            |rt, root, spool, counts| {
+                // Dropped on the third refusal, then never sent again.
+                assert_eq!(counts, [1, 1, 1, 0]);
+                assert_eq!(spool.delivery_page(10, i64::MAX).unwrap().len(), 0);
+                let status = rt.block_on(capture_status(root)).unwrap();
+                assert_eq!(status["delivery"]["pending"], 0, "{status}");
+                let rejected = status["delivery"]["rejected_records"].as_array().unwrap();
+                assert_eq!(rejected.len(), 1, "{status}");
+                assert_eq!(rejected[0]["status"], 400);
+                assert!(
+                    rejected[0]["reason"]
+                        .as_str()
+                        .unwrap()
+                        .contains("invalid_request")
+                );
+            },
+        );
+    });
+}
+
+#[test]
+fn retryable_refusals_are_never_dropped() {
+    client_config::in_isolated_config_home(|config| {
+        capture_passes(
+            config,
+            1,
+            409,
+            r#"{"error":"conflict","message":"busy","retryable":true}"#,
+            4,
+            true,
+            |rt, root, _, counts| {
+                assert_eq!(counts, [1, 1, 1, 1]);
+                let status = rt.block_on(capture_status(root)).unwrap();
+                assert_eq!(status["delivery"]["pending"], 1, "{status}");
+                assert!(
+                    status["delivery"]["rejected_records"]
+                        .as_array()
+                        .unwrap()
+                        .is_empty()
+                );
+            },
+        );
+    });
+}
+
+#[test]
+fn shape_refusals_naming_fields_are_never_dropped() {
+    client_config::in_isolated_config_home(|config| {
+        capture_passes(
+            config,
+            1,
+            400,
+            r#"{"error":"invalid_request","message":"unknown field","retryable":false,"fields":[{"field":"gap","message":"unknown"}]}"#,
+            4,
+            true,
+            |rt, root, _, counts| {
+                assert_eq!(counts, [1, 1, 1, 1]);
+                let status = rt.block_on(capture_status(root)).unwrap();
+                assert_eq!(status["delivery"]["pending"], 1, "{status}");
+                assert!(
+                    status["delivery"]["rejected_records"]
+                        .as_array()
+                        .unwrap()
+                        .is_empty()
+                );
+            },
+        );
+    });
+}
+
+#[test]
+fn refused_record_backs_off_instead_of_resending() {
+    client_config::in_isolated_config_home(|config| {
+        capture_passes(
+            config,
+            1,
+            409,
+            r#"{"error":"conflict","message":"busy"}"#,
+            3,
+            false,
+            |rt, root, _, counts| {
+                // One free retry on the next pass, then it waits out its backoff.
+                assert_eq!(counts, [1, 1, 0]);
+                let status = rt.block_on(capture_status(root)).unwrap();
+                assert_eq!(status["delivery"]["pending"], 1, "{status}");
+                assert_eq!(status["delivery"]["failed_records"][0]["status"], 409);
+            },
+        );
+    });
+}
+
+#[test]
+fn forbidden_stops_the_pass_and_keeps_records_pending() {
+    client_config::in_isolated_config_home(|config| {
+        capture_passes(
+            config,
+            3,
+            403,
+            r#"{"error":"forbidden","message":"revoked","retryable":false}"#,
+            1,
+            false,
+            |rt, root, _, counts| {
+                assert_eq!(counts, [1]);
+                let status = rt.block_on(capture_status(root)).unwrap();
+                assert_eq!(status["delivery"]["pending"], 3, "{status}");
+                assert_eq!(
+                    status["delivery"]["rejected_records"]
+                        .as_array()
+                        .unwrap()
+                        .len(),
+                    0
+                );
+            },
+        );
     });
 }
