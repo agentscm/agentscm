@@ -551,3 +551,66 @@ fn fast_worktree_hash_ignores_outside_checkout_paths() {
     );
     assert_eq!(h1, h2, "outside-checkout file must not be read or hashed");
 }
+
+#[test]
+fn cpu_contract_probe_checks_symbols_forbidden_patterns_and_delimiters_under_budget() {
+    let files = vec![(
+        "src/lib.rs".to_owned(),
+        "pub fn handle<'a>(input: &'a str) -> bool {\n    let ok = input == \"hi\";\n    ok\n}\n"
+            .to_owned(),
+    )];
+    let contract = PromptContract {
+        required_symbols: vec!["handle".into()],
+        forbidden_patterns: vec!["todo!()".into()],
+        check_balanced_delimiters: true,
+    };
+    let ok = run_cpu_contract_probe(&files, &contract, CPU_PROBE_BUDGET);
+    assert!(ok.passed, "{ok:?}");
+    assert!(!ok.timed_out);
+    assert!(ok.elapsed_ms < 120);
+
+    let broken_files = vec![(
+        "src/bad.rs".to_owned(),
+        "pub fn other() {\n    todo!();\n".to_owned(),
+    )];
+    let bad = run_cpu_contract_probe(&broken_files, &contract, CPU_PROBE_BUDGET);
+    assert!(!bad.passed);
+    assert_eq!(bad.missing_symbols, vec!["handle"]);
+    assert_eq!(bad.forbidden_hits.len(), 1);
+    assert_eq!(bad.syntax_errors.len(), 1);
+    assert!(bad.syntax_errors[0].contains("unclosed `{`"));
+}
+
+#[test]
+fn cpu_mutation_spot_check_is_opt_in_bounded_and_integrates_with_600_token_manifest() {
+    let files = vec![(
+        "src/auth.rs".to_owned(),
+        "pub fn allow(role: &str, active: bool) -> bool {\n    if role == \"admin\" && active {\n        return true;\n    }\n    false\n}\n"
+            .to_owned(),
+    )];
+    // Off by default when max_mutants == 0.
+    assert!(run_cpu_mutation_spot_check(&files, 0, CPU_PROBE_BUDGET).is_empty());
+
+    let mutants = run_cpu_mutation_spot_check(&files, 16, CPU_PROBE_BUDGET);
+    assert!(!mutants.is_empty());
+    assert!(mutants.len() <= MAX_SPOT_CHECK_MUTANTS);
+    assert!(mutants.iter().any(|m| m.rule == "eq_to_ne"));
+
+    let probe = CpuProbeReport {
+        passed: false,
+        missing_symbols: vec!["verify_token".into()],
+        forbidden_hits: vec![],
+        syntax_errors: vec![],
+        elapsed_ms: 1,
+        timed_out: false,
+    };
+    let base_manifest = "x".repeat(MAX_MANIFEST_CHARS - 20);
+    let combined = attach_probe_to_manifest(&base_manifest, &probe, &mutants);
+    assert!(combined.len() <= MAX_MANIFEST_CHARS);
+    assert!(estimate_tokens(&combined) <= MAX_MANIFEST_TOKENS);
+
+    let short = attach_probe_to_manifest("Failure manifest:", &probe, &mutants);
+    assert!(short.contains("CPU probe:"));
+    assert!(short.contains("missing=[verify_token]"));
+    assert!(short.contains("spot_mutants="));
+}

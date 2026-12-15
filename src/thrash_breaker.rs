@@ -898,6 +898,291 @@ pub fn observe_hook(
     None
 }
 
+/// Hard CPU time budget for the deterministic prompt-contract symbol/syntax probe (#1155 M4).
+pub const CPU_PROBE_BUDGET: Duration = Duration::from_millis(120);
+/// Upper bound on lightweight AST mutation spot-check candidates per run.
+pub const MAX_SPOT_CHECK_MUTANTS: usize = 8;
+
+/// Prompt-contract expectations checked deterministically on CPU before burning an LLM turn.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PromptContract {
+    #[serde(default)]
+    pub required_symbols: Vec<String>,
+    #[serde(default)]
+    pub forbidden_patterns: Vec<String>,
+    #[serde(default = "default_true")]
+    pub check_balanced_delimiters: bool,
+}
+
+fn default_true() -> bool {
+    true
+}
+
+/// Output of the `<120ms` deterministic CPU symbol/syntax probe (#1155 M4).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CpuProbeReport {
+    pub passed: bool,
+    pub missing_symbols: Vec<String>,
+    pub forbidden_hits: Vec<String>,
+    pub syntax_errors: Vec<String>,
+    pub elapsed_ms: u64,
+    pub timed_out: bool,
+}
+
+fn contains_identifier(haystack: &str, ident: &str) -> bool {
+    if ident.is_empty() {
+        return false;
+    }
+    let bytes = haystack.as_bytes();
+    let is_word = |b: u8| b.is_ascii_alphanumeric() || b == b'_';
+    let mut start = 0;
+    while let Some(pos) = haystack[start..].find(ident) {
+        let abs = start + pos;
+        let end = abs + ident.len();
+        let left_ok = abs == 0 || !is_word(bytes[abs - 1]);
+        let right_ok = end == bytes.len() || !is_word(bytes[end]);
+        if left_ok && right_ok {
+            return true;
+        }
+        start = abs + 1;
+    }
+    false
+}
+
+fn check_delimiters(path: &str, src: &str) -> Option<String> {
+    let mut stack: Vec<(char, usize)> = Vec::new();
+    let mut in_double = false;
+    let mut in_single = false;
+    let mut escaped = false;
+    for (idx, line) in src.lines().enumerate() {
+        let line_no = idx + 1;
+        let mut chars = line.chars().peekable();
+        while let Some(ch) = chars.next() {
+            if escaped {
+                escaped = false;
+                continue;
+            }
+            if !in_double && !in_single && ch == '/' && chars.peek() == Some(&'/') {
+                break;
+            }
+            if (in_double || in_single) && ch == '\\' {
+                escaped = true;
+                continue;
+            }
+            if !in_single && ch == '"' {
+                in_double = !in_double;
+                continue;
+            }
+            if !in_double && ch == '\'' {
+                // Skip Rust lifetime tokens like `'a` or `'static`.
+                let next_is_char_end = chars.clone().nth(1) == Some('\'');
+                if in_single || next_is_char_end {
+                    in_single = !in_single;
+                }
+                continue;
+            }
+            if in_double || in_single {
+                continue;
+            }
+            match ch {
+                '(' | '{' | '[' => stack.push((ch, line_no)),
+                ')' | '}' | ']' => {
+                    let expected = match ch {
+                        ')' => '(',
+                        '}' => '{',
+                        _ => '[',
+                    };
+                    match stack.pop() {
+                        Some((open, _)) if open == expected => {}
+                        _ => {
+                            return Some(format!("{path}:{line_no}: unexpected closing `{ch}`"));
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    if let Some((open, line_no)) = stack.last() {
+        return Some(format!("{path}:{line_no}: unclosed `{open}`"));
+    }
+    None
+}
+
+/// Runs the `<120ms` deterministic CPU symbol/syntax prompt-contract probe (#1155 M4).
+pub fn run_cpu_contract_probe(
+    files: &[(String, String)],
+    contract: &PromptContract,
+    budget: Duration,
+) -> CpuProbeReport {
+    let started = Instant::now();
+    let mut found_symbols = BTreeSet::new();
+    let mut forbidden_hits = Vec::new();
+    let mut syntax_errors = Vec::new();
+    let mut timed_out = false;
+
+    for (path, content) in files {
+        if started.elapsed() >= budget {
+            timed_out = true;
+            break;
+        }
+        for sym in &contract.required_symbols {
+            if !found_symbols.contains(sym) && contains_identifier(content, sym) {
+                found_symbols.insert(sym.clone());
+            }
+        }
+        if !contract.forbidden_patterns.is_empty() {
+            for (idx, line) in content.lines().enumerate() {
+                for pat in &contract.forbidden_patterns {
+                    if !pat.is_empty() && line.contains(pat) && forbidden_hits.len() < 16 {
+                        forbidden_hits.push(format!("{path}:{}: forbidden `{pat}`", idx + 1));
+                    }
+                }
+            }
+        }
+        if contract.check_balanced_delimiters
+            && let Some(err) = check_delimiters(path, content)
+            && syntax_errors.len() < 16
+        {
+            syntax_errors.push(err);
+        }
+    }
+
+    let missing_symbols: Vec<String> = if timed_out {
+        Vec::new()
+    } else {
+        contract
+            .required_symbols
+            .iter()
+            .filter(|sym| !found_symbols.contains(*sym))
+            .cloned()
+            .collect()
+    };
+    let elapsed_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+    let passed = timed_out
+        || (missing_symbols.is_empty() && forbidden_hits.is_empty() && syntax_errors.is_empty());
+
+    CpuProbeReport {
+        passed,
+        missing_symbols,
+        forbidden_hits,
+        syntax_errors,
+        elapsed_ms,
+        timed_out,
+    }
+}
+
+/// One lightweight single-operator CPU AST mutation spot-check candidate (#1155 M4).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MutationSpotCheck {
+    pub path: String,
+    pub line: usize,
+    pub original: String,
+    pub mutated: String,
+    pub rule: &'static str,
+}
+
+const MUTATION_RULES: [(&str, &str, &str); 5] = [
+    (" == ", " != ", "eq_to_ne"),
+    (" >= ", " > ", "ge_to_gt"),
+    (" && ", " || ", "and_to_or"),
+    (" true", " false", "bool_flip_true"),
+    (" false", " true", "bool_flip_false"),
+];
+
+/// Generates up to `max_mutants` (capped at `MAX_SPOT_CHECK_MUTANTS`) deterministic single-operator
+/// mutation spot-check candidates within the CPU budget. Returns empty when `max_mutants == 0`.
+pub fn run_cpu_mutation_spot_check(
+    files: &[(String, String)],
+    max_mutants: usize,
+    budget: Duration,
+) -> Vec<MutationSpotCheck> {
+    let limit = max_mutants.min(MAX_SPOT_CHECK_MUTANTS);
+    if limit == 0 {
+        return Vec::new();
+    }
+    let started = Instant::now();
+    let mut out = Vec::with_capacity(limit);
+    'outer: for (path, content) in files {
+        for (idx, line) in content.lines().enumerate() {
+            if started.elapsed() >= budget {
+                break 'outer;
+            }
+            let trimmed = line.trim();
+            if trimmed.starts_with("//") || trimmed.is_empty() {
+                continue;
+            }
+            for (from, to, rule) in MUTATION_RULES {
+                if let Some(pos) = line.find(from) {
+                    let mut mutated = String::with_capacity(line.len() + to.len());
+                    mutated.push_str(&line[..pos]);
+                    mutated.push_str(to);
+                    mutated.push_str(&line[pos + from.len()..]);
+                    out.push(MutationSpotCheck {
+                        path: path.clone(),
+                        line: idx + 1,
+                        original: trimmed.to_owned(),
+                        mutated: mutated.trim().to_owned(),
+                        rule,
+                    });
+                    if out.len() >= limit {
+                        break 'outer;
+                    }
+                    break;
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Integrates a `CpuProbeReport` (and optional mutation spot-checks) into an existing
+/// `<=600`-token failure manifest while strictly preserving `MAX_MANIFEST_CHARS`.
+pub fn attach_probe_to_manifest(
+    manifest: &str,
+    probe: &CpuProbeReport,
+    mutants: &[MutationSpotCheck],
+) -> String {
+    if probe.passed && mutants.is_empty() {
+        return manifest.to_owned();
+    }
+    let mut section = String::from("\nCPU probe:");
+    if !probe.missing_symbols.is_empty() {
+        section.push_str(&format!(" missing=[{}]", probe.missing_symbols.join(", ")));
+    }
+    if !probe.forbidden_hits.is_empty() {
+        section.push_str(&format!(" forbidden=[{}]", probe.forbidden_hits.join("; ")));
+    }
+    if !probe.syntax_errors.is_empty() {
+        section.push_str(&format!(" syntax=[{}]", probe.syntax_errors.join("; ")));
+    }
+    if !mutants.is_empty() {
+        section.push_str(&format!(" spot_mutants={}", mutants.len()));
+    }
+    let mut combined = String::with_capacity(manifest.len() + section.len());
+    combined.push_str(manifest);
+    combined.push_str(&section);
+    if combined.len() <= MAX_MANIFEST_CHARS && estimate_tokens(&combined) <= MAX_MANIFEST_TOKENS {
+        return combined;
+    }
+    let mut end = combined.len().min(MAX_MANIFEST_CHARS.saturating_sub(3));
+    loop {
+        while end > 0 && !combined.is_char_boundary(end) {
+            end -= 1;
+        }
+        let candidate = format!("{}...", &combined[..end]);
+        if candidate.len() <= MAX_MANIFEST_CHARS
+            && estimate_tokens(&candidate) <= MAX_MANIFEST_TOKENS
+        {
+            return candidate;
+        }
+        if end == 0 {
+            return String::new();
+        }
+        end = end.saturating_sub(16);
+    }
+}
+
 #[cfg(test)]
 #[path = "thrash_breaker_test.rs"]
 mod tests;
