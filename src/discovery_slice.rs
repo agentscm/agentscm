@@ -1,0 +1,616 @@
+//! Pure-Rust live-worktree lexical/BM25 surgical discovery slice (#1154).
+//!
+//! Zero proprietary `agentscm/discovery` or Tree-sitter runtime dependencies, zero Hub surface
+//! growth. Designed to be served in-memory by `client_daemon.rs` within `<50ms` p95, emitting a
+//! deterministic `<=400`-token user-turn suffix map that never mutates static system prefixes.
+
+use std::collections::{BTreeMap, HashMap};
+use std::fs::{self, File};
+use std::io::Read;
+use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant, SystemTime};
+
+use serde_json::Value;
+
+pub const MAX_SLICE_TOKENS: usize = 400;
+pub const MAX_SLICE_CHARS: usize = 1_400;
+pub const SLICE_BUDGET: Duration = Duration::from_millis(45);
+
+const MAX_INDEXED_FILES: usize = 4_096;
+const MAX_FILE_BYTES: u64 = 256 * 1024;
+const MAX_RESULTS: usize = 8;
+const MAX_SYMBOLS_PER_FILE: usize = 64;
+const BM25_K1: f64 = 1.5;
+const BM25_B: f64 = 0.75;
+
+const SKIP_DIRS: &[&str] = &[
+    ".git",
+    "target",
+    "node_modules",
+    ".next",
+    "dist",
+    "build",
+    ".venv",
+    "__pycache__",
+    ".claude",
+    ".agentscm",
+];
+
+const SOURCE_EXTS: &[&str] = &[
+    "rs", "ts", "tsx", "js", "jsx", "mjs", "py", "go", "swift", "astro", "sql", "sh", "toml",
+    "yaml", "yml", "md",
+];
+
+/// A single lexically extracted symbol or enum variant from a live worktree file.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SymbolEntry {
+    pub line: usize,
+    pub name: String,
+    pub signature: String,
+}
+
+#[derive(Clone, Debug)]
+struct IndexedFile {
+    rel_path: String,
+    len: u64,
+    mtime: Option<SystemTime>,
+    term_freqs: HashMap<String, u32>,
+    doc_len: u32,
+    symbols: Vec<SymbolEntry>,
+}
+
+/// Result of a live-worktree BM25 surgical discovery query.
+#[derive(Clone, Debug, PartialEq)]
+pub struct SliceHit {
+    pub path: String,
+    pub score: f64,
+    pub symbols: Vec<SymbolEntry>,
+}
+
+/// In-memory live-worktree inverted index with mtime/len freshness validation.
+#[derive(Clone, Debug)]
+pub struct LiveWorktreeIndex {
+    root: PathBuf,
+    files: BTreeMap<String, IndexedFile>,
+    df: HashMap<String, u32>,
+    total_doc_len: u64,
+}
+
+impl LiveWorktreeIndex {
+    /// Build an initial in-memory index of `root` within `budget` (fail-open on errors).
+    pub fn build(root: &Path, budget: Duration) -> Option<Self> {
+        let canon = fs::canonicalize(root).ok()?;
+        let mut idx = Self {
+            root: canon,
+            files: BTreeMap::new(),
+            df: HashMap::new(),
+            total_doc_len: 0,
+        };
+        idx.refresh(budget);
+        Some(idx)
+    }
+
+    pub fn indexed_file_count(&self) -> usize {
+        self.files.len()
+    }
+
+    /// Re-scan the live working tree within `budget`, updating any modified or newly added files
+    /// and removing deleted files so uncommitted edits are always reflected.
+    pub fn refresh(&mut self, budget: Duration) {
+        let started = Instant::now();
+        let mut seen = BTreeMap::new();
+        let mut stack = vec![self.root.clone()];
+        let mut count = 0usize;
+
+        while let Some(dir) = stack.pop() {
+            if started.elapsed() >= budget || count >= MAX_INDEXED_FILES {
+                break;
+            }
+            let Ok(entries) = fs::read_dir(&dir) else {
+                continue;
+            };
+            for entry in entries.flatten() {
+                if started.elapsed() >= budget || count >= MAX_INDEXED_FILES {
+                    break;
+                }
+                let path = entry.path();
+                let Ok(meta) = fs::symlink_metadata(&path) else {
+                    continue;
+                };
+                if meta.file_type().is_symlink() {
+                    continue;
+                }
+                let name = entry.file_name();
+                let Some(name_str) = name.to_str() else {
+                    continue;
+                };
+                if meta.is_dir() {
+                    if !SKIP_DIRS.contains(&name_str) && !name_str.starts_with('.') {
+                        stack.push(path);
+                    }
+                    continue;
+                }
+                if !meta.is_file() || meta.len() > MAX_FILE_BYTES || !is_source_path(&path) {
+                    continue;
+                }
+                let Ok(rel) = path.strip_prefix(&self.root) else {
+                    continue;
+                };
+                let rel_str = rel.to_string_lossy().replace('\\', "/");
+                count += 1;
+                seen.insert(rel_str, (path, meta.len(), meta.modified().ok()));
+            }
+        }
+
+        // Only prune deleted files when the walk completed within budget.
+        let walk_complete = stack.is_empty() && count < MAX_INDEXED_FILES;
+        let mut changed = false;
+        if walk_complete {
+            let before = self.files.len();
+            self.files.retain(|k, _| seen.contains_key(k));
+            changed |= self.files.len() != before;
+        }
+
+        for (rel, (abs, len, mtime)) in seen {
+            if started.elapsed() >= budget {
+                break;
+            }
+            let fresh = self
+                .files
+                .get(&rel)
+                .is_some_and(|f| f.len == len && f.mtime == mtime);
+            if fresh {
+                continue;
+            }
+            if let Some(indexed) = index_file(&abs, &rel, len, mtime) {
+                self.files.insert(rel, indexed);
+                changed = true;
+            }
+        }
+
+        if changed {
+            self.rebuild_df();
+        }
+    }
+
+    /// Incrementally refresh a single relative path on demand (e.g., after an edit event).
+    pub fn refresh_path(&mut self, rel_path: &str) {
+        let norm = rel_path.replace('\\', "/");
+        let abs = self.root.join(&norm);
+        let Ok(meta) = fs::symlink_metadata(&abs) else {
+            if self.files.remove(&norm).is_some() {
+                self.rebuild_df();
+            }
+            return;
+        };
+        if meta.file_type().is_symlink() || !meta.is_file() || meta.len() > MAX_FILE_BYTES {
+            return;
+        }
+        let Ok(canon) = fs::canonicalize(&abs) else {
+            return;
+        };
+        if !canon.starts_with(&self.root) {
+            return;
+        }
+        if let Some(indexed) = index_file(&canon, &norm, meta.len(), meta.modified().ok()) {
+            self.files.insert(norm, indexed);
+            self.rebuild_df();
+        }
+    }
+
+    fn rebuild_df(&mut self) {
+        self.df.clear();
+        self.total_doc_len = 0;
+        for file in self.files.values() {
+            self.total_doc_len += u64::from(file.doc_len);
+            for term in file.term_freqs.keys() {
+                *self.df.entry(term.clone()).or_insert(0) += 1;
+            }
+        }
+    }
+
+    /// Query the live index using Okapi BM25 + exact symbol/path boosts, returning top hits.
+    pub fn query(&self, prompt: &str, max_hits: usize) -> Vec<SliceHit> {
+        let q_terms = tokenize_query(prompt);
+        if q_terms.is_empty() || self.files.is_empty() {
+            return Vec::new();
+        }
+        let n = self.files.len() as f64;
+        let avgdl = (self.total_doc_len as f64 / n).max(1.0);
+        let mut hits = Vec::new();
+
+        for file in self.files.values() {
+            let dl = f64::from(file.doc_len).max(1.0);
+            let mut score = 0.0;
+            for qt in &q_terms {
+                if let Some(&tf_u32) = file.term_freqs.get(qt) {
+                    let tf = f64::from(tf_u32);
+                    let df = f64::from(*self.df.get(qt).unwrap_or(&1));
+                    let idf = ((n - df + 0.5) / (df + 0.5) + 1.0).ln();
+                    let denom = tf + BM25_K1 * (1.0 - BM25_B + BM25_B * (dl / avgdl));
+                    score += idf * ((tf * (BM25_K1 + 1.0)) / denom);
+                }
+            }
+            if score <= 0.0 {
+                continue;
+            }
+            // Rank symbols within the file by query term overlap.
+            let mut ranked_syms: Vec<(usize, &SymbolEntry)> = file
+                .symbols
+                .iter()
+                .map(|sym| {
+                    let sym_terms = tokenize_text(&sym.signature);
+                    let overlap = q_terms
+                        .iter()
+                        .filter(|qt| sym_terms.iter().any(|st| st == *qt))
+                        .count();
+                    let exact = q_terms.iter().any(|qt| sym.name.eq_ignore_ascii_case(qt));
+                    (overlap + usize::from(exact) * 3, sym)
+                })
+                .filter(|(m, _)| *m > 0)
+                .collect();
+            ranked_syms.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.line.cmp(&b.1.line)));
+            if let Some((top_sym_boost, _)) = ranked_syms.first() {
+                score *= 1.0 + (*top_sym_boost as f64).min(4.0) * 0.35;
+            }
+            let path_lower = file.rel_path.to_ascii_lowercase();
+            if q_terms
+                .iter()
+                .any(|qt| qt.len() >= 4 && path_lower.contains(qt))
+            {
+                score *= 1.35;
+            }
+            let top_syms: Vec<SymbolEntry> = ranked_syms
+                .into_iter()
+                .take(4)
+                .map(|(_, s)| s.clone())
+                .collect();
+            let symbols = if top_syms.is_empty() {
+                file.symbols.iter().take(2).cloned().collect()
+            } else {
+                top_syms
+            };
+            hits.push(SliceHit {
+                path: file.rel_path.clone(),
+                score,
+                symbols,
+            });
+        }
+
+        hits.sort_by(|a, b| {
+            b.score
+                .total_cmp(&a.score)
+                .then_with(|| a.path.cmp(&b.path))
+        });
+        hits.truncate(max_hits.min(MAX_RESULTS));
+        hits
+    }
+
+    /// Refresh live working-tree freshness within `budget` and render a deterministic
+    /// `<=400`-token user-turn suffix discovery slice.
+    pub fn slice_for_prompt(&mut self, prompt: &str, budget: Duration) -> Option<String> {
+        let started = Instant::now();
+        let refresh_budget = budget.mul_f32(0.75);
+        self.refresh(refresh_budget);
+        if started.elapsed() >= budget {
+            return None;
+        }
+        let hits = self.query(prompt, MAX_RESULTS);
+        render_slice(&hits)
+    }
+}
+
+/// Render a deterministic, secret-redacted, `<=400`-token user-turn suffix discovery map.
+pub fn render_slice(hits: &[SliceHit]) -> Option<String> {
+    if hits.is_empty() {
+        return None;
+    }
+    let mut lines = vec!["Live worktree discovery slice (suffix-only, <=400 tok):".to_owned()];
+    for hit in hits {
+        if hit.symbols.is_empty() {
+            lines.push(format!("- {}", hit.path));
+        } else {
+            for sym in &hit.symbols {
+                lines.push(format!(
+                    "- {}:{} {}",
+                    hit.path,
+                    sym.line,
+                    truncate_chars(&sym.signature, 96)
+                ));
+            }
+        }
+    }
+    let redacted = redact_str(&lines.join("\n"));
+    if estimate_tokens(&redacted) <= MAX_SLICE_TOKENS && redacted.len() <= MAX_SLICE_CHARS {
+        return Some(redacted);
+    }
+    let mut out = String::new();
+    for line in redacted.lines() {
+        let sep = if out.is_empty() { "" } else { "\n" };
+        let cand = format!("{out}{sep}{line}");
+        if estimate_tokens(&cand) <= MAX_SLICE_TOKENS.saturating_sub(4)
+            && cand.len() <= MAX_SLICE_CHARS.saturating_sub(16)
+        {
+            out = cand;
+        } else {
+            break;
+        }
+    }
+    (!out.is_empty()).then_some(out)
+}
+
+/// Conservative class-transition BPE upper-bound token estimator (matches #1155).
+pub fn estimate_tokens(text: &str) -> usize {
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum Class {
+        Alpha,
+        Digit,
+        Other,
+        Space,
+    }
+    let mut toks = 0usize;
+    let mut prev = Class::Space;
+    let mut run = 0usize;
+    for ch in text.chars() {
+        let cls = if ch.is_whitespace() {
+            Class::Space
+        } else if ch.is_ascii_alphabetic() {
+            Class::Alpha
+        } else if ch.is_ascii_digit() {
+            Class::Digit
+        } else {
+            Class::Other
+        };
+        match cls {
+            Class::Space => {
+                if run > 0 {
+                    toks += run.div_ceil(3);
+                    run = 0;
+                }
+            }
+            Class::Other => {
+                if run > 0 {
+                    toks += run.div_ceil(3);
+                    run = 0;
+                }
+                toks += 1;
+            }
+            _ if cls == prev => run += 1,
+            _ => {
+                if run > 0 {
+                    toks += run.div_ceil(3);
+                }
+                run = 1;
+            }
+        }
+        prev = cls;
+    }
+    if run > 0 {
+        toks += run.div_ceil(3);
+    }
+    toks.max(text.chars().count().div_ceil(3))
+}
+
+fn redact_str(s: &str) -> String {
+    let mut v = Value::String(s.to_owned());
+    agentscm::redact::redact_json(&mut v);
+    v.as_str().unwrap_or("").to_owned()
+}
+
+fn is_source_path(path: &Path) -> bool {
+    path.extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|ext| SOURCE_EXTS.iter().any(|s| s.eq_ignore_ascii_case(ext)))
+}
+
+fn index_file(
+    abs: &Path,
+    rel_path: &str,
+    len: u64,
+    mtime: Option<SystemTime>,
+) -> Option<IndexedFile> {
+    let mut bytes = Vec::new();
+    File::open(abs)
+        .ok()?
+        .take(MAX_FILE_BYTES + 1)
+        .read_to_end(&mut bytes)
+        .ok()?;
+    if bytes.len() as u64 > MAX_FILE_BYTES || bytes.contains(&0) {
+        return None;
+    }
+    let text = String::from_utf8(bytes).ok()?;
+    let symbols = extract_symbols(&text);
+    let mut term_freqs: HashMap<String, u32> = HashMap::new();
+    let mut doc_len = 0u32;
+
+    for term in tokenize_text(rel_path) {
+        *term_freqs.entry(term).or_insert(0) += 3;
+        doc_len = doc_len.saturating_add(3);
+    }
+    for term in tokenize_text(&text) {
+        *term_freqs.entry(term).or_insert(0) += 1;
+        doc_len = doc_len.saturating_add(1);
+    }
+    for sym in &symbols {
+        for term in tokenize_text(&sym.name) {
+            *term_freqs.entry(term).or_insert(0) += 2;
+            doc_len = doc_len.saturating_add(2);
+        }
+    }
+    Some(IndexedFile {
+        rel_path: rel_path.to_owned(),
+        len,
+        mtime,
+        term_freqs,
+        doc_len,
+        symbols,
+    })
+}
+
+/// Pure-Rust lexical symbol/signature & enum-variant extractor (zero Tree-sitter).
+pub fn extract_symbols(source: &str) -> Vec<SymbolEntry> {
+    let mut out = Vec::new();
+    let mut in_enum = false;
+    let mut enum_depth = 0i32;
+
+    for (idx, raw_line) in source.lines().enumerate() {
+        if out.len() >= MAX_SYMBOLS_PER_FILE {
+            break;
+        }
+        let line_no = idx + 1;
+        let trimmed = raw_line.trim();
+        if trimmed.is_empty()
+            || trimmed.starts_with("//")
+            || trimmed.starts_with('#')
+            || trimmed.starts_with("/*")
+            || trimmed.starts_with('*')
+        {
+            continue;
+        }
+        if in_enum {
+            let opens = trimmed.bytes().filter(|&b| b == b'{').count() as i32;
+            let closes = trimmed.bytes().filter(|&b| b == b'}').count() as i32;
+            if enum_depth == 1
+                && !trimmed.starts_with('}')
+                && let Some(variant) = extract_enum_variant(trimmed)
+            {
+                out.push(SymbolEntry {
+                    line: line_no,
+                    name: variant,
+                    signature: truncate_chars(trimmed.trim_end_matches(','), 96),
+                });
+            }
+            enum_depth += opens - closes;
+            if enum_depth <= 0 {
+                in_enum = false;
+                enum_depth = 0;
+            }
+            continue;
+        }
+        if let Some((kind, name)) = extract_decl_kind_and_name(trimmed) {
+            let sig = trimmed.trim_end_matches('{').trim_end().to_owned();
+            out.push(SymbolEntry {
+                line: line_no,
+                name,
+                signature: truncate_chars(&sig, 96),
+            });
+            if kind == "enum" && trimmed.contains('{') && !trimmed.contains('}') {
+                in_enum = true;
+                enum_depth = 1;
+            }
+        }
+    }
+    out
+}
+
+fn extract_decl_kind_and_name(line: &str) -> Option<(&'static str, String)> {
+    let mut s = line.trim();
+    for _ in 0..4 {
+        if let Some((_, r)) = s.strip_prefix("pub(").and_then(|r| r.split_once(')')) {
+            s = r.trim_start();
+        } else if let Some(r) = ["pub ", "export ", "default ", "async ", "unsafe ", "const "]
+            .iter()
+            .find_map(|p| s.strip_prefix(p))
+        {
+            s = r.trim_start();
+        } else {
+            break;
+        }
+    }
+    for kw in [
+        "fn",
+        "struct",
+        "enum",
+        "trait",
+        "impl",
+        "type",
+        "mod",
+        "function",
+        "class",
+        "interface",
+        "def",
+        "func",
+        "protocol",
+    ] {
+        if let Some(rest) = s.strip_prefix(kw).and_then(|r| r.strip_prefix(' ')) {
+            let ident: String = rest
+                .trim_start()
+                .chars()
+                .take_while(|c| c.is_ascii_alphanumeric() || *c == '_')
+                .collect();
+            if !ident.is_empty() && ident.len() <= 80 {
+                return Some((kw, ident));
+            }
+        }
+    }
+    None
+}
+
+fn extract_enum_variant(line: &str) -> Option<String> {
+    let first = line.chars().next()?;
+    if !first.is_ascii_alphabetic() {
+        return None;
+    }
+    let ident: String = line
+        .chars()
+        .take_while(|c| c.is_ascii_alphanumeric() || *c == '_')
+        .collect();
+    if ident.len() >= 2 && ident.len() <= 80 && !matches!(ident.as_str(), "pub" | "fn" | "let") {
+        Some(ident)
+    } else {
+        None
+    }
+}
+
+fn tokenize_query(prompt: &str) -> Vec<String> {
+    const STOP: &[&str] = &[
+        "the", "and", "for", "with", "that", "this", "from", "into", "when", "what", "where",
+        "how", "why", "can", "are", "was", "were", "have", "has", "not", "but", "all", "any",
+        "add", "fix", "use", "run", "get", "set", "make", "need", "want", "please", "code", "file",
+    ];
+    let mut terms = tokenize_text(prompt);
+    terms.retain(|t| t.len() >= 2 && !STOP.contains(&t.as_str()));
+    terms.sort();
+    terms.dedup();
+    terms
+}
+
+/// Split ASCII identifiers on non-alphanumerics, underscores, and camelCase boundaries.
+pub fn tokenize_text(text: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut cur = String::new();
+    let mut prev_lower = false;
+
+    for ch in text.chars() {
+        if ch.is_ascii_alphanumeric() {
+            if ch.is_ascii_uppercase() && prev_lower && !cur.is_empty() {
+                out.push(std::mem::take(&mut cur));
+            }
+            prev_lower = ch.is_ascii_lowercase() || ch.is_ascii_digit();
+            cur.push(ch.to_ascii_lowercase());
+        } else if !cur.is_empty() {
+            out.push(std::mem::take(&mut cur));
+            prev_lower = false;
+        } else {
+            prev_lower = false;
+        }
+    }
+    if !cur.is_empty() {
+        out.push(cur);
+    }
+    out.retain(|t| t.len() >= 2 && t.len() <= 64);
+    out
+}
+
+fn truncate_chars(text: &str, max_chars: usize) -> String {
+    if text.chars().count() <= max_chars {
+        text.to_owned()
+    } else {
+        let p: String = text.chars().take(max_chars.saturating_sub(3)).collect();
+        format!("{p}...")
+    }
+}
+
+#[cfg(test)]
+#[path = "discovery_slice_test.rs"]
+mod tests;

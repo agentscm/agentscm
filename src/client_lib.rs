@@ -31,6 +31,7 @@ mod continuity_remote;
 mod demo_cli;
 mod deployed_cli;
 mod digest_cli;
+pub mod discovery_slice;
 pub mod distribution;
 #[cfg(unix)]
 mod git_collisions_cli;
