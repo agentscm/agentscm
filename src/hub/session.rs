@@ -21,6 +21,9 @@ use super::work::WorkItem;
 use super::{HubError, HubState, Result};
 
 pub const SESSION_TTL_SECONDS: i64 = 1200;
+/// Routine hook heartbeats without path, state, task, notice, handoff, or dedup changes within
+/// this window skip redundant synchronous DB writes (#728).
+pub(super) const HEARTBEAT_COALESCE_SECONDS: i64 = 30;
 pub const DEFAULT_SESSION: &str = "default";
 /// The refusal of an omitted session that the Hub cannot match to exactly one hook session.
 pub const SESSION_REQUIRED: &str = "session is required: this agent token has more than one hook session, or its only one is idle, so an omitted session is ambiguous. Pass session with your own native session ID (the AgentSCM SessionStart context shows it) on every AgentSCM call; a client without hooks can pass any stable name of its own.";
@@ -130,11 +133,61 @@ pub(super) struct Row {
     /// Canonical JSON array.
     pub via: String,
     pub cursor: i64,
+    /// Last persisted touch timestamp, used to coalesce routine heartbeats.
+    pub updated_at: i64,
     /// JSON array of remembered hold-note dedup markers.
     pub denied: String,
     /// JSON array of the display specs a session with Work has touched; `[]` without Work,
     /// whose files are in its intent instead.
     pub touched: String,
+}
+
+/// True when a session touch is a routine heartbeat with no observable state, scope, notice,
+/// handoff, or dedup changes within `HEARTBEAT_COALESCE_SECONDS` and can skip DB writes.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn can_coalesce_heartbeat(
+    row: Option<&Row>,
+    current: Option<&Held>,
+    current_expires_at: Option<i64>,
+    step: &Step,
+    denied_json: &str,
+    intent_column: Option<&str>,
+    touched_column: &str,
+    lapsed: bool,
+    has_notices: bool,
+    has_handoffs: bool,
+    now: i64,
+) -> bool {
+    let Some(row) = row else {
+        return false;
+    };
+    if step.gained
+        || lapsed
+        || has_notices
+        || has_handoffs
+        || !step.added.is_empty()
+        || step.task != row.task
+        || denied_json != row.denied
+        || intent_column != row.intent.as_deref()
+        || touched_column != row.touched
+    {
+        return false;
+    }
+    if now < row.updated_at || now - row.updated_at >= HEARTBEAT_COALESCE_SECONDS {
+        return false;
+    }
+    if let Some(held) = current {
+        if let Some(expires_at) = current_expires_at
+            && expires_at < held.created_at + HOLD_CAP_SECONDS
+            && expires_at <= now + (SESSION_TTL_SECONDS - HEARTBEAT_COALESCE_SECONDS)
+        {
+            return false;
+        }
+        if step.keys != held.keys {
+            return false;
+        }
+    }
+    true
 }
 
 /// The session's current intent when it is live: its id, index keys and creation time.
@@ -1466,6 +1519,7 @@ mod tests {
             task: Some("t".into()),
             via: r#"["hook:claude"]"#.into(),
             cursor: 0,
+            updated_at: 0,
             denied: "[]".into(),
             touched: "[]".into(),
         };
@@ -1637,6 +1691,7 @@ mod tests {
             task: None,
             via: "[\"hook:claude\"]".into(),
             cursor: 0,
+            updated_at: 0,
             denied: first.denied_json.clone(),
             touched: "[]".into(),
         };
@@ -1681,6 +1736,7 @@ mod tests {
             task: None,
             via: "[\"hook:claude\"]".into(),
             cursor: 0,
+            updated_at: 0,
             denied: mixed_first.denied_json.clone(),
             touched: "[]".into(),
         };
@@ -1733,6 +1789,7 @@ mod tests {
             task: None,
             via: "[\"hook:claude\"]".into(),
             cursor: 0,
+            updated_at: 0,
             denied: lib_a.denied_json.clone(),
             touched: "[]".into(),
         };
@@ -1749,3 +1806,7 @@ mod tests {
         assert!(lib_b.live_hold_ids.contains("wrk_folder"));
     }
 }
+
+#[cfg(test)]
+#[path = "session_coalesce_test.rs"]
+mod coalesce_test;

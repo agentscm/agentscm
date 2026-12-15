@@ -305,7 +305,7 @@ fn session_row(
 ) -> Result<Option<Row>> {
     Ok(tx
         .query_opt(
-            "SELECT intent, task, via, notice_cursor, denied, touched
+            "SELECT intent, task, via, notice_cursor, updated_at, denied, touched
              FROM hub_sessions WHERE token = $1 AND session = $2",
             &[&token, &session],
         )?
@@ -314,8 +314,9 @@ fn session_row(
             task: row.get(1),
             via: row.get(2),
             cursor: row.get(3),
-            denied: row.get(4),
-            touched: row.get(5),
+            updated_at: row.get(4),
+            denied: row.get(5),
+            touched: row.get(6),
         }))
 }
 
@@ -469,11 +470,11 @@ fn touch_in(
     {
         release_in(tx, token, &intent, now)?;
     }
-    let (current, lapsed) = match (
+    let (current, current_expires_at, lapsed) = match (
         &work_hold,
         row.as_ref().and_then(|row| row.intent.as_deref()),
     ) {
-        (Some(item), _) => (Some(work_held(item, row.as_ref())?), None),
+        (Some(item), _) => (Some(work_held(item, row.as_ref())?), None, None),
         (None, Some(id)) => tx
             .query_opt(
                 "SELECT released_at IS NOT NULL, expires_at, created_at, paths
@@ -491,11 +492,14 @@ fn touch_in(
                     now,
                     &found.get::<_, String>(3),
                 )
-                .map(|held| (held, cause.map(|cause| (id.to_owned(), cause))))
+                .map(|held| {
+                    let exp = held.as_ref().map(|_| expires);
+                    (held, exp, cause.map(|cause| (id.to_owned(), cause)))
+                })
             })
             .transpose()?
-            .unwrap_or((None, None)),
-        (None, None) => (None, None),
+            .unwrap_or((None, None, None)),
+        (None, None) => (None, None, None),
     };
     let step = plan_touch(row.as_ref(), current.as_ref(), call, now)?;
     let own = current.as_ref().map_or("", |held| held.id.as_str());
@@ -524,41 +528,6 @@ fn touch_in(
             .collect(),
         _ => Vec::new(),
     };
-    let announced = match (&step.new, &work_hold) {
-        (Some(new), Some(item)) => {
-            let previous: BTreeSet<String> =
-                current.iter().flat_map(|held| held.keys.clone()).collect();
-            Some(announce_work(
-                tx,
-                who,
-                item,
-                new,
-                &step.keys,
-                (&name, &step.via),
-                &previous,
-                waiting,
-                now,
-            )?)
-        }
-        (Some(new), None) => {
-            let announced = announce_in(
-                tx,
-                who,
-                new,
-                &step.keys,
-                (Some(&name), &step.via),
-                waiting,
-                now,
-            )?;
-            // Every touch is a sign of life, also when the hold cap leaves the expiry as it was.
-            tx.execute(
-                "UPDATE hub_intents SET updated_at = $2 WHERE id = $1",
-                &[&new.id, &now],
-            )?;
-            Some(announced)
-        }
-        (None, _) => None,
-    };
     let (intent_column, touched_column) = match (&step.new, &work_hold) {
         (Some(new), Some(_)) => (None, json_string(&new.paths)?),
         (Some(new), None) => (Some(new.id.clone()), "[]".to_owned()),
@@ -569,30 +538,97 @@ fn touch_in(
     } else {
         Vec::new()
     };
+    let coalesced = crate::hub::session::can_coalesce_heartbeat(
+        row.as_ref(),
+        current.as_ref(),
+        current_expires_at,
+        step,
+        &guarded.denied_json,
+        intent_column.as_deref(),
+        &touched_column,
+        lapsed.is_some(),
+        !notices.is_empty(),
+        !handoffs.is_empty(),
+        now,
+    );
+    let announced = if coalesced {
+        match (&step.new, &current, &work_hold) {
+            (Some(_), _, Some(item)) => Some(Announced {
+                intent: self::work_hold(tx, item, &item.scope, now, waiting)?,
+                overlaps: Vec::new(),
+            }),
+            (Some(_), Some(held), None) => load_intents(tx, std::slice::from_ref(&held.id))?
+                .into_iter()
+                .next()
+                .map(|intent| Announced {
+                    intent,
+                    overlaps: Vec::new(),
+                }),
+            _ => None,
+        }
+    } else {
+        match (&step.new, &work_hold) {
+            (Some(new), Some(item)) => {
+                let previous: BTreeSet<String> =
+                    current.iter().flat_map(|held| held.keys.clone()).collect();
+                Some(announce_work(
+                    tx,
+                    who,
+                    item,
+                    new,
+                    &step.keys,
+                    (&name, &step.via),
+                    &previous,
+                    waiting,
+                    now,
+                )?)
+            }
+            (Some(new), None) => {
+                let announced = announce_in(
+                    tx,
+                    who,
+                    new,
+                    &step.keys,
+                    (Some(&name), &step.via),
+                    waiting,
+                    now,
+                )?;
+                // Every touch is a sign of life, also when the hold cap leaves the expiry as it was.
+                tx.execute(
+                    "UPDATE hub_intents SET updated_at = $2 WHERE id = $1",
+                    &[&new.id, &now],
+                )?;
+                Some(announced)
+            }
+            (None, _) => None,
+        }
+    };
     let cursor = notices.last().map_or(cursor, |event| event.seq);
-    tx.execute(
-        "INSERT INTO hub_sessions (token, session, intent, task, via, notice_cursor,
-             created_at, updated_at, denied, deny_times, unchecked, touched)
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $7, $8, $9, $10, $11)
-         ON CONFLICT (token, session) DO UPDATE SET intent = excluded.intent,
-             task = excluded.task, via = excluded.via,
-             notice_cursor = excluded.notice_cursor, updated_at = excluded.updated_at,
-             denied = excluded.denied, deny_times = excluded.deny_times,
-             unchecked = excluded.unchecked, touched = excluded.touched",
-        &[
-            &token,
-            &name,
-            &intent_column,
-            &step.task,
-            &serde_json::json!(step.via).to_string(),
-            &cursor,
-            &now,
-            &guarded.denied_json,
-            &"[]",
-            &"[]",
-            &touched_column,
-        ],
-    )?;
+    if !coalesced {
+        tx.execute(
+            "INSERT INTO hub_sessions (token, session, intent, task, via, notice_cursor,
+                 created_at, updated_at, denied, deny_times, unchecked, touched)
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $7, $8, $9, $10, $11)
+             ON CONFLICT (token, session) DO UPDATE SET intent = excluded.intent,
+                 task = excluded.task, via = excluded.via,
+                 notice_cursor = excluded.notice_cursor, updated_at = excluded.updated_at,
+                 denied = excluded.denied, deny_times = excluded.deny_times,
+                 unchecked = excluded.unchecked, touched = excluded.touched",
+            &[
+                &token,
+                &name,
+                &intent_column,
+                &step.task,
+                &serde_json::json!(step.via).to_string(),
+                &cursor,
+                &now,
+                &guarded.denied_json,
+                &"[]",
+                &"[]",
+                &touched_column,
+            ],
+        )?;
+    }
     if row.is_none() {
         append(tx, &Event::session_started(token, &name, &step.via)?)?;
     } else if step.gained {
