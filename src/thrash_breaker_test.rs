@@ -3,6 +3,7 @@ use std::path::Path;
 use std::process::Command;
 use std::time::{Duration, Instant};
 
+use serde_json::json;
 use tempfile::TempDir;
 
 use super::*;
@@ -339,6 +340,147 @@ fn adversarial_high_entropy_manifest_and_ansi_split_secret_stay_safe_and_bounded
     let non_git = TempDir::new().expect("non-git");
     let (_, ev) = read_git_diff_bounded(non_git.path());
     assert_eq!(ev, DiffEvidence::Unavailable);
+}
+
+#[test]
+fn observe_hook_end_to_end_fires_once_handles_empty_stderr_and_meets_10ms_sla() {
+    let repo = init_temp_git_repo();
+    let config = TempDir::new().expect("config");
+
+    let edit_post = json!({
+        "hook_event_name": "PostToolUse",
+        "session_id": "sess-1",
+        "tool_name": "Edit",
+        "tool_input": { "file_path": "lib.rs" }
+    });
+    assert!(
+        observe_hook(
+            config.path(),
+            "claude",
+            "sess-1",
+            repo.path(),
+            &edit_post,
+            &["lib.rs".into()]
+        )
+        .is_none()
+    );
+
+    // Empty stderr must fall back to populated stdout on failed PostToolUse.
+    let post_fail = json!({
+        "hook_event_name": "PostToolUse",
+        "session_id": "sess-1",
+        "tool_name": "Bash",
+        "tool_input": { "command": "cargo test --locked" },
+        "tool_response": {
+            "exit_code": 1,
+            "stderr": "   ",
+            "stdout": "error[E0308]: mismatched types in lib.rs:2\ntest tests::adds ... FAILED"
+        }
+    });
+    // Interleaved diagnostic command (`git status`) must NOT clear the failing test streak.
+    let git_status_ok = json!({
+        "hook_event_name": "PostToolUse",
+        "session_id": "sess-1",
+        "tool_name": "Bash",
+        "tool_input": { "command": "git status -sb" },
+        "tool_response": { "exit_code": 0, "stdout": "M lib.rs" }
+    });
+    for i in 1..=2 {
+        fs::write(
+            repo.path().join("lib.rs"),
+            format!("pub fn add(a: i32, b: i32) -> i32 {{ a - b + {i} }}\n"),
+        )
+        .unwrap();
+        assert!(
+            observe_hook(
+                config.path(),
+                "claude",
+                "sess-1",
+                repo.path(),
+                &post_fail,
+                &[]
+            )
+            .is_none()
+        );
+        assert!(
+            observe_hook(
+                config.path(),
+                "claude",
+                "sess-1",
+                repo.path(),
+                &git_status_ok,
+                &[]
+            )
+            .is_none()
+        );
+    }
+    fs::write(
+        repo.path().join("lib.rs"),
+        "pub fn add(a: i32, b: i32) -> i32 { a - b + 3 }\n",
+    )
+    .unwrap();
+    let manifest = observe_hook(
+        config.path(),
+        "claude",
+        "sess-1",
+        repo.path(),
+        &post_fail,
+        &[],
+    )
+    .expect("3rd consecutive failing edit must fire one-time advisory halt");
+    assert!(estimate_tokens(&manifest) <= MAX_MANIFEST_TOKENS);
+    assert!(manifest.contains("one-time advisory halt"));
+    assert!(manifest.contains("error[E0308]"));
+
+    // 4th failure suppressed (one-time halt).
+    assert!(
+        observe_hook(
+            config.path(),
+            "claude",
+            "sess-1",
+            repo.path(),
+            &post_fail,
+            &[]
+        )
+        .is_none()
+    );
+
+    // Matching clean shell command (`cargo test`) resets streak.
+    let ok = json!({
+        "hook_event_name": "PostToolUse",
+        "session_id": "sess-1",
+        "tool_name": "Bash",
+        "tool_input": { "command": "cargo test --locked" },
+        "tool_response": { "exit_code": 0, "stdout": "ok" }
+    });
+    assert!(observe_hook(config.path(), "claude", "sess-1", repo.path(), &ok, &[]).is_none());
+
+    // 50 hot-path calls must satisfy p95 < 10ms.
+    let mut samples = Vec::with_capacity(50);
+    for i in 0..50 {
+        let p = json!({
+            "hook_event_name": "PostToolUseFailure",
+            "session_id": format!("lat-{i}"),
+            "tool_name": "Bash",
+            "error": format!("error[E0308]: failure {i}")
+        });
+        let start = Instant::now();
+        let _ = observe_hook(
+            config.path(),
+            "claude",
+            &format!("lat-{i}"),
+            repo.path(),
+            &p,
+            &[],
+        );
+        samples.push(start.elapsed());
+    }
+    samples.sort();
+    let p95 = samples[(samples.len() * 95) / 100];
+    assert!(
+        p95 < Duration::from_millis(10),
+        "observe_hook hot-path p95 {p95:?} exceeded 10ms SLA"
+    );
 }
 
 #[test]

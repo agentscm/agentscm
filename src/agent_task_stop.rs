@@ -55,11 +55,21 @@ pub async fn task_stop(data_dir: &Path, args: TaskStopArgs, agent: StopAgent) ->
     )? {
         Prepared::Done(output) => output,
         Prepared::Run(guard) => {
-            let result = match check(data_dir, &args).await {
-                Ok(result) => result,
-                Err(failure) => json!({
+            let result = match tokio::time::timeout(
+                guard.remaining_warm_budget(),
+                check(data_dir, &args),
+            )
+            .await
+            {
+                Ok(Ok(result)) => result,
+                Ok(Err(failure)) => json!({
                     "receipt": null,
                     "failures": [{"detail": failure_detail(failure)}],
+                    "next_action": DEFAULT_ACTION,
+                }),
+                Err(_) => json!({
+                    "receipt": null,
+                    "failures": [{"detail": "synchronous stop-hook check exceeded warm prompt-cache TTL budget"}],
                     "next_action": DEFAULT_ACTION,
                 }),
             };

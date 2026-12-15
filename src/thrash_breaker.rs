@@ -10,7 +10,7 @@ use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::mpsc;
-use std::time::{Duration, Instant, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -21,11 +21,15 @@ pub const MAX_MANIFEST_CHARS: usize = 1_800;
 pub const DETECTOR_BUDGET: Duration = Duration::from_millis(10);
 pub const WARM_PROMPT_CACHE_TTL: Duration = Duration::from_secs(300);
 pub const DEFAULT_WARM_SAFETY_MARGIN: Duration = Duration::from_secs(30);
+pub const DEFAULT_MIN_STOP_CHECK_ESTIMATE: Duration = Duration::from_secs(5);
 pub const CONSECUTIVE_ERROR_THRESHOLD: usize = 3;
 
 const STATE_SCHEMA_VERSION: u32 = 1;
+const STATE_DIR: &str = "thrash-breaker";
 const MAX_HISTORY_ENTRIES: usize = 16;
 const MAX_TRACKED_PATHS: usize = 32;
+const MAX_STATE_BYTES: u64 = 16 * 1024;
+const STATE_EXPIRY_SECS: u64 = 3600;
 const MAX_HASHED_FILE_BYTES: u64 = 64 * 1024;
 const MAX_DIFF_BYTES: usize = 256 * 1024;
 const MANIFEST_DIFF_TIMEOUT: Duration = Duration::from_millis(150);
@@ -91,6 +95,8 @@ pub struct LoopDetector {
     #[serde(default)]
     edit_generation: u64,
     #[serde(default)]
+    last_failed_command: Option<String>,
+    #[serde(default)]
     halted_episode: Option<String>,
     #[serde(default)]
     last_activity_at: u64,
@@ -109,6 +115,7 @@ impl LoopDetector {
             history: Vec::new(),
             tracked_paths: Vec::new(),
             edit_generation: 0,
+            last_failed_command: None,
             halted_episode: None,
             last_activity_at: 0,
         }
@@ -205,6 +212,7 @@ impl LoopDetector {
     pub fn record_success(&mut self, now_unix: u64) {
         self.last_activity_at = now_unix;
         self.history.clear();
+        self.last_failed_command = None;
         self.halted_episode = None;
     }
 
@@ -738,6 +746,156 @@ pub fn read_git_diff_bounded(worktree: &Path) -> (String, DiffEvidence) {
             (String::new(), DiffEvidence::Unavailable)
         }
     }
+}
+
+fn state_path(config: &Path, agent: &str, session: &str, worktree: &Path) -> PathBuf {
+    let mut h = Sha256::new();
+    h.update(b"agentscm.thrash.state-key.v1\0");
+    for p in [
+        agent.as_bytes(),
+        session.as_bytes(),
+        worktree.as_os_str().as_encoded_bytes(),
+    ] {
+        h.update((p.len() as u64).to_be_bytes());
+        h.update(p);
+    }
+    config.join("agentscm").join(STATE_DIR).join(format!(
+        "{}.json",
+        agentscm::store::hex_encode(&h.finalize())
+    ))
+}
+
+fn load_detector(path: &Path, now_unix: u64) -> LoopDetector {
+    let Some(bytes) = read_regular_bounded(path, MAX_STATE_BYTES) else {
+        return LoopDetector::new();
+    };
+    serde_json::from_slice::<LoopDetector>(&bytes)
+        .ok()
+        .filter(|d| {
+            d.version == STATE_SCHEMA_VERSION
+                && now_unix.saturating_sub(d.last_activity_at) <= STATE_EXPIRY_SECS
+        })
+        .unwrap_or_default()
+}
+
+fn save_detector(path: &Path, detector: &LoopDetector) {
+    if let Ok(json) = serde_json::to_string(detector)
+        && json.len() as u64 <= MAX_STATE_BYTES
+    {
+        let _ = crate::hub_cli::write_private(path, &json);
+    }
+}
+
+fn command_key(payload: &Value) -> Option<String> {
+    let raw = [
+        "/tool_input/command",
+        "/tool_input/cmd",
+        "/toolCall/args/Command",
+    ]
+    .iter()
+    .find_map(|p| payload.pointer(p).and_then(Value::as_str))?;
+    let parts: Vec<&str> = raw.split_whitespace().take(2).collect();
+    (!parts.is_empty()).then(|| parts.join(" "))
+}
+
+/// Fail-open hook entry point (`<10ms` hot path). Emits a one-time `<=600`-token Worktree-Backed
+/// Failure Manifest only as user-turn / post-tool suffix context when a thrashing loop trips.
+/// `edited_paths` comes from `hook_cli::edit_paths` (confirmed edits only, never `Read`).
+pub fn observe_hook(
+    config: &Path,
+    agent: &str,
+    session: &str,
+    worktree: &Path,
+    payload: &Value,
+    edited_paths: &[String],
+) -> Option<String> {
+    if session.is_empty() || session.len() > 256 {
+        return None;
+    }
+    let started = Instant::now();
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs());
+    let ev = payload["hook_event_name"].as_str().unwrap_or("");
+    let path = state_path(config, agent, session, worktree);
+    if matches!(ev, "SessionEnd" | "sessionEnd") {
+        let _ = fs::remove_file(&path);
+        return None;
+    }
+    let mut detector = load_detector(&path, now);
+    if !edited_paths.is_empty() && matches!(ev, "PostToolUse" | "postToolUse") {
+        for edited in edited_paths {
+            detector.track_path(edited, now);
+        }
+        save_detector(&path, &detector);
+        return None;
+    }
+    let ptr_str = |keys: &str| {
+        keys.split(' ').find_map(|p| {
+            payload
+                .pointer(p)
+                .and_then(Value::as_str)
+                .filter(|t| !t.trim().is_empty())
+        })
+    };
+    let is_fail = matches!(ev, "PostToolUseFailure" | "postToolUseFailure");
+    let is_post = matches!(ev, "PostToolUse" | "postToolUse");
+    let failed_flag = "/tool_response/exit_code /tool_response/exitCode /exit_code"
+        .split(' ')
+        .find_map(|p| payload.pointer(p).and_then(Value::as_i64))
+        .is_some_and(|c| c != 0)
+        || ["/tool_response/is_error", "/is_error"]
+            .iter()
+            .find_map(|p| payload.pointer(p).and_then(Value::as_bool))
+            .unwrap_or(false);
+    if is_fail || (is_post && failed_flag) {
+        let failure_text = ptr_str(
+            "/error /tool_response/stderr /tool_response/stdout /tool_response/error /tool_response/output /tool_output /stderr /tool_response",
+        )?;
+        let error_sig = normalize_error_signature(failure_text)?;
+        let remaining = DETECTOR_BUDGET.saturating_sub(started.elapsed());
+        let diff_hash = fast_worktree_state_hash(worktree, &detector.tracked_paths, remaining);
+        if let Some(cmd) = command_key(payload) {
+            detector.last_failed_command = Some(cmd);
+        }
+        let trigger = detector.record_failure(diff_hash.clone(), error_sig, now);
+        save_detector(&path, &detector);
+        let trigger = trigger?;
+        let (unified_diff, diff_evidence) = read_git_diff_bounded(worktree);
+        let head = resolve_git_dir(worktree)
+            .and_then(|d| read_regular_bounded(&d.join("HEAD"), 256))
+            .and_then(|b| String::from_utf8(b).ok());
+        let branch = head
+            .as_deref()
+            .and_then(|h| h.trim().strip_prefix("ref: "))
+            .map(|r| r.strip_prefix("refs/heads/").unwrap_or(r));
+        return Some(build_failure_manifest(&FailureManifestInput {
+            trigger: &trigger,
+            worktree,
+            branch,
+            head_short: None,
+            diff_tree_hash: &diff_hash,
+            unified_diff: &unified_diff,
+            diff_evidence,
+            failing_output: failure_text,
+            auth_edges: &[],
+        }));
+    }
+    if is_post
+        && agentscm::hub::hook::is_shell_tool(payload["tool_name"].as_str().unwrap_or(""))
+        && !detector.history().is_empty()
+    {
+        let matches_failing = match (&detector.last_failed_command, command_key(payload)) {
+            (Some(failed), Some(succeeded)) => failed == &succeeded,
+            (None, _) => true,
+            (Some(_), None) => false,
+        };
+        if matches_failing {
+            detector.record_success(now);
+            save_detector(&path, &detector);
+        }
+    }
+    None
 }
 
 #[cfg(test)]

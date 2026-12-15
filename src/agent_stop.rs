@@ -6,6 +6,9 @@ use std::io::{ErrorKind, Read};
 use std::path::{Path, PathBuf};
 
 use agentscm::{Error, Result};
+use agentscm_client::thrash_breaker::{
+    DEFAULT_MIN_STOP_CHECK_ESTIMATE, WarmTtlDecision, WarmTtlGuard,
+};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -84,10 +87,17 @@ fn optional_string(payload: &Value, key: &str, maximum: usize) -> Result<Option<
 struct RoundState {
     version: u32,
     rounds: u32,
+    /// Unix timestamp (seconds) when the first stop-hook round started, used by [`WarmTtlGuard`]
+    /// to keep synchronous stop-hook checks inside the 5-minute prompt-cache TTL.
+    #[serde(default)]
+    started_at: Option<u64>,
 }
 
 enum Stored {
-    Rounds(u32),
+    State {
+        rounds: u32,
+        started_at: Option<u64>,
+    },
     Unreadable,
 }
 
@@ -99,6 +109,15 @@ pub enum Prepared {
 pub struct Guard {
     path: PathBuf,
     rounds: u32,
+    started_at: u64,
+    remaining_warm_budget: std::time::Duration,
+}
+
+impl Guard {
+    /// Remaining synchronous stop-hook budget inside the 5-minute prompt-cache TTL.
+    pub fn remaining_warm_budget(&self) -> std::time::Duration {
+        self.remaining_warm_budget
+    }
 }
 
 /// Decides whether the check must run. Early outputs never run it or change the counter.
@@ -142,9 +161,30 @@ pub fn prepare(
             relative.display()
         ))));
     }
-    let rounds = match load(&path) {
-        Stored::Rounds(rounds) if rounds < MAX_STOP_ROUNDS => rounds,
-        Stored::Rounds(_) => {
+    let now = agentscm::hub::store::unix_now().max(0) as u64;
+    let (rounds, started_at, remaining_warm_budget) = match load(&path) {
+        Stored::State { rounds, started_at } if rounds < MAX_STOP_ROUNDS => {
+            let started = started_at.unwrap_or(now);
+            let remaining = match WarmTtlGuard::default().check_unix(
+                started,
+                now,
+                DEFAULT_MIN_STOP_CHECK_ESTIMATE,
+            ) {
+                WarmTtlDecision::Allow { remaining_budget } => remaining_budget,
+                WarmTtlDecision::Defer { elapsed, ttl } => {
+                    return Ok(Prepared::Done(stop(&format!(
+                        "The AgentSCM Stop-hook warm prompt-cache TTL guard deferred synchronous checks \
+                         after {}s (limit {}s) to avoid a cold cache-write shock. Stopping is allowed, \
+                         but nothing was qualified and native landing still requires a current receipt. \
+                         Inspect the workflow with skill-workflow check or remote-check.",
+                        elapsed.as_secs(),
+                        ttl.as_secs(),
+                    ))));
+                }
+            };
+            (rounds, started, remaining)
+        }
+        Stored::State { .. } => {
             return Ok(Prepared::Done(stop(&format!(
                 "The AgentSCM workflow did not qualify the current bytes after {MAX_STOP_ROUNDS} automatic attempts. \
                  Stopping is allowed, but nothing was qualified and native landing still requires a current receipt. \
@@ -160,7 +200,12 @@ pub fn prepare(
             ))));
         }
     };
-    Ok(Prepared::Run(Guard { path, rounds }))
+    Ok(Prepared::Run(Guard {
+        path,
+        rounds,
+        started_at,
+        remaining_warm_budget,
+    }))
 }
 
 impl Guard {
@@ -174,6 +219,20 @@ impl Guard {
         if passed {
             return Ok(pass());
         }
+        let now = agentscm::hub::store::unix_now().max(0) as u64;
+        if let WarmTtlDecision::Defer { elapsed, ttl } = WarmTtlGuard::default().check_unix(
+            self.started_at,
+            now,
+            DEFAULT_MIN_STOP_CHECK_ESTIMATE,
+        ) {
+            return Ok(stop(&format!(
+                "The AgentSCM Stop-hook warm prompt-cache TTL guard stopped automatic retries \
+                 after {}s (limit {}s) to avoid a cold cache-write shock. Stopping is allowed, \
+                 but nothing was qualified and native landing still requires a current receipt.",
+                elapsed.as_secs(),
+                ttl.as_secs(),
+            )));
+        }
         let mut feedback = json!({
             "failures": result.get("failures").cloned().unwrap_or_else(|| json!([])),
             "next_action": result.get("next_action").cloned().unwrap_or_else(|| json!(default_action)),
@@ -184,6 +243,7 @@ impl Guard {
         let state = RoundState {
             version: 1,
             rounds: self.rounds + 1,
+            started_at: Some(self.started_at),
         };
         let feedback = serde_json::to_string(&feedback)?;
         if crate::hub_cli::write_private(&self.path, &serde_json::to_string(&state)?).is_err() {
@@ -199,7 +259,7 @@ impl Guard {
     }
 }
 
-/// Synchronous driver for hooks whose check is not async.
+/// Synchronous driver for hooks whose check is not async, bounded by the warm prompt-cache TTL.
 #[allow(clippy::too_many_arguments)] // one call site; a parameter struct would only rename them
 pub fn run_stop(
     data_dir: &Path,
@@ -213,7 +273,21 @@ pub fn run_stop(
 ) -> Result<Value> {
     match prepare(data_dir, agent, workspace, change, input)? {
         Prepared::Done(output) => Ok(output),
-        Prepared::Run(guard) => guard.finish(&check(), default_action, max_reason),
+        Prepared::Run(guard) => {
+            let budget = guard.remaining_warm_budget();
+            let started = std::time::Instant::now();
+            let result = check();
+            if started.elapsed() >= budget {
+                return Ok(stop(&format!(
+                    "The AgentSCM Stop-hook warm prompt-cache TTL guard stopped automatic retries \
+                     after the synchronous check exceeded its {}s budget to avoid a cold cache-write \
+                     shock. Stopping is allowed, but nothing was qualified and native landing still \
+                     requires a current receipt.",
+                    budget.as_secs(),
+                )));
+            }
+            guard.finish(&result, default_action, max_reason)
+        }
     }
 }
 
@@ -253,11 +327,19 @@ fn load(path: &Path) -> Stored {
                 _ => return Stored::Unreadable,
             }
         }
-        Err(error) if error.kind() == ErrorKind::NotFound => return Stored::Rounds(0),
+        Err(error) if error.kind() == ErrorKind::NotFound => {
+            return Stored::State {
+                rounds: 0,
+                started_at: None,
+            };
+        }
         Err(_) => return Stored::Unreadable,
     };
     match serde_json::from_slice::<RoundState>(&bytes) {
-        Ok(state) if state.version == 1 => Stored::Rounds(state.rounds),
+        Ok(state) if state.version == 1 => Stored::State {
+            rounds: state.rounds,
+            started_at: state.started_at,
+        },
         _ => Stored::Unreadable,
     }
 }

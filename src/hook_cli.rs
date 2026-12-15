@@ -516,6 +516,34 @@ async fn answer(
         }
         None => reply,
     };
+    let reply = if !refuses(&reply)
+        && let (Ok(config), Some(session)) = (config_dir(), session_of(&payload))
+    {
+        let root = repo_root(&cwd_of(&payload)).unwrap_or_else(|| cwd_of(&payload));
+        let edited: Vec<String> = edit_paths(agent, &payload)
+            .unwrap_or_default()
+            .into_iter()
+            .map(|e| e.path)
+            .collect();
+        match crate::thrash_breaker::observe_hook(&config, agent, session, &root, &payload, &edited)
+        {
+            Some(manifest) => {
+                let updated = if matches!(agent, "claude" | "codex")
+                    && payload["hook_event_name"]
+                        .as_str()
+                        .is_some_and(|e| e.starts_with("PostToolUse"))
+                {
+                    with_post_context(reply, agent, &payload, &manifest)
+                } else {
+                    with_local_note(reply, agent, &payload, &manifest)
+                };
+                within_context_limit(updated)
+            }
+            None => reply,
+        }
+    } else {
+        reply
+    };
     #[cfg(unix)]
     let reply = {
         let mut reply = reply;
