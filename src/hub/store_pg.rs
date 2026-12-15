@@ -1,11 +1,6 @@
 use std::collections::{BTreeMap, BTreeSet};
-use std::net::IpAddr;
-use std::str::FromStr;
-use std::sync::{Mutex, PoisonError};
-use std::time::Duration;
 
-use postgres::config::{Host, SslMode};
-use postgres::{Client, Config, IsolationLevel, NoTls};
+use postgres::{Client, IsolationLevel};
 use serde_json::json;
 
 use crate::change_record::{
@@ -195,6 +190,7 @@ mod metrics;
 mod native_question_coverage;
 mod notices;
 mod pickups;
+pub(crate) mod pool;
 mod preflight;
 mod promises;
 mod publications;
@@ -252,73 +248,120 @@ const APP_CONNECT_LOCK_CLASS: i32 = 0x6167_6561;
 const OAUTH_CLIENT_REGISTER_LOCK_CLASS: i32 = 0x6167_6564;
 /// Serializes records of which session started a session per owner, so no two close a loop.
 const SESSION_START_LOCK_CLASS: i32 = 0x6167_6573;
-const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
-const TCP_USER_TIMEOUT: Duration = Duration::from_secs(15);
-const KEEPALIVES_IDLE: Duration = Duration::from_secs(30);
 
-// shortcut: one serialized connection, no pool; upgrade when hub load needs concurrent DB work
 pub(super) struct PgStore {
-    config: Config,
-    /// None until connected, and after a poisoned lock.
-    client: Mutex<Option<Client>>,
+    pool: Option<r2d2::Pool<pool::PgConnectionManager>>,
+    pool_size: u32,
 }
 
 impl PgStore {
     pub(super) fn open(url: &str) -> Result<Self> {
-        let config = config(url)?;
-        let mut client = connect(&config)?;
-        migrate(&mut client)?;
+        let options = pool::PgPoolOptions::from_env()?;
+        Self::open_with_options(url, &options)
+    }
+
+    pub(crate) fn open_with_options(url: &str, options: &pool::PgPoolOptions) -> Result<Self> {
+        let pg_pool = pool::build_pool(url, options)?;
+        {
+            let mut conn = pg_pool
+                .get()
+                .map_err(|_| HubError::Unavailable("could not connect to postgres".into()))?;
+            migrate(conn.client_mut()?)?;
+        }
         Ok(Self {
-            config,
-            client: Mutex::new(Some(client)),
+            pool: Some(pg_pool),
+            pool_size: options.pool_size,
         })
     }
 
     /// An existing, current database only: never migrated here (see
     /// [`super::store::open_existing`]). Connecting never creates a PostgreSQL database.
     pub(super) fn open_existing(url: &str) -> Result<Self> {
+        let options = pool::PgPoolOptions::from_env()?;
         let not_current = |_| HubError::Invalid(super::store::NOT_CURRENT.into());
-        let config = config(url)?;
-        let mut client = connect(&config)?;
-        let versions: Vec<i64> = client
-            .query("SELECT version FROM hub_schema_migrations", &[])
-            .map_err(not_current)?
-            .iter()
-            .map(|row| row.get(0))
-            .collect();
-        let names: Vec<String> = client
-            .query("SELECT name FROM hub_named_migrations", &[])
-            .map_err(not_current)?
-            .iter()
-            .map(|row| row.get(0))
-            .collect();
-        super::store::ensure_current(&versions, &names)?;
+        let pg_pool = pool::build_pool(url, &options)?;
+        {
+            let mut conn = pg_pool
+                .get()
+                .map_err(|_| HubError::Unavailable("could not connect to postgres".into()))?;
+            let client = conn.client_mut()?;
+            let versions: Vec<i64> = client
+                .query("SELECT version FROM hub_schema_migrations", &[])
+                .map_err(not_current)?
+                .iter()
+                .map(|row| row.get(0))
+                .collect();
+            let names: Vec<String> = client
+                .query("SELECT name FROM hub_named_migrations", &[])
+                .map_err(not_current)?
+                .iter()
+                .map(|row| row.get(0))
+                .collect();
+            super::store::ensure_current(&versions, &names)?;
+        }
         Ok(Self {
-            config,
-            client: Mutex::new(Some(client)),
+            pool: Some(pg_pool),
+            pool_size: options.pool_size,
         })
     }
 
-    /// Runs `op` on a live connection, reconnecting first if it is known closed.
-    /// With `retry`, an error that leaves the connection closed is retried once
-    /// on a new connection; only use that for reads, since a lost reply to a
+    pub(super) fn pool_size(&self) -> usize {
+        self.pool_size as usize
+    }
+
+    fn checkout(&self) -> Result<r2d2::PooledConnection<pool::PgConnectionManager>> {
+        let pg_pool = self
+            .pool
+            .as_ref()
+            .ok_or_else(|| HubError::Unavailable("postgres pool closed".into()))?;
+        // Discard connections already known closed (e.g. idle server restart) before running the
+        // caller's statement, bounded to avoid spinning if the server is down.
+        let attempts = usize::from(self.pool_size.min(4) as u8).saturating_add(1);
+        for _ in 0..attempts {
+            let conn = pg_pool
+                .get()
+                .map_err(|_| HubError::Unavailable("postgres connection unavailable".into()))?;
+            if !conn.is_closed() {
+                return Ok(conn);
+            }
+            drop(conn);
+        }
+        pg_pool
+            .get()
+            .map_err(|_| HubError::Unavailable("postgres connection unavailable".into()))
+    }
+
+    /// Runs `op` on a live pooled connection, replacing any closed idle connection first.
+    /// With `retry`, an error that leaves the connection closed drains stale pooled connections
+    /// and retries on a fresh connection; only use that for reads, since a lost reply to a
     /// write may have committed.
     fn run<T>(&self, retry: bool, mut op: impl FnMut(&mut Client) -> Result<T>) -> Result<T> {
-        let mut slot = match self.client.lock() {
-            Ok(slot) => slot,
-            Err(poisoned) => {
-                self.client.clear_poison();
-                let mut slot = poisoned.into_inner();
-                *slot = None;
-                slot
-            }
+        let max_attempts = if retry {
+            usize::try_from(self.pool_size)
+                .unwrap_or(16)
+                .saturating_add(1)
+        } else {
+            1
         };
-        match op(live(&mut slot, &self.config)?) {
-            Err(_) if retry && slot.as_ref().is_some_and(Client::is_closed) => {
-                op(live(&mut slot, &self.config)?)
+        let mut last_err = None;
+        for _ in 0..max_attempts {
+            let mut conn = self.checkout()?;
+            match op(conn.client_mut()?) {
+                Ok(value) => return Ok(value),
+                Err(err) if retry && conn.is_closed() => {
+                    drop(conn);
+                    last_err = Some(err);
+                }
+                Err(err) => {
+                    if conn.is_closed() {
+                        drop(conn);
+                    }
+                    return Err(err);
+                }
             }
-            result => result,
         }
+        Err(last_err
+            .unwrap_or_else(|| HubError::Unavailable("postgres connection unavailable".into())))
     }
 
     fn set_disabled(&self, actor: Option<&str>, user: &str, disabled: bool) -> Result<()> {
@@ -366,19 +409,17 @@ impl PgStore {
 
 impl Drop for PgStore {
     fn drop(&mut self) {
-        let Some(client) = self
-            .client
-            .get_mut()
-            .unwrap_or_else(PoisonError::into_inner)
-            .take()
-        else {
+        let Some(pg_pool) = self.pool.take() else {
             return;
         };
-        // The sync client panics when dropped inside a tokio runtime; a plain thread has none.
-        // ManuallyDrop leaks the socket, rather than panicking here, if the thread can't start.
-        let client = std::mem::ManuallyDrop::new(client);
+        if tokio::runtime::Handle::try_current().is_err() {
+            drop(pg_pool);
+            return;
+        }
+        // Dropping the pool drops idle sync postgres clients, which panic inside a tokio runtime.
+        let pg_pool = std::mem::ManuallyDrop::new(pg_pool);
         match std::thread::Builder::new()
-            .spawn(move || drop(std::mem::ManuallyDrop::into_inner(client)))
+            .spawn(move || drop(std::mem::ManuallyDrop::into_inner(pg_pool)))
         {
             Ok(thread) => {
                 let _ = thread.join();
@@ -386,58 +427,6 @@ impl Drop for PgStore {
             Err(error) => crate::hub::error_envelope::log_internal(&error),
         }
     }
-}
-
-fn live<'a>(slot: &'a mut Option<Client>, config: &Config) -> Result<&'a mut Client> {
-    if slot.as_ref().is_none_or(Client::is_closed) {
-        *slot = Some(connect(config)?);
-    }
-    slot.as_mut()
-        .ok_or_else(|| HubError::Unavailable("postgres connection".into()))
-}
-
-/// Parse and vet the URL. Errors are fixed text: the URL may hold a password.
-fn config(url: &str) -> Result<Config> {
-    let mut config = Config::from_str(url)
-        .map_err(|_| HubError::Invalid("invalid postgres connection string".into()))?;
-    // NoTls with the default sslmode=prefer silently falls back to plaintext.
-    let plaintext_ok = config.get_ssl_mode() == SslMode::Disable
-        || (all_loopback(&config) && config.get_hostaddrs().iter().all(IpAddr::is_loopback));
-    if !plaintext_ok {
-        return Err(HubError::Invalid(
-            "postgres over TCP needs TLS, which this build lacks; use a unix socket or a \
-             loopback IP, or set sslmode=disable to accept plaintext on a private network"
-                .into(),
-        ));
-    }
-    config.connect_timeout(CONNECT_TIMEOUT);
-    // Bound a black-holed server, which statement_timeout cannot detect.
-    if config.get_tcp_user_timeout().is_none() {
-        config.tcp_user_timeout(TCP_USER_TIMEOUT);
-    }
-    config.keepalives_idle(KEEPALIVES_IDLE);
-    if config.get_application_name().is_none() {
-        config.application_name("agentscm-hub");
-    }
-    Ok(config)
-}
-
-fn all_loopback(config: &Config) -> bool {
-    config.get_hosts().iter().all(|host| match host {
-        #[cfg(unix)]
-        Host::Unix(_) => true,
-        // Names, even `localhost`, resolve through the OS and may leave the machine.
-        Host::Tcp(name) => name.parse::<IpAddr>().is_ok_and(|ip| ip.is_loopback()),
-    })
-}
-
-fn connect(config: &Config) -> Result<Client> {
-    // The driver's error may echo connection parameters, so keep it off the error path.
-    let mut client = config
-        .connect(NoTls)
-        .map_err(|_| HubError::Unavailable("could not connect to postgres".into()))?;
-    client.batch_execute("SET statement_timeout = '10s'; SET lock_timeout = '5s'")?;
-    Ok(client)
 }
 
 fn migrate(client: &mut Client) -> Result<()> {
@@ -1106,36 +1095,6 @@ impl PgStore {
     }
 }
 
-// The accepted URLs include a Unix socket path.
-#[cfg(all(test, unix))]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn plaintext_tcp_needs_loopback_or_explicit_sslmode_disable() {
-        for url in [
-            "postgres://u:pw@127.0.0.1/db",
-            "postgres://u:pw@[::1]/db",
-            "postgres://u:pw@/db?host=/var/run/postgresql",
-            "postgres://u:pw@db.example.com/db?sslmode=disable",
-        ] {
-            assert!(config(url).is_ok(), "{url}");
-        }
-        for url in [
-            "postgres://u:pw@db.example.com/db",
-            "postgres://u:pw@10.0.0.5/db?sslmode=prefer",
-            "postgres://u:pw@localhost/db?hostaddr=10.0.0.5",
-            "postgres://u:pw@localhost/db",
-            "postgres://u:pw@db.example.com/db?sslmode=require",
-        ] {
-            let message = config(url).err().unwrap().to_string();
-            assert!(message.contains("needs TLS"), "{url}: {message}");
-            assert!(!message.contains("pw"), "{message}");
-        }
-        let message = config("postgres://u:pw@h:notaport/db")
-            .err()
-            .unwrap()
-            .to_string();
-        assert!(!message.contains("pw"), "{message}");
-    }
-}
+#[cfg(test)]
+#[path = "store_pg/pool_test.rs"]
+mod pool_test;

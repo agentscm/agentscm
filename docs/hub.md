@@ -22,6 +22,27 @@ GitHub. To warn agents from Claude Code, see [work intents](intents.md).
   of process arguments and logs. Migrations run at startup, under an advisory
   lock on PostgreSQL; a database written by a newer binary is refused. A new
   SQLite file is created with mode 0600; an existing file keeps its mode.
+  PostgreSQL connections are pooled (`r2d2`) and require TLS (`rustls` with
+  WebPKI roots) by default on non-loopback hosts; `sslmode=disable` is allowed
+  without extra configuration only for Unix sockets and loopback IPs.
+- `AGENTSCM_DATABASE_POOL_SIZE` (PostgreSQL only, default `16`, range `1` to `256`):
+  maximum number of pooled PostgreSQL connections.
+- `AGENTSCM_DATABASE_STATEMENT_TIMEOUT_MS` (PostgreSQL only, default `10000`, range `100` to `300000`):
+  per-connection PostgreSQL `statement_timeout` in milliseconds.
+- `AGENTSCM_DATABASE_LOCK_TIMEOUT_MS` (PostgreSQL only, default `5000`, range `100` to `300000`):
+  per-connection PostgreSQL `lock_timeout` in milliseconds.
+- `AGENTSCM_DATABASE_CA_CERT` (PostgreSQL only, optional): path to a PEM file of
+  additional trusted CA certificates (for example, a private CA or managed
+  database bundle) added alongside the bundled WebPKI root certificates.
+- `AGENTSCM_DATABASE_ALLOW_PLAINTEXT` (PostgreSQL only, default `false`): set to
+  `1` or `true` to explicitly allow `sslmode=disable` on a non-loopback
+  PostgreSQL host.
+- `AGENTSCM_MAX_CONCURRENT_STORE_CALLS` (optional, range `1` to `1024`): maximum
+  concurrent blocking store calls process-wide. Defaults to `2 * AGENTSCM_DATABASE_POOL_SIZE`
+  on PostgreSQL and `32` on SQLite.
+- `AGENTSCM_STORE_WAIT_MS` (optional, range `0` to `5000`): maximum milliseconds a
+  request waits for a store concurrency permit before failing with HTTP 503
+  `busy`. Defaults to `100` on PostgreSQL and `0` (immediate load-shedding) on SQLite.
 - `--objects DIR` (default `/data/objects`): local object storage; unused when
   S3 is selected (see Object storage).
 - `--secrets DIR` (default `/data/secrets`): GitHub App credentials. Created
@@ -2204,8 +2225,8 @@ Loopback and network namespaces. The CLI talks plain `http://` only to a loopbac
 talks plain `http://` to an S3 endpoint only on a loopback IP. So in compose the S3 server shares
 the hub's network namespace (`network_mode: service:hub-postgres`) and the hub reaches it at
 `127.0.0.1:7070`, and anything that must call the hub over plain HTTP (the test clients) joins the
-hub's namespace too. PostgreSQL is reached by service name with `sslmode=disable`, which is
-accepted on a private network. From other machines use `https://` through a TLS proxy.
+hub's namespace too. PostgreSQL is reached by service name with `sslmode=disable` and
+`AGENTSCM_DATABASE_ALLOW_PLAINTEXT=1`, which is accepted on a private network. From other machines use `https://` through a TLS proxy.
 
 The passwords and keys in `compose.hub.yaml` (`agentscm-dev`...) are defaults for a local trial.
 Set `AGENTSCM_PG_PASSWORD` (URL-safe characters only), `AGENTSCM_S3_ACCESS_KEY_ID` and
@@ -2325,16 +2346,23 @@ The container test does not include a forge. Pull-request overlaps (webhook and 
   messages consider only those 1,000 (the Hub logs that to stderr). At most 32 notice requests and 32 inbox
   requests wait at once per process, so long-polls cannot hold every connection;
   beyond that a request answers immediately as if `wait` were 0.
-- The PostgreSQL connection is plaintext: this build has no TLS. Unix sockets
-  and loopback IP addresses are accepted (not the name `localhost`, which the OS
-  resolves); any other TCP host is refused unless the URL sets
-  `sslmode=disable`, which accepts plaintext on a private network.
-  Statements time out after 10 s and lock waits after 5 s.
-- Each hub process uses one serialized database connection. If it drops, a
-  read reconnects and retries once; a write fails (its reply may have been
-  lost after committing) and the next call reconnects.
-- At most 32 store calls run at once per process; extra requests get 503
-  `busy` rather than queueing.
+- PostgreSQL connections use TLS (`rustls` with bundled WebPKI roots plus
+  optional `AGENTSCM_DATABASE_CA_CERT`) by default on non-loopback hosts. Unix
+  sockets and loopback IP addresses accept `sslmode=disable` without extra
+  configuration (not the name `localhost`, which the OS resolves); any other TCP
+  host refuses `sslmode=disable` unless `AGENTSCM_DATABASE_ALLOW_PLAINTEXT=1` is
+  set for a private network. Statements time out after 10 s and lock waits after
+  5 s by default (configurable via `AGENTSCM_DATABASE_STATEMENT_TIMEOUT_MS` and
+  `AGENTSCM_DATABASE_LOCK_TIMEOUT_MS`).
+- PostgreSQL uses a connection pool (`AGENTSCM_DATABASE_POOL_SIZE`, default 16)
+  and validates checked-out connections so stale idle connections are replaced
+  transparently. If a connection drops mid-query, a read retries on a fresh
+  connection; a write fails without retrying (its reply may have been lost after
+  committing) and the next call uses a fresh connection.
+- Concurrent blocking store calls are bounded process-wide (default
+  `2 * AGENTSCM_DATABASE_POOL_SIZE` on PostgreSQL with a 100 ms bounded wait, or
+  32 with immediate 503 `busy` load-shedding on SQLite; configurable via
+  `AGENTSCM_MAX_CONCURRENT_STORE_CALLS` and `AGENTSCM_STORE_WAIT_MS`).
 - Event appends are serialized (SQLite write lock; a PostgreSQL advisory
   lock), so `seq` order is commit order. `events_after` returns retained events;
   compacted stand-up work events can leave gaps. Use the stand-up briefing API

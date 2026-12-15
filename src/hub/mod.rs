@@ -136,6 +136,11 @@ pub use store::{ForgeIdentity, HubEvent, NewAgentToken, Principal, Store, TokenD
 
 const MAX_BODY_BYTES: usize = 64 * 1024;
 const MAX_CONCURRENT_STORE_CALLS: usize = 32;
+const MAX_CONFIGURABLE_STORE_CALLS: usize = 1024;
+pub(super) const DEFAULT_PG_STORE_WAIT_MS: u64 = 100;
+const MAX_STORE_WAIT_MS: u64 = 5_000;
+pub(super) const MAX_CONCURRENT_STORE_CALLS_ENV: &str = "AGENTSCM_MAX_CONCURRENT_STORE_CALLS";
+pub(super) const STORE_WAIT_MS_ENV: &str = "AGENTSCM_STORE_WAIT_MS";
 
 #[derive(Debug)]
 pub enum HubError {
@@ -344,6 +349,7 @@ pub struct HubState {
     pub objects: Arc<dyn ImmutableBackend>,
     /// Bounds concurrent blocking store work for the whole process.
     permits: Arc<Semaphore>,
+    store_wait_timeout: std::time::Duration,
     login: Arc<login::Login>,
     sync: Arc<sync::Sync>,
     skill_workflows: Arc<skill_workflow::SkillWorkflowRegistry>,
@@ -379,10 +385,13 @@ pub struct HubState {
 
 impl HubState {
     pub fn new(store: Arc<dyn Store>, objects: Arc<dyn ImmutableBackend>) -> Self {
+        let concurrency = store::default_concurrency_limit(&*store);
+        let store_wait_timeout = store::default_store_wait_timeout(&*store);
         Self {
             store,
             objects,
-            permits: Arc::new(Semaphore::new(MAX_CONCURRENT_STORE_CALLS)),
+            permits: Arc::new(Semaphore::new(concurrency)),
+            store_wait_timeout,
             login: Arc::new(login::Login::unconfigured()),
             sync: Arc::new(sync::Sync::unconfigured()),
             skill_workflows: Arc::new(skill_workflow::SkillWorkflowRegistry::unconfigured()),
@@ -410,6 +419,52 @@ impl HubState {
     pub fn with_login(mut self, login: login::Login) -> Self {
         self.login = Arc::new(login);
         self
+    }
+
+    /// Overrides the blocking store concurrency limit (1..=1024).
+    pub fn with_max_concurrent_store_calls(mut self, limit: usize) -> Result<Self> {
+        if !(1..=MAX_CONFIGURABLE_STORE_CALLS).contains(&limit) {
+            return Err(HubError::Invalid(format!(
+                "{MAX_CONCURRENT_STORE_CALLS_ENV} must be between 1 and {MAX_CONFIGURABLE_STORE_CALLS}"
+            )));
+        }
+        self.permits = Arc::new(Semaphore::new(limit));
+        Ok(self)
+    }
+
+    /// Overrides how long `blocking()` waits for a store permit before returning `HubError::Busy`.
+    /// Zero restores immediate load-shedding.
+    pub fn with_store_wait_timeout(mut self, timeout: std::time::Duration) -> Result<Self> {
+        if timeout > std::time::Duration::from_millis(MAX_STORE_WAIT_MS) {
+            return Err(HubError::Invalid(format!(
+                "{STORE_WAIT_MS_ENV} must be between 0 and {MAX_STORE_WAIT_MS} ms"
+            )));
+        }
+        self.store_wait_timeout = timeout;
+        Ok(self)
+    }
+
+    pub(super) fn with_store_concurrency_from_lookup(
+        mut self,
+        lookup: impl Fn(&str) -> Option<String>,
+    ) -> Result<Self> {
+        if let Some(raw) = lookup(MAX_CONCURRENT_STORE_CALLS_ENV).filter(|v| !v.trim().is_empty()) {
+            let parsed = raw.trim().parse::<usize>().map_err(|_| {
+                HubError::Invalid(format!(
+                    "{MAX_CONCURRENT_STORE_CALLS_ENV} must be an integer"
+                ))
+            })?;
+            self = self.with_max_concurrent_store_calls(parsed)?;
+        }
+        if let Some(raw) = lookup(STORE_WAIT_MS_ENV).filter(|v| !v.trim().is_empty()) {
+            let parsed = raw.trim().parse::<u64>().map_err(|_| {
+                HubError::Invalid(format!(
+                    "{STORE_WAIT_MS_ENV} must be an integer in milliseconds"
+                ))
+            })?;
+            self = self.with_store_wait_timeout(std::time::Duration::from_millis(parsed))?;
+        }
+        Ok(self)
     }
 
     pub(super) fn public_url(&self) -> Option<&str> {

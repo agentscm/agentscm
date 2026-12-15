@@ -50,17 +50,27 @@ pub fn routes() -> Router<HubState> {
         .merge(super::memory::routes())
 }
 
-/// Run blocking store work off the async runtime, bounded process-wide: with
-/// no free permit it fails with `Busy` instead of queueing.
+/// Run blocking store work off the async runtime, bounded process-wide: waits up to
+/// `state.store_wait_timeout` when configured, otherwise fails immediately with `Busy`.
 pub async fn blocking<T: Send + 'static>(
     state: &HubState,
     work: impl FnOnce() -> Result<T> + Send + 'static,
 ) -> Result<T> {
-    let permit = state
-        .permits
-        .clone()
-        .try_acquire_owned()
-        .map_err(|_| HubError::Busy)?;
+    let permit = if state.store_wait_timeout.is_zero() {
+        state
+            .permits
+            .clone()
+            .try_acquire_owned()
+            .map_err(|_| HubError::Busy)?
+    } else {
+        tokio::time::timeout(
+            state.store_wait_timeout,
+            state.permits.clone().acquire_owned(),
+        )
+        .await
+        .map_err(|_| HubError::Busy)?
+        .map_err(|_| HubError::Busy)?
+    };
     let store = state.store.clone();
     tokio::task::spawn_blocking(move || {
         let _permit = permit;
@@ -149,6 +159,7 @@ pub async fn serve_with(
         .with_shared_conversation_retention_days(config.shared_conversation_retention_days)?;
     // Read once, here: a bad file stops the Hub from starting, as a bad apps file does.
     let lookup = |name: &str| std::env::var(name).ok();
+    state = state.with_store_concurrency_from_lookup(lookup)?;
     state.context_source = super::context_source::load(&lookup)?.map(std::sync::Arc::new);
     if state.context_source.is_some() {
         eprintln!("context source: registered");

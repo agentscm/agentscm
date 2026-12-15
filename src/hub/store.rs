@@ -2174,6 +2174,27 @@ fn open_with(url: &str, existing: bool) -> Result<Arc<dyn Store>> {
     }
 }
 
+/// Default blocking store concurrency limit for `store`: aligns with the PostgreSQL pool size
+/// (`pool_size * 2`) while keeping SQLite bounded at `MAX_CONCURRENT_STORE_CALLS`.
+pub(super) fn default_concurrency_limit(store: &dyn Store) -> usize {
+    let any: &dyn std::any::Any = store;
+    if let Some(pg) = any.downcast_ref::<super::store_pg::PgStore>() {
+        return pg.pool_size().saturating_mul(2).max(1);
+    }
+    super::MAX_CONCURRENT_STORE_CALLS
+}
+
+/// Default bounded wait for a store permit before load-shedding with `HubError::Busy`.
+/// PostgreSQL waits briefly so bursts above the concurrency limit absorb smoothly onto the pool;
+/// SQLite keeps immediate load-shedding.
+pub(super) fn default_store_wait_timeout(store: &dyn Store) -> std::time::Duration {
+    let any: &dyn std::any::Any = store;
+    if any.downcast_ref::<super::store_pg::PgStore>().is_some() {
+        return std::time::Duration::from_millis(super::DEFAULT_PG_STORE_WAIT_MS);
+    }
+    std::time::Duration::ZERO
+}
+
 /// Refuses a database that this binary would migrate, given its applied migrations.
 pub(super) fn ensure_current(versions: &[i64], names: &[String]) -> Result<()> {
     let names: Vec<&str> = names.iter().map(String::as_str).collect();

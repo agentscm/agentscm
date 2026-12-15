@@ -39,6 +39,7 @@ services:
     environment:
       AGENTSCM_SEED_DIR: /tokens
       AGENTSCM_DATABASE_URL: postgres://postgres:${AGENTSCM_PG_PASSWORD:-agentscm-dev}@postgres:5432/postgres?sslmode=disable
+      AGENTSCM_DATABASE_ALLOW_PLAINTEXT: "1"
       AGENTSCM_SEED_S3_BUCKET: agentscm
       AGENTSCM_S3_ENDPOINT: http://127.0.0.1:7070
       AGENTSCM_S3_ACCESS_KEY_ID: ${AGENTSCM_S3_ACCESS_KEY_ID:-agentscm-dev}
