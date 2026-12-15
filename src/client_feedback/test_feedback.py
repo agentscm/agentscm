@@ -145,5 +145,40 @@ class NativeFeedback(unittest.TestCase):
         self.assertEqual(self.hub.seen, [("/api/v1/agent-feedback/eligibility", None)])
 
 
+    def test_clear_and_compact_sources_and_checkpointed_active_work_qualify(self):
+        for source in ("clear", "compact"):
+            with self.subTest(source=source):
+                event = {**self.event("claude"), "source": source}
+                raw = self.invoke(["start", "--client", "claude"], event)
+                self.assertIn("Optional AgentSCM feedback", json.loads(raw)["hookSpecificOutput"]["additionalContext"])
+
+        # Active Work with a current checkpoint qualifies (silent-hook sessions).
+        orig_do_get = Handler.do_GET
+        def active_with_checkpoint(handler_self):
+            handler_self.server.seen.append((handler_self.path, None))
+            handler_self.send_response(200)
+            handler_self.end_headers()
+            body = ({"id": WORK, "state": "active", "generation": 3, "current": {"kind": "progress", "summary": "saved"}}
+                    if handler_self.path.startswith("/v1/hub/standup/work/") else
+                    {"enabled": True, "revision": REVISION})
+            handler_self.wfile.write(json.dumps(body).encode())
+        Handler.do_GET = active_with_checkpoint
+        try:
+            self.hub.seen.clear()
+            result = subprocess.run(
+                [BINARY, "--no-telemetry", "feedback", "submit", "--root", str(self.root),
+                 "--session", "native-parent", "--revision", REVISION, "--work", WORK,
+                 "--client", "claude", "--json-stdin"],
+                input=json.dumps({"surface": "completion", "friction": "none", "impact": "none",
+                                  "experience": "as_expected", "observation": None, "idea": None}),
+                text=True, capture_output=True, env=self.env, cwd=self.root, timeout=10)
+            self.assertEqual((result.returncode, result.stdout, result.stderr), (0, "", ""))
+            path, payload = self.hub.seen[-1]
+            self.assertEqual(path, "/api/v1/agent-feedback")
+            self.assertEqual(payload["generation"], 3)
+        finally:
+            Handler.do_GET = orig_do_get
+
+
 if __name__ == "__main__":
     unittest.main()

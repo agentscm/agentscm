@@ -1361,6 +1361,7 @@ async fn protocol_basics() {
             "agentscm_hub_message",
             "agentscm_subagent",
             "agentscm_work_dependency_ack",
+            "agentscm_feedback",
             "agentscm_coordination_ack",
             "agentscm_coordination_reply",
             "agentscm_coordination_resolve",
@@ -1368,7 +1369,7 @@ async fn protocol_basics() {
             "agentscm_work_dependency_notices",
         ]
     );
-    // By default, tools/list serves the slim 8-tool core coordination set.
+    // By default, tools/list serves the reconciled 14-tool core set.
     let default_names: Vec<String> = hub.rpc(&key, &list).await.json()["result"]["tools"]
         .as_array()
         .unwrap()
@@ -1384,8 +1385,14 @@ async fn protocol_basics() {
             "agentscm_done",
             "agentscm_ask",
             "agentscm_handoff",
+            "agentscm_coordination_inbox",
             "agentscm_work_checkpoint",
+            "agentscm_work_transition",
+            "agentscm_skill_list",
+            "agentscm_skill_status",
+            "agentscm_skill_evidence",
             "agentscm_hub_message",
+            "agentscm_feedback",
         ]
     );
     for name in [
@@ -1422,6 +1429,16 @@ async fn protocol_basics() {
     let read_only_init = hub.rpc(reader.expose(), &init("2025-11-25")).await.json();
     assert!(
         read_only_init["result"]["instructions"]
+            .as_str()
+            .unwrap()
+            .contains("agentscm_work_overview")
+    );
+    let read_only_all_init = hub
+        .rpc_at("/mcp?tools=all", reader.expose(), &init("2025-11-25"))
+        .await
+        .json();
+    assert!(
+        read_only_all_init["result"]["instructions"]
             .as_str()
             .unwrap()
             .contains("agentscm_promises_list")
@@ -3466,15 +3483,21 @@ async fn default_tool_list_cost() {
     eprintln!("default tools: {count}, description chars: {chars}, serialized bytes: {bytes}");
     // Slim core default (<=8 tools): cuts default schema overhead by >70% vs. the old 43-tool set.
     // A tool joins every session's default list only by being named here.
-    const CORE: [&str; 8] = [
+    const CORE: [&str; 14] = [
         "agentscm_ask",
         "agentscm_check",
+        "agentscm_coordination_inbox",
         "agentscm_done",
+        "agentscm_feedback",
         "agentscm_handoff",
         "agentscm_hub_message",
+        "agentscm_skill_evidence",
+        "agentscm_skill_list",
+        "agentscm_skill_status",
         "agentscm_start",
         "agentscm_status",
         "agentscm_work_checkpoint",
+        "agentscm_work_transition",
     ];
     let mut names: Vec<&str> = tools
         .as_array()
@@ -3484,21 +3507,21 @@ async fn default_tool_list_cost() {
         .collect();
     names.sort_unstable();
     assert_eq!(names, CORE);
-    assert!(count <= 8, "default tools grew to {count}");
+    assert!(count <= 14, "default tools grew to {count}");
     assert!(
-        chars <= 6_800,
+        chars <= 10_000,
         "default descriptions grew to {chars} characters"
     );
     assert!(
-        bytes < 15_000,
-        "default tools/list grew to {bytes} bytes (budget 15_000)"
+        bytes < 22_000,
+        "default tools/list grew to {bytes} bytes (budget 22_000)"
     );
 }
 
 /// Every tool the shipped skills, instruction files, hook context, advice, replies, client
 /// code, server instructions and default tool descriptions name is in the full callable set
-/// (`/mcp?tools=all`), and default `tools/list` stays strictly at the slim core set regardless
-/// of repository skill adoption.
+/// (`/mcp?tools=all`), and default `tools/list` stays strictly at the reconciled core set
+/// regardless of repository skill adoption.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn the_default_tools_cover_every_tool_agents_are_told_to_call() {
     use agentscm::hub::skills::SkillAdoption;
@@ -3515,12 +3538,8 @@ async fn the_default_tools_cover_every_tool_agents_are_told_to_call() {
     };
     let all = names(hub.rpc_at("/mcp?tools=all", &key, &list).await.json());
     let before = names(hub.rpc(&key, &list).await.json());
-    assert_eq!(before.len(), 8);
-    assert!(
-        !before
-            .iter()
-            .any(|name| name.starts_with("agentscm_skill_"))
-    );
+    assert_eq!(before.len(), 14);
+    assert!(before.iter().any(|name| name == "agentscm_skill_evidence"));
     hub.store
         .skill_adoption_put(&SkillAdoption {
             repository: REPO.into(),
@@ -6288,12 +6307,18 @@ async fn tools_core_query_lists_slim_set_for_rw_and_ro_while_keeping_non_core_ca
         vec![
             "agentscm_ask",
             "agentscm_check",
+            "agentscm_coordination_inbox",
             "agentscm_done",
+            "agentscm_feedback",
             "agentscm_handoff",
             "agentscm_hub_message",
+            "agentscm_skill_evidence",
+            "agentscm_skill_list",
+            "agentscm_skill_status",
             "agentscm_start",
             "agentscm_status",
             "agentscm_work_checkpoint",
+            "agentscm_work_transition",
         ]
     );
 

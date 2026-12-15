@@ -8,7 +8,7 @@ use super::super::store::{self, ForgeIdentity, mint_bound_agent_token};
 use super::*;
 use crate::backend::LocalBackend;
 
-const TURN_ONE_TOKEN_BUDGET: usize = 4_000;
+const TURN_ONE_TOKEN_BUDGET: usize = 5_800;
 
 fn estimated_tokens(bytes: usize) -> usize {
     bytes.div_ceil(4)
@@ -20,8 +20,8 @@ fn combined_turn_one_prefix_stays_under_token_budget() {
     let core_arr = core_tools.as_array().expect("core tools array");
     assert_eq!(core_arr.len(), CORE_TOOLS.len());
     assert!(
-        core_arr.len() <= 8,
-        "default tools/list exceeded 8 tools: {}",
+        core_arr.len() <= 14,
+        "default tools/list exceeded 14 tools: {}",
         core_arr.len()
     );
 
@@ -63,7 +63,7 @@ fn combined_turn_one_prefix_stays_under_token_budget() {
     );
 
     // Non-hooked fallback (core tools/list + full MCP-only instructions) stays tightly bounded.
-    const NON_HOOKED_TOKEN_BUDGET: usize = 4_600;
+    const NON_HOOKED_TOKEN_BUDGET: usize = 6_200;
     let fallback_init = initialize_for_mode(None, false, false, false);
     let fallback_instructions = fallback_init["instructions"]
         .as_str()

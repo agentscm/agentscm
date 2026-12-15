@@ -82,9 +82,10 @@ pub fn routes() -> Router<HubState> {
 }
 
 /// Default slim core tool set listed by `/mcp` (and `/mcp?tools=core`) to minimize
-/// turn-1 MCP schema prefix overhead; all other tools remain callable via `tools/call`
-/// and are listed with `/mcp?tools=all` (or `AGENTSCM_MCP_TOOLS=all`).
-const CORE_TOOLS: [&str; 8] = [
+/// turn-1 MCP schema prefix overhead while matching every tool referenced in core
+/// instructions and repository `AGENTS.md` snippets; all other tools remain callable
+/// via `tools/call` and are listed with `/mcp?tools=all` (or `AGENTSCM_MCP_TOOLS=all`).
+const CORE_TOOLS: [&str; 14] = [
     "agentscm_start",
     "agentscm_status",
     "agentscm_check",
@@ -92,7 +93,13 @@ const CORE_TOOLS: [&str; 8] = [
     "agentscm_ask",
     "agentscm_handoff",
     "agentscm_work_checkpoint",
+    "agentscm_work_transition",
+    "agentscm_coordination_inbox",
     "agentscm_hub_message",
+    "agentscm_skill_list",
+    "agentscm_skill_status",
+    "agentscm_skill_evidence",
+    "agentscm_feedback",
 ];
 /// Default slim read-only tool set listed by `/mcp` (and `/mcp?tools=core`) for read-only tokens.
 const CORE_READ_ONLY_TOOLS: [&str; 3] = [
@@ -369,6 +376,25 @@ pub(super) fn project_checkpoint_structured(
         "followup_work_status_reads": metrics.followup_work_status_reads,
     });
     Ok((receipt_value, false, Some(meta)))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct FeedbackArgs {
+    surface: String,
+    friction: String,
+    impact: String,
+    experience: String,
+    #[serde(default)]
+    observation: Option<String>,
+    #[serde(default)]
+    idea: Option<String>,
+    #[serde(default)]
+    work_id: Option<String>,
+    #[serde(default)]
+    session: Option<String>,
+    #[serde(default)]
+    client: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -707,8 +733,13 @@ async fn mcp(
             Ok(json!({"tools": tools_for(read_only, tool_set, multi_repo)}))
         }
         "tools/call" => {
+            let raw_name = params.and_then(|p| p["name"].as_str());
             let session_id = super::mcp_oauth::session_id_from_headers(&headers);
-            let defaulted_params = super::mcp_oauth::apply_default_session(params, session_id);
+            let defaulted_params = if raw_name == Some("agentscm_feedback") {
+                None
+            } else {
+                super::mcp_oauth::apply_default_session(params, session_id)
+            };
             let params = defaulted_params.as_ref().or(params);
             let name = params.and_then(|p| p["name"].as_str());
             let observed = state.mcp_tool_observer.as_ref().and_then(|observer| {
@@ -738,7 +769,7 @@ async fn mcp(
                         .is_some_and(|repo| repo != principal.repository)
                         || header_repo.is_some_and(|repo| repo != principal.repository)
                         || arg_repo.is_some_and(|repo| repo != principal.repository);
-                    Ok(Some((principal, foreign)))
+                    Ok(Some((principal, foreign, true)))
                 }
                 super::mcp_oauth::McpAuth::Device(device) => {
                     let target =
@@ -769,7 +800,7 @@ async fn mcp(
                             match super::mcp_oauth::resolve_device_principal(&state, &device, &repo)
                                 .await
                             {
-                                Ok(principal) => Ok(Some((principal, false))),
+                                Ok(principal) => Ok(Some((principal, false, false))),
                                 Err(error) => {
                                     return Ok(super::mcp_oauth::map_mcp_error(&state, error));
                                 }
@@ -782,7 +813,7 @@ async fn mcp(
             };
             match resolved {
                 Err(early) => early,
-                Ok(Some((principal, foreign))) => {
+                Ok(Some((principal, foreign, is_agent_token))) => {
                     if connected_app && name == Some("agentscm_work_catchup_ack") {
                         return Err(ApiError::read_only());
                     }
@@ -818,6 +849,36 @@ async fn mcp(
                                     },
                                 ),
                                 Err(detail) => Ok(invalid_args("agentscm_setup_status", &detail)),
+                            }
+                        }
+                    } else if name == Some("agentscm_feedback") {
+                        if foreign {
+                            Ok(refused("wrong_repository"))
+                        } else {
+                            match try_args::<FeedbackArgs>(params.and_then(|p| p.get("arguments")))
+                            {
+                                Ok(args) => {
+                                    let collector = feedback_collector_origin();
+                                    Ok(
+                                        match submit_feedback_to(
+                                            &state,
+                                            &principal,
+                                            &headers,
+                                            args,
+                                            collector.as_deref(),
+                                            is_agent_token,
+                                        )
+                                        .await
+                                        {
+                                            Ok(outcome) => structured(&outcome),
+                                            Err(error) => fixed_failure(
+                                                &error,
+                                                error_envelope::RecoveryAction::None,
+                                            ),
+                                        },
+                                    )
+                                }
+                                Err(detail) => Ok(invalid_args("agentscm_feedback", &detail)),
                             }
                         }
                     } else {
@@ -1687,6 +1748,7 @@ fn tool_list(read_only: bool, tool_set: ToolSet) -> Value {
         {"name": "agentscm_work_dependency_ack",
          "description": "Acknowledge a dependency notice you read after inspecting its current Work and conditions. Does not authorize execution or release holds.",
          "inputSchema": schema(json!({"session":session,"delivery_id":{"type":"string"},"work_id":{"type":"string"},"generation":{"type":"integer","minimum":1},"declaration_seq":{"type":"integer","minimum":0},"semantic_version":{"type":"integer","minimum":1}}), &["session","delivery_id","work_id","generation","declaration_seq","semantic_version"])},
+        feedback_tool_schema(&session),
     ]);
     if let (Some(tools), Some(mutations)) =
         (listed.as_array_mut(), coordination_mutations.as_array())
@@ -1706,6 +1768,29 @@ fn tool_list(read_only: bool, tool_set: ToolSet) -> Value {
             .extend(dependency_tools());
     }
     listed
+}
+
+fn feedback_tool_schema(session: &Value) -> Value {
+    json!({
+        "name": "agentscm_feedback",
+        "description": "Optional top-level agent feedback once per Work (finished or checkpointed). work_id and session are auto-populated from Hub context when omitted. Never blocks task completion.",
+        "inputSchema": {
+            "type": "object",
+            "additionalProperties": false,
+            "properties": {
+                "surface": {"type": "string", "enum": FEEDBACK_SURFACES},
+                "friction": {"type": "string", "enum": FEEDBACK_FRICTIONS},
+                "impact": {"type": "string", "enum": FEEDBACK_IMPACTS},
+                "experience": {"type": "string", "enum": FEEDBACK_EXPERIENCES},
+                "observation": {"type": ["string", "null"], "maxLength": 2000, "description": "Concise observation (required unless as_expected with none friction and no idea)."},
+                "idea": {"type": ["string", "null"], "maxLength": 2000, "description": "Optional grounded improvement idea."},
+                "work_id": {"type": "string", "description": "Optional Work ID; auto-populated from this session's led Work when omitted."},
+                "client": {"type": "string", "enum": FEEDBACK_CLIENTS, "description": "Optional client name."},
+                "session": session
+            },
+            "required": ["surface", "friction", "impact", "experience"]
+        }
+    })
 }
 
 fn dependency_tools() -> Vec<Value> {
@@ -2964,6 +3049,7 @@ async fn call_inner(
             | "agentscm_memory_list"
             | "agentscm_memory_write"
             | "agentscm_memory_remove"
+            | "agentscm_feedback"
     ) && !super::skills::is_tool(name)
     {
         return Err(INVALID_PARAMS);
@@ -3358,6 +3444,21 @@ async fn call_inner(
             {
                 Ok(answered) => result(&answered.text(&id), false),
                 Err(error) => hub_failure(&error),
+            },
+        );
+    }
+    if name == "agentscm_feedback" {
+        let args = match try_args::<FeedbackArgs>(arguments) {
+            Ok(value) => value,
+            Err(error) => return Ok(invalid_args(name, &error)),
+        };
+        let collector = feedback_collector_origin();
+        return Ok(
+            match submit_feedback_to(state, principal, headers, args, collector.as_deref(), true)
+                .await
+            {
+                Ok(outcome) => structured(&outcome),
+                Err(error) => fixed_failure(&error, error_envelope::RecoveryAction::None),
             },
         );
     }
@@ -5232,7 +5333,7 @@ async fn done(
         None => released.into(),
         Some(Err(error)) => return Err(error),
         Some(Ok(Some(title))) => format!(
-            "AgentSCM: completed “{}”; {tail} Before editing again, start new Work with agentscm_start.",
+            "AgentSCM: completed “{}”; {tail} Optional: call agentscm_feedback if AgentSCM helped or hindered (work_id/session auto-filled). Before editing again, start new Work with agentscm_start.",
             ThirdPartyText::new(&title, 120)
         ),
         Some(Ok(None)) => {
@@ -5243,6 +5344,399 @@ async fn done(
         reply.push_str(" Branch was not recorded.");
     }
     Ok(reply)
+}
+
+const FEEDBACK_SURFACES: [&str; 7] = [
+    "setup",
+    "sign_in",
+    "task_context",
+    "coordination",
+    "changes",
+    "completion",
+    "other",
+];
+const FEEDBACK_FRICTIONS: [&str; 8] = [
+    "none",
+    "unclear_guidance",
+    "missing_capability",
+    "unexpected_result",
+    "access_problem",
+    "slow_response",
+    "repeated_action",
+    "other",
+];
+const FEEDBACK_IMPACTS: [&str; 4] = ["none", "extra_step", "workaround_needed", "blocked"];
+const FEEDBACK_EXPERIENCES: [&str; 5] = ["helped", "as_expected", "hindered", "mixed", "uncertain"];
+const FEEDBACK_CLIENTS: [&str; 5] = ["claude", "codex", "cursor", "copilot", "gemini"];
+
+fn feedback_collector_origin() -> Option<String> {
+    let raw = std::env::var("AGENTSCM_FEEDBACK_URL")
+        .ok()
+        .or_else(|| std::env::var("HUB_ACCOUNT_URL").ok())?;
+    validate_collector_origin(&raw)
+}
+
+fn validate_collector_origin(raw: &str) -> Option<String> {
+    let trimmed = raw.trim().trim_end_matches('/');
+    if trimmed.is_empty() || trimmed.len() > 2048 || trimmed.chars().any(|c| c.is_whitespace()) {
+        return None;
+    }
+    let parsed = reqwest::Url::parse(trimmed).ok()?;
+    if !parsed.username().is_empty()
+        || parsed.password().is_some()
+        || parsed.query().is_some()
+        || parsed.fragment().is_some()
+    {
+        return None;
+    }
+    let host = parsed.host_str()?;
+    let allowed = parsed.scheme() == "https"
+        || (parsed.scheme() == "http" && matches!(host, "localhost" | "127.0.0.1" | "[::1]"));
+    allowed.then(|| trimmed.to_owned())
+}
+
+fn feedback_text_valid(text: &str) -> bool {
+    let non_blank = text.replace('\u{feff}', "");
+    if non_blank.trim().is_empty() {
+        return false;
+    }
+    text.chars().all(|ch| {
+        let code = ch as u32;
+        !((code < 0x20 && !matches!(ch, '\r' | '\n' | '\t'))
+            || (0x7f..=0x9f).contains(&code)
+            || (0x202a..=0x202e).contains(&code)
+            || (0x2066..=0x2069).contains(&code))
+    })
+}
+
+fn validate_feedback_args(args: &FeedbackArgs) -> Result<()> {
+    if !FEEDBACK_SURFACES.contains(&args.surface.as_str()) {
+        return Err(HubError::Invalid("invalid feedback surface".into()));
+    }
+    if !FEEDBACK_FRICTIONS.contains(&args.friction.as_str()) {
+        return Err(HubError::Invalid("invalid feedback friction".into()));
+    }
+    if !FEEDBACK_IMPACTS.contains(&args.impact.as_str()) {
+        return Err(HubError::Invalid("invalid feedback impact".into()));
+    }
+    if !FEEDBACK_EXPERIENCES.contains(&args.experience.as_str()) {
+        return Err(HubError::Invalid("invalid feedback experience".into()));
+    }
+    if (args.friction == "none") != (args.impact == "none") {
+        return Err(HubError::Invalid(
+            "feedback friction none requires impact none".into(),
+        ));
+    }
+    if matches!(args.experience.as_str(), "hindered" | "mixed") && args.friction == "none" {
+        return Err(HubError::Invalid(
+            "hindered or mixed experience requires non-none friction".into(),
+        ));
+    }
+    for text in [args.observation.as_deref(), args.idea.as_deref()]
+        .into_iter()
+        .flatten()
+    {
+        if !feedback_text_valid(text) {
+            return Err(HubError::Invalid("invalid feedback text".into()));
+        }
+    }
+    let prose_bytes =
+        args.observation.as_deref().map_or(0, str::len) + args.idea.as_deref().map_or(0, str::len);
+    if prose_bytes > 2000 {
+        return Err(HubError::Invalid(
+            "feedback observation and idea exceed 2000 UTF-8 bytes".into(),
+        ));
+    }
+    if args.observation.is_none()
+        && !(args.experience == "as_expected" && args.friction == "none" && args.idea.is_none())
+    {
+        return Err(HubError::Invalid(
+            "observation is required unless experience is as_expected with friction none and no idea".into(),
+        ));
+    }
+    if let Some(client) = args.client.as_deref()
+        && !FEEDBACK_CLIENTS.contains(&client)
+    {
+        return Err(HubError::Invalid("invalid feedback client".into()));
+    }
+    Ok(())
+}
+
+fn feedback_client_from_headers(headers: &HeaderMap) -> Option<&'static str> {
+    let raw = headers
+        .get(CLIENT_NAME_HEADER)
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)?;
+    let lower = raw.to_ascii_lowercase();
+    FEEDBACK_CLIENTS
+        .iter()
+        .copied()
+        .find(|client| lower == *client || lower.starts_with(client))
+}
+
+fn work_eligible_for_feedback(item: &WorkItem, token_id: &str, session: &str) -> bool {
+    if item.lead_token != token_id || item.lead_session != session {
+        return false;
+    }
+    match item.state {
+        WorkState::Finished => true,
+        WorkState::Active | WorkState::Paused => item.current.is_some(),
+        _ => false,
+    }
+}
+
+static FEEDBACK_HTTP_CLIENT: LazyLock<Option<reqwest::Client>> = LazyLock::new(|| {
+    reqwest::Client::builder()
+        .no_proxy()
+        .redirect(reqwest::redirect::Policy::none())
+        .timeout(std::time::Duration::from_secs(2))
+        .build()
+        .ok()
+});
+
+const MAX_FEEDBACK_ELIGIBILITY_BYTES: usize = 4 * 1024;
+
+async fn submit_feedback_to(
+    state: &HubState,
+    principal: &Principal,
+    headers: &HeaderMap,
+    args: FeedbackArgs,
+    collector_origin: Option<&str>,
+    allow_bearer_forward: bool,
+) -> Result<Value> {
+    validate_feedback_args(&args)?;
+    let store = state.store.clone();
+    let token_id = principal.token_id.clone();
+    let header_session = headers
+        .get(super::cooperation::SESSION_HEADER)
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+    let requested_session = args.session.clone().or(header_session);
+    let requested_work_id = args.work_id.clone();
+    let (session_name, item) = blocking(state, move || -> Result<(String, WorkItem)> {
+        let now = unix_now();
+        let session = store.session_name_for(&token_id, requested_session.as_deref(), now)?;
+        let item = if let Some(work_id) = requested_work_id.as_deref() {
+            let found = store.work_get(&token_id, work_id, now)?.ok_or_else(|| {
+                HubError::Invalid(
+                    "no eligible finished or checkpointed Work found for this session".into(),
+                )
+            })?;
+            if work_eligible_for_feedback(&found, &token_id, &session) {
+                found
+            } else if requested_session.is_none()
+                && session == DEFAULT_SESSION
+                && found.state == WorkState::Finished
+                && found.lead_token == token_id
+            {
+                // Allow a single-session token to reference its just-finished Work after
+                // agentscm_done ended the live session, only if no competing sessions exist.
+                let overview = store.work_overview(
+                    &token_id,
+                    &WorkOverviewQuery {
+                        recent_since: Some(now.saturating_sub(7 * 86_400)),
+                        limit: 100,
+                        ..Default::default()
+                    },
+                    now,
+                )?;
+                let distinct_sessions: BTreeSet<String> = overview
+                    .recent
+                    .into_iter()
+                    .map(|o| o.item)
+                    .chain(overview.current)
+                    .filter(|i| i.lead_token == token_id)
+                    .map(|i| i.lead_session)
+                    .collect();
+                if distinct_sessions.len() == 1 && distinct_sessions.contains(&found.lead_session) {
+                    found
+                } else {
+                    return Err(HubError::Invalid(
+                        "ambiguous session for this token; pass session explicitly".into(),
+                    ));
+                }
+            } else {
+                return Err(HubError::Invalid(
+                    "no eligible finished or checkpointed Work found for this session".into(),
+                ));
+            }
+        } else {
+            let active = store
+                .capture_work_for_session(&token_id, &session, now)?
+                .filter(|item| work_eligible_for_feedback(item, &token_id, &session));
+            if let Some(item) = active {
+                item
+            } else {
+                let overview = store.work_overview(
+                    &token_id,
+                    &WorkOverviewQuery {
+                        recent_since: Some(now.saturating_sub(7 * 86_400)),
+                        limit: 100,
+                        ..Default::default()
+                    },
+                    now,
+                )?;
+                let candidates: Vec<WorkItem> = overview
+                    .recent
+                    .into_iter()
+                    .map(|outcome| outcome.item)
+                    .chain(overview.current)
+                    .filter(|item| item.lead_token == token_id)
+                    .collect();
+                let exact = candidates
+                    .iter()
+                    .filter(|item| work_eligible_for_feedback(item, &token_id, &session))
+                    .max_by_key(|item| (item.state == WorkState::Finished, item.updated_seq))
+                    .cloned();
+                let resolved = if exact.is_some() || requested_session.is_some() {
+                    exact
+                } else if session == DEFAULT_SESSION {
+                    // Only auto-resolve a finished Work's lead_session when this token has a
+                    // single session in its history (never cross-attribute between parallel sessions).
+                    let distinct_sessions: BTreeSet<&str> = candidates
+                        .iter()
+                        .map(|item| item.lead_session.as_str())
+                        .collect();
+                    if distinct_sessions.len() == 1 {
+                        candidates
+                            .into_iter()
+                            .filter(|item| {
+                                work_eligible_for_feedback(item, &token_id, &item.lead_session)
+                            })
+                            .max_by_key(|item| {
+                                (item.state == WorkState::Finished, item.updated_seq)
+                            })
+                    } else if distinct_sessions.len() > 1 {
+                        return Err(HubError::Invalid(
+                            "ambiguous session for this token; pass session explicitly".into(),
+                        ));
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                };
+                resolved.ok_or_else(|| {
+                    HubError::Invalid(
+                        "no eligible finished or checkpointed Work found for this session".into(),
+                    )
+                })?
+            }
+        };
+        let resolved_session = if requested_session.is_some() {
+            session
+        } else {
+            item.lead_session.clone()
+        };
+        Ok((resolved_session, item))
+    })
+    .await?;
+
+    let rejected = |reason: &str| {
+        json!({
+            "accepted": false,
+            "reason": reason,
+            "work_id": item.id,
+            "session": session_name,
+            "generation": item.generation,
+        })
+    };
+
+    if !allow_bearer_forward {
+        return Ok(rejected("unsupported_auth"));
+    }
+    let Some(base) = collector_origin.and_then(validate_collector_origin) else {
+        return Ok(rejected("not_configured"));
+    };
+    let Some(bearer) = headers
+        .get(axum::http::header::AUTHORIZATION)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.strip_prefix("Bearer "))
+        .filter(|t| !t.is_empty())
+    else {
+        return Ok(rejected("missing_token"));
+    };
+    let Some(client) = FEEDBACK_HTTP_CLIENT.as_ref() else {
+        return Ok(rejected("unavailable"));
+    };
+    let mut elig_resp = match client
+        .get(format!("{base}/v1/agent-feedback/eligibility"))
+        .bearer_auth(bearer)
+        .header("accept", "application/json")
+        .send()
+        .await
+    {
+        Ok(resp) if resp.status().is_success() => resp,
+        Ok(resp) if resp.status().is_client_error() => return Ok(rejected("ineligible")),
+        _ => return Ok(rejected("unavailable")),
+    };
+    if elig_resp
+        .content_length()
+        .is_some_and(|len| len > MAX_FEEDBACK_ELIGIBILITY_BYTES as u64)
+    {
+        return Ok(rejected("unavailable"));
+    }
+    let mut elig_bytes = Vec::new();
+    while let Ok(Some(chunk)) = elig_resp.chunk().await {
+        if elig_bytes.len().saturating_add(chunk.len()) > MAX_FEEDBACK_ELIGIBILITY_BYTES {
+            return Ok(rejected("unavailable"));
+        }
+        elig_bytes.extend_from_slice(&chunk);
+    }
+    let elig: Value = match serde_json::from_slice(&elig_bytes) {
+        Ok(v) => v,
+        Err(_) => return Ok(rejected("unavailable")),
+    };
+    let Some(revision) = elig
+        .get("enabled")
+        .and_then(Value::as_bool)
+        .filter(|enabled| *enabled)
+        .and_then(|_| elig.get("revision").and_then(Value::as_str))
+    else {
+        return Ok(rejected("ineligible"));
+    };
+    let client_name = args
+        .client
+        .as_deref()
+        .or_else(|| feedback_client_from_headers(headers));
+    let mut payload = json!({
+        "version": if client_name.is_some() { 3 } else { 2 },
+        "prompt_revision": 2,
+        "work_id": item.id,
+        "session": session_name,
+        "generation": item.generation,
+        "revision": revision,
+        "surface": args.surface,
+        "friction": args.friction,
+        "impact": args.impact,
+        "experience": args.experience,
+        "observation": args.observation,
+        "idea": args.idea,
+    });
+    if let (Some(name), Some(obj)) = (client_name, payload.as_object_mut()) {
+        obj.insert("client".into(), json!(name));
+    }
+    match client
+        .post(format!("{base}/v1/agent-feedback"))
+        .bearer_auth(bearer)
+        .header("accept", "application/json")
+        .header("content-type", "application/json")
+        .body(payload.to_string())
+        .send()
+        .await
+    {
+        Ok(resp) if resp.status() == reqwest::StatusCode::ACCEPTED => Ok(json!({
+            "accepted": true,
+            "reason": Value::Null,
+            "work_id": item.id,
+            "session": session_name,
+            "generation": item.generation,
+        })),
+        Ok(resp) if resp.status().is_client_error() => Ok(rejected("ineligible")),
+        _ => Ok(rejected("unavailable")),
+    }
 }
 
 /// The `summary` as a transition reason: one line, within 500 bytes, never empty.
@@ -6498,24 +6992,32 @@ mod tests {
                 if read_only {
                     assert!(!text.contains("agentscm_start"));
                     assert!(!text.contains("agentscm_work_overlap_consent"));
-                    for fact in [
-                        "agentscm_workflow_status",
-                        "Historical run state",
-                        "present applicability",
-                        "neither is an admission decision",
-                    ] {
-                        assert!(text.contains(fact), "{fact}");
+                    if all_tools {
+                        for fact in [
+                            "agentscm_workflow_status",
+                            "Historical run state",
+                            "present applicability",
+                            "neither is an admission decision",
+                        ] {
+                            assert!(text.contains(fact), "{fact}");
+                        }
+                    } else {
+                        assert!(text.contains("agentscm_work_overview"));
+                        assert!(text.contains("agentscm_work_status"));
+                        assert!(text.contains("agentscm_work_preflight"));
                     }
                 } else {
                     assert!(agent_rules::carries_all(text));
                     assert!(text.starts_with(&agent_rules::prose()));
                     assert!(!text.contains("agentscm_work_overlap_"));
-                    assert!(
-                        text.find("admit overlapping scope immediately").unwrap()
-                            < text.find("Before planning").unwrap()
-                    );
-                    assert!(text.contains("never select or acknowledge human"));
-                    assert!(text.contains("every page"));
+                    if all_tools {
+                        assert!(
+                            text.find("admit overlapping scope immediately").unwrap()
+                                < text.find("Before planning").unwrap()
+                        );
+                        assert!(text.contains("never select or acknowledge human"));
+                        assert!(text.contains("every page"));
+                    }
                 }
             }
         }
@@ -6728,3 +7230,7 @@ mod cache_stability_test;
 #[cfg(test)]
 #[path = "mcp_prefix_budget_test.rs"]
 mod prefix_budget_test;
+
+#[cfg(test)]
+#[path = "mcp_feedback_test.rs"]
+mod feedback_test;

@@ -95,7 +95,10 @@ def request(connection, body=None):
 def finished_generation(connection, work):
     """The Work's current generation: takeovers and a Hub completion on merge move it past what the agent saw."""
     item = call(connection, "/v1/hub/standup/work/" + work, limit=MAX_WORK)
-    require(isinstance(item, dict) and item.get("id") == work and item.get("state") == "finished")
+    require(isinstance(item, dict) and item.get("id") == work and (
+        item.get("state") == "finished"
+        or (item.get("state") in ("active", "paused") and isinstance(item.get("current"), dict))
+    ))
     generation = item.get("generation")
     require(type(generation) is int and 0 < generation <= 9007199254740991)
     return generation
@@ -108,7 +111,7 @@ def start(client=None):
     if client is not None:
         hook = normalize(client, hook, "start")
     require(isinstance(hook, dict) and hook.get("hook_event_name") == "SessionStart"
-            and hook.get("source") in ("startup", "resume") and "agent_id" not in hook)
+            and hook.get("source") in ("startup", "resume", "clear", "compact") and "agent_id" not in hook)
     root, session = hook.get("cwd"), hook.get("session_id")
     require(safe_path(root)
             and isinstance(session, str) and SESSION.fullmatch(session))
