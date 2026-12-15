@@ -194,6 +194,8 @@ struct RepoSummary {
     wired: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
     note: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    mcp_snippet: Option<String>,
 }
 
 #[derive(Debug, Serialize)]
@@ -498,14 +500,21 @@ async fn mint_repo_token(hub: &str, repo: &str, device_token: &str) -> Result<St
     Err(invalid(hub_error_message(status, &body)))
 }
 
-fn wire_agent(agent: CloudAgent, root: Option<&Path>) -> (bool, Option<String>) {
+struct WireOutcome {
+    wired: Option<bool>,
+    note: Option<String>,
+    mcp_snippet: Option<String>,
+}
+
+fn wire_agent(agent: CloudAgent, root: Option<&Path>) -> WireOutcome {
     #[cfg(unix)]
     {
         let Ok(program) = std::env::current_exe() else {
-            return (
-                false,
-                Some("could not determine current agentscm executable path".into()),
-            );
+            return WireOutcome {
+                wired: Some(false),
+                note: Some("could not determine current agentscm executable path".into()),
+                mcp_snippet: None,
+            };
         };
         if let Some(setup_agent) = agent.to_setup_agent() {
             let result = match root {
@@ -518,8 +527,16 @@ fn wire_agent(agent: CloudAgent, root: Option<&Path>) -> (bool, Option<String>) 
                 None => crate::client_setup::install_user(setup_agent, &program),
             };
             match result {
-                Ok(()) => (true, None),
-                Err(error) => (false, Some(error.to_string())),
+                Ok(()) => WireOutcome {
+                    wired: Some(true),
+                    note: None,
+                    mcp_snippet: None,
+                },
+                Err(error) => WireOutcome {
+                    wired: Some(false),
+                    note: Some(error.to_string()),
+                    mcp_snippet: None,
+                },
             }
         } else {
             let scope = if root.is_some() {
@@ -529,18 +546,29 @@ fn wire_agent(agent: CloudAgent, root: Option<&Path>) -> (bool, Option<String>) 
             };
             let target = root.unwrap_or_else(|| Path::new(""));
             match crate::client_setup::install_mcp_only(target, &program, scope, false) {
-                Ok(_) => (true, None),
-                Err(error) => (false, Some(error.to_string())),
+                Ok(snippet) => WireOutcome {
+                    wired: Some(true),
+                    note: None,
+                    mcp_snippet: (!snippet.trim().is_empty()).then_some(snippet),
+                },
+                Err(error) => WireOutcome {
+                    wired: Some(false),
+                    note: Some(error.to_string()),
+                    mcp_snippet: None,
+                },
             }
         }
     }
     #[cfg(not(unix))]
     {
         let _ = (agent, root);
-        (
-            false,
-            Some("native hook wiring is Unix-only; use --print-http-hook or MCP config".into()),
-        )
+        WireOutcome {
+            wired: None,
+            note: Some(
+                "native hook wiring is Unix-only; use --print-http-hook or MCP config".into(),
+            ),
+            mcp_snippet: None,
+        }
     }
 }
 
@@ -646,6 +674,7 @@ where
                 token_source: None,
                 wired: None,
                 note: Some("no Git origin remote found".into()),
+                mcp_snippet: None,
             });
             continue;
         };
@@ -661,6 +690,7 @@ where
                             token_source: Some("device_mint".into()),
                             wired: Some(false),
                             note: Some(error.to_string()),
+                            mcp_snippet: None,
                         });
                         continue;
                     }
@@ -677,6 +707,7 @@ where
                         note: Some(format!(
                             "token in ${token_env_name} is scoped to {repository}, not {repo_name}; use a cloud credential for multi-repo workspaces"
                         )),
+                        mcp_snippet: None,
                     });
                     continue;
                 }
@@ -701,14 +732,15 @@ where
                 if first_connected_repo.is_none() {
                     first_connected_repo = Some(repo_name.clone());
                 }
-                let (wired, wire_note) = wire_agent(agent, Some(root));
+                let outcome = wire_agent(agent, Some(root));
                 repo_summaries.push(RepoSummary {
                     root: root.display().to_string(),
                     repo: Some(repo_name),
                     status: "connected".into(),
                     token_source: Some(token_source.into()),
-                    wired: Some(wired),
-                    note: wire_note,
+                    wired: outcome.wired,
+                    note: outcome.note,
+                    mcp_snippet: outcome.mcp_snippet,
                 });
             }
             Err(error) => {
@@ -722,14 +754,21 @@ where
                     token_source: Some(token_source.into()),
                     wired: Some(false),
                     note: Some(error.to_string()),
+                    mcp_snippet: None,
                 });
             }
         }
     }
 
+    let any_connected = repo_summaries.iter().any(|r| r.status == "connected");
+    let any_wire_failed = repo_summaries
+        .iter()
+        .any(|r| r.status == "connected" && r.wired == Some(false));
     let status = if repo_summaries.is_empty() {
         "no_repositories"
-    } else if repo_summaries.iter().any(|r| r.status == "connected") {
+    } else if any_wire_failed {
+        "error"
+    } else if any_connected {
         "ok"
     } else if repo_summaries.iter().all(|r| r.status == "skipped") {
         "skipped"
@@ -766,6 +805,11 @@ where
     };
     print_summary(&summary, args.json);
     if status == "error" {
+        if any_wire_failed {
+            return Err(invalid(
+                "cloud init connected repository but failed to wire agent hooks/MCP",
+            ));
+        }
         return Err(invalid(
             "cloud init failed to connect any discovered repository",
         ));
@@ -812,6 +856,7 @@ fn print_summary(summary: &CloudInitSummary, as_json: bool) {
     for repo in &summary.repositories {
         let name = repo.repo.as_deref().unwrap_or("(no origin)");
         let wired = match repo.wired {
+            Some(true) if repo.mcp_snippet.is_some() => ", MCP snippet generated",
             Some(true) => ", hooks/MCP wired",
             Some(false) => ", hooks/MCP not wired",
             None => "",
@@ -819,6 +864,9 @@ fn print_summary(summary: &CloudInitSummary, as_json: bool) {
         println!("  - {} [{}]: {}{}", name, repo.root, repo.status, wired);
         if let Some(note) = &repo.note {
             println!("    note: {note}");
+        }
+        if let Some(snippet) = &repo.mcp_snippet {
+            println!("\nMCP configuration snippet ({name}):\n{snippet}");
         }
     }
     if let Some(hint) = &summary.hint {
@@ -867,7 +915,7 @@ pub(crate) fn render_hook_snippet(
     let base = hub.trim_end_matches('/');
     let url = format!("{base}/v1/hub/hook/{}", agent.endpoint_name());
     let curl_cmd = format!(
-        "curl -fsS --max-time 4 -X POST '{url}' -H \"Authorization: Bearer ${token_env}\" -H 'Content-Type: application/json' -H '{REPO_HEADER}: {repo}' --data-binary @- || echo '{{}}'"
+        "curl -fsS --max-time 4 -X POST '{url}' -H \"Authorization: Bearer ${token_env}\" -H 'Content-Type: application/json' -H '{REPO_HEADER}: {repo}' -H 'X-AgentSCM-Hook-Mode: silent' --data-binary @- || echo '{{}}'"
     );
     match agent {
         SnippetAgent::Claude => {
@@ -879,6 +927,7 @@ pub(crate) fn render_hook_snippet(
                     "PreToolUse": entry,
                     "PostToolUse": entry,
                     "Stop": entry,
+                    "SessionEnd": entry,
                 }
             }))
             .unwrap_or(curl_cmd)
@@ -891,6 +940,7 @@ pub(crate) fn render_hook_snippet(
                     "PreToolUse": entry,
                     "PostToolUse": entry,
                     "Stop": entry,
+                    "SessionEnd": entry,
                 }
             }))
             .unwrap_or(curl_cmd)

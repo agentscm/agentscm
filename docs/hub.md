@@ -569,19 +569,24 @@ base-uri 'none'; frame-ancestors 'none'; form-action 'self'`, plus the app's own
 approval page (browsers check a form's redirect against `form-action`).
 
 **Dynamic MCP OAuth clients (RFC 7591).** When `public_url` is configured,
-`/.well-known/oauth-authorization-server` advertises `registration_endpoint` at
-`POST /v1/hub/oauth/register` alongside `token_endpoint_auth_methods_supported: ["client_secret_post", "none"]`
-and `scopes_supported: ["mcp:read", "mcp:write"]`. Public remote MCP clients (such as IDEs and
-cloud agents) register with `redirect_uris` (exact `https://` or loopback `http://127.0.0.1`,
-`[::1]`, or `localhost` without userinfo, query or fragment) and `token_endpoint_auth_method: "none"`,
+`/.well-known/oauth-protected-resource` and `/.well-known/oauth-protected-resource/mcp` advertise
+`scopes_supported: ["mcp:read", "mcp:write"]`, and `/.well-known/oauth-authorization-server`
+advertises `registration_endpoint` at `POST /v1/hub/oauth/register` alongside
+`token_endpoint_auth_methods_supported: ["none"]` and `scopes_supported: ["mcp:read", "mcp:write"]`.
+Public remote MCP clients (such as IDEs and cloud agents) register with `redirect_uris` (exact
+`https://` or loopback `http://127.0.0.1`, `[::1]`, or `localhost` without userinfo, query or
+fragment), `grant_types` containing `"authorization_code"` (optional `"refresh_token"` is accepted
+and intersected to `["authorization_code"]` per RFC 7591), and `token_endpoint_auth_method: "none"`,
 receiving a persistent `dcr_…` `client_id` (30-minute unactivated TTL promoted to 90-day sliding
 idle expiry on first token exchange, bounded to 1,000 active clients with oldest-unactivated
 eviction, and rate-limited per client IP and globally). On `GET /v1/hub/apps/authorize`, dynamic
-clients may request `scope=mcp:read` (default, read-only on `POST /mcp`) or `scope=mcp:write`
-(shown explicitly on the approval page); static apps in `AGENTSCM_HUB_APPS_FILE` cannot request
+clients may request `scope=mcp:read` (read-only on `POST /mcp`), `scope=mcp:write` (shown
+explicitly on the approval page), or omit `scope` (letting the user choose read-only or read-and-write
+on the consent page, defaulting to read-only); static apps in `AGENTSCM_HUB_APPS_FILE` cannot request
 `mcp:write` and remain read-only on `POST /mcp`. Dynamic clients exchange codes at
-`POST /v1/hub/apps/token` with PKCE `S256` and no `client_secret`, get `403 app_cannot_answer` on
-`POST /v1/hub/device/tokens`, and get `401 unauthorized` on person-answer and permissions routes.
+`POST /v1/hub/apps/token` with PKCE `S256` and no `client_secret` (unknown extra OAuth fields are
+ignored), get `403 app_cannot_answer` on `POST /v1/hub/device/tokens`, and get `401 unauthorized` on
+person-answer and permissions routes.
 
 **The credential.** It is a computer credential (named migration `connected_apps` adds
 `app_id` to the computers table, and `mcp_oauth_dcr` adds `mcp_write` and `hub_oauth_clients`),

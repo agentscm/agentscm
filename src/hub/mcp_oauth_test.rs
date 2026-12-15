@@ -190,6 +190,22 @@ async fn well_known_discovery_serves_rfc9728_and_rfc8414_metadata() {
     assert_eq!(protected["resource"], format!("{PUBLIC_URL}/mcp"));
     assert_eq!(protected["authorization_servers"], json!([PUBLIC_URL]));
     assert_eq!(protected["bearer_methods_supported"], json!(["header"]));
+    assert_eq!(
+        protected["scopes_supported"],
+        json!(["mcp:read", "mcp:write"])
+    );
+
+    // RFC 9728 path-suffixed protected resource metadata for /mcp.
+    let (status, _, protected_mcp) = fixture
+        .send(
+            Request::builder()
+                .uri("/.well-known/oauth-protected-resource/mcp")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(protected_mcp, protected);
 
     let (status, _, authz) = fixture
         .send(
@@ -221,20 +237,20 @@ async fn well_known_discovery_serves_rfc9728_and_rfc8414_metadata() {
     assert_eq!(authz["code_challenge_methods_supported"], json!(["S256"]));
     assert_eq!(
         authz["token_endpoint_auth_methods_supported"],
-        json!(["client_secret_post", "none"])
+        json!(["none"])
     );
     assert_eq!(authz["scopes_supported"], json!(["mcp:read", "mcp:write"]));
 
-    // Unknown well-known document returns 404.
-    let (status, _, _) = fixture
-        .send(
-            Request::builder()
-                .uri("/.well-known/other")
-                .body(Body::empty())
-                .unwrap(),
-        )
-        .await;
-    assert_eq!(status, StatusCode::NOT_FOUND);
+    // Unknown well-known document (single or nested path) returns 404.
+    for path in [
+        "/.well-known/other",
+        "/.well-known/oauth-protected-resource/other",
+    ] {
+        let (status, _, _) = fixture
+            .send(Request::builder().uri(path).body(Body::empty()).unwrap())
+            .await;
+        assert_eq!(status, StatusCode::NOT_FOUND, "{path}");
+    }
 
     // Unconfigured Hub (no login/public_url) returns 404 for discovery.
     let unconfigured = Fixture::new(false);
@@ -1250,8 +1266,9 @@ async fn dcr_public_pkce_flow_enforces_read_only_vs_explicit_mcp_write_consent()
         }
     };
 
-    // 4. Default (omitted scope) issues a read-only MCP credential.
-    let ro_issued = run_oauth(None, "read-only MCP access").await;
+    // 4. Default (omitted scope) offers both read-only and write choices; posting without scope
+    // issues a read-only MCP credential.
+    let ro_issued = run_oauth(None, "Read-only MCP access").await;
     assert_eq!(ro_issued["scope"], "mcp:read");
     let ro_token = ro_issued["access_token"].as_str().unwrap().to_owned();
 
@@ -1536,6 +1553,172 @@ async fn dcr_rate_limits_per_ip_and_404s_when_unconfigured() {
         .await;
     assert_eq!(status, StatusCode::TOO_MANY_REQUESTS, "{limited}");
     assert_eq!(limited["error"], "rate_limited");
+}
+
+#[tokio::test]
+async fn dcr_interop_refresh_token_omitted_scope_write_and_extra_token_fields() {
+    use base64::Engine as _;
+    use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+    use sha2::{Digest as _, Sha256};
+
+    let fixture = Fixture::new(true);
+    let redirect_uri = "http://localhost:8765/callback";
+
+    // 1. DCR with `refresh_token` alongside `authorization_code` succeeds and intersects to
+    // supported `["authorization_code"]` per RFC 7591.
+    let (status, _, registered) = fixture
+        .send(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/v1/hub/oauth/register")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    json!({
+                        "client_name": "Remote MCP Client",
+                        "redirect_uris": [redirect_uri],
+                        "grant_types": ["authorization_code", "refresh_token"],
+                        "response_types": ["code"],
+                        "token_endpoint_auth_method": "none"
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CREATED, "{registered}");
+    assert_eq!(registered["grant_types"], json!(["authorization_code"]));
+    let client_id = registered["client_id"].as_str().unwrap().to_owned();
+
+    // Missing `authorization_code` or unsupported grant types still return invalid_client_metadata.
+    for bad_grants in [
+        json!([]),
+        json!(["refresh_token"]),
+        json!(["authorization_code", "client_credentials"]),
+    ] {
+        let (status, _, body) = fixture
+            .send(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/v1/hub/oauth/register")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(
+                        json!({
+                            "client_name": "Bad Grants",
+                            "redirect_uris": [redirect_uri],
+                            "grant_types": bad_grants,
+                            "token_endpoint_auth_method": "none"
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{bad_grants}: {body}");
+        assert_eq!(body["error"], "invalid_client_metadata");
+    }
+
+    // Seed browser session for alice.
+    let browser_secret = "b".repeat(64);
+    let browser_digest = store::browser_session_digest(&browser_secret).unwrap();
+    fixture
+        .state
+        .store
+        .upsert_human_session(
+            &fixture.user.id,
+            &browser_digest,
+            store::HumanSessionKind::Browser,
+            None,
+            unix_now() + 3600,
+            unix_now(),
+        )
+        .unwrap();
+    let cookie = format!("__Host-agentscm_session={browser_secret}");
+
+    // 2. Client omits `scope` on /v1/hub/apps/authorize -> consent page offers write choice;
+    // user selects `mcp:read mcp:write` on the form and receives a write-capable token.
+    let verifier = "v".repeat(43);
+    let challenge = URL_SAFE_NO_PAD.encode(Sha256::digest(verifier.as_bytes()));
+    let encoded_redirect = redirect_uri.replace(':', "%3A").replace('/', "%2F");
+    let query = format!(
+        "client_id={client_id}&redirect_uri={encoded_redirect}&state=st-interop&code_challenge={challenge}&code_challenge_method=S256"
+    );
+    let response = router(fixture.state.clone())
+        .oneshot_or_call(
+            Request::builder()
+                .method(Method::GET)
+                .uri(format!("/v1/hub/apps/authorize?{query}"))
+                .header(header::COOKIE, &cookie)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let html = String::from_utf8(
+        to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap()
+            .to_vec(),
+    )
+    .unwrap();
+    assert!(
+        html.contains("name=\"scope\" value=\"mcp:read mcp:write\""),
+        "expected mcp:write option in consent HTML: {html}"
+    );
+    let csrf = html
+        .split("name=\"csrf\" value=\"")
+        .nth(1)
+        .and_then(|rest| rest.split('"').next())
+        .unwrap()
+        .to_owned();
+
+    let form = format!(
+        "csrf={csrf}&client_id={client_id}&redirect_uri={encoded_redirect}&state=st-interop&code_challenge={challenge}&code_challenge_method=S256&scope=mcp%3Aread+mcp%3Awrite&decision=allow"
+    );
+    let (status, headers, _) = fixture
+        .send(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/v1/hub/apps/authorize")
+                .header(header::COOKIE, &cookie)
+                .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+                .body(Body::from(form))
+                .unwrap(),
+        )
+        .await;
+    assert_eq!(status, StatusCode::SEE_OTHER);
+    let location = headers[header::LOCATION].to_str().unwrap();
+    let code = reqwest::Url::parse(location)
+        .unwrap()
+        .query_pairs()
+        .find(|(k, _)| k == "code")
+        .map(|(_, v)| v.into_owned())
+        .unwrap();
+
+    // 3. Token exchange accepts unknown extra OAuth fields (no deny_unknown_fields).
+    let (status, _, issued) = fixture
+        .send(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/v1/hub/apps/token")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    json!({
+                        "grant_type": "authorization_code",
+                        "code": code,
+                        "redirect_uri": redirect_uri,
+                        "client_id": client_id,
+                        "code_verifier": verifier,
+                        "resource": format!("{PUBLIC_URL}/mcp"),
+                        "scope": "mcp:read mcp:write",
+                        "extra_client_param": "ignored"
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{issued}");
+    assert_eq!(issued["scope"], "mcp:read mcp:write");
 }
 
 trait RouterCallExt {

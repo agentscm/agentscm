@@ -316,7 +316,10 @@ async fn register(
         return Err(oauth("invalid_client_metadata"));
     }
     if let Some(grant_types) = body.grant_types.as_deref()
-        && (grant_types.is_empty() || grant_types.iter().any(|g| g != "authorization_code"))
+        && (!grant_types.iter().any(|g| g == "authorization_code")
+            || grant_types
+                .iter()
+                .any(|g| g != "authorization_code" && g != "refresh_token"))
     {
         return Err(oauth("invalid_client_metadata"));
     }
@@ -696,17 +699,38 @@ async fn authorize(
              <li>start, checkpoint, reserve, hand off, and complete Work on repositories where you have write access on this Hub via remote MCP.</li></ul>\
              <p>It can't mint computer credentials, change your Hub settings, or answer permission prompts for you.</p>"
         ),
+        GrantKind::Dynamic if grant.scope.is_none() => format!(
+            "<p>{name} did not request a specific MCP scope. Choose the access level to grant:</p>\
+             <p>It can't mint computer credentials, change your Hub settings, or answer permission prompts for you.</p>"
+        ),
         GrantKind::Dynamic => format!(
             "<p>{name} is requesting <strong>read-only MCP access</strong> (<code>mcp:read</code>). \
              It can see which repositories you can read on this Hub and read Work via remote MCP; \
              it can't change Work or answer for you.</p>"
         ),
     };
+    let scope_choice = if matches!(grant.kind, GrantKind::Dynamic) && grant.scope.is_none() {
+        "<fieldset style=\"border:1px solid #ddd;padding:.75rem;margin:1rem 0\">\
+         <legend>MCP access level</legend>\
+         <label style=\"display:block;margin-bottom:.5rem\">\
+         <input type=\"radio\" name=\"scope\" value=\"mcp:read\" checked> \
+         <strong>Read-only MCP access</strong> (<code>mcp:read</code>) \u{2014} \
+         see repositories you can read and read Work via remote MCP; can't change Work.\
+         </label>\
+         <label style=\"display:block\">\
+         <input type=\"radio\" name=\"scope\" value=\"mcp:read mcp:write\"> \
+         <strong>Read and write MCP access</strong> (<code>mcp:write</code>) \u{2014} \
+         read Work and start, checkpoint, reserve, hand off, and complete Work on repositories where you have write access.\
+         </label>\
+         </fieldset>"
+    } else {
+        ""
+    };
     let body = format!(
         "<h1>Connect {name}?</h1>\
          <p>You are signed in to this Hub as <strong>{login}</strong>.</p>{can}\
          <p>You can revoke it at any time under Computers.</p>\
-         <form method=\"post\" action=\"{AUTHORIZE}\">{hidden}\
+         <form method=\"post\" action=\"{AUTHORIZE}\">{hidden}{scope_choice}\
          <button type=\"submit\" name=\"decision\" value=\"allow\">Allow</button>\
          <button type=\"submit\" name=\"decision\" value=\"deny\">Deny</button></form>",
         login = escape(&user.login),
@@ -788,7 +812,6 @@ async fn decide(
 }
 
 #[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
 struct TokenRequest {
     grant_type: String,
     code: String,

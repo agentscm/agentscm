@@ -151,12 +151,14 @@ fn renders_zero_binary_http_hook_snippets() {
     assert!(parsed["hooks"]["PostToolUse"].is_array());
     assert!(parsed["hooks"]["UserPromptSubmit"].is_array());
     assert!(parsed["hooks"]["Stop"].is_array());
+    assert!(parsed["hooks"]["SessionEnd"].is_array());
     let cmd = parsed["hooks"]["PreToolUse"][0]["hooks"][0]["command"]
         .as_str()
         .unwrap();
     assert!(cmd.contains("https://hub.example.com/v1/hub/hook/claude"));
     assert!(cmd.contains("Authorization: Bearer $AGENTSCM_CLOUD_TOKEN"));
     assert!(cmd.contains("x-agentscm-repo: acme/widgets"));
+    assert!(cmd.contains("X-AgentSCM-Hook-Mode: silent"));
     assert!(cmd.contains("|| echo '{}'"));
 
     let codex = render_hook_snippet(
@@ -167,11 +169,13 @@ fn renders_zero_binary_http_hook_snippets() {
     );
     let parsed_codex: Value =
         serde_json::from_str(&codex).expect("codex snippet must be valid JSON");
+    assert!(parsed_codex["hooks"]["SessionEnd"].is_array());
     let codex_cmd = parsed_codex["hooks"]["SessionStart"][0]["hooks"][0]["command"]
         .as_str()
         .unwrap();
     assert!(codex_cmd.contains("https://hub.example.com/v1/hub/hook/codex"));
     assert!(codex_cmd.contains("Authorization: Bearer $MY_TOKEN"));
+    assert!(codex_cmd.contains("X-AgentSCM-Hook-Mode: silent"));
 
     let generic = render_hook_snippet(
         "https://hub.example.com",
@@ -182,6 +186,7 @@ fn renders_zero_binary_http_hook_snippets() {
     assert!(generic.starts_with("curl -fsS "));
     assert!(generic.contains("https://hub.example.com/v1/hub/hook/generic"));
     assert!(generic.contains("x-agentscm-repo: acme/widgets"));
+    assert!(generic.contains("X-AgentSCM-Hook-Mode: silent"));
 }
 
 #[test]
@@ -514,4 +519,36 @@ async fn cloud_init_reports_single_repo_scope_mismatch_and_exits_error() {
         result.is_err(),
         "expected non-zero error when single-repo token matches 0 discovered repos"
     );
+}
+
+#[cfg(unix)]
+#[test]
+fn wire_agent_mcp_returns_snippet_and_surfaces_errors() {
+    let dir = tempfile::tempdir().unwrap();
+    let repo = dir.path().join("repo");
+    init_git_repo(&repo);
+
+    let ok = super::wire_agent(CloudAgent::Mcp, Some(&repo));
+    assert_eq!(
+        ok.wired,
+        Some(true),
+        "expected mcp wiring to succeed: {:?}",
+        ok.note
+    );
+    assert!(ok.note.is_none());
+    let snippet = ok
+        .mcp_snippet
+        .expect("expected generated MCP snippet when agent == mcp");
+    assert!(
+        snippet.contains("mcp"),
+        "expected MCP snippet content, got: {snippet}"
+    );
+
+    // Wiring against a file path (not a directory) fails and surfaces a note instead of claiming wired.
+    let blocker = dir.path().join("not-a-dir");
+    std::fs::write(&blocker, "file").unwrap();
+    let failed = super::wire_agent(CloudAgent::Mcp, Some(&blocker));
+    assert_eq!(failed.wired, Some(false));
+    assert!(failed.note.is_some());
+    assert!(failed.mcp_snippet.is_none());
 }

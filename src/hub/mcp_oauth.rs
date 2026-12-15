@@ -24,7 +24,7 @@ pub(super) const SESSION_ID_HEADER: &str = "mcp-session-id";
 const MAX_MCP_SESSION_ID_BYTES: usize = 128;
 
 pub(super) fn routes() -> Router<HubState> {
-    Router::new().route("/.well-known/{document}", get(well_known))
+    Router::new().route("/.well-known/{*document}", get(well_known))
 }
 
 /// RFC 9728 protected resource metadata and RFC 8414 authorization server metadata.
@@ -36,10 +36,11 @@ async fn well_known(
         return Err(ApiError::not_found());
     };
     let body = match document.as_str() {
-        "oauth-protected-resource" => json!({
+        "oauth-protected-resource" | "oauth-protected-resource/mcp" => json!({
             "resource": format!("{base}/mcp"),
             "authorization_servers": [base],
             "bearer_methods_supported": ["header"],
+            "scopes_supported": ["mcp:read", "mcp:write"],
         }),
         "oauth-authorization-server" => json!({
             "issuer": base,
@@ -49,7 +50,7 @@ async fn well_known(
             "response_types_supported": ["code"],
             "grant_types_supported": ["authorization_code"],
             "code_challenge_methods_supported": ["S256"],
-            "token_endpoint_auth_methods_supported": ["client_secret_post", "none"],
+            "token_endpoint_auth_methods_supported": ["none"],
             "scopes_supported": ["mcp:read", "mcp:write"],
         }),
         _ => return Err(ApiError::not_found()),
