@@ -59,6 +59,7 @@ mod style;
 mod team_cli;
 pub mod telemetry;
 mod telemetry_cli;
+pub mod thrash_breaker;
 #[cfg(unix)]
 mod walkthrough_cli;
 mod why_cli;

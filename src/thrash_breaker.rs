@@ -1,0 +1,745 @@
+//! Client-side State-Hash Loop Detector, deterministic `<=600`-token Worktree-Backed Failure
+//! Manifest, and 5-minute Warm Prompt-Cache TTL Guard primitives (#1155).
+//!
+//! Pure-Rust, `$0` LLM cost, zero Hub surface growth, fail-open within `<10ms` on the detection
+//! hot path. Hook and stop-hook wiring follow in Slice 2.
+
+use std::collections::BTreeSet;
+use std::fs::{self, File};
+use std::io::Read;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::sync::mpsc;
+use std::time::{Duration, Instant, UNIX_EPOCH};
+
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use sha2::{Digest, Sha256};
+
+pub const MAX_MANIFEST_TOKENS: usize = 600;
+pub const MAX_MANIFEST_CHARS: usize = 1_800;
+pub const DETECTOR_BUDGET: Duration = Duration::from_millis(10);
+pub const WARM_PROMPT_CACHE_TTL: Duration = Duration::from_secs(300);
+pub const DEFAULT_WARM_SAFETY_MARGIN: Duration = Duration::from_secs(30);
+pub const CONSECUTIVE_ERROR_THRESHOLD: usize = 3;
+
+const STATE_SCHEMA_VERSION: u32 = 1;
+const MAX_HISTORY_ENTRIES: usize = 16;
+const MAX_TRACKED_PATHS: usize = 32;
+const MAX_HASHED_FILE_BYTES: u64 = 64 * 1024;
+const MAX_DIFF_BYTES: usize = 256 * 1024;
+const MANIFEST_DIFF_TIMEOUT: Duration = Duration::from_millis(150);
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct StateSample {
+    pub diff_tree_hash: String,
+    pub error_signature: String,
+    #[serde(default)]
+    pub edit_generation: u64,
+    pub observed_at: u64,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum LoopTrigger {
+    TwoCycle {
+        diff_tree_hash: String,
+        error_signature: String,
+    },
+    ConsecutiveIdenticalError {
+        error_signature: String,
+        count: usize,
+    },
+}
+
+impl LoopTrigger {
+    pub fn label(&self) -> String {
+        match self {
+            Self::TwoCycle { .. } => "2-cycle state oscillation (A -> B -> A)".into(),
+            Self::ConsecutiveIdenticalError { count, .. } => {
+                format!("{count} consecutive identical failing edits")
+            }
+        }
+    }
+
+    fn episode_key(&self, prev: Option<&StateSample>) -> String {
+        match self {
+            Self::TwoCycle {
+                diff_tree_hash: d,
+                error_signature: e,
+            } => {
+                let a = format!("{d}:{e}");
+                let b = prev.map_or_else(String::new, |p| {
+                    format!("{}:{}", p.diff_tree_hash, p.error_signature)
+                });
+                format!("cycle:{}|{}", (&a).min(&b), (&a).max(&b))
+            }
+            Self::ConsecutiveIdenticalError {
+                error_signature: e, ..
+            } => format!("repeat:{e}"),
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct LoopDetector {
+    version: u32,
+    history: Vec<StateSample>,
+    #[serde(default)]
+    tracked_paths: Vec<String>,
+    #[serde(default)]
+    edit_generation: u64,
+    #[serde(default)]
+    halted_episode: Option<String>,
+    #[serde(default)]
+    last_activity_at: u64,
+}
+
+impl Default for LoopDetector {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl LoopDetector {
+    pub fn new() -> Self {
+        Self {
+            version: STATE_SCHEMA_VERSION,
+            history: Vec::new(),
+            tracked_paths: Vec::new(),
+            edit_generation: 0,
+            halted_episode: None,
+            last_activity_at: 0,
+        }
+    }
+
+    pub fn track_path(&mut self, path: &str, now_unix: u64) {
+        self.last_activity_at = now_unix;
+        let p = path.trim();
+        if !p.is_empty() && p.len() <= 512 {
+            self.edit_generation = self.edit_generation.saturating_add(1);
+            self.tracked_paths.retain(|x| x != p);
+            self.tracked_paths.push(p.to_owned());
+            if self.tracked_paths.len() > MAX_TRACKED_PATHS {
+                let n = self.tracked_paths.len() - MAX_TRACKED_PATHS;
+                self.tracked_paths.drain(0..n);
+            }
+        }
+    }
+
+    pub fn record_failure(
+        &mut self,
+        diff_tree_hash: impl Into<String>,
+        error_signature: impl Into<String>,
+        now_unix: u64,
+    ) -> Option<LoopTrigger> {
+        self.last_activity_at = now_unix;
+        let diff_tree_hash = diff_tree_hash.into();
+        let error_signature = error_signature.into();
+        // If the diff hash changed since the last failure, treat that as a new edit generation
+        // even if the edit happened via a shell tool without a dedicated Edit hook.
+        if self.history.last().is_some_and(|prev| {
+            prev.diff_tree_hash != diff_tree_hash && prev.edit_generation == self.edit_generation
+        }) {
+            self.edit_generation = self.edit_generation.saturating_add(1);
+        }
+        // Count at most one failure per (edit_generation, diff_tree_hash, error_signature) so
+        // re-running the same failing command without an intervening edit does not false-trigger.
+        if self.history.last().is_some_and(|prev| {
+            prev.edit_generation == self.edit_generation
+                && prev.diff_tree_hash == diff_tree_hash
+                && prev.error_signature == error_signature
+        }) {
+            return None;
+        }
+        self.history.push(StateSample {
+            diff_tree_hash,
+            error_signature,
+            edit_generation: self.edit_generation,
+            observed_at: now_unix,
+        });
+        if self.history.len() > MAX_HISTORY_ENTRIES {
+            let n = self.history.len() - MAX_HISTORY_ENTRIES;
+            self.history.drain(0..n);
+        }
+        let [.., p2, p1, last] = self.history.as_slice() else {
+            return None;
+        };
+        let trigger = if last.diff_tree_hash == p2.diff_tree_hash
+            && last.error_signature == p2.error_signature
+            && last.edit_generation != p1.edit_generation
+            && p1.edit_generation != p2.edit_generation
+            && (last.diff_tree_hash != p1.diff_tree_hash
+                || last.error_signature != p1.error_signature)
+        {
+            LoopTrigger::TwoCycle {
+                diff_tree_hash: last.diff_tree_hash.clone(),
+                error_signature: last.error_signature.clone(),
+            }
+        } else {
+            let mut gens = BTreeSet::new();
+            for s in self.history.iter().rev() {
+                if s.error_signature == last.error_signature {
+                    gens.insert(s.edit_generation);
+                } else {
+                    break;
+                }
+            }
+            if gens.len() < CONSECUTIVE_ERROR_THRESHOLD {
+                return None;
+            }
+            LoopTrigger::ConsecutiveIdenticalError {
+                error_signature: last.error_signature.clone(),
+                count: gens.len(),
+            }
+        };
+        let ep = trigger.episode_key(Some(p1));
+        if self.halted_episode.as_deref() == Some(ep.as_str()) {
+            return None;
+        }
+        self.halted_episode = Some(ep);
+        Some(trigger)
+    }
+
+    pub fn record_success(&mut self, now_unix: u64) {
+        self.last_activity_at = now_unix;
+        self.history.clear();
+        self.halted_episode = None;
+    }
+
+    pub fn history(&self) -> &[StateSample] {
+        &self.history
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WarmTtlDecision {
+    Allow { remaining_budget: Duration },
+    Defer { elapsed: Duration, ttl: Duration },
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct WarmTtlGuard {
+    pub ttl: Duration,
+    pub safety_margin: Duration,
+}
+
+impl Default for WarmTtlGuard {
+    fn default() -> Self {
+        Self {
+            ttl: WARM_PROMPT_CACHE_TTL,
+            safety_margin: DEFAULT_WARM_SAFETY_MARGIN,
+        }
+    }
+}
+
+impl WarmTtlGuard {
+    pub fn check(&self, elapsed: Duration, estimated: Duration) -> WarmTtlDecision {
+        let usable = self.ttl.saturating_sub(self.safety_margin);
+        if elapsed.saturating_add(estimated) >= usable {
+            WarmTtlDecision::Defer {
+                elapsed,
+                ttl: self.ttl,
+            }
+        } else {
+            WarmTtlDecision::Allow {
+                remaining_budget: usable.saturating_sub(elapsed),
+            }
+        }
+    }
+
+    pub fn check_unix(&self, started: u64, now: u64, estimated: Duration) -> WarmTtlDecision {
+        self.check(Duration::from_secs(now.saturating_sub(started)), estimated)
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DiffEvidence {
+    Complete,
+    Truncated,
+    Unavailable,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub struct HunkPointer {
+    pub path: String,
+    pub old_start: u32,
+    pub old_lines: u32,
+    pub new_start: u32,
+    pub new_lines: u32,
+    pub context: Option<String>,
+}
+
+pub struct FailureManifestInput<'a> {
+    pub trigger: &'a LoopTrigger,
+    pub worktree: &'a Path,
+    pub branch: Option<&'a str>,
+    pub head_short: Option<&'a str>,
+    pub diff_tree_hash: &'a str,
+    pub unified_diff: &'a str,
+    pub diff_evidence: DiffEvidence,
+    pub failing_output: &'a str,
+    pub auth_edges: &'a [String],
+}
+
+/// Conservative BPE upper-bound token estimator: splits on every character-class transition
+/// (alphabetic vs numeric vs underscore vs punctuation) so alternating high-entropy strings like
+/// `a1a1...` cannot undercount, charges `ceil(run / 3)` per same-class run, and floors at
+/// `ceil(chars / 3)`.
+pub fn estimate_tokens(text: &str) -> usize {
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum Class {
+        Alpha,
+        Digit,
+        Other,
+        Space,
+    }
+    let classify = |ch: char| {
+        if ch.is_whitespace() {
+            Class::Space
+        } else if ch.is_ascii_alphabetic() {
+            Class::Alpha
+        } else if ch.is_ascii_digit() {
+            Class::Digit
+        } else {
+            Class::Other
+        }
+    };
+    let mut toks = 0usize;
+    let mut prev = Class::Space;
+    let mut run = 0usize;
+    for ch in text.chars() {
+        let cls = classify(ch);
+        if cls == Class::Space {
+            if run > 0 {
+                toks += run.div_ceil(3);
+                run = 0;
+            }
+        } else if cls == Class::Other {
+            if run > 0 {
+                toks += run.div_ceil(3);
+                run = 0;
+            }
+            toks += 1;
+        } else if cls == prev {
+            run += 1;
+        } else {
+            if run > 0 {
+                toks += run.div_ceil(3);
+            }
+            run = 1;
+        }
+        prev = cls;
+    }
+    if run > 0 {
+        toks += run.div_ceil(3);
+    }
+    toks.max(text.chars().count().div_ceil(3))
+}
+
+fn redact_str(s: &str) -> String {
+    let mut v = Value::String(s.to_owned());
+    agentscm::redact::redact_json(&mut v);
+    v.as_str().unwrap_or("").to_owned()
+}
+
+pub fn strip_ansi(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    let mut chars = input.chars().peekable();
+    while let Some(ch) = chars.next() {
+        if ch == '\x1b' {
+            if chars.next_if_eq(&'[').is_some() {
+                let _ = chars.by_ref().find(|c| ('@'..='~').contains(c));
+            }
+        } else if !ch.is_control() || matches!(ch, '\n' | '\t') {
+            out.push(ch);
+        }
+    }
+    out
+}
+
+pub fn extract_failing_lines(raw_output: &str, max_lines: usize) -> Vec<String> {
+    let clean = redact_str(&strip_ansi(raw_output));
+    let mut seen = BTreeSet::new();
+    let matched: Vec<String> = clean
+        .lines()
+        .map(str::trim)
+        .filter(|t| {
+            !t.is_empty() && {
+                let l = t.to_ascii_lowercase();
+                "error[|error:|FAIL |FAIL\t|--- FAIL:|FAILED |E   ".split('|').any(|p| t.starts_with(p))
+                    || "panicked at|assertion|error ts|typeerror:|referenceerror:|syntaxerror:|undefined:|fatal:"
+                        .split('|')
+                        .any(|k| l.contains(k))
+                    || (l.starts_with("test ") && l.contains("failed"))
+            }
+        })
+        .map(|l| truncate_chars(l, 140))
+        .filter(|l| seen.insert(l.clone()))
+        .take(max_lines)
+        .collect();
+    if !matched.is_empty() {
+        return matched;
+    }
+    let mut tail: Vec<String> = clean
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+        .rev()
+        .take(max_lines)
+        .map(|l| truncate_chars(l, 140))
+        .collect();
+    tail.reverse();
+    tail
+}
+
+pub fn normalize_error_signature(raw_output: &str) -> Option<String> {
+    let lines = extract_failing_lines(raw_output, 8);
+    if lines.is_empty() {
+        return None;
+    }
+    let mut hasher = Sha256::new();
+    hasher.update(b"agentscm.thrash.error-sig.v1\0");
+    for line in &lines {
+        for tok in line.split_whitespace() {
+            let t = tok.trim_matches(|c: char| matches!(c, '(' | ')' | ',' | ';' | '[' | ']'));
+            let is_dur = ["ms", "us", "ns", "s"]
+                .iter()
+                .find_map(|s| t.strip_suffix(s))
+                .is_some_and(|n| {
+                    !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit() || b == b'.')
+                });
+            let norm = if tok.starts_with("0x") && tok[2..].bytes().all(|b| b.is_ascii_hexdigit()) {
+                "<HEX>"
+            } else if is_dur {
+                "<DUR>"
+            } else {
+                tok
+            };
+            hasher.update(norm.as_bytes());
+            hasher.update(b" ");
+        }
+        hasher.update(b"\n");
+    }
+    Some(agentscm::store::hex_encode(&hasher.finalize())[..32].to_owned())
+}
+
+pub fn parse_diff_summary(unified_diff: &str) -> (Vec<HunkPointer>, Vec<String>) {
+    let mut hunks = Vec::new();
+    let mut symbols = BTreeSet::new();
+    let mut path: Option<String> = None;
+    let range = |p: &str| match p.split_once(',') {
+        Some((s, c)) => Some((s.parse().ok()?, c.parse().ok()?)),
+        None => Some((p.parse().ok()?, 1)),
+    };
+    for line in unified_diff.lines() {
+        if let Some(rest) = line.strip_prefix("+++ ") {
+            let c = rest
+                .trim()
+                .strip_prefix("b/")
+                .unwrap_or_else(|| rest.trim());
+            path = (c != "/dev/null" && !c.is_empty()).then(|| c.to_owned());
+        } else if let Some(rest) = line.strip_prefix("@@ -")
+            && let Some(end) = rest.find(" @@")
+            && let Some((o, n)) = rest[..end].split_once(" +")
+            && let (Some(p), Some((old_start, old_lines)), Some((new_start, new_lines))) =
+                (path.as_deref(), range(o), range(n))
+        {
+            let ctx = redact_str(rest[end + 3..].trim());
+            if let Some(sym) = extract_symbol_name(&ctx) {
+                symbols.insert(sym);
+            }
+            hunks.push(HunkPointer {
+                path: p.to_owned(),
+                old_start,
+                old_lines,
+                new_start,
+                new_lines,
+                context: (!ctx.is_empty()).then(|| truncate_chars(&ctx, 60)),
+            });
+        } else if let Some(code) = line.strip_prefix('+').or_else(|| line.strip_prefix('-'))
+            && !code.starts_with("++")
+            && !code.starts_with("--")
+            && let Some(sym) = extract_symbol_name(code)
+        {
+            symbols.insert(sym);
+        }
+    }
+    hunks.sort();
+    hunks.dedup();
+    (hunks, symbols.into_iter().collect())
+}
+
+fn extract_symbol_name(line: &str) -> Option<String> {
+    let mut s = line.trim();
+    for _ in 0..3 {
+        if let Some((_, r)) = s.strip_prefix("pub(").and_then(|r| r.split_once(')')) {
+            s = r.trim_start();
+        } else if let Some(r) = ["pub ", "export ", "async "]
+            .iter()
+            .find_map(|p| s.strip_prefix(p))
+        {
+            s = r.trim_start();
+        } else {
+            break;
+        }
+    }
+    let rest = "fn struct enum trait function class interface def func"
+        .split(' ')
+        .find_map(|k| s.strip_prefix(k)?.strip_prefix(' '))?;
+    let ident: String = rest
+        .chars()
+        .take_while(|c| c.is_ascii_alphanumeric() || *c == '_')
+        .collect();
+    (!ident.is_empty() && ident.len() <= 80).then_some(ident)
+}
+
+pub fn build_failure_manifest(input: &FailureManifestInput<'_>) -> String {
+    let hash_short = &input.diff_tree_hash[..input.diff_tree_hash.len().min(12)];
+    let ref_info = match (input.branch, input.head_short) {
+        (Some(b), Some(h)) => format!("{b}@{h}"),
+        (Some(b), None) => b.to_owned(),
+        (None, Some(h)) => h.to_owned(),
+        (None, None) => "worktree".to_owned(),
+    };
+    let diff_note = match input.diff_evidence {
+        DiffEvidence::Complete => "",
+        DiffEvidence::Truncated => ", diff=truncated",
+        DiffEvidence::Unavailable => ", diff=unavailable",
+    };
+    let mut parts = vec![format!(
+        "AgentSCM thrashing circuit breaker (one-time advisory halt): {}.\nWorktree draft preserved at {} ({ref_info}, hash={hash_short}{diff_note}).",
+        input.trigger.label(),
+        input.worktree.display()
+    )];
+    let failing = extract_failing_lines(input.failing_output, 8);
+    if !failing.is_empty() {
+        parts.push(format!("Failing lines:\n- {}", failing.join("\n- ")));
+    }
+    let (hunks, symbols) = parse_diff_summary(input.unified_diff);
+    if !symbols.is_empty() {
+        let list: Vec<&str> = symbols.iter().take(12).map(String::as_str).collect();
+        parts.push(format!("Affected symbols: {}", list.join(", ")));
+    }
+    if !hunks.is_empty() {
+        let lines: Vec<String> = hunks
+            .iter()
+            .take(10)
+            .map(|h| {
+                let ctx = h
+                    .context
+                    .as_deref()
+                    .map_or(String::new(), |c| format!(" ({c})"));
+                format!(
+                    "- {}:{},{}->{},{}{ctx}",
+                    h.path, h.old_start, h.old_lines, h.new_start, h.new_lines
+                )
+            })
+            .collect();
+        parts.push(format!("Hunk pointers:\n{}", lines.join("\n")));
+    }
+    if !input.auth_edges.is_empty() {
+        let mut edges: Vec<String> = input.auth_edges.iter().map(|e| redact_str(e)).collect();
+        edges.sort_unstable();
+        edges.dedup();
+        parts.push(format!(
+            "Auth edges: {}",
+            edges.into_iter().take(6).collect::<Vec<_>>().join("; ")
+        ));
+    }
+    parts.push("Next: pause retries; inspect failing lines/hunks in the worktree, or reset/escalate using this manifest.".into());
+    let raw = redact_str(&strip_ansi(&parts.join("\n")));
+    if estimate_tokens(&raw) <= MAX_MANIFEST_TOKENS && raw.len() <= MAX_MANIFEST_CHARS {
+        return raw;
+    }
+    let mut out = String::new();
+    for line in raw.lines() {
+        let sep = if out.is_empty() { "" } else { "\n" };
+        let cand = format!("{out}{sep}{line}");
+        if estimate_tokens(&cand) <= MAX_MANIFEST_TOKENS - 6
+            && cand.len() <= MAX_MANIFEST_CHARS - 24
+        {
+            out = cand;
+        } else {
+            if !out.is_empty() {
+                out.push_str("\n[truncated]");
+            }
+            break;
+        }
+    }
+    if out.is_empty() {
+        truncate_chars(&raw, MAX_MANIFEST_CHARS.min(MAX_MANIFEST_TOKENS * 2))
+    } else {
+        out
+    }
+}
+
+fn truncate_chars(text: &str, max_chars: usize) -> String {
+    if text.chars().count() <= max_chars {
+        text.to_owned()
+    } else {
+        let p: String = text.chars().take(max_chars.saturating_sub(3)).collect();
+        format!("{p}...")
+    }
+}
+
+fn read_regular_bounded(path: &Path, max_bytes: u64) -> Option<Vec<u8>> {
+    let meta = fs::symlink_metadata(path).ok()?;
+    if meta.file_type().is_symlink() || !meta.is_file() || meta.len() > max_bytes {
+        return None;
+    }
+    let mut buf = Vec::new();
+    File::open(path)
+        .ok()?
+        .take(max_bytes + 1)
+        .read_to_end(&mut buf)
+        .ok()?;
+    (buf.len() as u64 <= max_bytes).then_some(buf)
+}
+
+pub fn fast_worktree_state_hash(worktree: &Path, tracked: &[String], budget: Duration) -> String {
+    let started = Instant::now();
+    let mut hasher = Sha256::new();
+    hasher.update(b"agentscm.thrash.worktree.v1\0");
+    if let Some(git_dir) = resolve_git_dir(worktree)
+        && let Ok(canon_git) = fs::canonicalize(&git_dir)
+    {
+        if let Some(head) = read_regular_bounded(&canon_git.join("HEAD"), 256) {
+            hasher.update(&head);
+            if let Some(r) = std::str::from_utf8(&head)
+                .ok()
+                .and_then(|v| v.trim().strip_prefix("ref: "))
+                && !r.contains("..")
+                && let Ok(ref_canon) = fs::canonicalize(canon_git.join(r))
+                && ref_canon.starts_with(&canon_git)
+                && let Some(rb) = read_regular_bounded(&ref_canon, 64)
+            {
+                hasher.update(&rb);
+            }
+        }
+        if let Ok(meta) = fs::symlink_metadata(canon_git.join("index"))
+            && !meta.file_type().is_symlink()
+            && meta.is_file()
+        {
+            hasher.update(meta.len().to_be_bytes());
+            if let Ok(Ok(d)) = meta.modified().map(|m| m.duration_since(UNIX_EPOCH)) {
+                hasher.update(d.as_nanos().to_be_bytes());
+            }
+        }
+    }
+    if let Ok(canon_root) = fs::canonicalize(worktree) {
+        let mut sorted: Vec<&str> = tracked.iter().map(String::as_str).collect();
+        sorted.sort_unstable();
+        sorted.dedup();
+        for rel in sorted
+            .into_iter()
+            .take_while(|_| started.elapsed() < budget)
+        {
+            let cand = if Path::new(rel).is_absolute() {
+                PathBuf::from(rel)
+            } else {
+                worktree.join(rel)
+            };
+            let Ok(leaf) = fs::symlink_metadata(&cand) else {
+                continue;
+            };
+            if leaf.file_type().is_symlink() || !leaf.is_file() {
+                continue;
+            }
+            let Ok(canon) = fs::canonicalize(&cand) else {
+                continue;
+            };
+            if !canon.starts_with(&canon_root) {
+                continue;
+            }
+            if let Some(buf) = read_regular_bounded(&canon, MAX_HASHED_FILE_BYTES) {
+                hasher.update(rel.as_bytes());
+                hasher.update(b"\0");
+                hasher.update((buf.len() as u64).to_be_bytes());
+                hasher.update(&buf);
+            }
+        }
+    }
+    agentscm::store::hex_encode(&hasher.finalize())[..32].to_owned()
+}
+
+fn resolve_git_dir(worktree: &Path) -> Option<PathBuf> {
+    let dot_git = worktree.join(".git");
+    let meta = fs::symlink_metadata(&dot_git).ok()?;
+    if meta.file_type().is_symlink() {
+        return None;
+    }
+    if meta.is_dir() {
+        return Some(dot_git);
+    }
+    let bytes = read_regular_bounded(&dot_git, 4096)?;
+    let text = std::str::from_utf8(&bytes).ok()?;
+    let p = PathBuf::from(text.trim().strip_prefix("gitdir:")?.trim());
+    Some(if p.is_absolute() { p } else { worktree.join(p) })
+}
+
+pub fn read_git_diff_bounded(worktree: &Path) -> (String, DiffEvidence) {
+    let deadline = Instant::now() + MANIFEST_DIFF_TIMEOUT;
+    let Ok(mut child) = Command::new("git")
+        .args(["diff", "--no-ext-diff", "--no-color", "--unified=0", "HEAD"])
+        .current_dir(worktree)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+    else {
+        return (String::new(), DiffEvidence::Unavailable);
+    };
+    let Some(stdout) = child.stdout.take() else {
+        let _ = child.kill();
+        let _ = child.wait();
+        return (String::new(), DiffEvidence::Unavailable);
+    };
+    let (tx, rx) = mpsc::channel();
+    std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        let read_res = stdout.take(MAX_DIFF_BYTES as u64 + 1).read_to_end(&mut buf);
+        let truncated = buf.len() > MAX_DIFF_BYTES;
+        if truncated {
+            buf.truncate(MAX_DIFF_BYTES);
+        }
+        let _ = tx.send((read_res.is_ok(), buf, truncated));
+    });
+    match rx.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
+        Ok((read_ok, buf, truncated)) => {
+            let mut status = None;
+            while Instant::now() < deadline {
+                if let Ok(Some(s)) = child.try_wait() {
+                    status = Some(s);
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(2));
+            }
+            if status.is_none() {
+                let _ = child.kill();
+                status = child.wait().ok();
+            }
+            let text = String::from_utf8_lossy(&buf).into_owned();
+            let ev = if !read_ok {
+                DiffEvidence::Unavailable
+            } else if truncated {
+                DiffEvidence::Truncated
+            } else if status.is_some_and(|s| s.success()) {
+                DiffEvidence::Complete
+            } else {
+                DiffEvidence::Unavailable
+            };
+            (text, ev)
+        }
+        Err(_) => {
+            let _ = child.kill();
+            let _ = child.wait();
+            (String::new(), DiffEvidence::Unavailable)
+        }
+    }
+}
+
+#[cfg(test)]
+#[path = "thrash_breaker_test.rs"]
+mod tests;
