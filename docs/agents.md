@@ -43,7 +43,7 @@ the last is any client that has only the Hub's MCP server.
 | Junie CLI | No: Junie shows a session start hook's text to the person only | Before the write (`Edit`, `Write`, `apply_patch`) | Yes | Yes | End of turn | No | Before an edit as `additionalContext`, which does not hold the edit |
 | Crush | No: its session start hook only observes | Before the write (`edit`, `write`, `multiedit`) | Yes | Yes | End of turn (`TurnEnd`) | No | Before an edit as `context`, which does not hold the edit |
 | Grok Build (terminal, `grok`) | No: grok ignores a session start hook's output | Before the write (`search_replace`, `hashline_edit`, `write`, `edit`, `apply_patch`) | Yes | Yes | Permission prompt, end of turn | No | Before an edit as `additionalContext`, which grok gives the model after the call |
-| Antigravity | Yes, with the session ID, as an injected step | Before the write (`write_file`, `edit_file`) | Yes | No: it has no session end event, so its holds lapse on their own | End of turn (`Stop`) | No | At session start (Antigravity takes no note before a tool call) |
+| Antigravity | Yes, with the session ID, as an injected step | Before the write (`write_file`, `edit_file`, `write_to_file`, `replace_file_content`, `multi_replace_file_content`) | Yes | No: it has no session end event, so its holds lapse on their own | End of turn (`Stop`) | No | At session start (Antigravity takes no note before a tool call) |
 | A client with no hooks (MCP only) | In the MCP server's instructions, when the client shows them; no session ID | Only when the agent calls `agentscm_check` | No | Only when the agent calls `agentscm_done` | No | No | Only in the replies to its own AgentSCM tool calls |
 
 The optional [idle-message path](agent-messages.md#native-capability-limits) is separate from
@@ -164,8 +164,9 @@ less than fully:
 | **Instructions by `agentscm init-repo`** | Claude Code, Codex CLI, Cursor, GitHub Copilot in VS Code, Gemini CLI | Shared instruction files committed to the repository. No MCP config or hooks; those come from `client setup`. |
 | **Wired by `agentscm client setup --agent claude\|codex\|cursor\|copilot\|gemini`** | Claude Code, Codex CLI, Cursor, GitHub Copilot in VS Code, Gemini CLI | Binds one checkout to an existing hub and installs that agent's native hooks and MCP config locally, without committing files. Candidate behavior: not yet qualified end to end across all five clients or against a hosted hub ([onboarding](team-member-onboarding.md)). |
 | **Wired by `agentscm client setup --agent droid\|qwen\|junie\|crush\|grok\|antigravity`, not qualified** | Factory Droid, Qwen Code, Junie CLI, Crush, Grok Build (terminal), Antigravity | The same setup, for all your projects only. Payloads and replies are written from vendor documentation and source; no live session was run ([what each documents less than fully](#what-each-agent-gets)). |
-| **Set up by `agentscm client setup --agent mcp`, advice only** | Any agent with an MCP client and no native setup here | Connects the checkout, installs the coordination skill and prints the MCP entry to paste ([Any MCP agent](#any-mcp-agent)). |
-| **Recipe** (hand configuration; not tested here) | Copilot coding agent and Copilot CLI, Windsurf, Devin, Amp, OpenCode, Cline | Point the agent's MCP client at the hub and give it the `AGENTS.md` snippet, or use `client setup --agent mcp` for the local MCP server. |
+| **Wired by `agentscm client setup --agent windsurf\|cline\|roo\|opencode\|amp\|orca\|t3code`, MCP only** | Windsurf (Devin Desktop), Cline, Roo Code, OpenCode, Amp, Orca, T3 Code | Auto-detected by `quickstart` and wired in user scope with each host's native MCP config file/schema and coordination skill. Advice only (no native hooks wired). |
+| **Set up by `agentscm client setup --agent mcp`, advice only** | Any agent with an MCP client and no native setup here | Connects the checkout, installs the coordination skill and prints the MCP entry in standard JSON (`mcpServers`), TOML (`mcp_servers`), OpenCode (`mcp`), Amp (`amp.mcpServers`), and VS Code (`servers`) formats ([Any MCP agent](#any-mcp-agent)). |
+| **Recipe** (hand configuration; not tested here) | Copilot coding agent and Copilot CLI, Kiro | Point the agent's MCP client at the hub and give it the `AGENTS.md` snippet, or use `client setup --agent mcp` for the local MCP server. |
 | **Not supported** | Aider | No hook or MCP client to attach to. |
 | **Untested** | Jules | Unknown. |
 
@@ -500,8 +501,8 @@ These are not generated and not tested here. The shape is always the same:
 
 ### Any MCP agent
 
-For an agent with an MCP client but no native setup here (OpenCode, Kilo Code, Cline, Roo Code,
-Continue, Goose, Warp, Zed, Hermes, your own agent loop or a framework agent), run:
+For an agent with an MCP client but no native setup here (Kilo Code, Continue, Goose, Warp, Zed,
+Hermes, your own agent loop or a framework agent), run:
 
 ```bash
 agentscm client setup --agent mcp
@@ -510,8 +511,9 @@ agentscm client setup --agent mcp
 It connects the checkout like any other setup, writes the coordination skill to
 `~/.agents/skills/coordinate-edits/SKILL.md` (with `--checkout-only`, to
 `.agents/skills/coordinate-edits/SKILL.md` in the checkout, Git-excluded), and prints the stdio
-MCP entry twice: as JSON under `mcpServers` and as TOML under
-`[mcp_servers.agentscm]`. Paste the form your agent reads into its own MCP configuration; setup
+MCP entry for each common schema: JSON under `mcpServers`, TOML under `[mcp_servers.agentscm]`,
+OpenCode (`opencode.json`, `"mcp"`), Amp (`settings.json`, `"amp.mcpServers"`), and VS Code
+(`mcp.json`, `"servers"`). Paste the form your agent reads into its own MCP configuration; setup
 does not write any agent's configuration file. A skill it generated earlier is upgraded, and one
 you edited stops setup before it connects.
 

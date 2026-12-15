@@ -15,11 +15,9 @@ mod client_feedback;
 mod client_journal;
 mod client_mcp;
 mod client_mcp_shim;
-#[cfg(unix)]
 mod client_plugin;
 mod client_service;
 mod client_session;
-#[cfg(unix)]
 mod client_setup;
 mod client_status;
 mod client_update;
@@ -145,7 +143,6 @@ pub enum ClientCommand {
         command: cloud_cli::CloudCommand,
     },
     /// Create a local branded Codex plugin marketplace for this installed executable.
-    #[cfg(unix)]
     ClientPlugin(client_plugin::PluginArgs),
     /// Retired (#353): says what replaced plain work intents. As an installed hook it exits 0.
     Intent(intent_cli::IntentArgs),
@@ -211,7 +208,6 @@ pub async fn run(command: ClientCommand, no_telemetry: bool) -> Result<i32> {
         ClientCommand::InitRepo(args) => init_cli::run(args)?,
         ClientCommand::Client { command } => client_cli::run(command).await?,
         ClientCommand::Cloud { command } => cloud_cli::run(command).await?,
-        #[cfg(unix)]
         ClientCommand::ClientPlugin(args) => client_plugin::run(args)?,
         ClientCommand::Intent(args) => intent_cli::run(args).await?,
         #[cfg(unix)]

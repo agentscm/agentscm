@@ -149,8 +149,21 @@ fn is_executable(metadata: &std::fs::Metadata) -> bool {
 
 /// The first executable called `name` on `PATH`.
 pub(crate) fn which(name: &str) -> Option<PathBuf> {
+    let extensions: &[&str] = if cfg!(windows) {
+        if Path::new(name).extension().is_some() {
+            &[""]
+        } else {
+            &[".exe", ".cmd", ".bat"]
+        }
+    } else {
+        &[""]
+    };
     std::env::split_paths(&std::env::var_os("PATH")?)
-        .map(|dir| dir.join(format!("{name}{}", std::env::consts::EXE_SUFFIX)))
+        .flat_map(|dir| {
+            extensions
+                .iter()
+                .map(move |ext| dir.join(format!("{name}{ext}")))
+        })
         .find(|path| path.metadata().is_ok_and(|m| is_executable(&m)))
 }
 
@@ -179,7 +192,6 @@ pub(crate) struct Detected {
     pub(crate) remote: Option<Remote>,
     pub(crate) docker: bool,
     /// Coding agents installed on this computer, in setup order.
-    #[cfg(unix)]
     pub(crate) agents: Vec<crate::client_setup::Agent>,
 }
 
@@ -206,31 +218,92 @@ pub(crate) fn detect(cwd: &Path) -> Detected {
         repo_root,
         remote,
         docker,
-        #[cfg(unix)]
-        agents: installed_agents(
+        agents: installed_agents_with(
             &|name| which(name).is_some(),
             &|path| path.exists(),
+            &has_dir_entry_prefix,
             &|name| std::env::var_os(name),
         ),
     }
 }
 
-/// Each agent found by its program on PATH or its user configuration directory. Claude Code and
-/// Codex are set up through their own CLI's plugin commands, so only the program counts for them.
-#[cfg(unix)]
+fn has_dir_entry_prefix(dir: &Path, prefix: &str) -> bool {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return false;
+    };
+    entries
+        .take(512)
+        .filter_map(std::result::Result::ok)
+        .any(|entry| {
+            entry
+                .file_name()
+                .to_str()
+                .is_some_and(|name| name.to_ascii_lowercase().starts_with(prefix))
+        })
+}
+
+fn vscode_global_storage_exists(
+    extension_id: &str,
+    home: Option<&Path>,
+    exists: &dyn Fn(&Path) -> bool,
+    var: &dyn Fn(&str) -> Option<std::ffi::OsString>,
+) -> bool {
+    let mut bases = Vec::new();
+    if let Some(xdg) = var("XDG_CONFIG_HOME").filter(|v| !v.is_empty()) {
+        bases.push(PathBuf::from(xdg));
+    }
+    if let Some(appdata) = var("APPDATA").filter(|v| !v.is_empty()) {
+        bases.push(PathBuf::from(appdata));
+    }
+    if let Some(home) = home {
+        bases.push(home.join(".config"));
+        bases.push(home.join("Library/Application Support"));
+    }
+    bases.into_iter().any(|base| {
+        ["Code", "Code - Insiders"].iter().any(|edition| {
+            exists(
+                &base
+                    .join(edition)
+                    .join("User/globalStorage")
+                    .join(extension_id),
+            )
+        })
+    })
+}
+
+/// Each agent found by its program on PATH or its user configuration directory.
+#[cfg(test)]
 fn installed_agents(
     on_path: &dyn Fn(&str) -> bool,
     exists: &dyn Fn(&Path) -> bool,
     var: &dyn Fn(&str) -> Option<std::ffi::OsString>,
 ) -> Vec<crate::client_setup::Agent> {
+    installed_agents_with(on_path, exists, &|_, _| false, var)
+}
+
+pub(crate) fn installed_agents_with(
+    on_path: &dyn Fn(&str) -> bool,
+    exists: &dyn Fn(&Path) -> bool,
+    has_prefix: &dyn Fn(&Path, &str) -> bool,
+    var: &dyn Fn(&str) -> Option<std::ffi::OsString>,
+) -> Vec<crate::client_setup::Agent> {
     use crate::client_setup::Agent;
     use clap::ValueEnum;
-    let home = var("HOME").map(PathBuf::from);
+    let home = var("HOME")
+        .or_else(|| var("USERPROFILE"))
+        .map(PathBuf::from);
     let dir = |variable: Option<&str>, default: &str| {
         variable
             .and_then(var)
+            .filter(|v| !v.is_empty())
             .map(PathBuf::from)
             .or_else(|| home.as_ref().map(|home| home.join(default)))
+            .is_some_and(|path| exists(&path))
+    };
+    let env_dir = |variable: &str| {
+        var(variable)
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from)
             .is_some_and(|path| exists(&path))
     };
     let non_empty_var = |name: &str| {
@@ -238,6 +311,34 @@ fn installed_agents(
             .and_then(|v| v.into_string().ok())
             .is_some_and(|v| !v.trim().is_empty())
     };
+    // Claude Code: program on PATH, explicit CLAUDE_CONFIG_DIR, or concrete Claude Code files
+    // (avoid matching an empty `~/.claude` created by other tools).
+    let claude_found = on_path("claude")
+        || env_dir("CLAUDE_CONFIG_DIR")
+        || dir(None, ".claude/settings.json")
+        || dir(None, ".claude.json")
+        || dir(None, ".claude/local");
+    // Codex: program on PATH, explicit CODEX_HOME, or concrete Codex config/auth files.
+    let codex_found = on_path("codex")
+        || env_dir("CODEX_HOME")
+        || dir(None, ".codex/config.toml")
+        || dir(None, ".codex/auth.json");
+    // VS Code Copilot: `copilot` CLI, `~/.copilot`, VS Code Copilot extensions, or VS Code
+    // globalStorage for `github.copilot` / `github.copilot-chat`.
+    let vscode_copilot_ext = home.as_ref().is_some_and(|home| {
+        [
+            ".vscode/extensions",
+            ".vscode-insiders/extensions",
+            ".vscode-server/extensions",
+        ]
+        .iter()
+        .any(|rel| has_prefix(&home.join(rel), "github.copilot-"))
+    });
+    let copilot_found = on_path("copilot")
+        || dir(Some("COPILOT_HOME"), ".copilot")
+        || vscode_copilot_ext
+        || vscode_global_storage_exists("github.copilot-chat", home.as_deref(), exists, var)
+        || vscode_global_storage_exists("github.copilot", home.as_deref(), exists, var);
     // Antigravity stores state under `~/.gemini/{config,jetski,antigravity}` and sets cloud env
     // markers; a `~/.gemini` folder holding only Antigravity state is not Gemini CLI.
     let antigravity_marker = dir(None, ".gemini/config")
@@ -250,25 +351,44 @@ fn installed_agents(
         || dir(None, ".gemini/settings.json")
         || (dir(None, ".gemini") && !antigravity_marker);
     [
-        (Agent::Claude, on_path("claude")),
-        (Agent::Codex, on_path("codex")),
+        (Agent::Claude, claude_found),
+        (Agent::Codex, codex_found),
         (
             Agent::Cursor,
             on_path("cursor") || on_path("cursor-agent") || dir(None, ".cursor"),
         ),
-        (
-            Agent::Copilot,
-            on_path("copilot") || dir(Some("COPILOT_HOME"), ".copilot"),
-        ),
+        (Agent::Copilot, copilot_found),
         (Agent::Gemini, gemini_found),
     ]
     .into_iter()
     .chain(Agent::value_variants().iter().filter_map(|agent| {
-        let table = agent.table()?;
-        let folder = home.as_ref().map(|home| table.folder(home, var));
-        let found = table.programs.iter().any(|program| on_path(program))
-            || table.found_by_folder && folder.is_some_and(|folder| exists(&folder))
-            || (*agent == Agent::Antigravity && antigravity_marker);
+        if let Some(table) = agent.table() {
+            let folder = home.as_ref().map(|home| table.folder(home, var));
+            let found = table.programs.iter().any(|program| on_path(program))
+                || table.found_by_folder && folder.is_some_and(|folder| exists(&folder))
+                || (*agent == Agent::Antigravity && antigravity_marker);
+            return Some((*agent, found));
+        }
+        let client = agent.mcp_client()?;
+        let folder = home.as_ref().map(|home| client.folder(home, var));
+        let alt_found = home
+            .as_ref()
+            .is_some_and(|home| client.alt_homes.iter().any(|rel| exists(&home.join(rel))));
+        let vscode_ext_found = match *agent {
+            Agent::Cline => {
+                vscode_global_storage_exists("saoudrizwan.claude-dev", home.as_deref(), exists, var)
+            }
+            Agent::Roo => vscode_global_storage_exists(
+                "rooveterinaryinc.roo-cline",
+                home.as_deref(),
+                exists,
+                var,
+            ),
+            _ => false,
+        };
+        let found = client.programs.iter().any(|program| on_path(program))
+            || client.found_by_folder
+                && (folder.is_some_and(|folder| exists(&folder)) || alt_found || vscode_ext_found);
         Some((*agent, found))
     }))
     .filter_map(|(agent, found)| found.then_some(agent))
@@ -277,7 +397,6 @@ fn installed_agents(
 
 /// The installed agents for which no AgentSCM setup is found: not among `configured`, the agents
 /// set up in this checkout, and without user-scope entries according to `set_up`.
-#[cfg(unix)]
 fn unwired(
     installed: Vec<crate::client_setup::Agent>,
     configured: &[String],
@@ -289,7 +408,6 @@ fn unwired(
         .collect()
 }
 
-#[cfg(unix)]
 fn unwired_line(agent: crate::client_setup::Agent) -> String {
     format!(
         "{} is installed on this computer and no AgentSCM setup was found for it, so its edits may not be coordinated. Run `agentscm client setup --agent {}` in this checkout (safe to run again), then restart it.",
@@ -301,12 +419,12 @@ fn unwired_line(agent: crate::client_setup::Agent) -> String {
 /// One line for each coding agent installed on this computer for which no AgentSCM setup is
 /// found, with the command that sets it up. Setup wires only the agents it is run for, so an
 /// agent installed afterwards shows up here. `configured` names the agents set up in `root`.
-#[cfg(unix)]
 pub(crate) fn unwired_notice(root: &Path, configured: &[String]) -> Vec<String> {
     unwired(
-        installed_agents(
+        installed_agents_with(
             &|name| which(name).is_some(),
             &|path| path.exists(),
+            &has_dir_entry_prefix,
             &|name| std::env::var_os(name),
         ),
         configured,
@@ -321,17 +439,19 @@ pub(crate) fn unwired_notice(root: &Path, configured: &[String]) -> Vec<String> 
 mod tests {
     use super::*;
 
-    #[cfg(unix)]
     #[test]
     fn agents_are_found_by_program_or_config_directory() {
         use crate::client_setup::Agent;
         let home = |name: &str| (name == "HOME").then(|| std::ffi::OsString::from("/home/me"));
         assert!(installed_agents(&|_| false, &|_| false, &home).is_empty());
-        // A config directory alone is not enough for agents set up through their CLI.
+        // When all config paths exist, every folder-detected agent (including Claude/Codex config
+        // files and MCP-only harnesses) is found; Grok terminal still requires `grok` on PATH.
         let dirs = installed_agents(&|_| false, &|_| true, &home);
         assert_eq!(
             dirs,
             [
+                Agent::Claude,
+                Agent::Codex,
                 Agent::Cursor,
                 Agent::Copilot,
                 Agent::Gemini,
@@ -339,7 +459,14 @@ mod tests {
                 Agent::Qwen,
                 Agent::Junie,
                 Agent::Crush,
-                Agent::Antigravity
+                Agent::Antigravity,
+                Agent::Windsurf,
+                Agent::Cline,
+                Agent::Roo,
+                Agent::Opencode,
+                Agent::Amp,
+                Agent::Orca,
+                Agent::T3code,
             ]
         );
         // Grok Build's desktop app also makes `~/.grok`, so only the `grok` program counts.
@@ -647,3 +774,7 @@ mod tests {
         );
     }
 }
+
+#[cfg(test)]
+#[path = "detect_test.rs"]
+mod detect_test;

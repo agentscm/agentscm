@@ -32,7 +32,6 @@ pub(crate) mod shell_path;
 
 use crate::prompt::Ui;
 use detect::{Detected, Forge};
-#[cfg(unix)]
 use manifest::SessionRecord;
 use manifest::{Manifest, file_hash, sha_hex};
 
@@ -102,7 +101,6 @@ pub struct QuickstartArgs {
     #[arg(hide = true, long, value_enum)]
     provider: Option<Provider>,
     /// Coding agent to set up (repeatable; default: every one installed on this computer).
-    #[cfg(unix)]
     #[arg(
         long = "only",
         alias = "agent",
@@ -335,7 +333,6 @@ async fn wait_healthy(url: &str, limit: Duration) -> bool {
 // ---- the flow ----
 
 /// Outcome of this run's checkout setup step. A previous connection can survive a skipped step.
-#[cfg(unix)]
 #[derive(Default, serde::Serialize)]
 #[serde(rename_all = "snake_case")]
 enum CheckoutStatus {
@@ -352,15 +349,12 @@ struct Live {
     hub_up: bool,
     /// The repository this checkout is connected to.
     repo: Option<String>,
-    #[cfg(unix)]
     checkout_status: CheckoutStatus,
     /// Agents set up in this checkout.
     agents: Vec<String>,
     /// Agents set up for all projects, connected or not.
-    #[cfg(unix)]
     installed: Vec<crate::client_setup::Agent>,
     /// Agents that could not be set up, with the reason.
-    #[cfg(unix)]
     failed: Vec<(crate::client_setup::Agent, String)>,
     /// This run tried to set up at least one agent.
     wanted_agents: bool,
@@ -373,14 +367,7 @@ struct Live {
 
 impl Live {
     fn has_installed(&self) -> bool {
-        #[cfg(unix)]
-        {
-            !self.installed.is_empty()
-        }
-        #[cfg(not(unix))]
-        {
-            false
-        }
+        !self.installed.is_empty()
     }
 
     /// The last line of every run; `cli` is the program to run again (see `cli_command`).
@@ -416,7 +403,6 @@ impl Live {
                 &format!("the hub at {url} isn't answering"),
                 &format!("start it, then run `{cli} quickstart` again"),
             ),
-            #[cfg(unix)]
             (Some(url), None) if !self.installed.is_empty() => format!(
                 "Live warnings: on for repositories on {url}; each connects when an agent starts in it"
             ),
@@ -519,7 +505,6 @@ fn dry_run(args: &QuickstartArgs) -> Result<()> {
     println!(
         "  on an installer invocation or existing resident, hand off native maintenance to this version and preserve an explicit stopped choice"
     );
-    #[cfg(unix)]
     {
         let agents: Vec<&str> = if args.no_agents {
             Vec::new()
@@ -696,10 +681,7 @@ pub async fn run(mut args: QuickstartArgs) -> Result<u8> {
     }
     let command = cli_command(&cx);
     // Without an agent to set up (--no-agents, or none found) nothing is connected on purpose.
-    #[cfg(unix)]
     let nothing_installed = cx.live.installed.is_empty();
-    #[cfg(not(unix))]
-    let nothing_installed = true;
     let requested_hub_incomplete = (args.local
         || matches!(args.hub, Some(HubChoice::Local | HubChoice::Existing))
         || args.hub_url.is_some())
@@ -837,7 +819,6 @@ fn status(cx: &Cx<'_>) {
     if let Some(url) = &cx.args.hub_url {
         println!("Joining the Hub at {}.", clean(url));
     }
-    #[cfg(unix)]
     if !cx.args.no_agents {
         let found = &cx.found.agents;
         if found.is_empty() {
@@ -849,7 +830,6 @@ fn status(cx: &Cx<'_>) {
 }
 
 /// `Claude Code, Codex and Cursor`.
-#[cfg(unix)]
 fn labels(agents: &[crate::client_setup::Agent]) -> String {
     let names: Vec<&str> = agents.iter().map(|agent| agent.label()).collect();
     match names.split_last() {
@@ -1200,7 +1180,6 @@ fn checkout_connection(found: &Detected) -> Option<crate::client_config::Connect
 
 /// The program the agents' hooks and MCP entries run. They must keep working after quickstart
 /// exits, so a program in a cache or temp directory is first copied to `~/.agentscm/bin`.
-#[cfg(unix)]
 fn stable_program(
     cx: &mut Cx<'_>,
     plan: binary::Program,
@@ -1217,7 +1196,6 @@ fn stable_program(
     Ok(program)
 }
 
-#[cfg(unix)]
 fn place_program(
     home: &Path,
     plan: binary::Program,
@@ -1236,7 +1214,6 @@ fn place_program(
 
 /// The program `client setup` points the agents at: `agentscm` on PATH when that is this
 /// program, else its copy in `~/.agentscm/bin`, so a build directory or npm cache can go away.
-#[cfg(unix)]
 pub(crate) fn setup_program() -> Result<PathBuf> {
     let home = home_dir()?;
     let (plan, exe) =
@@ -1245,7 +1222,6 @@ pub(crate) fn setup_program() -> Result<PathBuf> {
         .map_err(|why| invalid(&format!("couldn't copy the program: {why}")))
 }
 
-#[cfg(unix)]
 fn chosen_agents(cx: &Cx<'_>) -> Vec<crate::client_setup::Agent> {
     if cx.args.no_agents {
         Vec::new()
@@ -1256,15 +1232,9 @@ fn chosen_agents(cx: &Cx<'_>) -> Vec<crate::client_setup::Agent> {
     }
 }
 
-#[cfg(not(unix))]
-async fn agents_stage(_cx: &mut Cx<'_>) {
-    println!("Setting up coding agents isn't available on Windows yet.");
-}
-
 /// Sets up every chosen agent for all projects, asking nothing: signs in when needed, turns
 /// auto-connect on, and inside a checkout connects it with `client setup`, the path that gives
 /// the hub's Connect agents page its proof. Outside one, checkouts connect when an agent starts.
-#[cfg(unix)]
 async fn agents_stage(cx: &mut Cx<'_>) {
     use crate::client_setup::{Agent, Scope};
     let agents = chosen_agents(cx);
@@ -1390,7 +1360,6 @@ async fn agents_stage(cx: &mut Cx<'_>) {
 
 /// Connects the checkout quickstart runs in and sets its agents up there. A checkout the Hub
 /// doesn't have yet is only reported: the agents are still set up for all projects.
-#[cfg(unix)]
 async fn connect_checkout(
     cx: &mut Cx<'_>,
     agents: &[crate::client_setup::Agent],
@@ -1415,6 +1384,15 @@ async fn connect_checkout(
         ui: cx.ui,
         install_url: cx.install_url.clone(),
     };
+    let existed_before: Vec<(crate::client_setup::Agent, bool)> = agents
+        .iter()
+        .map(|agent| {
+            (
+                *agent,
+                crate::client_setup::user_scope_installed(*agent, &root),
+            )
+        })
+        .collect();
     let scoped: Vec<_> = agents
         .iter()
         .map(|agent| (*agent, crate::client_setup::Scope::User))
@@ -1450,6 +1428,17 @@ async fn connect_checkout(
         cx.live.agents.clear();
         cx.live.checkout_status = CheckoutStatus::Skipped;
     } else {
+        for (agent, existed) in existed_before {
+            if !cx.live.agents.iter().any(|name| name == agent.name()) {
+                cx.live.agents.push(agent.name().to_owned());
+            }
+            if !agent.is_hooked()
+                && !existed
+                && !cx.manifest.agents.iter().any(|name| name == agent.name())
+            {
+                cx.manifest.agents.push(agent.name().to_owned());
+            }
+        }
         cx.live.checkout_status = CheckoutStatus::Connected;
     }
 }
@@ -1463,18 +1452,11 @@ fn init_stage(cx: &mut Cx<'_>) {
             let active_agents: Vec<String> = if !cx.live.agents.is_empty() {
                 cx.live.agents.clone()
             } else {
-                #[cfg(unix)]
-                {
-                    cx.live
-                        .installed
-                        .iter()
-                        .map(|agent| agent.name().to_owned())
-                        .collect()
-                }
-                #[cfg(not(unix))]
-                {
-                    Vec::new()
-                }
+                cx.live
+                    .installed
+                    .iter()
+                    .map(|agent| agent.name().to_owned())
+                    .collect()
             };
             let stale = crate::init_cli::instructions_state(root, &active_agents);
             if !stale.is_empty() {
@@ -1667,7 +1649,6 @@ fn summary(cx: &Cx<'_>, changed: bool, command: &str, path_outcome: &PathOutcome
             println!("\nNo changes made.");
         }
     }
-    #[cfg(unix)]
     if !cx.live.installed.is_empty() {
         let hub = cx.live.hub.as_deref().unwrap_or_default();
         println!(
@@ -1685,7 +1666,6 @@ fn summary(cx: &Cx<'_>, changed: bool, command: &str, path_outcome: &PathOutcome
             println!("Codex: run /hooks once and trust the AgentSCM hooks.");
         }
     }
-    #[cfg(unix)]
     for (agent, why) in &cx.live.failed {
         println!(
             "{} wasn't set up: {why}. Fix that, then run `{command} quickstart` again.",
@@ -1858,7 +1838,6 @@ pub async fn uninstall(args: UninstallArgs) -> Result<()> {
             left.clients.push(root.clone());
         }
     }
-    #[cfg(unix)]
     for name in &m.agents {
         let agent = <crate::client_setup::Agent as ValueEnum>::from_str(name, false);
         if let Err(error) = agent
@@ -1872,7 +1851,6 @@ pub async fn uninstall(args: UninstallArgs) -> Result<()> {
             left.agents.push(name.clone());
         }
     }
-    #[cfg(unix)]
     if m.claude_allow
         && let Err(error) = crate::client_plugin::disallow_claude_tools()
     {
@@ -2272,7 +2250,6 @@ mod tests {
             local: false,
             hosted: false,
             provider: None,
-            #[cfg(unix)]
             agent: Vec::new(),
             no_agents: true,
             no_collisions: false,

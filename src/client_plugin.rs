@@ -15,7 +15,7 @@ pub struct PluginArgs {
     install: bool,
 }
 
-use crate::client_setup::SKILL;
+use crate::client_setup::HOOKED_SKILL;
 
 static CLAUDE_SKILL: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| {
     format!(
@@ -52,6 +52,12 @@ fn invalid(message: &str) -> Error {
     Error::Invalid(message.into())
 }
 
+#[cfg(windows)]
+fn shell_quote(value: &str) -> String {
+    format!("\"{value}\"")
+}
+
+#[cfg(not(windows))]
 fn shell_quote(value: &str) -> String {
     format!("'{}'", value.replace('\'', "'\\''"))
 }
@@ -172,7 +178,7 @@ fn codex_package_files(program: &str) -> Vec<(&'static str, Vec<u8>)> {
         json_file("agentscm/hooks/hooks.json", hooks),
         (
             "agentscm/skills/coordinate-edits/SKILL.md",
-            SKILL.as_bytes().to_vec(),
+            HOOKED_SKILL.as_bytes().to_vec(),
         ),
         (
             "agentscm/assets/icon.png",
@@ -355,12 +361,17 @@ fn check_tree(output: &Path, files: &[(&str, Vec<u8>)]) -> Result<()> {
 }
 
 fn stage_dir(parent: &Path) -> Result<PathBuf> {
-    use std::os::unix::fs::DirBuilderExt;
     let mut nonce = [0_u8; 12];
     getrandom::fill(&mut nonce).map_err(|_| invalid("random source unavailable"))?;
     let suffix: String = nonce.iter().map(|byte| format!("{byte:02x}")).collect();
     let path = parent.join(format!(".agentscm-stage-{suffix}"));
-    std::fs::DirBuilder::new().mode(0o700).create(&path)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        std::fs::DirBuilder::new().mode(0o700).create(&path)?;
+    }
+    #[cfg(not(unix))]
+    std::fs::DirBuilder::new().create(&path)?;
     Ok(path)
 }
 
@@ -513,7 +524,7 @@ fn prepare_for(engine: Engine, output: &Path, program: &Path) -> Result<()> {
     )
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 fn generate(output: &Path, program: &Path) -> Result<()> {
     generate_for(Engine::Codex, output, program)
 }
@@ -522,7 +533,7 @@ fn prepare(output: &Path, program: &Path) -> Result<()> {
     prepare_for(Engine::Codex, output, program)
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 fn verify_marketplace(output: &Path) -> Result<()> {
     verify_marketplace_for(Engine::Codex, output)
 }
@@ -545,6 +556,7 @@ pub(crate) fn is_minimal_system_path(path_env: Option<&std::ffi::OsStr>) -> bool
     })
 }
 
+#[cfg(unix)]
 fn is_safe_fallback_dir(dir: &Path, euid: u32) -> bool {
     use std::os::unix::fs::{MetadataExt, PermissionsExt};
 
@@ -557,6 +569,23 @@ fn is_safe_fallback_dir(dir: &Path, euid: u32) -> bool {
     meta.is_dir()
         && (meta.uid() == 0 || meta.uid() == euid)
         && (meta.permissions().mode() & 0o022 == 0)
+}
+
+#[cfg(not(unix))]
+fn is_safe_fallback_dir(dir: &Path) -> bool {
+    std::fs::metadata(dir).is_ok_and(|meta| meta.is_dir())
+}
+
+#[cfg(unix)]
+fn is_executable_candidate(path: &Path) -> bool {
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::metadata(path)
+        .is_ok_and(|meta| meta.is_file() && (meta.permissions().mode() & 0o111 != 0))
+}
+
+#[cfg(not(unix))]
+fn is_executable_candidate(path: &Path) -> bool {
+    std::fs::metadata(path).is_ok_and(|meta| meta.is_file())
 }
 
 fn collect_nvm_bin_dirs(home: &Path) -> Vec<PathBuf> {
@@ -585,10 +614,10 @@ pub(crate) fn resolve_cli_command_with(
     home: Option<&Path>,
     extra_dirs: &[PathBuf],
 ) -> (PathBuf, Option<std::ffi::OsString>) {
-    use std::os::unix::fs::PermissionsExt;
-
-    let bare_name =
-        !name.is_empty() && !name.contains('/') && Path::new(name).components().nth(1).is_none();
+    let bare_name = !name.is_empty()
+        && !name.contains('/')
+        && !name.contains('\\')
+        && Path::new(name).components().nth(1).is_none();
     if !bare_name {
         return (PathBuf::from(name), None);
     }
@@ -617,26 +646,37 @@ pub(crate) fn resolve_cli_command_with(
             candidates.extend(collect_nvm_bin_dirs(home));
         }
         candidates.extend(extra_dirs.iter().cloned());
+        #[cfg(unix)]
         // SAFETY: geteuid has no preconditions.
         let euid = unsafe { libc::geteuid() };
         for dir in candidates {
-            if !base_dirs.contains(&dir)
-                && !safe_fallbacks.contains(&dir)
-                && is_safe_fallback_dir(&dir, euid)
-            {
+            #[cfg(unix)]
+            let safe = is_safe_fallback_dir(&dir, euid);
+            #[cfg(not(unix))]
+            let safe = is_safe_fallback_dir(&dir);
+            if !base_dirs.contains(&dir) && !safe_fallbacks.contains(&dir) && safe {
                 safe_fallbacks.push(dir);
             }
         }
     }
 
+    let candidate_names: Vec<String> = if cfg!(windows) {
+        if Path::new(name).extension().is_some() {
+            vec![name.to_owned()]
+        } else {
+            [".exe", ".cmd", ".bat"]
+                .iter()
+                .map(|ext| format!("{name}{ext}"))
+                .collect()
+        }
+    } else {
+        vec![name.to_owned()]
+    };
     let resolved = base_dirs
         .iter()
         .chain(safe_fallbacks.iter())
-        .map(|dir| dir.join(name))
-        .find(|candidate| {
-            std::fs::metadata(candidate)
-                .is_ok_and(|meta| meta.is_file() && (meta.permissions().mode() & 0o111 != 0))
-        })
+        .flat_map(|dir| candidate_names.iter().map(move |file| dir.join(file)))
+        .find(|candidate| is_executable_candidate(candidate))
         .unwrap_or_else(|| PathBuf::from(name));
 
     let augmented_path = if minimal && !safe_fallbacks.is_empty() {
@@ -652,7 +692,9 @@ pub(crate) fn resolve_cli_command_with(
 
 fn cli_command(name: &str) -> std::process::Command {
     let path_env = std::env::var_os("PATH");
-    let home = std::env::var_os("HOME").map(PathBuf::from);
+    let home = std::env::var_os("HOME")
+        .or_else(|| std::env::var_os("USERPROFILE"))
+        .map(PathBuf::from);
     let extra: Vec<PathBuf> = SYSTEM_CLI_FALLBACK_DIRS.iter().map(PathBuf::from).collect();
     let (program, augmented_path) =
         resolve_cli_command_with(name, path_env.as_deref(), home.as_deref(), &extra);
@@ -663,9 +705,29 @@ fn cli_command(name: &str) -> std::process::Command {
     command
 }
 
+fn open_no_symlink(path: &Path) -> std::io::Result<std::fs::File> {
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC);
+    }
+    #[cfg(not(unix))]
+    {
+        let meta = path.symlink_metadata()?;
+        if meta.file_type().is_symlink() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "refusing symlink",
+            ));
+        }
+    }
+    options.open(path)
+}
+
 fn read_bounded_no_symlink(base: &Path, parts: &[&str], max_bytes: usize) -> Option<Vec<u8>> {
     use std::io::Read;
-    use std::os::unix::fs::OpenOptionsExt;
 
     let mut cursor = base.to_path_buf();
     let (last, parents) = parts.split_last()?;
@@ -681,11 +743,7 @@ fn read_bounded_no_symlink(base: &Path, parts: &[&str], max_bytes: usize) -> Opt
     if !meta.is_file() || meta.file_type().is_symlink() || meta.len() > max_bytes as u64 {
         return None;
     }
-    let file = std::fs::OpenOptions::new()
-        .read(true)
-        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC)
-        .open(&cursor)
-        .ok()?;
+    let file = open_no_symlink(&cursor).ok()?;
     let file_meta = file.metadata().ok()?;
     if !file_meta.is_file() || file_meta.len() > max_bytes as u64 {
         return None;
@@ -773,12 +831,8 @@ pub(crate) fn codex_plugin_wired_program(config: &Path) -> Option<(PathBuf, Path
 
 /// Reads a regular, non-symlink file up to `max_bytes`; returns `Ok(None)` when missing.
 fn read_regular_no_symlink(path: &Path, max_bytes: u64) -> Result<Option<Vec<u8>>> {
-    use std::{io::Read, os::unix::fs::OpenOptionsExt};
-    let file = match std::fs::OpenOptions::new()
-        .read(true)
-        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
-        .open(path)
-    {
+    use std::io::Read;
+    let file = match open_no_symlink(path) {
         Ok(f) => f,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         Err(e) => return Err(e.into()),
@@ -979,7 +1033,11 @@ fn has_agentscm_hooks(path: &Path) -> Result<bool> {
 fn check_existing_hooks(root: &Path) -> Result<()> {
     let codex_home = std::env::var_os("CODEX_HOME")
         .map(PathBuf::from)
-        .or_else(|| std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".codex")))
+        .or_else(|| {
+            std::env::var_os("HOME")
+                .or_else(|| std::env::var_os("USERPROFILE"))
+                .map(|home| PathBuf::from(home).join(".codex"))
+        })
         .ok_or_else(|| invalid("HOME is not set"))?;
     for path in [
         root.join(".codex/hooks.json"),
@@ -997,7 +1055,11 @@ fn check_existing_hooks(root: &Path) -> Result<()> {
 pub(crate) fn claude_config_dir(root: &Path) -> Result<PathBuf> {
     let path = std::env::var_os("CLAUDE_CONFIG_DIR")
         .map(PathBuf::from)
-        .or_else(|| std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".claude")))
+        .or_else(|| {
+            std::env::var_os("HOME")
+                .or_else(|| std::env::var_os("USERPROFILE"))
+                .map(|home| PathBuf::from(home).join(".claude"))
+        })
         .ok_or_else(|| invalid("HOME and CLAUDE_CONFIG_DIR are not set"))?;
     Ok(if path.is_absolute() {
         path
@@ -1129,6 +1191,7 @@ pub(crate) const CLAUDE_ALLOW: &str = "mcp__plugin_agentscm_agentscm__*";
 
 fn claude_user_settings() -> Result<PathBuf> {
     let home = std::env::var_os("HOME")
+        .or_else(|| std::env::var_os("USERPROFILE"))
         .map(PathBuf::from)
         .ok_or_else(|| invalid("HOME is not set"))?;
     let path = claude_config_dir(&home)?.join("settings.json");
@@ -1614,7 +1677,7 @@ fn run_for_root(args: PluginArgs, root: &Path, program: &Path, announce: bool) -
     Ok(())
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod tests {
     use super::*;
 
@@ -1980,6 +2043,7 @@ mod tests {
         assert!(prepare(&output, program).is_err());
     }
 
+    #[cfg(unix)]
     #[test]
     fn existing_package_symlinks_are_not_reused() {
         let dir = tempfile::TempDir::new().unwrap();

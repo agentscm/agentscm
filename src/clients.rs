@@ -394,7 +394,13 @@ static ANTIGRAVITY: CommandHooks = CommandHooks {
         ("Stop", Event::Stop, 3),
     ],
     shell_tools: &["run_command"],
-    edit_tools: &["write_file", "edit_file"],
+    edit_tools: &[
+        "write_file",
+        "edit_file",
+        "write_to_file",
+        "replace_file_content",
+        "multi_replace_file_content",
+    ],
     patch_tools: &[],
     // Its docs mark the tool hook's `decision` required.
     refusal: Refusal::DecisionRequired,
@@ -405,6 +411,183 @@ static ANTIGRAVITY: CommandHooks = CommandHooks {
     tool_call_payload: true,
     camel_case: false,
 };
+
+/// How a natively wired MCP-only agent formats its user-scope MCP entry.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum McpFormat {
+    /// Standard `{ "command": program, "args": [...], "env": { ... } }` (with optional `"type"`).
+    Standard,
+    /// OpenCode `{ "type": "local", "command": [program, ...], "environment": { ... }, "enabled": true }`.
+    OpenCode,
+}
+
+/// An MCP-first coding agent wired natively without command hooks: where its user configuration
+/// lives and how its MCP entry is shaped.
+#[derive(Debug)]
+pub struct McpClient {
+    /// The name `client setup --agent` takes.
+    pub name: &'static str,
+    /// The product name people know it by.
+    pub label: &'static str,
+    /// Programs on `PATH` that show it is installed.
+    pub programs: &'static [&'static str],
+    /// Whether its user folder alone shows it is installed.
+    pub found_by_folder: bool,
+    /// Primary user configuration folder under `HOME`.
+    pub home: &'static str,
+    /// Variables that move that folder, in the order the agent reads them, each with the part
+    /// added to its value.
+    pub home_env: &'static [(&'static str, &'static str)],
+    /// Additional folders under `HOME` that indicate installation (e.g. legacy or VS Code storage).
+    pub alt_homes: &'static [&'static str],
+    /// The user MCP file inside the resolved folder.
+    pub mcp_file: &'static str,
+    /// The JSON key that maps server names to servers in `mcp_file`.
+    pub mcp_key: &'static str,
+    /// The `type` its stdio entries carry, when it documents one.
+    pub mcp_type: Option<&'static str>,
+    /// Entry format for `mcp_file`.
+    pub format: McpFormat,
+    /// Its user skills folder inside the resolved folder, or `None` to use `~/.agents/skills`.
+    pub skills: Option<&'static str>,
+}
+
+impl McpClient {
+    /// The user configuration folder, given `HOME` and a way to read variables.
+    pub fn folder(&self, home: &Path, var: impl Fn(&str) -> Option<OsString>) -> PathBuf {
+        self.home_env
+            .iter()
+            .find_map(|(name, part)| {
+                var(name)
+                    .filter(|value| !value.is_empty())
+                    .map(|value| PathBuf::from(value).join(part))
+            })
+            .unwrap_or_else(|| home.join(self.home))
+    }
+}
+
+/// Every natively wired MCP-only coding agent, in setup order.
+pub const MCP_CLIENTS: [McpClient; 7] = [
+    McpClient {
+        name: "windsurf",
+        label: "Windsurf (Devin Desktop)",
+        programs: &["windsurf", "devin"],
+        found_by_folder: true,
+        home: ".config/devin",
+        home_env: &[("XDG_CONFIG_HOME", "devin")],
+        alt_homes: &[".codeium/windsurf"],
+        mcp_file: "mcp_config.json",
+        mcp_key: "mcpServers",
+        mcp_type: None,
+        format: McpFormat::Standard,
+        skills: Some("skills"),
+    },
+    McpClient {
+        name: "cline",
+        label: "Cline",
+        programs: &["cline"],
+        found_by_folder: true,
+        home: ".cline",
+        home_env: &[("CLINE_DIR", "")],
+        alt_homes: &[
+            ".config/Code/User/globalStorage/saoudrizwan.claude-dev",
+            "Library/Application Support/Code/User/globalStorage/saoudrizwan.claude-dev",
+        ],
+        mcp_file: "data/settings/cline_mcp_settings.json",
+        mcp_key: "mcpServers",
+        mcp_type: Some("stdio"),
+        format: McpFormat::Standard,
+        skills: Some("skills"),
+    },
+    McpClient {
+        name: "roo",
+        label: "Roo Code",
+        programs: &["roo"],
+        found_by_folder: true,
+        home: ".roo",
+        home_env: &[],
+        alt_homes: &[
+            ".config/Code/User/globalStorage/rooveterinaryinc.roo-cline",
+            "Library/Application Support/Code/User/globalStorage/rooveterinaryinc.roo-cline",
+        ],
+        mcp_file: "mcp.json",
+        mcp_key: "mcpServers",
+        mcp_type: Some("stdio"),
+        format: McpFormat::Standard,
+        skills: Some("skills"),
+    },
+    McpClient {
+        name: "opencode",
+        label: "OpenCode",
+        programs: &["opencode"],
+        found_by_folder: true,
+        home: ".config/opencode",
+        home_env: &[("OPENCODE_CONFIG_DIR", ""), ("XDG_CONFIG_HOME", "opencode")],
+        alt_homes: &[],
+        mcp_file: "opencode.json",
+        mcp_key: "mcp",
+        mcp_type: Some("local"),
+        format: McpFormat::OpenCode,
+        skills: Some("skills"),
+    },
+    McpClient {
+        name: "amp",
+        label: "Amp",
+        programs: &["amp"],
+        found_by_folder: true,
+        home: ".config/amp",
+        home_env: &[("XDG_CONFIG_HOME", "amp"), ("APPDATA", "amp")],
+        alt_homes: &[],
+        mcp_file: "settings.json",
+        mcp_key: "amp.mcpServers",
+        mcp_type: None,
+        format: McpFormat::Standard,
+        skills: Some("skills"),
+    },
+    McpClient {
+        name: "orca",
+        label: "Orca",
+        programs: &["orca"],
+        found_by_folder: true,
+        home: ".orca",
+        home_env: &[("ORCA_HOME", "")],
+        alt_homes: &[],
+        mcp_file: "mcp.json",
+        mcp_key: "mcpServers",
+        mcp_type: Some("stdio"),
+        format: McpFormat::Standard,
+        skills: None,
+    },
+    McpClient {
+        name: "t3code",
+        label: "T3 Code",
+        programs: &["t3", "t3code"],
+        found_by_folder: true,
+        home: ".t3",
+        home_env: &[("T3CODE_HOME", ""), ("T3_HOME", "")],
+        alt_homes: &[],
+        mcp_file: "userdata/settings.json",
+        mcp_key: "mcpServers",
+        mcp_type: None,
+        format: McpFormat::Standard,
+        skills: None,
+    },
+];
+
+/// The MCP-only agent called `name`.
+pub fn find_mcp(name: &str) -> Option<&'static McpClient> {
+    MCP_CLIENTS.iter().find(|client| client.name == name)
+}
+
+/// Every MCP-only agent's name, in setup order.
+pub fn mcp_names() -> impl Iterator<Item = &'static str> {
+    MCP_CLIENTS.iter().map(|client| client.name)
+}
+
+/// Every setup-supported agent's name (hooked first, then MCP-only), in setup order.
+pub fn all_setup_names() -> impl Iterator<Item = &'static str> {
+    names().chain(mcp_names())
+}
 
 #[cfg(test)]
 mod tests {

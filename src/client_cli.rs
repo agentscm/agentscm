@@ -25,7 +25,6 @@ pub(crate) use computer::{
     renew_command, renewed_in_place, token_expired,
 };
 // The local Hub page, quickstart and the macOS tray enroll from outside the client.
-#[cfg(unix)]
 pub(crate) use computer::enroll;
 
 const TOKEN_BYTES: u64 = 16 * 1024;
@@ -54,7 +53,6 @@ pub enum ClientCommand {
     /// Verify and save a checkout-bound Hub connection.
     Connect(ConnectArgs),
     /// Connect this checkout and install hooks for one local coding agent.
-    #[cfg(unix)]
     Setup(SetupArgs),
     /// List saved connections without reading or printing token contents.
     List,
@@ -137,7 +135,6 @@ impl std::fmt::Debug for Preminted {
     }
 }
 
-#[cfg(unix)]
 #[derive(Debug, Args)]
 pub struct SetupArgs {
     /// Coding agent whose native hooks should be installed, or `mcp` for any other agent with
@@ -158,14 +155,12 @@ pub struct SetupArgs {
 
 /// What `client setup --agent` takes: a natively wired agent, or `mcp` for an agent AgentSCM has
 /// no hooks for, which gets the skill and an MCP entry to paste.
-#[cfg(unix)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum SetupAgent {
     Native(crate::client_setup::Agent),
     Mcp,
 }
 
-#[cfg(unix)]
 impl clap::ValueEnum for SetupAgent {
     fn value_variants<'a>() -> &'a [Self] {
         static VARIANTS: std::sync::LazyLock<Vec<SetupAgent>> = std::sync::LazyLock::new(|| {
@@ -283,7 +278,6 @@ pub(crate) async fn run(command: ClientCommand) -> Result<()> {
             offer_instructions(&root, false);
             Ok(())
         }
-        #[cfg(unix)]
         ClientCommand::Setup(args) => {
             let root = selected_root(args.connect.root.as_deref())?;
             let ui = Ui { yes: false };
@@ -380,7 +374,6 @@ fn configured_agents(root: &Path) -> Vec<String> {
 
 /// Says which coding agents are installed on this computer without an AgentSCM setup, so an
 /// agent installed after setup does not stay unconnected unnoticed.
-#[cfg(unix)]
 fn report_unwired(root: &Path, configured: &[String]) {
     for line in crate::quickstart::detect::unwired_notice(root, configured) {
         println!("{line}");
@@ -558,7 +551,6 @@ fn terminal_wait(ui: &Ui) -> Option<AppWait<'_>> {
 /// The one setup path, for `client setup` and quickstart: check every agent's files first so
 /// nothing is minted for a setup that would be refused, connect the checkout, then install.
 /// `program` is the stable executable the hooks and MCP entries run.
-#[cfg(unix)]
 pub(crate) async fn setup(
     agents: &[(crate::client_setup::Agent, crate::client_setup::Scope)],
     args: ConnectArgs,
@@ -580,17 +572,12 @@ pub(crate) async fn setup(
     .await
 }
 
-#[cfg(unix)]
 struct SetupInstallation<'a> {
     agents: &'a [(crate::client_setup::Agent, crate::client_setup::Scope)],
     program: &'a Path,
     diff: bool,
 }
 
-#[cfg(not(unix))]
-type SetupInstallation<'a> = std::marker::PhantomData<&'a ()>;
-
-#[cfg(unix)]
 fn validate_setup_installation(setup: &SetupInstallation<'_>, root: &Path) -> Result<()> {
     validate_setup_program(setup.program)?;
     for (agent, scope) in setup.agents {
@@ -599,18 +586,13 @@ fn validate_setup_installation(setup: &SetupInstallation<'_>, root: &Path) -> Re
     Ok(())
 }
 
-#[cfg(not(unix))]
-fn validate_setup_installation(setup: &SetupInstallation<'_>, _root: &Path) -> Result<()> {
-    let _ = setup;
-    Ok(())
-}
-
-#[cfg(unix)]
 fn install_setup(setup: &SetupInstallation<'_>, root: &Path, connection_root: &Path) -> Result<()> {
     // Recorded first, so `client remove` also takes out a plugin a failed install left behind.
     // The agent is recorded on the connection in use, which a worktree may share with its main clone.
     for (agent, scope) in setup.agents {
-        record_agent(connection_root, *agent)?;
+        if agent.is_hooked() {
+            record_agent(connection_root, *agent)?;
+        }
         crate::client_setup::install(*agent, root, setup.program, *scope, setup.diff)?;
         if (*scope == crate::client_setup::Scope::User
             || matches!(
@@ -625,18 +607,7 @@ fn install_setup(setup: &SetupInstallation<'_>, root: &Path, connection_root: &P
     Ok(())
 }
 
-#[cfg(not(unix))]
-fn install_setup(
-    setup: &SetupInstallation<'_>,
-    _root: &Path,
-    _connection_root: &Path,
-) -> Result<()> {
-    let _ = setup;
-    Ok(())
-}
-
 /// Remembers which agents were set up in a checkout, so `client remove` can take them out.
-#[cfg(unix)]
 fn record_agent(root: &Path, agent: crate::client_setup::Agent) -> Result<()> {
     let saved = load()?
         .into_iter()
@@ -659,7 +630,6 @@ fn lifecycle_lock_at(path: &Path) -> Result<std::fs::File> {
     crate::client_config::acquire_lock(path)
 }
 
-#[cfg(unix)]
 fn validate_setup_program(program: &Path) -> Result<()> {
     if !program.metadata().is_ok_and(|metadata| metadata.is_file()) {
         return Err(invalid(
@@ -868,7 +838,6 @@ fn token_note(connection: &Connection, verified: &Verified) -> String {
     }
 }
 
-#[cfg(unix)]
 fn setup_labels(setup: Option<&SetupInstallation<'_>>) -> Option<String> {
     let labels: Vec<&str> = setup?
         .agents
@@ -876,11 +845,6 @@ fn setup_labels(setup: Option<&SetupInstallation<'_>>) -> Option<String> {
         .map(|(agent, _)| agent.label())
         .collect();
     Some(labels.join(", "))
-}
-
-#[cfg(not(unix))]
-fn setup_labels(_: Option<&SetupInstallation<'_>>) -> Option<String> {
-    None
 }
 
 fn identity_hostname(host: &str) -> Option<String> {
@@ -1946,7 +1910,6 @@ pub(crate) async fn remove_checkout(root: &Path) -> Result<()> {
         return remove_reused_worktree(&connections, root);
     };
     // Agents first: if one cannot be taken out, the connection stays so removal can be retried.
-    #[cfg(unix)]
     for name in &connection.agents {
         let agent = <crate::client_setup::Agent as clap::ValueEnum>::from_str(name, false)
             .map_err(|_| invalid("connections.json names an unknown agent"))?;
@@ -1978,7 +1941,6 @@ pub(crate) async fn remove_checkout(root: &Path) -> Result<()> {
     }
     // `--agent mcp` is not recorded among the agents; its checkout skill goes after the token is
     // revoked, and failing to remove it only warns, so it never keeps a connection or token alive.
-    #[cfg(unix)]
     if let Err(error) = crate::client_setup::remove_mcp_only(root) {
         eprintln!(
             "warning: the coordination skill under {} was left in place ({error})",
@@ -2020,7 +1982,6 @@ fn remove_reused_worktree(connections: &[Connection], root: &Path) -> Result<()>
     let (shared, checkout) = crate::client_config::connection_for_checkout(connections, root)
         .filter(|(shared, checkout)| shared.root != *checkout && !shared.agents.is_empty())
         .ok_or_else(|| invalid("no client connection for this exact registered root"))?;
-    #[cfg(unix)]
     for name in &shared.agents {
         let agent = <crate::client_setup::Agent as clap::ValueEnum>::from_str(name, false)
             .map_err(|_| invalid("connections.json names an unknown agent"))?;
@@ -2030,8 +1991,6 @@ fn remove_reused_worktree(connections: &[Connection], root: &Path) -> Result<()>
             shared.root.display()
         );
     }
-    #[cfg(not(unix))]
-    let _ = (shared, checkout);
     Ok(())
 }
 
@@ -2057,7 +2016,6 @@ async fn check(args: RootArgs) -> Result<()> {
     println!(
         "This checks only the Hub binding. Use client doctor and agentscm_setup_status in your native MCP client to verify hooks and MCP."
     );
-    #[cfg(unix)]
     report_unwired(&root, &connection.agents);
     Ok(())
 }
@@ -2229,18 +2187,17 @@ async fn doctor(args: DoctorArgs) -> Result<()> {
             stale.join("; ")
         ),
     }
-    #[cfg(unix)]
     let helper_issues = crate::client_setup::Agent::from_name(name)
         .map(|setup_agent| crate::client_setup::helper_diagnostics(setup_agent, &root))
         .unwrap_or_default();
-    #[cfg(not(unix))]
-    let helper_issues: Vec<String> = Vec::new();
     for issue in &helper_issues {
         println!("Helper needs attention: {issue}.");
     }
-    if let (Some(home), Ok(config)) = (std::env::var_os("HOME"), crate::hub_cli::config_dir())
-        && let Some(installed) =
-            crate::client_service::installed_version_in(std::path::Path::new(&home))
+    if let (Some(home), Ok(config)) = (
+        std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE")),
+        crate::hub_cli::config_dir(),
+    ) && let Some(installed) =
+        crate::client_service::installed_version_in(std::path::Path::new(&home))
         && let Some(proxies) = crate::client_session::stale_mcp_proxies(
             std::path::Path::new(&home),
             &config,
@@ -2306,7 +2263,6 @@ mod tests {
     use std::net::TcpListener;
     use std::sync::mpsc;
 
-    #[cfg(unix)]
     #[test]
     fn setup_takes_every_native_agent_and_mcp() {
         use clap::ValueEnum;
@@ -2314,13 +2270,19 @@ mod tests {
             .iter()
             .map(|agent| agent.to_possible_value().unwrap().get_name().to_owned())
             .collect();
-        let mut expected: Vec<String> = agentscm::clients::names().map(String::from).collect();
+        let mut expected: Vec<String> = agentscm::clients::all_setup_names()
+            .map(String::from)
+            .collect();
         expected.push("mcp".into());
         assert_eq!(names, expected);
         assert_eq!(SetupAgent::from_str("mcp", false), Ok(SetupAgent::Mcp));
         assert_eq!(
             SetupAgent::from_str("cursor", false),
             Ok(SetupAgent::Native(crate::client_setup::Agent::Cursor))
+        );
+        assert_eq!(
+            SetupAgent::from_str("opencode", false),
+            Ok(SetupAgent::Native(crate::client_setup::Agent::Opencode))
         );
     }
     use std::time::Duration;
