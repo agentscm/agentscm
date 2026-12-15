@@ -603,7 +603,12 @@ fn stop_blocks_on_blocks_finish_and_allows_waiting_gates() {
     fx.ok(&["add", "pr-gate"]);
     let out = fx.stop(false);
     assert_eq!(out["decision"], "block");
-    assert_eq!(out["reason"], "Do the review step.");
+    let reason = out["reason"].as_str().unwrap();
+    assert!(
+        reason.starts_with("Do the review step.")
+            && reason.contains("agentscm skill stop --release"),
+        "{reason}"
+    );
 
     let (hub, _, head) = serve_with_head(vec![("by-branch", 200, run_json("ci", false))]);
     let fx = fixture(&hub);
@@ -780,7 +785,12 @@ fn stop_enforces_a_pinned_repository_skill_without_pr_gate() {
     pin_repository_skill(&fx);
     let out = fx.stop(false);
     assert_eq!(out["decision"], "block", "{out}");
-    assert_eq!(out["reason"], "Do the style_review step.");
+    let reason = out["reason"].as_str().unwrap();
+    assert!(
+        reason.starts_with("Do the style_review step.")
+            && reason.contains("agentscm skill stop --release"),
+        "{reason}"
+    );
     // A run of a skill this checkout does not pin never blocks.
     let mut other: Value = serde_json::from_str(&style_review_run("x", "author")).unwrap();
     other["skill"]["name"] = json!("elsewhere");
@@ -902,4 +912,178 @@ fn stop_allows_within_the_hook_limit_when_the_hub_never_answers() {
     );
     assert!(String::from_utf8_lossy(&out.stderr).contains("not blocking"));
     drop(held);
+}
+
+#[test]
+fn stop_releases_when_branch_work_is_paused_or_stopped() {
+    let paused_work = json!({
+        "items": [{
+            "id": "wrk_1",
+            "title": "Stopped work",
+            "state": "paused",
+            "lead_agent": "claude",
+            "owner": "owner",
+            "branch": "feat/x",
+            "source_issue": null,
+            "updated_at": 100,
+            "created_at": 90
+        }],
+        "next_cursor": null,
+        "complete": true
+    })
+    .to_string();
+    let (hub, _, head) = serve_with_head(vec![
+        ("by-branch", 200, run_json("fix", true)),
+        ("/v1/hub/standup/work", 200, paused_work),
+    ]);
+    let fx = fixture(&hub);
+    *head.lock().unwrap() = fx.feature_branch();
+    fx.ok(&["add", "pr-gate"]);
+    assert_eq!(fx.stop(false), json!({}));
+
+    // Active Work on the same branch keeps blocking.
+    let active_work = json!({
+        "items": [{
+            "id": "wrk_2",
+            "title": "Active work",
+            "state": "active",
+            "lead_agent": "claude",
+            "owner": "owner",
+            "branch": "feat/x",
+            "source_issue": null,
+            "updated_at": 200,
+            "created_at": 190
+        }],
+        "next_cursor": null,
+        "complete": true
+    })
+    .to_string();
+    let (hub, _, head) = serve_with_head(vec![
+        ("by-branch", 200, run_json("fix", true)),
+        ("/v1/hub/standup/work", 200, active_work),
+    ]);
+    let fx = fixture(&hub);
+    *head.lock().unwrap() = fx.feature_branch();
+    fx.ok(&["add", "pr-gate"]);
+    assert_eq!(fx.stop(false)["decision"], "block");
+
+    // Incomplete work_search pages never release the hook.
+    let incomplete_work = json!({
+        "items": [{
+            "id": "wrk_1",
+            "title": "Stopped work",
+            "state": "paused",
+            "lead_agent": "claude",
+            "owner": "owner",
+            "branch": "feat/x",
+            "source_issue": null,
+            "updated_at": 100,
+            "created_at": 90
+        }],
+        "next_cursor": null,
+        "complete": false
+    })
+    .to_string();
+    let (hub, _, head) = serve_with_head(vec![
+        ("by-branch", 200, run_json("fix", true)),
+        ("/v1/hub/standup/work", 200, incomplete_work),
+    ]);
+    let fx = fixture(&hub);
+    *head.lock().unwrap() = fx.feature_branch();
+    fx.ok(&["add", "pr-gate"]);
+    assert_eq!(fx.stop(false)["decision"], "block");
+}
+
+#[test]
+fn stop_release_with_branch_flag_resolves_named_branch_commit() {
+    let (hub, _, head) = serve_with_head(vec![("by-branch", 200, run_json("fix", true))]);
+    let fx = fixture(&hub);
+    let feat_head = fx.feature_branch();
+    *head.lock().unwrap() = feat_head.clone();
+    fx.ok(&["add", "pr-gate"]);
+
+    // Switch back to main, then release feat/x by name.
+    git(&fx.root, &["checkout", "--quiet", "main"]);
+    let printed = fx.ok(&["stop", "--release", "--branch", "feat/x"]);
+    assert!(printed.contains(&feat_head[..7]), "{printed}");
+
+    // Unknown branch fails.
+    assert!(
+        !fx.run(&["stop", "--release", "--branch", "does-not-exist"], "")
+            .status
+            .success()
+    );
+
+    // Switching back to feat/x is released at feat_head.
+    git(&fx.root, &["checkout", "--quiet", "feat/x"]);
+    assert_eq!(fx.stop(false), json!({}));
+}
+
+#[test]
+fn stop_release_flag_defers_current_head_and_resumes_on_new_commit() {
+    let (hub, seen, head) = serve_with_head(vec![("by-branch", 200, run_json("fix", true))]);
+    let fx = fixture(&hub);
+    *head.lock().unwrap() = fx.feature_branch();
+    fx.ok(&["add", "pr-gate"]);
+    assert_eq!(fx.stop(false)["decision"], "block");
+
+    let printed = fx.ok(&["stop", "--release", "--reason", "owner paused branch"]);
+    assert!(
+        printed.contains("Released stop hook for branch feat/x")
+            && printed.contains("owner deferral"),
+        "{printed}"
+    );
+    let before = seen.lock().unwrap().len();
+    assert_eq!(fx.stop(false), json!({}));
+    assert_eq!(
+        seen.lock().unwrap().len(),
+        before,
+        "released HEAD must not hit the Hub"
+    );
+
+    // Making a new commit resumes enforcement.
+    std::fs::write(fx.root.join("c.txt"), "c").unwrap();
+    git(&fx.root, &["add", "."]);
+    git(&fx.root, &["commit", "--quiet", "-m", "next"]);
+    let new_head = Command::new("git")
+        .current_dir(&fx.root)
+        .args(["rev-parse", "HEAD"])
+        .output()
+        .unwrap();
+    *head.lock().unwrap() = String::from_utf8_lossy(&new_head.stdout).trim().to_owned();
+    assert_eq!(fx.stop(false)["decision"], "block");
+}
+
+#[test]
+fn stop_eight_attempt_cap_stays_released_across_new_user_turns_until_new_commit() {
+    let (hub, _, head) = serve_with_head(vec![("by-branch", 200, run_json("fix", true))]);
+    let fx = fixture(&hub);
+    *head.lock().unwrap() = fx.feature_branch();
+    fx.ok(&["add", "pr-gate"]);
+    assert_eq!(fx.stop(false)["decision"], "block");
+    for _ in 1..8 {
+        assert_eq!(fx.stop(true)["decision"], "block");
+    }
+    let out = fx.stop(true);
+    assert_eq!(out["continue"], false);
+    let reason = out["stopReason"].as_str().unwrap();
+    assert!(
+        reason.contains("8 automatic attempts") && reason.contains("agentscm skill stop --release"),
+        "{reason}"
+    );
+
+    // A subsequent user turn (`stop_hook_active: false`) on the same HEAD stays released.
+    assert_eq!(fx.stop(false), json!({}));
+
+    // A new commit on the branch resumes enforcement.
+    std::fs::write(fx.root.join("d.txt"), "d").unwrap();
+    git(&fx.root, &["add", "."]);
+    git(&fx.root, &["commit", "--quiet", "-m", "resumed"]);
+    let new_head = Command::new("git")
+        .current_dir(&fx.root)
+        .args(["rev-parse", "HEAD"])
+        .output()
+        .unwrap();
+    *head.lock().unwrap() = String::from_utf8_lossy(&new_head.stdout).trim().to_owned();
+    assert_eq!(fx.stop(false)["decision"], "block");
 }

@@ -103,8 +103,17 @@ pub enum SkillCommand {
     },
     /// Stop-hook mode: read the hook JSON on standard input and block while a gate needs the agent.
     Stop {
-        #[arg(long, value_enum)]
-        agent: AgentArg,
+        #[arg(long, value_enum, required_unless_present = "release")]
+        agent: Option<AgentArg>,
+        /// Release the stop hook for this branch's current HEAD (explicit owner deferral, without recording evidence).
+        #[arg(long)]
+        release: bool,
+        /// Branch to release when using `--release` (defaults to the current branch).
+        #[arg(long, requires = "release")]
+        branch: Option<String>,
+        /// Optional note recorded locally with `--release`.
+        #[arg(long, requires = "release")]
+        reason: Option<String>,
     },
 }
 
@@ -152,8 +161,16 @@ pub async fn run(data_dir: &Path, command: SkillCommand) -> Result<()> {
             };
             record(args).await
         }
-        SkillCommand::Stop { agent } => {
-            let agent = match agent {
+        SkillCommand::Stop {
+            agent,
+            release,
+            branch,
+            reason,
+        } => {
+            if release {
+                return release_stop(branch, reason);
+            }
+            let agent = match agent.ok_or_else(|| invalid("--agent is required"))? {
                 AgentArg::Claude => StopAgent::Claude,
                 AgentArg::Codex => StopAgent::Codex,
             };
@@ -663,6 +680,15 @@ impl Hub {
         self.send(method, url, query, body).await
     }
 
+    async fn work_search(&self, branch: &str, cursor: Option<&str>) -> Result<(u16, Value)> {
+        let url = format!("{}/v1/hub/standup/work", self.base);
+        let mut query = vec![("q", branch), ("limit", "20")];
+        if let Some(cursor) = cursor {
+            query.push(("cursor", cursor));
+        }
+        self.send(reqwest::Method::GET, url, &query, None).await
+    }
+
     /// Whether the Hub has `name` adopted for this repository.
     async fn adopted(&self, name: &str) -> Result<bool> {
         let url = format!("{}/v1/hub/skills", self.base);
@@ -916,10 +942,194 @@ async fn record(args: EvidenceArgs) -> Result<()> {
 
 // ---- Stop hook -------------------------------------------------------------------------
 
+const RELEASE_HINT: &str = "To stop without recording evidence, pause the branch's Work (`agentscm_work_checkpoint` with kind `pause`) or run `agentscm skill stop --release`.";
+const MAX_MARKER_BYTES: u64 = 4096;
+const MAX_MARKER_REASON_BYTES: usize = 512;
+const MAX_WORK_SEARCH_PAGES: usize = 5;
+
 /// A pass: the hook output that lets the agent stop.
 fn allow(why: impl std::fmt::Display) -> Value {
     eprintln!("agentscm skill stop: {why}; not blocking");
     json!({})
+}
+
+fn with_release_hint(reason: &str) -> String {
+    let suffix = format!("\n\n{RELEASE_HINT}");
+    let max_prefix = MAX_REASON.saturating_sub(suffix.chars().count());
+    let prefix: String = reason.chars().take(max_prefix).collect();
+    format!("{prefix}{suffix}")
+}
+
+fn bound_bytes(text: &str, max_bytes: usize) -> &str {
+    if text.len() <= max_bytes {
+        return text;
+    }
+    let mut end = max_bytes;
+    while !text.is_char_boundary(end) {
+        end = end.saturating_sub(1);
+    }
+    &text[..end]
+}
+
+fn stop_marker_path(subdir: &str, root: &Path, parts: &[&str]) -> Option<PathBuf> {
+    use sha2::{Digest, Sha256};
+    let canonical = std::fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
+    let mut h = Sha256::new();
+    h.update(canonical.as_os_str().as_encoded_bytes());
+    for part in parts {
+        h.update([0]);
+        h.update(part.as_bytes());
+    }
+    Some(
+        crate::client_config::skill_stop_dir()
+            .ok()?
+            .join(subdir)
+            .join(agentscm::store::hex_encode(&h.finalize())),
+    )
+}
+
+fn defer_marker(root: &Path, branch: &str) -> Option<PathBuf> {
+    stop_marker_path("skill-defer", root, &[branch])
+}
+
+fn cap_marker(root: &Path, agent: StopAgent, branch: &str, session: &str) -> Option<PathBuf> {
+    if session.is_empty() {
+        return None;
+    }
+    stop_marker_path("skill-cap", root, &[agent.name(), branch, session])
+}
+
+fn marker_matches_head(path: &Path, head_sha: &str) -> bool {
+    let Ok(file) = std::fs::File::open(path) else {
+        return false;
+    };
+    let mut bytes = Vec::new();
+    if file
+        .take(MAX_MARKER_BYTES + 1)
+        .read_to_end(&mut bytes)
+        .is_err()
+        || bytes.len() as u64 > MAX_MARKER_BYTES
+    {
+        return false;
+    }
+    let Ok(value) = serde_json::from_slice::<Value>(&bytes) else {
+        return false;
+    };
+    value.get("version").and_then(Value::as_u64) == Some(1)
+        && value.get("head_sha").and_then(Value::as_str) == Some(head_sha)
+}
+
+fn write_head_marker(path: &Path, head_sha: &str, reason: Option<&str>) -> Result<()> {
+    let mut payload = json!({"version": 1, "head_sha": head_sha});
+    if let Some(reason) = reason.map(str::trim).filter(|r| !r.is_empty()) {
+        let mut limit = MAX_MARKER_REASON_BYTES.min(reason.len());
+        loop {
+            payload["reason"] = json!(bound_bytes(reason, limit));
+            let serialized = serde_json::to_string(&payload)?;
+            if serialized.len() as u64 <= MAX_MARKER_BYTES || limit == 0 {
+                return crate::hub_cli::write_private(path, &serialized);
+            }
+            limit /= 2;
+        }
+    }
+    crate::hub_cli::write_private(path, &serde_json::to_string(&payload)?)
+}
+
+fn release_stop(branch: Option<String>, reason: Option<String>) -> Result<()> {
+    let root = repo_root(&cwd()?)?;
+    let (branch, head_sha) = match branch {
+        Some(branch) => {
+            let ref_spec = format!("refs/heads/{branch}^{{commit}}");
+            let sha = git(&root, &["rev-parse", "--verify", &ref_spec])
+                .ok_or_else(|| invalid(format!("unknown local branch {branch}")))?;
+            (branch, sha)
+        }
+        None => {
+            let branch =
+                current_branch(&root).ok_or_else(|| invalid("detached HEAD; pass --branch"))?;
+            let sha =
+                git(&root, &["rev-parse", "HEAD"]).ok_or_else(|| invalid("no commit at HEAD"))?;
+            (branch, sha)
+        }
+    };
+    let path = defer_marker(&root, &branch)
+        .ok_or_else(|| invalid("cannot locate AgentSCM config directory"))?;
+    write_head_marker(&path, &head_sha, reason.as_deref())?;
+    let short = head_sha.get(..7).unwrap_or(&head_sha);
+    println!(
+        "Released stop hook for branch {branch} at {short} (owner deferral; no gate evidence recorded). Making a new commit resumes enforcement."
+    );
+    Ok(())
+}
+
+/// Returns the state (`"paused"`, `"finished"`, or `"handover"`) when the branch's Work is
+/// paused or stopped and no active Work remains on that branch across all returned pages.
+fn paused_or_stopped_work_state<'a>(pages: &'a [Value], branch: &str) -> Option<&'a str> {
+    let mut found = false;
+    let mut latest: Option<(i64, i64, &str)> = None;
+    for body in pages {
+        let items = body.get("items")?.as_array()?;
+        for item in items {
+            if item.get("branch").and_then(Value::as_str) != Some(branch) {
+                continue;
+            }
+            found = true;
+            let state = item.get("state").and_then(Value::as_str).unwrap_or("");
+            if state == "active" {
+                return None;
+            }
+            let updated_at = item.get("updated_at").and_then(Value::as_i64).unwrap_or(0);
+            let created_at = item.get("created_at").and_then(Value::as_i64).unwrap_or(0);
+            let key = (updated_at, created_at);
+            if latest.is_none_or(|(u, c, _)| key > (u, c)) {
+                latest = Some((updated_at, created_at, state));
+            }
+        }
+    }
+    if !found {
+        return None;
+    }
+    match latest.map(|(_, _, s)| s) {
+        Some(state @ ("paused" | "finished" | "handover")) => Some(state),
+        _ => None,
+    }
+}
+
+async fn branch_work_stopped_state(hub: &Hub, branch: &str) -> Option<String> {
+    let mut pages = Vec::new();
+    let mut cursor: Option<String> = None;
+    for _ in 0..MAX_WORK_SEARCH_PAGES {
+        let Ok((200, body)) = hub.work_search(branch, cursor.as_deref()).await else {
+            return None;
+        };
+        if body
+            .get("items")
+            .and_then(Value::as_array)
+            .is_some_and(|items| {
+                items.iter().any(|item| {
+                    item.get("branch").and_then(Value::as_str) == Some(branch)
+                        && item.get("state").and_then(Value::as_str) == Some("active")
+                })
+            })
+        {
+            return None;
+        }
+        let complete = body
+            .get("complete")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let next = body
+            .get("next_cursor")
+            .and_then(Value::as_str)
+            .map(str::to_owned);
+        pages.push(body);
+        if complete {
+            return paused_or_stopped_work_state(&pages, branch).map(str::to_owned);
+        }
+        cursor = next;
+        cursor.as_ref()?;
+    }
+    None
 }
 
 /// Names of the lock's adopted skills that have a gate enforced at Stop. A repository skill
@@ -1061,7 +1271,7 @@ async fn decide(
         )
         .await
         .map_err(|e| e.to_string())?;
-    match code {
+    let verdict = match code {
         200 => {
             let view = decode_run(code, body).map_err(|e| e.to_string())?;
             // The branch's run may belong to a skill this checkout does not enforce at Stop.
@@ -1069,13 +1279,15 @@ async fn decide(
                 return Ok(Verdict::Allow);
             }
             let local_head = git(root, &["rev-parse", "HEAD"]);
-            Ok(verdict_for_run(&view, local_head.as_deref(), reviewer))
+            verdict_for_run(&view, local_head.as_deref(), reviewer)
         }
         // No run: a lock the Hub has not adopted yet cannot have one, and must not block.
-        404 if !hub_adopts_any(&hub, skills).await? => Err(format!(
-            "Skill {} is pinned in {LOCK_PATH} here but not adopted on the hub yet: adoption takes effect once the lock is on the default branch (forge connected), or run `agentscm skill report-adoption` when no forge is connected",
-            skills.join(" and ")
-        )),
+        404 if !hub_adopts_any(&hub, skills).await? => {
+            return Err(format!(
+                "Skill {} is pinned in {LOCK_PATH} here but not adopted on the hub yet: adoption takes effect once the lock is on the default branch (forge connected), or run `agentscm skill report-adoption` when no forge is connected",
+                skills.join(" and ")
+            ));
+        }
         // Only a missing run needs the (git-spawning) commit count. Only pr-gate starts a run
         // from the branch gate; a skill that has not started has nothing to block on.
         404 => {
@@ -1085,13 +1297,24 @@ async fn decide(
                     .await
                     .map_err(|e| e.to_string())?;
             if pr_gate && commits_ahead(root, default).is_some_and(|n| n > 0) {
-                return Ok(Verdict::Block(format!(
+                Verdict::Block(format!(
                     "This repository adopted pr-gate and branch {branch} has commits but no run. Start it: agentscm skill evidence --gate branch --kind task_branch --summary \"<what this branch is for>\""
-                )));
+                ))
+            } else {
+                Verdict::Allow
             }
-            Ok(Verdict::Allow)
         }
-        other => Err(format!("the Hub returned status {other}")),
+        other => return Err(format!("the Hub returned status {other}")),
+    };
+    match verdict {
+        Verdict::Allow => Ok(Verdict::Allow),
+        Verdict::Block(reason) => {
+            if let Some(state) = branch_work_stopped_state(&hub, branch).await {
+                eprintln!("agentscm skill stop: branch Work is {state}; not blocking");
+                return Ok(Verdict::Allow);
+            }
+            Ok(Verdict::Block(with_release_hint(&reason)))
+        }
     }
 }
 
@@ -1129,8 +1352,57 @@ pub async fn stop(data_dir: &Path, agent: StopAgent, mut stdin: impl Read) -> Va
     if branch == default {
         return json!({});
     }
+    let local_head = git(&root, &["rev-parse", "HEAD"]);
+    let session_key = input.session_id.as_deref().unwrap_or("");
+    if let Some(head) = local_head.as_deref() {
+        if defer_marker(&root, &branch).is_some_and(|path| marker_matches_head(&path, head)) {
+            return allow("owner deferred stop hook for this HEAD");
+        }
+        if cap_marker(&root, agent, &branch, session_key)
+            .is_some_and(|path| marker_matches_head(&path, head))
+        {
+            return allow(format!(
+                "stop-hook {}-attempt limit already reached for this session on this HEAD",
+                agent_stop::MAX_STOP_ROUNDS
+            ));
+        }
+    }
     let guard = match agent_stop::prepare(data_dir, agent, Some(&root), &branch, &bytes[..]) {
-        Ok(Prepared::Done(output)) => return output,
+        Ok(Prepared::Done(mut output)) => {
+            if output.get("continue") == Some(&json!(false))
+                && output
+                    .get("stopReason")
+                    .and_then(Value::as_str)
+                    .is_some_and(|reason| {
+                        reason.contains(&format!(
+                            "after {} automatic attempts",
+                            agent_stop::MAX_STOP_ROUNDS
+                        ))
+                    })
+            {
+                let persisted = local_head
+                    .as_deref()
+                    .and_then(|head| {
+                        let path = cap_marker(&root, agent, &branch, session_key)?;
+                        Some(write_head_marker(&path, head, Some("8-attempt cap reached")).is_ok())
+                    })
+                    .unwrap_or(false);
+                let head_note = local_head
+                    .as_deref()
+                    .map(|h| format!(" on HEAD {}", h.get(..7).unwrap_or(h)))
+                    .unwrap_or_default();
+                let persistence_note = if persisted {
+                    "This session will not be blocked again on this HEAD."
+                } else {
+                    "Future turns may still block unless you release the hook."
+                };
+                output["stopReason"] = json!(format!(
+                    "AgentSCM skill stop gave up after {} automatic attempts{head_note}. Stopping is allowed without recording evidence. {persistence_note} {RELEASE_HINT}",
+                    agent_stop::MAX_STOP_ROUNDS
+                ));
+            }
+            return output;
+        }
         Ok(Prepared::Run(guard)) => guard,
         Err(e) => return allow(e),
     };
@@ -1160,6 +1432,10 @@ pub async fn stop(data_dir: &Path, agent: StopAgent, mut stdin: impl Read) -> Va
         Err(e) => allow(e),
     }
 }
+
+#[cfg(test)]
+#[path = "skill_cli_test.rs"]
+mod skill_cli_test;
 
 #[cfg(test)]
 mod tests {
