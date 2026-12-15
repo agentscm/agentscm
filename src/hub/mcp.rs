@@ -203,6 +203,174 @@ struct SessionArgs {
     detail: Detail,
 }
 
+pub(super) const CHECKPOINT_PROJECTION_HEADER: &str = "x-agentscm-checkpoint-projection";
+const FOLLOWUP_STATUS_WINDOW_SECS: i64 = 60;
+const MAX_TRACKED_RECEIPT_TOKENS: usize = 1024;
+
+#[derive(Clone, Copy, Debug, Default, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub(super) enum CheckpointProjection {
+    #[default]
+    Full,
+    Receipt,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct CheckpointProjectionMetrics {
+    pub receipt_requests: u64,
+    pub receipt_served: u64,
+    pub receipt_escalated: u64,
+    pub receipt_bytes_total: u64,
+    pub full_bytes_total: u64,
+    pub followup_work_status_reads: u64,
+}
+
+struct CheckpointProjectionState {
+    receipt_requests: std::sync::atomic::AtomicU64,
+    receipt_served: std::sync::atomic::AtomicU64,
+    receipt_escalated: std::sync::atomic::AtomicU64,
+    receipt_bytes_total: std::sync::atomic::AtomicU64,
+    full_bytes_total: std::sync::atomic::AtomicU64,
+    followup_work_status_reads: std::sync::atomic::AtomicU64,
+    recent_receipts: std::sync::Mutex<std::collections::HashMap<(String, String), i64>>,
+}
+
+impl CheckpointProjectionState {
+    fn global() -> &'static Self {
+        static STATE: std::sync::OnceLock<CheckpointProjectionState> = std::sync::OnceLock::new();
+        STATE.get_or_init(|| Self {
+            receipt_requests: std::sync::atomic::AtomicU64::new(0),
+            receipt_served: std::sync::atomic::AtomicU64::new(0),
+            receipt_escalated: std::sync::atomic::AtomicU64::new(0),
+            receipt_bytes_total: std::sync::atomic::AtomicU64::new(0),
+            full_bytes_total: std::sync::atomic::AtomicU64::new(0),
+            followup_work_status_reads: std::sync::atomic::AtomicU64::new(0),
+            recent_receipts: std::sync::Mutex::new(std::collections::HashMap::new()),
+        })
+    }
+}
+
+pub fn checkpoint_projection_metrics() -> CheckpointProjectionMetrics {
+    use std::sync::atomic::Ordering::Relaxed;
+    let s = CheckpointProjectionState::global();
+    CheckpointProjectionMetrics {
+        receipt_requests: s.receipt_requests.load(Relaxed),
+        receipt_served: s.receipt_served.load(Relaxed),
+        receipt_escalated: s.receipt_escalated.load(Relaxed),
+        receipt_bytes_total: s.receipt_bytes_total.load(Relaxed),
+        full_bytes_total: s.full_bytes_total.load(Relaxed),
+        followup_work_status_reads: s.followup_work_status_reads.load(Relaxed),
+    }
+}
+
+pub(super) fn negotiate_checkpoint_projection(
+    explicit: Option<CheckpointProjection>,
+    headers: &HeaderMap,
+) -> CheckpointProjection {
+    if let Some(projection) = explicit {
+        return projection;
+    }
+    if headers
+        .get(CHECKPOINT_PROJECTION_HEADER)
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|v| v.trim().eq_ignore_ascii_case("receipt"))
+    {
+        return CheckpointProjection::Receipt;
+    }
+    CheckpointProjection::Full
+}
+
+pub(super) fn record_work_status_followup(token_id: &str, session: &str, now: i64) {
+    use std::sync::atomic::Ordering::Relaxed;
+    let state = CheckpointProjectionState::global();
+    if let Ok(mut recent) = state.recent_receipts.lock() {
+        let key = (token_id.to_owned(), session.to_owned());
+        let matched = recent.remove(&key).or_else(|| {
+            if session.is_empty() {
+                let first = recent.keys().find(|(t, _)| t == token_id).cloned();
+                first.and_then(|k| recent.remove(&k))
+            } else {
+                None
+            }
+        });
+        if let Some(at) = matched
+            && now.saturating_sub(at) <= FOLLOWUP_STATUS_WINDOW_SECS
+        {
+            state.followup_work_status_reads.fetch_add(1, Relaxed);
+        }
+    }
+}
+
+pub(super) fn project_checkpoint_structured(
+    item: &super::work::WorkCheckpointResult,
+    detail: Detail,
+    projection: CheckpointProjection,
+    wanted_empty: bool,
+    token_id: &str,
+    session: &str,
+    now: i64,
+) -> std::result::Result<(Value, bool, Option<Value>), serde_json::Error> {
+    use std::sync::atomic::Ordering::Relaxed;
+    if projection != CheckpointProjection::Receipt {
+        return Ok((serde_json::to_value(item)?, false, None));
+    }
+    let state = CheckpointProjectionState::global();
+    state.receipt_requests.fetch_add(1, Relaxed);
+    let escalate = detail == Detail::Full
+        || !item.overlaps.is_empty()
+        || !wanted_empty
+        || item.item.claim_status != super::work::ClaimStatus::Active
+        || item.item.blocker.is_some()
+        || matches!(item.item.state, WorkState::Blocked | WorkState::Finished);
+    if escalate {
+        state.receipt_escalated.fetch_add(1, Relaxed);
+        return Ok((serde_json::to_value(item)?, true, None));
+    }
+    let receipt_value = json!({
+        "projection": "receipt",
+        "work_id": item.item.id,
+        "state": item.item.state,
+        "generation": item.item.generation,
+        "updated_seq": item.item.updated_seq,
+        "blocker": item.item.blocker,
+        "next_action": item.item.next_action,
+        "claim_status": item.item.claim_status,
+        "receipt": item.receipt,
+        "overlaps": item.overlaps,
+    });
+    let receipt_bytes = serde_json::to_vec(&receipt_value)
+        .map(|b| b.len() as u64)
+        .unwrap_or(0);
+    let full_bytes = serde_json::to_vec(item)
+        .map(|b| b.len() as u64)
+        .unwrap_or(0);
+    state.receipt_served.fetch_add(1, Relaxed);
+    state.receipt_bytes_total.fetch_add(receipt_bytes, Relaxed);
+    state.full_bytes_total.fetch_add(full_bytes, Relaxed);
+    if let Ok(mut recent) = state.recent_receipts.lock() {
+        if recent.len() >= MAX_TRACKED_RECEIPT_TOKENS {
+            recent.retain(|_, ts| now.saturating_sub(*ts) <= FOLLOWUP_STATUS_WINDOW_SECS);
+            if recent.len() >= MAX_TRACKED_RECEIPT_TOKENS
+                && let Some(oldest) = recent
+                    .iter()
+                    .min_by_key(|(_, ts)| **ts)
+                    .map(|(k, _)| k.clone())
+            {
+                recent.remove(&oldest);
+            }
+        }
+        recent.insert((token_id.to_owned(), session.to_owned()), now);
+    }
+    let metrics = checkpoint_projection_metrics();
+    let meta = json!({
+        "receipt_bytes": receipt_bytes,
+        "full_bytes": full_bytes,
+        "receipt_requests": metrics.receipt_requests,
+        "followup_work_status_reads": metrics.followup_work_status_reads,
+    });
+    Ok((receipt_value, false, Some(meta)))
+}
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct WorkCheckpointArgs {
@@ -235,6 +403,8 @@ pub(super) struct WorkCheckpointArgs {
     turn_summary: Option<String>,
     #[serde(default)]
     detail: Detail,
+    #[serde(default)]
+    projection: Option<CheckpointProjection>,
 }
 
 #[derive(Deserialize)]
@@ -1330,7 +1500,8 @@ fn tool_list(read_only: bool, tool_set: ToolSet) -> Value {
              "related_work": {"type": "array", "items": {"type": "string"}},
              "usage": inline_usage_schema.clone(),
              "turn_summary": turn_summary_schema.clone(),
-             "detail": detail("compact (default) returns concise text alongside structuredContent; full echoes the full JSON in text as well.")
+             "detail": detail("compact (default) returns concise text alongside structuredContent; full echoes the full JSON in text as well."),
+             "projection": {"type": "string", "enum": ["full", "receipt"], "default": "full", "description": "Optional structuredContent projection: full (default) returns the full WorkCheckpointResult; receipt returns a receipt-only projection and automatically escalates to full on detail=full, errors, overlaps, blockers, finished state, non-active claim status, or wanted paths."}
          }), &["session", "kind", "summary"])});
     let participant_ref = json!({"type": "object", "additionalProperties": false,
          "properties": {"token": {"type": "string"}, "session": {"type": "string"}},
@@ -3241,6 +3412,11 @@ async fn call_inner(
         if let Err(error) = try_args::<EmptyArgs>(arguments) {
             return Ok(invalid_args(name, &error));
         }
+        let status_session = headers
+            .get(super::cooperation::SESSION_HEADER)
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("")
+            .to_owned();
         let store = state.store.clone();
         let setup = state.onboarding.clone();
         let scope = principal.clone();
@@ -3251,6 +3427,7 @@ async fn call_inner(
             .await
             {
                 Ok(status) => {
+                    record_work_status_followup(&principal.token_id, &status_session, unix_now());
                     let status = shown(status, &principal.owner.id);
                     json!({"isError":false,"structuredContent":status,"content":[{"type":"text","text":super::work_http::actionable_status::render_compact_text(&status)}]})
                 }
@@ -3776,10 +3953,11 @@ async fn call_inner(
         });
     }
     if name == "agentscm_work_checkpoint" {
-        let args = match try_args::<WorkCheckpointArgs>(arguments) {
+        let mut args = match try_args::<WorkCheckpointArgs>(arguments) {
             Ok(value) => value,
             Err(error) => return Ok(invalid_args(name, &error)),
         };
+        let projection = negotiate_checkpoint_projection(args.projection.take(), headers);
         return Ok(work_checkpoint(
             state,
             principal,
@@ -3787,6 +3965,7 @@ async fn call_inner(
             checkout_id,
             completion_reporting,
             incarnation,
+            projection,
         )
         .await);
     }
@@ -4333,9 +4512,11 @@ async fn work_checkpoint(
     checkout_id: Option<String>,
     completion_reporting: bool,
     incarnation: Option<String>,
+    projection: CheckpointProjection,
 ) -> Value {
     let usage = args.usage.take();
     let turn_summary = args.turn_summary.take();
+    let session = args.session.clone();
     let hub = state.clone();
     let store = state.store.clone();
     let principal_owned = principal.clone();
@@ -4423,16 +4604,32 @@ async fn work_checkpoint(
     {
         Ok((item, wanted, detail)) => {
             let item = shown(item, &principal.owner.id);
-            let mut value = match detail {
-                Detail::Full => structured(&item),
-                Detail::Compact => match serde_json::to_value(&item) {
-                    Ok(structured_value) => json!({
+            let mut value = match project_checkpoint_structured(
+                &item,
+                detail,
+                projection,
+                wanted.is_empty(),
+                &principal.token_id,
+                &session,
+                unix_now(),
+            ) {
+                Ok((structured_value, _, _)) if detail == Detail::Full => json!({
+                    "content": [{"type": "text", "text": structured_value.to_string()}],
+                    "structuredContent": structured_value,
+                    "isError": false
+                }),
+                Ok((structured_value, _, meta)) => {
+                    let mut reply = json!({
                         "content": [{"type": "text", "text": compact_checkpoint_text(&item)}],
                         "structuredContent": structured_value,
                         "isError": false
-                    }),
-                    Err(_) => refused("unavailable"),
-                },
+                    });
+                    if let Some(meta) = meta {
+                        reply["_meta"]["agentscm"]["checkpoint_projection"] = meta;
+                    }
+                    reply
+                }
+                Err(_) => refused("unavailable"),
             };
             append_overlap_notice(&mut value, "scope update", &item.overlaps);
             if !wanted.is_empty()

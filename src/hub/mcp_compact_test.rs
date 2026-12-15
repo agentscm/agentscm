@@ -4,7 +4,9 @@ use tempfile::TempDir;
 use super::advice;
 use super::compact::Detail;
 use super::mcp::{
-    NARRATIVE_GUIDANCE, WorkCheckpointArgs, compact_checkpoint_text, resolve_checkpoint, try_args,
+    CHECKPOINT_PROJECTION_HEADER, CheckpointProjection, NARRATIVE_GUIDANCE, WorkCheckpointArgs,
+    checkpoint_projection_metrics, compact_checkpoint_text, negotiate_checkpoint_projection,
+    project_checkpoint_structured, record_work_status_followup, resolve_checkpoint, try_args,
 };
 use super::store::{self, ForgeIdentity, Store, mint_agent_token, unix_now};
 use super::work::{WorkStart, WorkState};
@@ -264,4 +266,410 @@ fn narrative_guidance_is_compact_and_preserves_required_phrases() {
             "missing required phrase: {phrase}"
         );
     }
+}
+
+#[test]
+fn checkpoint_projection_negotiation_defaults_full_and_honors_header_and_arg() {
+    let empty = axum::http::HeaderMap::new();
+    assert_eq!(
+        negotiate_checkpoint_projection(None, &empty),
+        CheckpointProjection::Full
+    );
+    assert_eq!(
+        negotiate_checkpoint_projection(Some(CheckpointProjection::Receipt), &empty),
+        CheckpointProjection::Receipt
+    );
+
+    let mut receipt_headers = axum::http::HeaderMap::new();
+    receipt_headers.insert(
+        CHECKPOINT_PROJECTION_HEADER,
+        axum::http::HeaderValue::from_static("receipt"),
+    );
+    assert_eq!(
+        negotiate_checkpoint_projection(None, &receipt_headers),
+        CheckpointProjection::Receipt
+    );
+    // Explicit argument overrides header.
+    assert_eq!(
+        negotiate_checkpoint_projection(Some(CheckpointProjection::Full), &receipt_headers),
+        CheckpointProjection::Full
+    );
+}
+
+#[test]
+fn checkpoint_receipt_projection_trims_clean_work_escalates_on_notices_and_instruments_followups() {
+    let (_dir, store, token) = test_store();
+    let now = unix_now();
+    let scope = [
+        "src/a.rs", "src/b.rs", "src/c.rs", "src/d.rs", "src/e.rs", "src/f.rs",
+    ];
+    let started = store
+        .work_start(
+            &token,
+            &work_start("proj-1", "Projection test work", "sess-proj", &scope),
+            now,
+        )
+        .unwrap();
+
+    let raw = json!({
+        "session": "sess-proj",
+        "kind": "progress",
+        "summary": "Halfway done with projection",
+        "next_action": "Finish unit tests",
+        "projection": "receipt"
+    });
+    let args: WorkCheckpointArgs = try_args(Some(&raw)).unwrap();
+    let (cp, detail) = resolve_checkpoint(&*store, &token, args, None, now).unwrap();
+    let result = store.work_checkpoint(&token, &cp, now).unwrap();
+
+    let before = checkpoint_projection_metrics();
+
+    // Default (Full) returns the full WorkCheckpointResult contract.
+    let (full_val, escalated, full_meta) = project_checkpoint_structured(
+        &result,
+        detail,
+        CheckpointProjection::Full,
+        true,
+        "tok-proj-full",
+        "sess-proj",
+        now,
+    )
+    .unwrap();
+    assert!(!escalated);
+    assert!(full_meta.is_none());
+    assert!(full_val.get("item").is_some());
+    assert!(full_val.get("projection").is_none());
+
+    // Receipt projection trims WorkItem while preserving fences, receipt, blocker, next_action, claim_status, overlaps.
+    let (receipt_val, escalated, receipt_meta) = project_checkpoint_structured(
+        &result,
+        detail,
+        CheckpointProjection::Receipt,
+        true,
+        "tok-proj-receipt",
+        "sess-a",
+        now,
+    )
+    .unwrap();
+    assert!(!escalated);
+    assert!(receipt_meta.is_some());
+    assert_eq!(receipt_val["projection"], "receipt");
+    assert_eq!(receipt_val["work_id"], started.item.id);
+    assert_eq!(receipt_val["state"], "active");
+    assert_eq!(receipt_val["generation"], result.item.generation);
+    assert_eq!(receipt_val["updated_seq"], result.item.updated_seq);
+    assert_eq!(receipt_val["next_action"], "Finish unit tests");
+    assert_eq!(receipt_val["claim_status"], "active");
+    assert_eq!(
+        receipt_val["receipt"]["operation_id"],
+        result.receipt.operation_id
+    );
+    assert!(receipt_val.get("overlaps").is_some());
+    assert!(receipt_val.get("item").is_none());
+    let full_bytes = serde_json::to_vec(&full_val).unwrap().len();
+    let receipt_bytes = serde_json::to_vec(&receipt_val).unwrap().len();
+    assert!(
+        receipt_bytes < full_bytes,
+        "expected receipt ({receipt_bytes}B) < full ({full_bytes}B)"
+    );
+
+    // Escalates to full on wanted finished paths, detail=Full, overlaps, blocker, finish, stale/unknown claim.
+    let (wanted_val, wanted_escalated, _) = project_checkpoint_structured(
+        &result,
+        detail,
+        CheckpointProjection::Receipt,
+        false,
+        "tok-proj-wanted",
+        "sess-proj",
+        now,
+    )
+    .unwrap();
+    assert!(wanted_escalated);
+    assert!(wanted_val.get("item").is_some());
+
+    let (full_detail_val, full_detail_escalated, _) = project_checkpoint_structured(
+        &result,
+        Detail::Full,
+        CheckpointProjection::Receipt,
+        true,
+        "tok-proj-detail",
+        "sess-proj",
+        now,
+    )
+    .unwrap();
+    assert!(full_detail_escalated);
+    assert!(full_detail_val.get("item").is_some());
+
+    let mut overlapped = result.clone();
+    overlapped.overlaps.push(super::work::WorkScopeOverlap {
+        item: result.item.clone(),
+        your_scope: vec!["src/a.rs".into()],
+        their_scope: vec!["src/a.rs".into()],
+        reasons: Vec::new(),
+    });
+    let (overlap_val, overlap_escalated, _) = project_checkpoint_structured(
+        &overlapped,
+        detail,
+        CheckpointProjection::Receipt,
+        true,
+        "tok-proj-overlap",
+        "sess-proj",
+        now,
+    )
+    .unwrap();
+    assert!(overlap_escalated);
+    assert!(overlap_val.get("item").is_some());
+
+    let blocked_raw = json!({
+        "session": "sess-proj",
+        "kind": "blocker",
+        "summary": "Waiting on review",
+        "projection": "receipt"
+    });
+    let blocked_args: WorkCheckpointArgs = try_args(Some(&blocked_raw)).unwrap();
+    let (blocked_cp, blocked_detail) =
+        resolve_checkpoint(&*store, &token, blocked_args, None, now + 1).unwrap();
+    let blocked = store.work_checkpoint(&token, &blocked_cp, now + 1).unwrap();
+    let (blocked_val, blocked_escalated, _) = project_checkpoint_structured(
+        &blocked,
+        blocked_detail,
+        CheckpointProjection::Receipt,
+        true,
+        "tok-proj-blocked",
+        "sess-proj",
+        now + 1,
+    )
+    .unwrap();
+    assert!(blocked_escalated);
+    assert!(blocked_val.get("item").is_some());
+
+    let finish_raw = json!({
+        "session": "sess-proj",
+        "kind": "finish",
+        "summary": "Completed work",
+        "projection": "receipt"
+    });
+    let finish_args: WorkCheckpointArgs = try_args(Some(&finish_raw)).unwrap();
+    let (finish_cp, finish_detail) =
+        resolve_checkpoint(&*store, &token, finish_args, None, now + 2).unwrap();
+    let finished = store.work_checkpoint(&token, &finish_cp, now + 2).unwrap();
+    let (finish_val, finish_escalated, _) = project_checkpoint_structured(
+        &finished,
+        finish_detail,
+        CheckpointProjection::Receipt,
+        true,
+        "tok-proj-finish",
+        "sess-proj",
+        now + 2,
+    )
+    .unwrap();
+    assert!(finish_escalated);
+    assert!(finish_val.get("item").is_some());
+
+    for claim in [
+        super::work::ClaimStatus::Stale,
+        super::work::ClaimStatus::Unknown,
+    ] {
+        let mut non_active = result.clone();
+        non_active.item.claim_status = claim;
+        let (val, escalated, _) = project_checkpoint_structured(
+            &non_active,
+            detail,
+            CheckpointProjection::Receipt,
+            true,
+            "tok-proj-claim",
+            "sess-proj",
+            now,
+        )
+        .unwrap();
+        assert!(escalated);
+        assert!(val.get("item").is_some());
+    }
+
+    // Different session sharing the same token does NOT consume sess-a's follow-up slot.
+    record_work_status_followup("tok-proj-receipt", "sess-b", now + 5);
+    let mid = checkpoint_projection_metrics();
+    assert_eq!(
+        mid.followup_work_status_reads,
+        before.followup_work_status_reads
+    );
+
+    // Matching session within 60s increments followup_work_status_reads once.
+    record_work_status_followup("tok-proj-receipt", "sess-a", now + 10);
+    record_work_status_followup("tok-proj-receipt", "sess-a", now + 20);
+
+    let after = checkpoint_projection_metrics();
+    assert!(after.receipt_requests >= before.receipt_requests + 8);
+    assert!(after.receipt_served > before.receipt_served);
+    assert!(after.receipt_escalated >= before.receipt_escalated + 7);
+    assert!(after.receipt_bytes_total >= before.receipt_bytes_total + receipt_bytes as u64);
+    assert!(after.full_bytes_total >= before.full_bytes_total + full_bytes as u64);
+    assert!(after.followup_work_status_reads > before.followup_work_status_reads);
+}
+
+#[tokio::test]
+async fn mcp_http_negotiates_receipt_projection_overrides_escalates_and_tracks_followup() {
+    let dir = TempDir::new().unwrap();
+    let url = format!("sqlite://{}", dir.path().join("hub.sqlite").display());
+    let store = store::open(&url).unwrap();
+    let owner = store
+        .upsert_user(
+            &ForgeIdentity {
+                provider: "github".into(),
+                host: "github.com".into(),
+                user_id: 99,
+            },
+            "alice",
+        )
+        .unwrap();
+    let (_token_id, secret) =
+        mint_agent_token(&*store, &owner.id, "agent-mcp", REPO, 3600).unwrap();
+    let state = super::HubState::new(
+        store,
+        std::sync::Arc::new(
+            crate::backend::LocalBackend::open(dir.path().join("objects")).unwrap(),
+        ),
+    );
+    let app = super::mcp::routes().with_state(state);
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+    let base = format!("http://{addr}/mcp");
+    let client = reqwest::Client::new();
+
+    let call_mcp = |body: serde_json::Value, receipt_header: bool, session_hdr: Option<&str>| {
+        let mut req = client
+            .post(&base)
+            .bearer_auth(secret.expose())
+            .header("content-type", "application/json")
+            .header("accept", "application/json")
+            .body(body.to_string());
+        if receipt_header {
+            req = req.header(CHECKPOINT_PROJECTION_HEADER, "receipt");
+        }
+        if let Some(s) = session_hdr {
+            req = req.header(super::cooperation::SESSION_HEADER, s);
+        }
+        async move {
+            let text = req
+                .send()
+                .await
+                .unwrap()
+                .error_for_status()
+                .unwrap()
+                .text()
+                .await
+                .unwrap();
+            serde_json::from_str::<serde_json::Value>(&text).unwrap()
+        }
+    };
+
+    // tools/list advertises projection on agentscm_work_checkpoint.
+    let list = call_mcp(
+        json!({"jsonrpc":"2.0","id":1,"method":"tools/list","params":{}}),
+        false,
+        None,
+    )
+    .await;
+    let cp_tool = list["result"]["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|t| t["name"] == "agentscm_work_checkpoint")
+        .unwrap();
+    assert_eq!(
+        cp_tool["inputSchema"]["properties"]["projection"]["enum"],
+        json!(["full", "receipt"])
+    );
+
+    // Start Work.
+    let started = call_mcp(
+        json!({
+            "jsonrpc":"2.0","id":2,"method":"tools/call",
+            "params":{"name":"agentscm_start","arguments":{
+                "session":"sess-http-1","task":"HTTP projection test","paths":["src/a.rs","src/b.rs"]
+            }}
+        }),
+        false,
+        None,
+    )
+    .await;
+    assert_eq!(started["result"]["isError"], false);
+
+    // Header-negotiated receipt projection trims structuredContent and emits _meta metrics.
+    let receipt_reply = call_mcp(
+        json!({
+            "jsonrpc":"2.0","id":3,"method":"tools/call",
+            "params":{"name":"agentscm_work_checkpoint","arguments":{
+                "session":"sess-http-1","kind":"progress","summary":"Checkpoint 1"
+            }}
+        }),
+        true,
+        None,
+    )
+    .await;
+    let sc = &receipt_reply["result"]["structuredContent"];
+    assert_eq!(sc["projection"], "receipt");
+    assert!(sc.get("item").is_none());
+    assert!(sc["receipt"]["operation_id"].is_string());
+    assert!(
+        receipt_reply["result"]["_meta"]["agentscm"]["checkpoint_projection"]["receipt_bytes"]
+            .as_u64()
+            .unwrap()
+            > 0
+    );
+
+    // Explicit projection: "full" overrides the receipt header.
+    let full_reply = call_mcp(
+        json!({
+            "jsonrpc":"2.0","id":4,"method":"tools/call",
+            "params":{"name":"agentscm_work_checkpoint","arguments":{
+                "session":"sess-http-1","kind":"progress","summary":"Checkpoint 2","projection":"full"
+            }}
+        }),
+        true,
+        None,
+    )
+    .await;
+    assert!(
+        full_reply["result"]["structuredContent"]
+            .get("item")
+            .is_some()
+    );
+
+    // Follow-up agentscm_work_status with matching session increments followup_work_status_reads.
+    let before_followups = checkpoint_projection_metrics().followup_work_status_reads;
+    let status_reply = call_mcp(
+        json!({
+            "jsonrpc":"2.0","id":5,"method":"tools/call",
+            "params":{"name":"agentscm_work_status","arguments":{}}
+        }),
+        false,
+        None,
+    )
+    .await;
+    assert_eq!(status_reply["result"]["isError"], false);
+    assert!(checkpoint_projection_metrics().followup_work_status_reads > before_followups);
+
+    // kind: "finish" escalates to full WorkCheckpointResult even with receipt header.
+    let finish_reply = call_mcp(
+        json!({
+            "jsonrpc":"2.0","id":6,"method":"tools/call",
+            "params":{"name":"agentscm_work_checkpoint","arguments":{
+                "session":"sess-http-1","kind":"finish","summary":"Done"
+            }}
+        }),
+        true,
+        None,
+    )
+    .await;
+    assert!(
+        finish_reply["result"]["structuredContent"]
+            .get("item")
+            .is_some()
+    );
+
+    server.abort();
 }
