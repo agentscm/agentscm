@@ -26,6 +26,10 @@ const LIMIT: Duration = Duration::from_millis(2500);
 /// Session start hooks are given 5 seconds, which leaves room to connect a checkout first
 /// while still failing open inside the host kill limit.
 const SESSION_START_LIMIT: Duration = Duration::from_millis(3500);
+/// The watchdog's hard deadlines, from arming: past these the hook answers "coordination
+/// unknown" itself, whatever the main thread or the runtime is blocked on.
+const WATCHDOG_LIMIT: Duration = Duration::from_millis(2800);
+const WATCHDOG_SESSION_START_LIMIT: Duration = Duration::from_millis(4500);
 /// How long a session start waits for auto-connect before going on without it.
 const AUTO_CONNECT_WAIT: Duration = Duration::from_millis(2500);
 /// A failed auto-connect or renewal is not retried for this long.
@@ -161,8 +165,165 @@ pub fn missing_arguments_reply() -> Option<Value> {
         .flatten()
 }
 
+/// A thread that answers for a hook whose main thread is stuck. `hook` and `coordinate` run on
+/// the main thread, so sync file work there ignores `tokio::time::timeout`; this thread does not.
+struct Watchdog {
+    agent: String,
+    armed_at: Instant,
+    limits: (Duration, Duration),
+    state: std::sync::Mutex<WatchState>,
+    /// Whoever sets this writes the one reply line; the other never writes.
+    replied: std::sync::atomic::AtomicBool,
+}
+
+struct WatchState {
+    deadline: Instant,
+    armed: bool,
+    payload: Value,
+}
+
+static WATCHDOG: std::sync::OnceLock<std::sync::Arc<Watchdog>> = std::sync::OnceLock::new();
+
+impl Watchdog {
+    /// `reply` gets the fail-open reply when the deadline passes; production prints it and exits.
+    fn spawn(
+        agent: &str,
+        limits: (Duration, Duration),
+        reply: impl Fn(Value) + Clone + Send + 'static,
+    ) -> std::sync::Arc<Self> {
+        let armed_at = Instant::now();
+        let dog = std::sync::Arc::new(Self {
+            agent: agent.to_owned(),
+            armed_at,
+            limits,
+            state: std::sync::Mutex::new(WatchState {
+                deadline: armed_at + limits.0,
+                armed: true,
+                payload: Value::Null,
+            }),
+            replied: std::sync::atomic::AtomicBool::new(false),
+        });
+        let watcher = dog.clone();
+        let on_expiry = reply.clone();
+        let spawned = std::thread::Builder::new()
+            .name("agentscm-hook-watchdog".into())
+            .spawn(move || {
+                loop {
+                    // The expiry check and the claim share the lock `disarm` takes, so a hold
+                    // never begins after the watchdog has decided to answer.
+                    let payload = {
+                        let state = watcher.state.lock().unwrap_or_else(|e| e.into_inner());
+                        if !state.armed {
+                            return;
+                        }
+                        let left = state.deadline.saturating_duration_since(Instant::now());
+                        if left.is_zero() {
+                            if !watcher.claim() {
+                                return;
+                            }
+                            Some(state.payload.clone())
+                        } else {
+                            drop(state);
+                            std::thread::sleep(left.min(Duration::from_millis(20)));
+                            None
+                        }
+                    };
+                    if let Some(payload) = payload {
+                        on_expiry(watchdog_reply(&watcher.agent, &payload));
+                        return;
+                    }
+                }
+            });
+        if let Err(error) = spawned {
+            // No thread to enforce the deadline: answer now. A fail-open reply cannot block the
+            // host, and a stuck hook without a watchdog could. Stdin is unread, so the reply
+            // cannot be event-specific.
+            eprintln!("AgentSCM: hook watchdog unavailable ({error}); answering fail-open now");
+            if dog.claim() {
+                reply(watchdog_reply(agent, &Value::Null));
+            }
+        }
+        dog
+    }
+
+    /// True once for the caller that may write the reply.
+    fn claim(&self) -> bool {
+        use std::sync::atomic::Ordering::SeqCst;
+        self.replied
+            .compare_exchange(false, true, SeqCst, SeqCst)
+            .is_ok()
+    }
+
+    /// The payload is parsed: a session start gets the longer deadline.
+    fn observe(&self, payload: &Value) {
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if is_session_start(&self.agent, payload) {
+            state.deadline = self.armed_at + self.limits.1;
+        }
+        state.payload = payload.clone();
+    }
+
+    /// The hook may now hold legitimately long (a permission answer); the watchdog never fires.
+    /// False when it already claimed the reply: the caller must not hold, the process is exiting.
+    fn disarm(&self) -> bool {
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if self.replied.load(std::sync::atomic::Ordering::SeqCst) {
+            return false;
+        }
+        state.armed = false;
+        true
+    }
+
+    fn armed(&self) -> bool {
+        self.state.lock().unwrap_or_else(|e| e.into_inner()).armed
+    }
+}
+
+/// Reads no file, so it cannot block. `payload` is the normalized one, so the event resolves as
+/// it does on the normal path.
+fn watchdog_reply(agent: &str, payload: &Value) -> Value {
+    let reply = context_reply(
+        agent,
+        payload,
+        "AgentSCM: coordination unknown (the hook ran out of time); this action was not checked.",
+    );
+    let decided = table(agent).is_some_and(|table| {
+        table.refusal == Refusal::DecisionRequired
+            && table_event(table, payload) == Some(Event::PreTool)
+    });
+    if decided { with_decision(reply) } else { reply }
+}
+
+fn watchdog_observe(payload: &Value) {
+    if let Some(dog) = WATCHDOG.get() {
+        dog.observe(payload);
+    }
+}
+
+/// Whether this process is a hook still inside its deadline, so a route check may be shared.
+fn watchdog_armed() -> bool {
+    WATCHDOG.get().is_some_and(|dog| dog.armed())
+}
+
+/// False when the watchdog is already answering: park instead of holding.
+fn watchdog_disarm() -> bool {
+    WATCHDOG.get().is_none_or(|dog| dog.disarm())
+}
+
+/// Starts the deadline clock; `main` calls it before building the runtime. Later calls do nothing.
+pub fn arm_watchdog(args: &[String]) {
+    WATCHDOG.get_or_init(|| {
+        Watchdog::spawn(
+            &parse_args(args).0,
+            (WATCHDOG_LIMIT, WATCHDOG_SESSION_START_LIMIT),
+            |reply| print_and_exit(&reply),
+        )
+    });
+}
+
 /// Never returns: prints the agent's reply and exits 0.
 pub async fn run_unparsed(args: Vec<String>) -> ! {
+    arm_watchdog(&args);
     let (agent, flag_url, repo) = parse_args(&args);
     let client_connection = args.iter().any(|arg| arg == "--client-connection");
     let destination_args = args.iter().any(|arg| {
@@ -183,6 +344,16 @@ pub async fn run_unparsed(args: Vec<String>) -> ! {
         hook_event_hint(&args),
     )
     .await;
+    // The watchdog is writing its reply and exiting; never print a second line.
+    if WATCHDOG.get().is_some_and(|dog| !dog.claim()) {
+        loop {
+            std::thread::park();
+        }
+    }
+    print_and_exit(&reply)
+}
+
+fn print_and_exit(reply: &Value) -> ! {
     let mut out = std::io::stdout();
     // Ignore write errors (a closed pipe must not panic or change the exit code).
     let _ = writeln!(out, "{reply}");
@@ -285,6 +456,7 @@ async fn hook(
     if let Some(table) = table {
         prepare_table_payload(table, &mut payload);
     }
+    watchdog_observe(&payload);
     // Known secret values load from the agent's checkout, not wherever the host started the hook.
     agentscm::known_secrets::set_root(&cwd_of(&payload));
     let decided = table.is_some_and(|table| {
@@ -624,6 +796,12 @@ async fn answer(
     // The prompt is on screen and stays usable: offer it to the Hub and wait for the person's
     // decision there. Any failure returns `reply`, which carries no decision.
     if permission::applies(agent, client_connection, &payload) {
+        if !watchdog_disarm() {
+            // The watchdog is writing its reply and exiting; never hold or print a second line.
+            loop {
+                std::thread::park();
+            }
+        }
         return permission::await_answer(agent, &payload, started, reply, hold_limit).await;
     }
     reply
@@ -650,7 +828,7 @@ async fn capture(
         let connections = client_config::load().ok()?;
         let (connection, checkout, _) =
             select_client_checkout(&agent, &payload, &connections).ok()?;
-        if !client_config::is_current_in(&connection, &checkout) {
+        if !is_current_in_once(&connection, &checkout) {
             return None;
         }
         let mut context = None;
@@ -966,7 +1144,8 @@ async fn coordinate(
         config_dir().ok().as_deref(),
         agent,
         session_of(&payload),
-    );
+    )
+    .since(started);
     let mut call = tokio::spawn(call_hub(
         agent.to_owned(),
         flag_url,
@@ -1384,12 +1563,12 @@ async fn call_hub(
     let mut checkout_dir: Option<PathBuf> = None;
     let (url, token, repo, root, endpoint_agent, outbound, client_connection, report_completion) =
         if plugin_route {
-            let mut routed = match route_client(&agent, &payload) {
+            let mut routed = match route_client_blocking(&agent, &payload).await {
                 Err(reason) if matches!(reason.as_str(), NO_CONNECTION | NO_EDIT_CONNECTION) => {
                     match auto_connect(&agent, &payload, deadline).await {
                         Some(Ok(repo)) => {
                             note = Some(format!("AgentSCM: coordinating on {repo}."));
-                            route_client(&agent, &payload)
+                            route_client_blocking(&agent, &payload).await
                         }
                         Some(Err(refusal)) => Err(refusal),
                         None => Err(reason),
@@ -1469,7 +1648,12 @@ async fn call_hub(
             if !routed.edits.is_empty() {
                 checkout_dir = Some(routed.checkout.clone());
             }
-            let conflicted = unmerged(&routed.checkout, &routed.edits, deadline);
+            let conflicted = {
+                let (checkout, edits) = (routed.checkout.clone(), routed.edits.clone());
+                tokio::task::spawn_blocking(move || unmerged(&checkout, &edits, deadline))
+                    .await
+                    .unwrap_or_default()
+            };
             if !conflicted.is_empty() {
                 routed.edits.retain(|edit| !conflicted.contains(&edit.path));
                 routed.payload = sanitized_client(&agent, &payload, &routed.edits)?;
@@ -2675,13 +2859,64 @@ fn match_session<'a>(
     unique_connection(connections, cwd.into_iter().chain(workspace_roots))
 }
 
+type RouteKey = (PathBuf, String, String, PathBuf);
+type RouteMemo = std::sync::Mutex<
+    std::collections::HashMap<RouteKey, std::sync::Arc<std::sync::Mutex<Option<Instant>>>>,
+>;
+
+/// Whether `check` holds for `key`, asked once per hook process when it holds. Each key has its
+/// own lock, so coordination and change capture share one origin lookup (a Git spawn) instead of
+/// each paying for it; the later caller waits only as long as the first lookup, which is already
+/// bounded by `ORIGIN_WAIT`. A failure is not stored: the next caller asks again, and so does a
+/// caller after the hook deadline, so a long permission hold never reuses a stale answer.
+fn current_memo(memo: &RouteMemo, key: RouteKey, check: impl FnOnce() -> bool) -> bool {
+    let slot = memo
+        .lock()
+        .map(|mut memo| std::sync::Arc::clone(memo.entry(key).or_default()))
+        .unwrap_or_default();
+    let mut verified = slot.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    if verified.is_none_or(|at| at.elapsed() >= WATCHDOG_SESSION_START_LIMIT) {
+        *verified = check().then(Instant::now);
+    }
+    verified.is_some()
+}
+
+fn is_current_in_once(connection: &Connection, checkout: &Path) -> bool {
+    // Permission registration and token renewal run after the watchdog is disarmed, and a
+    // process without a watchdog is not a hook: both verify the checkout afresh.
+    if !watchdog_armed() {
+        return client_config::is_current_in(connection, checkout);
+    }
+    static MEMO: std::sync::LazyLock<RouteMemo> = std::sync::LazyLock::new(Default::default);
+    let key = (
+        connection.root.clone(),
+        connection.origin_host.clone(),
+        connection.repo.clone(),
+        checkout.to_path_buf(),
+    );
+    current_memo(&MEMO, key, || {
+        client_config::is_current_in(connection, checkout)
+    })
+}
+
 fn route_client(agent: &str, payload: &Value) -> Result<RoutedClient, String> {
     let connections = client_config::load().map_err(|_| "client connections unavailable")?;
     let routed = route_client_with(agent, payload, &connections)?;
-    if !client_config::is_current_in(&routed.connection, &routed.checkout) {
+    if !is_current_in_once(&routed.connection, &routed.checkout) {
         return Err("client connection no longer matches this checkout".into());
     }
     Ok(routed)
+}
+
+/// [`route_client`] off the async workers, which it would hold across its Git calls.
+async fn route_client_blocking(
+    agent: &str,
+    payload: &std::sync::Arc<Value>,
+) -> Result<RoutedClient, String> {
+    let (agent, payload) = (agent.to_owned(), std::sync::Arc::clone(payload));
+    tokio::task::spawn_blocking(move || route_client(&agent, &payload))
+        .await
+        .map_err(|_| "client routing failed")?
 }
 
 /// The endpoint and body for a hook sent to a Hub address (`--hub-url`): a generic client takes
@@ -7827,6 +8062,11 @@ mod tests {
     fn the_hook_deadline_leaves_time_to_reply_before_the_host_stops_it() {
         let shortest_host_timeout = Duration::from_secs(3);
         assert!(LIMIT + Duration::from_millis(500) <= shortest_host_timeout);
+        assert!(LIMIT < WATCHDOG_LIMIT);
+        assert!(WATCHDOG_LIMIT + Duration::from_millis(200) <= shortest_host_timeout);
+        assert!(
+            WATCHDOG_SESSION_START_LIMIT + Duration::from_millis(400) <= Duration::from_secs(5)
+        );
         assert!(CAPTURE_BUDGET + Duration::from_millis(500) <= shortest_host_timeout);
     }
 
@@ -7894,6 +8134,10 @@ mod tests {
         assert_eq!(read_git_branch(&wt).as_deref(), Some("fix/worktree"));
     }
 }
+
+#[cfg(test)]
+#[path = "hook_cli_deadline_test.rs"]
+mod deadline_test;
 
 #[cfg(test)]
 #[path = "hook_cli_silent_test.rs"]

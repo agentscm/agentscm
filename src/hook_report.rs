@@ -9,7 +9,7 @@
 //! outlives the hook), so the report is kept as sent and sent again unchanged, with the same id,
 //! until a call is answered; the Hub counts each id once.
 use std::path::{Path, PathBuf};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use agentscm::hub::hook_overhead::ClientReport;
 use sha2::{Digest, Sha256};
@@ -36,7 +36,13 @@ pub enum Sent {
 pub struct Pending {
     dir: Option<PathBuf>,
     report: ClientReport,
+    /// Hook start and the time from it to the Hub call, kept in the on-disk record only: the
+    /// header's `ClientReport` rejects unknown fields, so these never travel to the Hub.
+    start: Option<(Instant, Duration)>,
 }
+
+/// Keys added to a record on disk beside the `ClientReport` fields; `take` removes them.
+const LOCAL_KEYS: [&str; 2] = ["pre_hub_ms", "total_ms"];
 
 /// A name no other call uses: this process, the time, and a per-process counter.
 fn unique(suffix: &str) -> String {
@@ -60,7 +66,13 @@ fn take(path: &Path) -> Option<ClientReport> {
     std::fs::rename(path, &taken).ok()?;
     let report = std::fs::read(&taken)
         .ok()
-        .and_then(|bytes| serde_json::from_slice(&bytes).ok());
+        .and_then(|bytes| serde_json::from_slice::<serde_json::Value>(&bytes).ok())
+        .and_then(|mut value| {
+            // Old records lack these keys; the header's report must not carry them.
+            let object = value.as_object_mut()?;
+            LOCAL_KEYS.iter().for_each(|key| _ = object.remove(*key));
+            serde_json::from_value(value).ok()
+        });
     let _ = std::fs::remove_file(&taken);
     report
 }
@@ -103,7 +115,18 @@ impl Pending {
                 report.id = Some(new_id());
             }
         }
-        Self { dir, report }
+        Self {
+            dir,
+            report,
+            start: None,
+        }
+    }
+
+    /// Notes the hook's start and, now, the time from it to the Hub call.
+    #[must_use]
+    pub fn since(mut self, start: Instant) -> Self {
+        self.start = Some((start, start.elapsed()));
+        self
     }
 
     /// The header value to send, when there is something to report.
@@ -116,6 +139,12 @@ impl Pending {
     /// Leaves this call's counts in a new file for a later call. When the call was not answered,
     /// the report it carried is kept as sent, with its id, to go out again unchanged. Best effort:
     /// a lost write loses counts and never affects the hook.
+    ///
+    /// Timing: `took` (`ms_total`, `ms_max`) covers only the Hub call, from just before the pending
+    /// record is loaded to its answer or timeout. `pre_hub_ms` is the hook's work before that:
+    /// from the hook start (before stdin is read) to the Hub call, the record load included.
+    /// `total_ms` is the hook start to this write, so it excludes the
+    /// reply's own printing and any watchdog exit.
     pub fn settle(self, took: Duration, sent: Sent) {
         let Some(dir) = self.dir else { return };
         let ms = u64::try_from(took.as_millis())
@@ -136,15 +165,28 @@ impl Pending {
         if new && let Some(root) = dir.parent() {
             prune_stale(root);
         }
-        let write = |report: &ClientReport, suffix: &str| {
-            if let Ok(json) = serde_json::to_vec(report) {
+        let write = |report: &ClientReport, suffix: &str, timing: Option<(Duration, Duration)>| {
+            let Ok(mut value) = serde_json::to_value(report) else {
+                return;
+            };
+            if let (Some(object), Some((pre_hub, total))) = (value.as_object_mut(), timing) {
+                let ms = |d: Duration| u64::try_from(d.as_millis()).unwrap_or(u64::MAX);
+                object.insert(LOCAL_KEYS[0].into(), ms(pre_hub).into());
+                object.insert(LOCAL_KEYS[1].into(), ms(total).into());
+            }
+            if let Ok(json) = serde_json::to_vec(&value) {
                 let _ = std::fs::write(dir.join(unique(suffix)), json);
             }
         };
         if sent != Sent::Answered && self.report.calls > 0 {
-            write(&self.report, SENT);
+            write(&self.report, SENT, None);
         }
-        write(&this, ".json");
+        write(
+            &this,
+            ".json",
+            self.start
+                .map(|(start, pre_hub)| (pre_hub, start.elapsed())),
+        );
     }
 }
 
@@ -293,3 +335,7 @@ mod tests {
         assert!(!old.exists());
     }
 }
+
+#[cfg(test)]
+#[path = "hook_report_timing_test.rs"]
+mod timing_test;

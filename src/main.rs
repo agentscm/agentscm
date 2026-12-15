@@ -410,6 +410,22 @@ fn exec_local_validation(forwarded: Vec<OsString>) -> ! {
     }
 }
 
+/// The arguments after `[--no-telemetry...] hook`, unless the user asked for help.
+fn hook_args(argv: impl Iterator<Item = OsString>) -> Option<Vec<String>> {
+    let argv: Vec<OsString> = argv.collect();
+    let first = 1 + argv
+        .iter()
+        .skip(1)
+        .take_while(|a| *a == "--no-telemetry")
+        .count();
+    (argv.get(first)? == "hook" && !argv.iter().any(|a| a == "--help" || a == "-h")).then(|| {
+        argv[first + 1..]
+            .iter()
+            .map(|a| a.to_string_lossy().into_owned())
+            .collect()
+    })
+}
+
 fn main() {
     if std::env::args_os()
         .skip(1)
@@ -422,14 +438,13 @@ fn main() {
         println!("{reply}");
         std::process::exit(0);
     }
-    // Before clap: a bad flag must not exit non-zero (agents read that as "block").
-    if std::env::args_os().nth(1).is_some_and(|a| a == "hook")
-        && !std::env::args_os().any(|a| a == "--help" || a == "-h")
-    {
-        let args = std::env::args_os().skip(2);
-        let args = args.map(|a| a.to_string_lossy().into_owned()).collect();
-        // Two workers, not current_thread: the hub call blocks a worker on git,
-        // and only a parked worker drives the timer behind the deadline.
+    // Before clap: a bad flag must not exit non-zero (agents read that as "block"). Installed
+    // hooks run `agentscm --no-telemetry hook ...`.
+    if let Some(args) = hook_args(std::env::args_os()) {
+        // The deadline clock starts before the runtime is built, so a slow start counts.
+        hook_cli::arm_watchdog(&args);
+        // Two workers, not current_thread: the hub call blocks a worker on git. The watchdog
+        // thread, not a runtime timer, answers for a stuck hook.
         runtime(tokio::runtime::Builder::new_multi_thread().worker_threads(2))
             .block_on(hook_cli::run_unparsed(args));
     }
@@ -669,6 +684,30 @@ mod tests {
             assert!(body["retryable"].is_boolean());
             assert!(body["recovery"].is_object());
         }
+    }
+
+    #[test]
+    fn hook_args_skip_leading_no_telemetry_and_leave_help_to_clap() {
+        let args = |argv: &[&str]| hook_args(argv.iter().map(OsString::from));
+        let want = Some(vec!["claude".to_owned(), "--client-connection".to_owned()]);
+        assert_eq!(
+            args(&[
+                "agentscm",
+                "--no-telemetry",
+                "hook",
+                "claude",
+                "--client-connection"
+            ]),
+            want
+        );
+        assert_eq!(
+            args(&["agentscm", "hook", "claude", "--client-connection"]),
+            want
+        );
+        assert_eq!(args(&["agentscm", "hook", "--help"]), None);
+        assert_eq!(args(&["agentscm", "--no-telemetry", "hook", "-h"]), None);
+        assert_eq!(args(&["agentscm", "status"]), None);
+        assert_eq!(args(&["agentscm"]), None);
     }
 
     #[test]

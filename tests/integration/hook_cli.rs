@@ -727,6 +727,65 @@ fn a_stalled_git_cannot_hold_a_client_hook_past_its_deadline() {
     }
 }
 
+/// A synchronous stall on the main thread, which no async timeout can end: the hook's pending
+/// report record is a FIFO nobody writes, so reading it blocks. Run as installed hooks do.
+#[cfg(unix)]
+#[test]
+fn a_main_thread_stall_still_answers_before_the_host_timeout() {
+    use sha2::{Digest, Sha256};
+    let warm = Command::new(env!("CARGO_BIN_EXE_agentscm"))
+        .arg("--version")
+        .output()
+        .unwrap();
+    assert!(warm.status.success());
+    let dir = home();
+    let key = Sha256::digest("claude\0s1")
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect::<String>();
+    let records = dir.path().join("hook-report").join(key);
+    std::fs::create_dir_all(&records).unwrap();
+    let made = Command::new("mkfifo")
+        .arg(records.join("a.json"))
+        .status()
+        .unwrap();
+    assert!(made.success());
+    let started = Instant::now();
+    let mut child = Command::new(env!("CARGO_BIN_EXE_agentscm"))
+        .args(["--no-telemetry", "hook", "claude", "--client-connection"])
+        .env_clear()
+        .envs(base_env(&dir))
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(CLAUDE_PRE.as_bytes())
+        .unwrap();
+    // The watchdog answers at 2.8s; `the_hook_deadline_leaves_time_to_reply_before_the_host_stops_it`
+    // pins that under the 3s host limit. A loaded test host adds process start, so only bound the
+    // wall clock loosely here: without the watchdog this stall never answers, so kill it rather
+    // than hang the run.
+    while child.try_wait().unwrap().is_none() {
+        if started.elapsed() >= Duration::from_secs(5) {
+            let _ = child.kill();
+            let _ = child.wait();
+            panic!("the stalled hook did not answer within 5s");
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let output = child.wait_with_output().unwrap();
+    assert_eq!(output.status.code(), Some(0));
+    let stdout = String::from_utf8(output.stdout).unwrap();
+    assert_eq!(stdout.lines().count(), 1, "{stdout}");
+    let reply: Value = serde_json::from_str(stdout.trim()).unwrap();
+    assert!(reply.to_string().contains("ran out of time"), "{reply}");
+}
+
 /// The waiter's hook client checks the commit the holder handed off against its own checkout, says
 /// how to get it when it is missing, tells the Hub what it saw, and never lets the host see the
 /// Hub's machine-readable field.
