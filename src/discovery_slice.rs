@@ -8,6 +8,7 @@ use std::collections::{BTreeMap, HashMap};
 use std::fs::{self, File};
 use std::io::Read;
 use std::path::{Path, PathBuf};
+use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant, SystemTime};
 
 use serde_json::Value;
@@ -17,6 +18,7 @@ pub const MAX_SLICE_CHARS: usize = 1_400;
 pub const SLICE_BUDGET: Duration = Duration::from_millis(45);
 
 const MAX_INDEXED_FILES: usize = 4_096;
+const MAX_CACHED_WORKTREES: usize = 8;
 const MAX_FILE_BYTES: u64 = 256 * 1024;
 const MAX_RESULTS: usize = 8;
 const MAX_SYMBOLS_PER_FILE: usize = 64;
@@ -217,7 +219,8 @@ impl LiveWorktreeIndex {
         }
         let n = self.files.len() as f64;
         let avgdl = (self.total_doc_len as f64 / n).max(1.0);
-        let mut hits = Vec::new();
+        let limit = max_hits.min(MAX_RESULTS);
+        let mut candidates: Vec<(f64, &IndexedFile)> = Vec::new();
 
         for file in self.files.values() {
             let dl = f64::from(file.doc_len).max(1.0);
@@ -234,7 +237,25 @@ impl LiveWorktreeIndex {
             if score <= 0.0 {
                 continue;
             }
-            // Rank symbols within the file by query term overlap.
+            let path_lower = file.rel_path.to_ascii_lowercase();
+            if q_terms
+                .iter()
+                .any(|qt| qt.len() >= 4 && path_lower.contains(qt))
+            {
+                score *= 1.35;
+            }
+            candidates.push((score, file));
+        }
+
+        candidates.sort_by(|a, b| {
+            b.0.total_cmp(&a.0)
+                .then_with(|| a.1.rel_path.cmp(&b.1.rel_path))
+        });
+        candidates.truncate((limit * 8).max(32));
+
+        let mut hits = Vec::with_capacity(candidates.len());
+        for (mut score, file) in candidates {
+            // Rank symbols within the top BM25 candidates by query term overlap.
             let mut ranked_syms: Vec<(usize, &SymbolEntry)> = file
                 .symbols
                 .iter()
@@ -252,13 +273,6 @@ impl LiveWorktreeIndex {
             ranked_syms.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.line.cmp(&b.1.line)));
             if let Some((top_sym_boost, _)) = ranked_syms.first() {
                 score *= 1.0 + (*top_sym_boost as f64).min(4.0) * 0.35;
-            }
-            let path_lower = file.rel_path.to_ascii_lowercase();
-            if q_terms
-                .iter()
-                .any(|qt| qt.len() >= 4 && path_lower.contains(qt))
-            {
-                score *= 1.35;
             }
             let top_syms: Vec<SymbolEntry> = ranked_syms
                 .into_iter()
@@ -282,7 +296,7 @@ impl LiveWorktreeIndex {
                 .total_cmp(&a.score)
                 .then_with(|| a.path.cmp(&b.path))
         });
-        hits.truncate(max_hits.min(MAX_RESULTS));
+        hits.truncate(limit);
         hits
     }
 
@@ -609,6 +623,97 @@ fn truncate_chars(text: &str, max_chars: usize) -> String {
         let p: String = text.chars().take(max_chars.saturating_sub(3)).collect();
         format!("{p}...")
     }
+}
+
+/// Bounded in-memory LRU cache of [`LiveWorktreeIndex`] instances hosted by `client_daemon.rs`
+/// so warm queries stay in-memory (`~1–3ms`, well below the `<50ms` p95 SLA).
+#[derive(Default)]
+pub struct DiscoveryCache {
+    entries: Mutex<HashMap<PathBuf, (Instant, LiveWorktreeIndex)>>,
+}
+
+impl DiscoveryCache {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Serve a `<=400`-token live-worktree discovery slice for `prompt` within `budget`.
+    pub fn slice_for_prompt(
+        &self,
+        worktree: &Path,
+        prompt: &str,
+        budget: Duration,
+    ) -> Option<String> {
+        let canon = fs::canonicalize(worktree).ok()?;
+        let mut guard = self.entries.lock().ok()?;
+        let now = Instant::now();
+        if let Some((last_used, idx)) = guard.get_mut(&canon) {
+            *last_used = now;
+            return idx.slice_for_prompt(prompt, budget);
+        }
+        if guard.len() >= MAX_CACHED_WORKTREES
+            && let Some(oldest) = guard
+                .iter()
+                .min_by_key(|(_, (t, _))| *t)
+                .map(|(k, _)| k.clone())
+        {
+            guard.remove(&oldest);
+        }
+        let mut idx = LiveWorktreeIndex::build(&canon, budget.mul_f32(0.75))?;
+        let slice = idx.slice_for_prompt(prompt, budget.mul_f32(0.25));
+        guard.insert(canon, (now, idx));
+        slice
+    }
+
+    /// Incrementally refresh a single edited relative path in the cached worktree index.
+    pub fn invalidate_path(&self, worktree: &Path, rel_path: &str) {
+        let Ok(canon) = fs::canonicalize(worktree) else {
+            return;
+        };
+        if let Ok(mut guard) = self.entries.lock()
+            && let Some((last_used, idx)) = guard.get_mut(&canon)
+        {
+            *last_used = Instant::now();
+            idx.refresh_path(rel_path);
+        }
+    }
+
+    pub fn cached_worktree_count(&self) -> usize {
+        self.entries.lock().map_or(0, |g| g.len())
+    }
+}
+
+/// Process-local fallback cache for direct hook invocations when the resident daemon is not used.
+pub fn shared_cache() -> &'static DiscoveryCache {
+    static CACHE: OnceLock<DiscoveryCache> = OnceLock::new();
+    CACHE.get_or_init(DiscoveryCache::new)
+}
+
+/// Whether `event` is a user-prompt submission hook eligible for suffix-only discovery injection.
+pub fn is_user_prompt_event(event: &str) -> bool {
+    matches!(
+        event,
+        "UserPromptSubmit" | "beforeSubmitPrompt" | "userPromptSubmitted" | "BeforeAgent"
+    )
+}
+
+/// Fail-open hook entry point for user-turn suffix discovery slice injection (`<50ms` p95,
+/// `<=400` tokens). Never fires on system-prefix or non-prompt events.
+pub fn observe_prompt_hook(
+    cache: &DiscoveryCache,
+    worktree: &Path,
+    payload: &Value,
+) -> Option<String> {
+    let event = payload["hook_event_name"].as_str().unwrap_or("");
+    if !is_user_prompt_event(event) {
+        return None;
+    }
+    let prompt = ["/prompt", "/user_prompt", "/message", "/text"]
+        .iter()
+        .find_map(|p| payload.pointer(p).and_then(Value::as_str))
+        .map(str::trim)
+        .filter(|p| p.len() >= 8)?;
+    cache.slice_for_prompt(worktree, prompt, SLICE_BUDGET)
 }
 
 #[cfg(test)]

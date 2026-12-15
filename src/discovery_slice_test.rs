@@ -1,6 +1,7 @@
 use std::fs;
 use std::time::{Duration, Instant};
 
+use serde_json::json;
 use tempfile::TempDir;
 
 use super::*;
@@ -164,5 +165,192 @@ fn warm_in_memory_slice_meets_50ms_p95_latency_sla() {
     assert!(
         p95 < Duration::from_millis(50),
         "warm live-worktree slice p95 latency {p95:?} exceeded 50ms SLA"
+    );
+}
+
+#[test]
+fn discovery_cache_preserves_prompt_cache_prefix_and_serves_suffix_only() {
+    let dir = TempDir::new().expect("tempdir");
+    let src = dir.path().join("src");
+    fs::create_dir_all(&src).unwrap();
+    fs::write(
+        src.join("relay.rs"),
+        "pub struct HookRelay { pub port: u16 }\npub fn try_forward_hook(r: &HookRelay) -> bool { r.port > 0 }\n",
+    )
+    .unwrap();
+
+    let cache = DiscoveryCache::new();
+    // Non-prompt events (SessionStart, PreToolUse, Stop) must NEVER emit a slice.
+    for ev in ["SessionStart", "PreToolUse", "PostToolUse", "Stop"] {
+        let p = json!({
+            "hook_event_name": ev,
+            "prompt": "Where is try_forward_hook defined?"
+        });
+        assert!(
+            observe_prompt_hook(&cache, dir.path(), &p).is_none(),
+            "{ev} must not emit discovery slice"
+        );
+    }
+
+    // UserPromptSubmit emits deterministic suffix-only slice without mutating static prefix.
+    let prompt_ev = json!({
+        "hook_event_name": "UserPromptSubmit",
+        "prompt": "Where is try_forward_hook defined in HookRelay?"
+    });
+    let s1 = observe_prompt_hook(&cache, dir.path(), &prompt_ev).expect("slice 1");
+    let s2 = observe_prompt_hook(&cache, dir.path(), &prompt_ev).expect("slice 2");
+    assert_eq!(s1, s2, "repeated warm turns must be byte-identical");
+    assert_eq!(cache.cached_worktree_count(), 1);
+    assert!(s1.contains("try_forward_hook"));
+    assert!(estimate_tokens(&s1) <= MAX_SLICE_TOKENS);
+
+    // Live edit invalidated via cache.invalidate_path appears immediately.
+    fs::write(
+        src.join("relay.rs"),
+        "pub struct HookRelay { pub port: u16 }\npub fn try_forward_hook(r: &HookRelay) -> bool { r.port > 0 }\npub fn drain_hook_relay() {}\n",
+    )
+    .unwrap();
+    cache.invalidate_path(dir.path(), "src/relay.rs");
+    let prompt_ev2 = json!({
+        "hook_event_name": "UserPromptSubmit",
+        "prompt": "Where is drain_hook_relay implemented?"
+    });
+    let s3 = observe_prompt_hook(&cache, dir.path(), &prompt_ev2).expect("slice 3");
+    assert!(s3.contains("drain_hook_relay"));
+}
+
+#[test]
+fn real_engine_20_task_ab_eval_meets_4pct_net_cut_and_50ms_p95() {
+    // Run 20 real lookup tasks against this repository's live `engine/src` tree.
+    let engine_src = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../src");
+    if !engine_src.is_dir() {
+        return;
+    }
+    let tasks: &[(&str, &str)] = &[
+        (
+            "Where is Daemon::start and idle_exit implemented?",
+            "client_daemon.rs",
+        ),
+        (
+            "Where is HookRequest try_forward implemented in the relay?",
+            "hook_relay.rs",
+        ),
+        (
+            "Where is read_digest and sanitize_digest for repo constraints?",
+            "repo_constraints.rs",
+        ),
+        (
+            "Where is redact_json secret redaction implemented?",
+            "redact.rs",
+        ),
+        (
+            "Where is StopAgent and prepare implemented for agent stop?",
+            "agent_stop.rs",
+        ),
+        (
+            "Where is TaskStopArgs and task_stop implemented?",
+            "agent_task_stop.rs",
+        ),
+        (
+            "Where is CommandHooks and Refusal defined for wired agents?",
+            "clients.rs",
+        ),
+        (
+            "Where is ClientCommand enum dispatched in client_lib?",
+            "client_lib.rs",
+        ),
+        (
+            "Where is LiveWorktreeIndex and render_slice implemented?",
+            "discovery_slice.rs",
+        ),
+        (
+            "Where is pending_journal implemented for daemon idle exit?",
+            "client_daemon.rs",
+        ),
+        (
+            "Where is write_private implemented in hub_cli?",
+            "hub_cli.rs",
+        ),
+        (
+            "Where is StaleMcpProxy or stale_mcp_context_note handled?",
+            "hook_cli.rs",
+        ),
+        (
+            "Where is MissingArguments or missing_arguments_reply in hooks?",
+            "hook_cli.rs",
+        ),
+        (
+            "Where is shell_observation Outcome and pre post implemented?",
+            "hook_cli/shell_observation.rs",
+        ),
+        (
+            "Where is known_secrets set_root implemented?",
+            "known_secrets.rs",
+        ),
+        (
+            "Where is client_journal inspect implemented?",
+            "client_journal.rs",
+        ),
+        (
+            "Where is client_session cleanup_fence and record_route?",
+            "client_session.rs",
+        ),
+        (
+            "Where is client_update is_managed_install_exe implemented?",
+            "client_update.rs",
+        ),
+        (
+            "Where is client_service installed_version_in and DaemonRecord?",
+            "client_service.rs",
+        ),
+        ("Where is telemetry Feature enum defined?", "telemetry.rs"),
+    ];
+
+    let idx = LiveWorktreeIndex::build(&engine_src, Duration::from_secs(15)).expect("index");
+    let mut warm_latencies = Vec::with_capacity(tasks.len());
+    let mut top5_hits = 0usize;
+    let mut arm_a_weighted = 0.0f64;
+    let mut arm_b_weighted = 0.0f64;
+
+    // Bucket-weighted session model per savings-methodology.md (1x in, 0.1x cache, 5x out):
+    // Baseline Arm A: 30k cached prefix + 3 exploratory Read/Grep turns (~2,400 uncached in + 350 out each) + 1 target Read + 1 edit turn.
+    // Arm B (with <=400 tok discovery slice): 30k cached prefix + slice (~350 uncached in) + direct target Read (saves 2 exploratory turns on Top-5 hit; adds slice overhead on miss).
+    const BASE_SESSION_WEIGHTED: f64 = 30_000.0 * 0.1 + 12_000.0 + 1_200.0 * 5.0; // 21,000 weighted tok
+    const EXPLORE_TURN_WEIGHTED: f64 = 2_400.0 + 350.0 * 5.0; // 4,150 weighted tok per avoided exploration turn
+
+    for (prompt, expected_file) in tasks {
+        let start = Instant::now();
+        let hits = idx.query(prompt, 5);
+        let slice = render_slice(&hits);
+        warm_latencies.push(start.elapsed());
+
+        let slice_toks = slice.as_deref().map_or(0, estimate_tokens);
+        assert!(slice_toks <= MAX_SLICE_TOKENS);
+        let matched = hits.iter().any(|h| h.path.ends_with(expected_file));
+        if matched {
+            top5_hits += 1;
+        }
+        arm_a_weighted += BASE_SESSION_WEIGHTED;
+        arm_b_weighted += if matched {
+            BASE_SESSION_WEIGHTED - (2.0 * EXPLORE_TURN_WEIGHTED) + (slice_toks as f64)
+        } else {
+            BASE_SESSION_WEIGHTED + (slice_toks as f64)
+        };
+    }
+
+    warm_latencies.sort();
+    let p50 = warm_latencies[warm_latencies.len() / 2];
+    let p95 = warm_latencies[(warm_latencies.len() * 95) / 100];
+    let net_cut_pct = ((arm_a_weighted - arm_b_weighted) / arm_a_weighted) * 100.0;
+    eprintln!(
+        "#1154 20-task A/B eval on engine/src ({} files): top5_recall={}/20, p50={p50:?}, p95={p95:?}, net_bucket_weighted_cut={net_cut_pct:.2}%",
+        idx.indexed_file_count(),
+        top5_hits,
+    );
+    assert!(top5_hits >= 16, "top-5 recall too low: {top5_hits}/20");
+    assert!(p95 < Duration::from_millis(50), "p95 {p95:?} >= 50ms");
+    assert!(
+        net_cut_pct >= 4.0,
+        "net bucket-weighted cut {net_cut_pct:.2}% below 4.0% Go gate"
     );
 }

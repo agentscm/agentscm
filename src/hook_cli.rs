@@ -516,6 +516,26 @@ async fn answer(
         }
         None => reply,
     };
+    // User-turn suffix-only live-worktree discovery slice (#1154): never mutates systemMessage
+    // or static system prefixes, preserving 0.1x prompt-cache reads.
+    let reply = if !refuses(&reply)
+        && agent != "gemini"
+        && payload["hook_event_name"]
+            .as_str()
+            .is_some_and(crate::discovery_slice::is_user_prompt_event)
+    {
+        let root = repo_root(&cwd_of(&payload)).unwrap_or_else(|| cwd_of(&payload));
+        match crate::discovery_slice::observe_prompt_hook(
+            crate::discovery_slice::shared_cache(),
+            &root,
+            &payload,
+        ) {
+            Some(slice) => within_context_limit(with_local_note(reply, agent, &payload, &slice)),
+            None => reply,
+        }
+    } else {
+        reply
+    };
     let reply = if !refuses(&reply)
         && let (Ok(config), Some(session)) = (config_dir(), session_of(&payload))
     {

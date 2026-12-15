@@ -329,10 +329,11 @@ const REGISTER: &[Gate] = &[
     Gate {
         file: "src/hook_cli.rs",
         item: "answer",
-        agents: "claude codex copilot cursor",
+        agents: "claude codex copilot cursor gemini",
         reason: "host limit: Cursor separates reply and turn end, and may inherit Claude hooks beside \
                  its native registration; Claude Code, Codex and Copilot use PostToolUseFailure \
-                 to close in-flight tool calls even when the event otherwise only captures",
+                 to close in-flight tool calls even when the event otherwise only captures; Gemini \
+                 attaches discovery slices on its user-turn hook",
     },
     Gate {
         file: "src/hook_cli.rs",

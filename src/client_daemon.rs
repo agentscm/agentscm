@@ -41,6 +41,8 @@ pub(crate) struct Daemon {
     /// binaries on Windows, so it is reread only when that directory changes (an update writes
     /// into it) or every `STATUS_EVERY`.
     installed: Option<(Instant, Option<std::time::SystemTime>, Option<String>)>,
+    /// In-memory live-worktree lexical/BM25 discovery index cache (#1154).
+    discovery: crate::discovery_slice::DiscoveryCache,
 }
 
 impl Daemon {
@@ -58,7 +60,22 @@ impl Daemon {
             started_at: agentscm::hub::store::unix_now(),
             written: None,
             installed: None,
+            discovery: crate::discovery_slice::DiscoveryCache::new(),
         })
+    }
+
+    /// Serve an in-memory live-worktree lexical/BM25 surgical discovery slice (`<50ms` p95,
+    /// `<=400` tokens, user-turn suffix only).
+    #[allow(dead_code)]
+    pub(crate) fn discovery_slice(&self, worktree: &Path, prompt: &str) -> Option<String> {
+        self.discovery
+            .slice_for_prompt(worktree, prompt, crate::discovery_slice::SLICE_BUDGET)
+    }
+
+    /// Incrementally refresh a single edited path in the daemon's in-memory discovery cache.
+    #[allow(dead_code)]
+    pub(crate) fn invalidate_discovery_path(&self, worktree: &Path, rel_path: &str) {
+        self.discovery.invalidate_path(worktree, rel_path);
     }
 
     /// Whether this daemon owns the relay socket (a standby only waits to leave).
