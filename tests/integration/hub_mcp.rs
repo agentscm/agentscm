@@ -6385,3 +6385,36 @@ async fn tools_core_query_lists_slim_set_for_rw_and_ro_while_keeping_non_core_ca
         ]
     );
 }
+
+/// A start whose claim commits but whose session announce then fails still answers success, says
+/// the paths were not announced, and a retry once the store recovers resumes the same Work.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_start_whose_announce_fails_after_the_claim_still_succeeds() {
+    let hub = Hub::start().await;
+    let secret = hub.secret(9101, "announce");
+    let db = rusqlite::Connection::open(hub._dir.path().join("hub.sqlite")).unwrap();
+    // The touch before the claim resolves the session with no task; only the one after carries it.
+    db.execute_batch(
+        "CREATE TRIGGER refuse_touch BEFORE INSERT ON hub_sessions
+         WHEN NEW.task = 'Announce fails' BEGIN SELECT RAISE(ABORT, 'announce refused'); END;",
+    )
+    .unwrap();
+    let arguments = json!({"request_key": "announce", "task": "Announce fails",
+        "session": "s1", "paths": ["src/a.rs"]});
+    let started = hub
+        .tool_result(&secret, "agentscm_start", arguments.clone())
+        .await;
+    assert_eq!(started["isError"], false, "{started}");
+    assert_eq!(started["structuredContent"]["claim_acquired"], true);
+    assert_eq!(started["structuredContent"]["ready_for_work"], false);
+    let text = started["content"][0]["text"].as_str().unwrap();
+    assert!(text.contains("could not be announced"), "{text}");
+    let id = started["structuredContent"]["work"]["item"]["id"].clone();
+    db.execute_batch("DROP TRIGGER refuse_touch").unwrap();
+    let again = hub.tool_result(&secret, "agentscm_start", arguments).await;
+    assert_eq!(again["isError"], false, "{again}");
+    assert_eq!(again["structuredContent"]["claim_acquired"], true);
+    assert_eq!(again["structuredContent"]["work"]["item"]["id"], id);
+    let text = again["content"][0]["text"].as_str().unwrap();
+    assert!(!text.contains("could not be announced"), "{text}");
+}

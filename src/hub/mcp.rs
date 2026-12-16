@@ -6319,11 +6319,13 @@ async fn start(
 
     // The session resolved once above is the target, so a hook session that turns fresh meanwhile
     // cannot make this touch ambiguous after the start committed.
-    let advice = announce_native(
+    // The claim is committed: a failed touch is reported in the reply, never as an error, or the
+    // caller would take a held claim for a failed start.
+    let advice = match announce_native(
         state,
         principal,
         session_call(
-            Some(resolved),
+            Some(resolved.clone()),
             Some(task.clone()),
             session_files(&paths),
             via,
@@ -6331,11 +6333,17 @@ async fn start(
         named,
         incarnation,
     )
-    .await?;
+    .await
+    {
+        Ok(advice) => Some(advice),
+        Err(error) => {
+            crate::hub::error_envelope::log_internal(&error);
+            None
+        }
+    };
     let own = advice
-        .touched
-        .intent
         .as_ref()
+        .and_then(|advice| advice.touched.intent.as_ref())
         .map(|intent| intent.id.as_str());
     let mut parts = Vec::new();
     if !work.overlaps.is_empty() {
@@ -6346,28 +6354,34 @@ async fn start(
         ));
         parts.extend(super::advice::landing_order(&work.overlaps, &landing));
     }
-    let covered = |id: &str| work.overlaps.iter().any(|item| item.item.id == id);
-    let advice_adds_beyond_work_overlaps = work.overlaps.is_empty()
-        || advice.has_extra_context
-        || !advice.touched.notices.is_empty()
-        || !advice.touched.handoffs.is_empty()
-        || advice
-            .touched
-            .overlaps
-            .iter()
-            .any(|overlap| !covered(&overlap.intent.id))
-        || advice
-            .touched
-            .live_holds
-            .iter()
-            .any(|overlap| !covered(&overlap.intent.id))
-        || advice
-            .touched
-            .stale_holds
-            .iter()
-            .any(|overlap| !covered(&overlap.intent.id));
-    if !advice.text.is_empty() && advice_adds_beyond_work_overlaps {
-        parts.push(advice.text.clone());
+    if let Some(advice) = &advice {
+        let covered = |id: &str| work.overlaps.iter().any(|item| item.item.id == id);
+        let advice_adds_beyond_work_overlaps = work.overlaps.is_empty()
+            || advice.has_extra_context
+            || !advice.touched.notices.is_empty()
+            || !advice.touched.handoffs.is_empty()
+            || advice
+                .touched
+                .overlaps
+                .iter()
+                .any(|overlap| !covered(&overlap.intent.id))
+            || advice
+                .touched
+                .live_holds
+                .iter()
+                .any(|overlap| !covered(&overlap.intent.id))
+            || advice
+                .touched
+                .stale_holds
+                .iter()
+                .any(|overlap| !covered(&overlap.intent.id));
+        if !advice.text.is_empty() && advice_adds_beyond_work_overlaps {
+            parts.push(advice.text.clone());
+        }
+    } else {
+        parts.push(unknown(
+            "the claim is held, but this session's paths could not be announced; call agentscm_start again with this work_id before editing",
+        ));
     }
     // The touch is committed; a failed comparison or listing must not turn the start into an error.
     // Only new work is compared: a join, takeover or resumed start already knows what it continues.
@@ -6389,7 +6403,11 @@ async fn start(
             unknown("other agents could not be listed")
         }
     });
-    let unlinked = if named || advice.touched.session != DEFAULT_SESSION {
+    // Without the touch, the session resolved for the claim is the one that holds it.
+    let holder = advice
+        .as_ref()
+        .map_or(resolved.as_str(), |advice| advice.touched.session.as_str());
+    let unlinked = if named || holder != DEFAULT_SESSION {
         None
     } else {
         let store = state.store.clone();
@@ -6405,12 +6423,13 @@ async fn start(
     };
     if let Some(warning) = &unlinked {
         parts.push(warning.clone());
-    } else if advice
-        .touched
-        .via
-        .iter()
-        .any(|via| via.starts_with("hook:"))
-    {
+    } else if advice.as_ref().is_some_and(|advice| {
+        advice
+            .touched
+            .via
+            .iter()
+            .any(|via| via.starts_with("hook:"))
+    }) {
         parts.push(HOOKED.to_owned());
     }
     let mut result = start_result(
@@ -6422,6 +6441,12 @@ async fn start(
         &lead_live,
         detail,
     );
+    if advice.is_none()
+        && let Some(object) = result["structuredContent"].as_object_mut()
+    {
+        // Held, but the session's paths are not announced yet, so an edit hook may not link to it.
+        object.insert("ready_for_work".into(), json!(false));
+    }
     if let Some(warning) = unlinked
         && let Some(object) = result["structuredContent"].as_object_mut()
     {
