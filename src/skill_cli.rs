@@ -1452,12 +1452,22 @@ pub async fn stop(data_dir: &Path, agent: StopAgent, mut stdin: impl Read) -> Va
             .map(|d| d.join(if cfg!(unix) { "git" } else { "git.exe" }))
             .chain(cfg!(unix).then(|| PathBuf::from("/usr/bin/git")))
             .find(|p| is_exec(p));
-        if let Some(git) = git_exe {
+        if let Some(git_bin) = git_exe {
             let budget = guard.remaining_warm_budget().min(STOP_BUDGET);
             let p = refusal_path(data_dir, &root, &[agent.name(), &branch, session_key]);
-            let prior = local_head.as_deref().map_or(0, |h| read_refusals(&p, h));
+            let stale_head = git(
+                &root,
+                &[
+                    "--no-replace-objects",
+                    "rev-parse",
+                    "--verify",
+                    "HEAD^{commit}",
+                ],
+            )
+            .or_else(|| local_head.clone());
+            let prior = stale_head.as_deref().map_or(0, |h| read_refusals(&p, h));
             let req = StaleBaseCheckRequest {
-                git,
+                git: git_bin,
                 repository: root.clone(),
                 remote: "origin".into(),
                 default_branch: default.clone(),

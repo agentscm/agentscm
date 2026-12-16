@@ -89,11 +89,15 @@ show_verify_output() { # show_verify_output <file>
 }
 
 fetch() { # fetch <url> <output file> <max bytes>
+  case "$1" in
+    https://*) ;;
+    *) die "refusing non-HTTPS download URL: $1" ;;
+  esac
   if command -v curl >/dev/null 2>&1; then
     curl -fsSL --proto '=https' --proto-redir '=https' --tlsv1.2 --connect-timeout 15 --max-time 600 \
       --max-filesize "$3" -o "$2" "$1"
   elif command -v wget >/dev/null 2>&1; then
-    wget -q --https-only --timeout=30 -O "$2" "$1"
+    wget -q --timeout=30 -O "$2" "$1"
   else
     die "curl or wget is required"
   fi || return 1

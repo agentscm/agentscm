@@ -216,7 +216,7 @@ The download and verification steps do not send product telemetry. After verific
 curl -fsSL https://agentscm.ai/install.sh | sh
 ```
 
-`install.sh` is POSIX shell only (macOS and Linux; no Node.js required). The hosted `https://agentscm.ai/install.sh` entry point is for installing the latest plain stable SemVer release via `curl`; set `AGENTSCM_VERSION=<version>` to install a specific release or when using `wget`. Run from a clone, `engine/install.sh` needs `AGENTSCM_VERSION=<version>`. The `install.sh` attached to a GitHub release stays pinned to that release and rejects another `AGENTSCM_VERSION`. When piped, it reads prompts from `/dev/tty`. For a historical version, use its own release script or matching source tag; the current source trusts only its configured publishing namespace. On Windows, use `npx agentscm` in PowerShell or download the release binary manually.
+`install.sh` is POSIX shell only (macOS and Linux; no Node.js required). Both `https://agentscm.ai/install.sh` and `engine/install.sh` run from a clone resolve the latest plain stable SemVer release automatically via `curl`; set `AGENTSCM_VERSION=<version>` to install a specific release or when using `wget`. The `install.sh` attached to a GitHub release stays pinned to that release and rejects another `AGENTSCM_VERSION`. When piped, it reads prompts from `/dev/tty`. For a historical version, use its own release script or matching source tag; the current source trusts only its configured publishing namespace. On Windows, use `npx agentscm` in PowerShell or download the release binary manually.
 
 ## npx
 

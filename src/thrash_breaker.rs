@@ -1063,8 +1063,23 @@ fn check_delimiters(path: &str, src: &str) -> Option<String> {
         return None;
     }
     let (is_rs, is_go) = (ext == "rs", ext == "go");
-    let (mut stack, mut span) = (Vec::<(char, usize)>::new(), None);
-    for (idx, line) in src.lines().enumerate() {
+    let is_c_like = matches!(ext.as_str(), "c" | "cc" | "cpp" | "h" | "hpp");
+    // Fail open on raw/multiline string syntaxes that embed unescaped `"` delimiters.
+    if (!is_rs && !is_go && ext != "json")
+        && (src.contains("\"\"\"")
+            || (is_c_like && src.contains("R\""))
+            || (ext == "swift" && src.contains("#\""))
+            || (ext == "cs" && src.contains("@\"")))
+    {
+        return None;
+    }
+    let (mut stack, mut span, mut in_line_comment) = (Vec::<(char, usize)>::new(), None, false);
+    for (idx, raw_line) in src.lines().enumerate() {
+        let line = raw_line.strip_suffix('\r').unwrap_or(raw_line);
+        if in_line_comment {
+            in_line_comment = is_c_like && line.ends_with('\\');
+            continue;
+        }
         let (line_no, b, mut i) = (idx + 1, line.as_bytes(), 0usize);
         if matches!(span, Some(Str(true))) {
             span = Some(Str(false));
@@ -1080,7 +1095,10 @@ fn check_delimiters(path: &str, src: &str) -> Option<String> {
                 Some(Str(false)) if b[i] == b'\\' => (Some(Str(true)), i + 1),
                 Some(Str(false)) if b[i] == b'"' => (None, i + 1),
                 Some(s) => (Some(s), i + 1),
-                None if r.starts_with(b"//") => (None, b.len()),
+                None if r.starts_with(b"//") => {
+                    in_line_comment = is_c_like && line.ends_with('\\');
+                    (None, b.len())
+                }
                 None if r.starts_with(b"/*") => (Some(Blk(1)), i + 2),
                 None if is_go && b[i] == b'`' => (Some(Tick), i + 1),
                 None if is_rs && let Some((ni, h)) = raw_str(b, i) => (Some(Raw(h)), ni),

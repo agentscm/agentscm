@@ -1003,6 +1003,27 @@ pub fn raw<'a, 'b>(s: &'a str) -> &'b str {
             "UPPER.RS".to_owned(),
             "fn ok() { let _ = '\"'; let _ = r#\"(\"#; }\n".to_owned(),
         ),
+        (
+            "query.cpp".to_owned(),
+            "const char* q = R\"(SELECT \" )\";\n".to_owned(),
+        ),
+        (
+            "View.swift".to_owned(),
+            "let s = #\"hello \" ( \"#\n".to_owned(),
+        ),
+        (
+            "Query.kt".to_owned(),
+            "val q = \"\"\"SELECT \" (\"\"\"\n".to_owned(),
+        ),
+        (
+            "Query.cs".to_owned(),
+            "var q = @\"SELECT \"\" (\";\n".to_owned(),
+        ),
+        (
+            "macro.c".to_owned(),
+            "int f() {\n    // continued comment \\\n    unbalanced ) \"\n    return 0;\n}\n"
+                .to_owned(),
+        ),
     ];
     let ok = run_cpu_contract_probe(&valid_files, &contract, CPU_PROBE_BUDGET);
     assert!(ok.passed, "expected zero false positives: {ok:?}");
