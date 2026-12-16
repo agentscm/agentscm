@@ -1193,12 +1193,6 @@ mod tests {
     }
 
     #[test]
-    fn admission_failure_classification_tracks_native_mutation_boundary() {
-        assert_eq!(failed_source_state(false), SourceTransferState::Rejected);
-        assert_eq!(failed_source_state(true), SourceTransferState::Unknown);
-    }
-
-    #[test]
     fn compact_tombstone_accepts_only_the_exact_canonical_request() {
         let stored = StoredSourceRequest {
             route_repository: "owner/repository".into(),

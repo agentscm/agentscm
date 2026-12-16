@@ -3511,17 +3511,6 @@ mod tests {
         assert_eq!(removed, json!({"mine": {"Stop": []}}));
     }
 
-    #[test]
-    fn gemini_setup_names_antigravity_where_it_is_the_google_agent() {
-        assert!(
-            google_agent_hint(true, true)
-                .unwrap()
-                .contains("--agent antigravity")
-        );
-        assert!(google_agent_hint(false, false).is_some());
-        assert!(google_agent_hint(false, true).is_none());
-    }
-
     /// Another hook set that runs AgentSCM would run it twice, so setup leaves the file alone.
     #[test]
     fn a_hook_set_beside_agentscm_that_runs_it_is_refused() {

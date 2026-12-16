@@ -3134,24 +3134,6 @@ mod tests {
                 .len(),
             count - 14
         );
-        let after_hub_settings = pending(&(1..=18).collect::<Vec<_>>()).unwrap();
-        assert_eq!(after_hub_settings.len(), 2);
-        assert_eq!(after_hub_settings[0].version, 19);
-        assert!(
-            after_hub_settings[0]
-                .sqlite
-                .contains("hub_work_model_usage")
-        );
-        assert!(
-            after_hub_settings[0]
-                .postgres
-                .contains("hub_work_model_usage")
-        );
-        let after_work_insights = pending(&(1..=19).collect::<Vec<_>>()).unwrap();
-        assert_eq!(after_work_insights.len(), 1);
-        assert_eq!(after_work_insights[0].version, 20);
-        assert!(after_work_insights[0].sqlite.contains("unchecked"));
-        assert!(after_work_insights[0].postgres.contains("unchecked"));
         assert!(
             pending(&(1..=i64::try_from(count).unwrap()).collect::<Vec<_>>())
                 .unwrap()
@@ -3226,23 +3208,6 @@ mod tests {
         assert!(validate_display_name(Some(" padded")).is_err());
         assert!(validate_display_name(Some("Jonny")).is_ok());
         assert!(validate_display_name(None).is_ok());
-    }
-
-    #[test]
-    fn publication_binding_is_a_named_migration() {
-        let pending = plan_named(NAMED_MIGRATIONS, &[]).unwrap();
-        let binding = pending
-            .iter()
-            .find(|migration| migration.name == "publication_binding")
-            .unwrap();
-        assert!(binding.requires.is_empty());
-        assert!(binding.sqlite.contains("authorization_binding"));
-        assert!(binding.postgres.contains("authorization_binding"));
-        assert!(
-            MIGRATIONS
-                .iter()
-                .all(|migration| !migration.sqlite.contains("authorization_binding"))
-        );
     }
 }
 

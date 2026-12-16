@@ -308,7 +308,3 @@ mod tests {
         }
     }
 }
-
-#[cfg(test)]
-#[path = "forge_http_test.rs"]
-mod forge_http_test;

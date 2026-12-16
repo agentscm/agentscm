@@ -860,22 +860,6 @@ mod tests {
     }
 
     #[test]
-    fn every_fallback_refusal_has_a_reason_and_a_fix() {
-        for kind in [
-            "not_connected",
-            "insufficient_role",
-            "access_check_unavailable",
-            "permission_unavailable",
-            "not_allowed",
-            "user_disabled",
-            "sign_in_required",
-        ] {
-            let text = refusal_text(kind, "acme/widgets", "GitHub");
-            assert!(text.contains("; "), "{kind} has no fix: {text}");
-        }
-    }
-
-    #[test]
     fn old_hub_refusals_keep_repository_and_forge_guidance() {
         for body in [
             json!({"error":"permission_unavailable"}),

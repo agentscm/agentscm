@@ -1787,33 +1787,6 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn walkthrough_has_a_line_per_gate_with_honest_enforcement() {
-        let m = manifest();
-        let w = walkthrough(&m, None);
-        assert_eq!(w.len(), m.gates.len());
-        assert!(w[1].starts_with("2. Tests: The author runs the tests on the exact head commit. Done by the author agent."));
-        assert!(w[1].contains("Blocks if the opt-in Stop hook is installed"));
-        assert!(
-            enforce_words(Enforce::Native)
-                .starts_with("Planned: native approval and landing checks are not built")
-        );
-        assert!(w[2].contains("a different session (not the author)"));
-        assert!(w[4].starts_with("5. CI: "));
-        assert!(w[4].contains("when the Hub operator turns it on"));
-        assert!(w[5].contains("a maintainer (a person)"));
-        assert!(w[7].contains(
-            "Recorded only; the planned alert for a red default branch is not built yet."
-        ));
-        assert!(!w[4].contains("label"));
-        let mut p = m.effective_params(None).unwrap();
-        p.insert("ci_label".into(), "ci-extended".into());
-        p.insert("merge_method".into(), "squash".into());
-        let w = walkthrough(&m, Some(&p));
-        assert!(w[4].contains("green CI on the current head after adding the ci-extended label"));
-        assert!(w[6].contains("the merge (squash)"));
-    }
-
-    #[test]
     fn lock_resolves_adopted_and_unknown_version() {
         let sha = catalog()[0].sha256.clone();
         let lock = |sha: &str, v: u32| {
@@ -2381,11 +2354,6 @@ pub(crate) mod tests {
         assert!(v.merge_check.unwrap().unobserved.contains(&"ci".to_owned()));
         m.gates.truncate(1);
         assert!(!observed_on(&m.gates[0], &[], A, &identity.params));
-    }
-
-    #[test]
-    fn the_merge_gate_divides_pre_merge_gates() {
-        assert_eq!(merge_gate_index(&manifest()), Some(6));
     }
 
     include!("../../tests/support/local_skill_bundle.rs");

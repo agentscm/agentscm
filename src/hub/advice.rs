@@ -1416,46 +1416,6 @@ mod tests {
         assert_eq!(ascii("a\"b\u{200b}c", 10), "a b c");
     }
 
-    #[test]
-    fn tool_replies_are_fixed_templates() {
-        let holder = intent("int_a", "t", &["src/a.rs"]);
-        assert_eq!(
-            asked(
-                &Asked::Requested {
-                    holder: holder.clone()
-                },
-                "src/a.rs"
-            ),
-            "AgentSCM: asked bob's Claude Code for src/a.rs. An answer, if one comes, arrives with a later AgentSCM reply in this session; agentscm_status shows it too. This ask is not in agentscm_coordination_inbox; for a recorded request with history, use the coordination request agentscm_start queues."
-        );
-        let who = ("codex".to_owned(), "amy".to_owned());
-        let session = SessionRef {
-            key: "0123456789abcdef".into(),
-            kind: None,
-        };
-        assert_eq!(
-            answered(
-                &Answered::Granted {
-                    requester: who.clone(),
-                    session: session.clone()
-                },
-                "a.rs"
-            ),
-            "AgentSCM: handed a.rs to amy's agent session 01234567."
-        );
-        assert_eq!(
-            answered(
-                &Answered::Declined {
-                    requester: who,
-                    session
-                },
-                "a.rs"
-            ),
-            "AgentSCM: kept a.rs; amy's agent session 01234567 is told."
-        );
-        assert!(asked(&Asked::AlreadyAsked { holder }, "a.rs").contains("was already asked for"));
-    }
-
     fn overlap_of(intent: Intent, paths: &[&str]) -> Overlap {
         let paths: Vec<String> = paths.iter().map(|p| (*p).to_owned()).collect();
         Overlap {
@@ -1495,14 +1455,6 @@ mod tests {
 
     #[test]
     fn a_person_is_brought_in_only_for_the_closed_list() {
-        for case in [
-            "two live agents need the same change with incompatible intent",
-            "risks data loss or breaking main or a release",
-            "a security, billing or public decision",
-            "report what you resolved in one line",
-        ] {
-            assert!(ESCALATE.contains(case), "{case}");
-        }
         let mut declined = touched(vec![], vec![]);
         declined.handoffs = vec![note("decline", None)];
         let pr = json!({"number": 9, "title": "filename migrations", "author": {"login": "a"}});

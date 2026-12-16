@@ -2174,23 +2174,6 @@ mod tests {
         );
     }
 
-    #[test]
-    fn every_refusal_has_a_reason_and_a_fix() {
-        for kind in [
-            "sign_in_required",
-            "permission_unavailable",
-            "not_connected",
-            "access_check_unavailable",
-            "not_allowed",
-            "user_disabled",
-        ] {
-            let error = refused_about(kind, "acme/widgets", "GitHub");
-            let message = error.message().unwrap();
-            assert!(message.contains("; "), "{kind}: {message}");
-            assert_eq!(error.code(), kind);
-        }
-    }
-
     fn connected(repository_id: i64) -> ConnectedRepository {
         ConnectedRepository {
             id: format!("rep_{}", "0".repeat(32)),

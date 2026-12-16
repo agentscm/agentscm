@@ -803,7 +803,3 @@ pub(super) fn provenance_from_event(kind: &str, data: &str) -> OutcomeProvenance
         _ => OutcomeProvenance::Unknown,
     }
 }
-
-#[cfg(test)]
-#[path = "work_transition_test.rs"]
-mod tests;

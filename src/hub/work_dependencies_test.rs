@@ -369,11 +369,4 @@ fn notice_page_builder_enforces_byte_budget_and_cursor_semantics() {
     assert!(page3.notices.is_empty());
     assert!(!delivery_should_advance(5, &page3));
     assert!(delivery_visible(page3).is_none());
-
-    // Helper checks.
-    assert!(enforce_capacity(WorkState::Active));
-    assert!(enforce_capacity(WorkState::Blocked));
-    assert!(!enforce_capacity(WorkState::Finished));
-    assert_eq!(owner_notices_query().limit, 100);
-    assert_eq!(delivery_query("s1", 7).limit, 3);
 }

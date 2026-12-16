@@ -28,7 +28,7 @@ Do **not** dump the reviewer's full prose or a "Positives" section — jump stra
    - isolation of untrusted inputs from credentials and trusted reporting logic;
    - bounded runtime, output, and resources;
    - Rust ownership, error propagation, panic safety, public API design, and narrow lint exceptions;
-   - synthetic, reproducible tests for observable success and failure modes;
+   - synthetic, reproducible tests for real observable behavior — flag and delete tautological unit tests where mocks dictate the outcome, assertions echo constants/constructors/call wiring, or source greps lock down internals;
    - docs matching implemented interfaces, behavior, and limits (`docs/roadmap.md` is edited only during release updates per `docs/releasing.md`; flag feature-branch edits to `docs/roadmap.md` and any row claiming proposed work as implemented);
    - dependency provenance, licenses, notices, confidential data, and machine-specific paths.
 5. Run the [pre-push checks](../../AGENTS.md#pre-push-checks) for the changes under review.

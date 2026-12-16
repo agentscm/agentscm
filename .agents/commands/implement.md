@@ -14,7 +14,7 @@ Invoking this command authorizes a feature branch, edits, local checks, commits,
 
 Give one fresh read-only subagent (`frontier` level) the issue text, the repository root and this brief:
 
-> Do not edit files. Open every file a claim rests on, recount any number the issue gives, and mark what you could not verify. Answer in order: (1) Does this change need to exist, or does something already do it? (2) Is there a concept to reuse — an existing type, table, command, skill, config key or doc section that already means this and could be extended? (3) Only then, the closest pattern to mirror. Return: the concept to reuse (or "none" and why); files to change with `path:line`; what the change makes obsolete and should delete; 1–3 testable, committable phases; tests to add or change; estimated changed lines outside tests, lockfiles and generated snapshots; anything new or sensitive per `AGENTS.md`; questions the issue does not settle; checks an agent can run vs checks only a person can.
+> Do not edit files. Open every file a claim rests on, recount any number the issue gives, and mark what you could not verify. Answer in order: (1) Does this change need to exist, or does something already do it? (2) Is there a concept to reuse — an existing type, table, command, skill, config key or doc section that already means this and could be extended? (3) Only then, the closest pattern to mirror. Return: the concept to reuse (or "none" and why); files to change with `path:line`; what the change makes obsolete and should delete; 1–3 testable, committable phases; tests to add or change (real behavioral seams only — never tautological mock-echo, constant-echo or source-grep tests); estimated changed lines outside tests, lockfiles and generated snapshots; anything new or sensitive per `AGENTS.md`; questions the issue does not settle; checks an agent can run vs checks only a person can.
 
 Spot-check its key claims yourself. If it finds nothing to implement, stop and say what the issue needs.
 
@@ -35,7 +35,7 @@ Size the change with `AGENTS.md`'s tier table (highest matching rule wins). Repo
 
 ## 5. Implement
 
-Run phases sequentially (subagents share the working tree). Do each phase yourself or delegate to a fresh subagent (`standard` level; retry a failed phase on `strong`) with the repository root, branch, target behavior, this phase only, file anchors, concept to reuse and tests to write. Write the test first where there is a seam. Commit each phase via `/commit`, then check `HEAD` moved, the diff matches the phase and the tree is clean.
+Run phases sequentially (subagents share the working tree). Do each phase yourself or delegate to a fresh subagent (`standard` level; retry a failed phase on `strong`) with the repository root, branch, target behavior, this phase only, file anchors, concept to reuse and tests to write. Write real behavioral tests first where there is a seam — never tautological unit tests where mocks dictate the outcome, assertions echo constants or call wiring, or source greps lock down internals and slow down change (delete any you touch). Commit each phase via `/commit`, then check `HEAD` moved, the diff matches the phase and the tree is clean.
 
 Recount changed lines after each phase. If the change passes its tier limit or hits something new or sensitive, stop and ask (split, move up a tier, or drop).
 

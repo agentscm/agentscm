@@ -1,13 +1,6 @@
-use std::time::Duration;
-
 use serde_json::json;
 
 use super::*;
-
-#[test]
-fn session_start_limit_stays_well_inside_host_five_second_timeout() {
-    assert!(SESSION_START_LIMIT <= Duration::from_millis(3500));
-}
 
 #[test]
 fn copilot_camel_case_and_eventless_session_start_carry_fail_open_note() {

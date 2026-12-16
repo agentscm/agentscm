@@ -94,10 +94,6 @@ test('verified installer marks only the launched product process', () => {
   assert.equal(original.AGENTSCM_VERIFIED_INSTALL, 'stale');
 });
 
-test('README carries the notice text verbatim', () => {
-  assert.ok(fs.readFileSync(path.join(__dirname, '..', 'README.md'), 'utf8').replace(/\r\n/g, '\n').includes(NOTICE_TEXT)); // Windows checkouts may use CRLF
-});
-
 test('checksum source selection', () => {
   assert.equal(localSums(fixtures), sums); // a SHA256SUMS next to the package wins
   const empty = fs.mkdtempSync(path.join(os.tmpdir(), 'agentscm-test-'));

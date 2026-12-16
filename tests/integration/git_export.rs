@@ -2122,11 +2122,6 @@ fn export_refuses_executable_and_symlink_entries_instead_of_flattening() {
 }
 
 #[test]
-fn export_profile_string_is_fixed() {
-    assert_eq!(agentscm::git_export::PROFILE, "agentscm-git-snapshot/v2");
-}
-
-#[test]
 fn draft_candidate_is_typed_durable_and_preserves_entry_kinds_without_an_event() {
     let root = TempDir::new().unwrap();
     let seed = root.path().join("seed");

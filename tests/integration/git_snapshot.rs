@@ -359,21 +359,6 @@ fn configured_filter_makes_checkout_ineligible() {
     assert!(!report.eligible);
 }
 
-#[test]
-fn manifest_entry_serializes_for_reports() {
-    let entry = ManifestEntry {
-        path: "a".into(),
-        mode: "100644".into(),
-        oid: "0".repeat(40),
-        size: 1,
-    };
-    assert!(
-        serde_json::to_string(&entry)
-            .unwrap()
-            .contains("\"size\":1")
-    );
-}
-
 use agentscm::Error;
 use agentscm::git_snapshot::{capture, plan_batches, write_receipt};
 use agentscm::store::Engine;

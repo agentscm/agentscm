@@ -7,42 +7,6 @@ use super::super::store::{self, ForgeIdentity, mint_bound_agent_token, unix_now}
 use super::*;
 use crate::backend::LocalBackend;
 
-#[test]
-fn initialize_and_tools_list_are_byte_identical_across_repeated_calls() {
-    for (read_only, all_tools, hooked) in [
-        (false, false, false),
-        (false, false, true),
-        (false, true, false),
-        (true, false, false),
-    ] {
-        let first = serde_json::to_string(&initialize_for_mode(None, read_only, all_tools, hooked))
-            .unwrap();
-        let second =
-            serde_json::to_string(&initialize_for_mode(None, read_only, all_tools, hooked))
-                .unwrap();
-        assert_eq!(first, second);
-        let parsed: Value = serde_json::from_str(&first).unwrap();
-        assert_eq!(
-            parsed.pointer("/capabilities/tools/listChanged"),
-            Some(&Value::Bool(false)),
-            "Hub initialize must advertise static tools (listChanged=false)"
-        );
-    }
-
-    for (read_only, tool_set, multi_repo) in [
-        (false, ToolSet::Core, false),
-        (false, ToolSet::Core, true),
-        (false, ToolSet::All, false),
-        (false, ToolSet::All, true),
-        (true, ToolSet::Core, false),
-        (true, ToolSet::All, false),
-    ] {
-        let first = serde_json::to_string(&tools_for(read_only, tool_set, multi_repo)).unwrap();
-        let second = serde_json::to_string(&tools_for(read_only, tool_set, multi_repo)).unwrap();
-        assert_eq!(first, second);
-    }
-}
-
 #[tokio::test]
 async fn http_mcp_initialize_and_tools_list_stay_byte_identical_across_mutating_hub_state() {
     let dir = tempfile::tempdir().unwrap();

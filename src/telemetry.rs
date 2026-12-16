@@ -1213,26 +1213,6 @@ mod tests {
     }
 
     #[test]
-    fn persisted_fence_errors_report_the_saved_control_state() {
-        let off = persisted_fence(
-            Err(Error::Conflict("sender still active".into())),
-            "the telemetry off setting was saved, but confirmation that an older sender completed failed",
-        )
-        .unwrap_err()
-        .to_string();
-        assert!(off.contains("the telemetry off setting was saved"));
-        assert!(off.contains("older sender completed failed"));
-
-        let configured = persisted_fence(
-            Err(Error::Conflict("sender still active".into())),
-            "telemetry configuration was saved, but confirmation that an older sender completed failed",
-        )
-        .unwrap_err()
-        .to_string();
-        assert!(configured.contains("telemetry configuration was saved"));
-    }
-
-    #[test]
     fn once_markers_survive_the_rolling_dedup_bound() {
         let mut config = Config::default();
         config

@@ -1328,21 +1328,6 @@ fn a_long_path_and_hostile_login_stay_plain_text_within_slack_limits() {
     assert!(!rendered(&body).contains('\u{7}'));
 }
 
-#[test]
-fn manifest_requests_mentions_and_private_replies_without_history() {
-    let manifest: Value =
-        serde_json::from_str(include_str!("../../../examples/slack-manifest.json")).unwrap();
-    assert_eq!(
-        manifest["oauth_config"]["scopes"],
-        json!({"bot":["chat:write","app_mentions:read"]})
-    );
-    assert_eq!(
-        manifest["settings"]["event_subscriptions"]["bot_events"],
-        json!(["app_mention", "tokens_revoked", "app_uninstalled"])
-    );
-    assert!(manifest["features"].get("slash_commands").is_none());
-}
-
 fn status_event(id: &str, user: &str, command: &str) -> Value {
     json!({"type":"event_callback","team_id":"T123","api_app_id":"A123","event_id":id,
         "event":{"type":"app_mention","user":user,"channel":"CSHARED","text":format!("<@UAPP> {command}")}})

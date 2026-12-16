@@ -12,26 +12,6 @@ fn test_program() -> &'static Path {
 }
 
 #[test]
-fn antigravity_edit_tools_cover_all_file_write_and_replace_tools() {
-    let antigravity = agentscm::clients::find("antigravity")
-        .unwrap()
-        .hooks
-        .unwrap();
-    for tool in [
-        "write_file",
-        "edit_file",
-        "write_to_file",
-        "replace_file_content",
-        "multi_replace_file_content",
-    ] {
-        assert!(
-            antigravity.edit_tools.contains(&tool),
-            "missing Antigravity edit tool {tool}"
-        );
-    }
-}
-
-#[test]
 fn mcp_clients_are_unique_disjoint_and_mapped_by_agent() {
     for (index, client) in agentscm::clients::MCP_CLIENTS.iter().enumerate() {
         assert!(

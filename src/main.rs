@@ -722,22 +722,6 @@ mod tests {
     }
 
     #[test]
-    fn quickstart_and_uninstall_help_describe_current_behaviour() {
-        let root = <Cli as clap::CommandFactory>::command();
-        let about = |name: &str| {
-            root.find_subcommand(name)
-                .unwrap()
-                .get_about()
-                .unwrap()
-                .to_string()
-        };
-        assert!(about("quickstart").contains("client setup"));
-        assert!(!about("quickstart").contains("Claude Code hooks"));
-        let uninstall = about("uninstall");
-        assert!(uninstall.contains("client connections") && !uninstall.contains("hooks, tokens"));
-    }
-
-    #[test]
     fn help_shows_the_core_commands_and_help_all_shows_every_command() {
         let (core, all) = std::thread::Builder::new()
             .stack_size(4 * 1024 * 1024)

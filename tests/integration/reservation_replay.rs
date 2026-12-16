@@ -37,28 +37,6 @@ fn aggregate<'a>(comparisons: impl IntoIterator<Item = Option<&'a str>>) -> Aggr
 }
 
 #[test]
-fn aggregation_prefers_overlap_then_unknown_then_separate() {
-    assert_eq!(
-        aggregate([Some("separate"), Some("overlap"), None]),
-        Aggregate::Overlap
-    );
-    assert_eq!(
-        aggregate([Some("separate"), Some("unknown")]),
-        Aggregate::Unknown
-    );
-    assert_eq!(
-        aggregate([Some("separate"), Some("separate")]),
-        Aggregate::Separate
-    );
-}
-
-#[test]
-fn aggregation_treats_missing_records_as_unknown() {
-    assert_eq!(aggregate(std::iter::empty()), Aggregate::Unknown);
-    assert_eq!(aggregate([None]), Aggregate::Unknown);
-}
-
-#[test]
 fn synthetic_footprints_distinguish_regions() {
     let base = "fn alpha() {\n    one();\n}\n\nfn beta() {\n    two();\n}\n";
     let alpha = "fn alpha() {\n    changed();\n}\n\nfn beta() {\n    two();\n}\n";

@@ -2496,35 +2496,6 @@ mod tests {
         assert!(staged_verify.contains("--user 0:0 --entrypoint"));
         assert!(staged_verify.contains("--cap-add DAC_OVERRIDE"));
         assert!(!staged_verify.contains("--cap-add CHOWN"));
-        assert!(!VERIFY_SLACK.contains("grep -q") && !INSTALL_SLACK.contains("grep -q"));
-        assert!(VERIFY_SLACK.contains("$2 == wanted"));
-        assert!(VERIFY_SLACK.contains("*[!0-9]*") && VERIFY_SLACK.contains("*) exit 1"));
-        assert!(INSTALL_SLACK.contains("cp \"$target/$file\" \"$backup_stage/$file\""));
-        assert!(
-            INSTALL_SLACK
-                .find("cp \"$target/$file\" \"$backup_stage/$file\"")
-                .unwrap()
-                < INSTALL_SLACK.find(": > \"$backup_stage/ready\"").unwrap()
-        );
-        assert!(
-            INSTALL_SLACK
-                .find("mv \"$backup_stage\" \"$backup\"")
-                .unwrap()
-                < INSTALL_SLACK
-                    .find("mv \"$next/$file\" \"$target/$file\"")
-                    .unwrap()
-        );
-        assert!(ROLLBACK_SLACK.contains("cp \"$backup/$file\" \"$target/$file\""));
-        // A first install's rollback drops the Hub's journal before removing the empty target.
-        for script in [INSTALL_SLACK, ROLLBACK_SLACK, RECOVER_SLACK] {
-            let drop = script
-                .find("then rm -f \"$target/install.sqlite\"")
-                .unwrap();
-            assert!(drop < script.rfind("rmdir \"$target\"").unwrap());
-        }
-        assert!(RECOVER_SLACK.contains("agentscm-slack-rollback:%s"));
-        assert!(MARK_SLACK_COMMIT.contains("$backup/commit"));
-        assert!(COMMIT_SLACK.contains("rm -rf \"$backup\""));
     }
 
     #[cfg(unix)]

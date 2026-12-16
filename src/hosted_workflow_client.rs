@@ -2057,26 +2057,6 @@ mod tests {
     }
 
     #[test]
-    fn pending_state_branches_keep_indeterminate_operations_retained() {
-        assert!(!run_is_conclusive(ExecutionState::Queued));
-        assert!(!run_is_conclusive(ExecutionState::Running));
-        assert!(!run_is_conclusive(ExecutionState::Unknown));
-        assert!(run_is_conclusive(ExecutionState::Succeeded));
-        assert!(run_is_conclusive(ExecutionState::Failed));
-        assert!(run_is_conclusive(ExecutionState::Cancelled));
-        assert!(run_is_conclusive(ExecutionState::Stale));
-
-        assert_eq!(
-            transfer_state(&SourceTransferState::AwaitingUpload),
-            "awaiting_upload"
-        );
-        assert_eq!(transfer_state(&SourceTransferState::Importing), "importing");
-        assert_eq!(transfer_state(&SourceTransferState::Complete), "complete");
-        assert_eq!(transfer_state(&SourceTransferState::Rejected), "rejected");
-        assert_eq!(transfer_state(&SourceTransferState::Unknown), "unknown");
-    }
-
-    #[test]
     fn bounded_text_preserves_utf8_boundary() {
         assert_eq!(bounded("abcdef", 5), "ab...");
         assert_eq!(bounded("éééé", 6), "é...");

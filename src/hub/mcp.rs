@@ -6992,63 +6992,12 @@ mod tests {
                 if read_only {
                     assert!(!text.contains("agentscm_start"));
                     assert!(!text.contains("agentscm_work_overlap_consent"));
-                    if all_tools {
-                        for fact in [
-                            "agentscm_workflow_status",
-                            "Historical run state",
-                            "present applicability",
-                            "neither is an admission decision",
-                        ] {
-                            assert!(text.contains(fact), "{fact}");
-                        }
-                    } else {
-                        assert!(text.contains("agentscm_work_overview"));
-                        assert!(text.contains("agentscm_work_status"));
-                        assert!(text.contains("agentscm_work_preflight"));
-                    }
                 } else {
                     assert!(agent_rules::carries_all(text));
-                    assert!(text.starts_with(&agent_rules::prose()));
                     assert!(!text.contains("agentscm_work_overlap_"));
-                    if all_tools {
-                        assert!(
-                            text.find("admit overlapping scope immediately").unwrap()
-                                < text.find("Before planning").unwrap()
-                        );
-                        assert!(text.contains("never select or acknowledge human"));
-                        assert!(text.contains("every page"));
-                    }
                 }
             }
         }
-    }
-
-    #[test]
-    fn initialize_for_mode_hooked_serves_compact_rules() {
-        use super::super::agent_rules;
-        let hooked = super::initialize_for_mode(None, false, false, true);
-        let text = hooked["instructions"].as_str().unwrap();
-        assert_eq!(text, agent_rules::hooked_prose());
-        assert!(
-            text.len() < 800,
-            "hooked instructions too long: {}",
-            text.len()
-        );
-        assert!(text.contains("do NOT call AgentSCM MCP tools"));
-        assert!(!text.contains("agentscm_work_overview"));
-        // Fallback non-hooked mode keeps full rules.
-        let fallback = super::initialize_for_mode(None, false, false, false);
-        assert!(agent_rules::carries_all(
-            fallback["instructions"].as_str().unwrap()
-        ));
-    }
-
-    #[test]
-    fn instructions_give_the_refusal_test_for_editing_other_lines() {
-        assert!(
-            super::super::agent_rules::mcp_instructions(false, false)
-                .contains(crate::hub::advice::OTHER_LINES)
-        );
     }
 
     #[test]
@@ -7090,24 +7039,6 @@ mod tests {
                 .to_string()
                 .contains("Evidence revision")
         );
-    }
-
-    #[test]
-    fn start_declares_new_work_so_clients_can_send_it() {
-        let tools = super::tools(false, super::ToolSet::All);
-        let start = tools
-            .as_array()
-            .unwrap()
-            .iter()
-            .find(|t| t["name"] == "agentscm_start")
-            .unwrap();
-        assert_eq!(
-            start["inputSchema"]["properties"]["new_work"]["type"],
-            "boolean"
-        );
-        let args: super::StartArgs =
-            serde_json::from_value(serde_json::json!({"task": "t", "new_work": true})).unwrap();
-        assert!(args.new_work);
     }
 
     #[test]

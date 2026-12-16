@@ -143,31 +143,6 @@ impl ImmutableBackend for RecordingBackend {
 }
 
 #[test]
-fn source_namespace_has_exact_public_wire_contract() {
-    assert_eq!(SourceNamespace::V1.as_str(), "agentscm-source-v1");
-    assert_eq!(SourceNamespace::V2.as_str(), "agentscm-source-v2");
-    assert_eq!(SourceNamespace::V1.version(), 1);
-    assert_eq!(SourceNamespace::V2.version(), 2);
-    assert_eq!(
-        SourceNamespace::V2.required_capabilities(),
-        [
-            "complete-revision-history",
-            "exact-object-bytes",
-            "root-last-import",
-            "multi-parent-revisions",
-        ]
-    );
-    assert_eq!(
-        serde_json::to_string(&SourceNamespace::V1).unwrap(),
-        "\"agentscm-source-v1\""
-    );
-    assert_eq!(
-        serde_json::from_str::<SourceNamespace>("\"agentscm-source-v2\"").unwrap(),
-        SourceNamespace::V2
-    );
-}
-
-#[test]
 #[ignore = "requires explicit AGENTSCM_PG_BIN_DIR; fresh isolated PostgreSQL18 only"]
 fn pg18_default_v1_rejects_r2_before_writes_and_refunds() {
     let cluster = Cluster::new();

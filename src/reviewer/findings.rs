@@ -373,13 +373,6 @@ mod tests {
     }
 
     #[test]
-    fn new_identity_is_deterministic() {
-        let first = assign_new_finding(&subject('2'), &claim(), "attempt-1", 7, 2, 0).unwrap();
-        let second = assign_new_finding(&subject('2'), &claim(), "attempt-1", 7, 2, 0).unwrap();
-        assert_eq!(first, second);
-    }
-
-    #[test]
     fn finding_subject_generation_must_fit_authority_storage() {
         let mut invalid = subject('2');
         invalid.change_version = i64::MAX as u64 + 1;

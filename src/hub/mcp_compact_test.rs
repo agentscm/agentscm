@@ -4,7 +4,7 @@ use tempfile::TempDir;
 use super::advice;
 use super::compact::Detail;
 use super::mcp::{
-    CHECKPOINT_PROJECTION_HEADER, CheckpointProjection, NARRATIVE_GUIDANCE, WorkCheckpointArgs,
+    CHECKPOINT_PROJECTION_HEADER, CheckpointProjection, WorkCheckpointArgs,
     checkpoint_projection_metrics, compact_checkpoint_text, negotiate_checkpoint_projection,
     project_checkpoint_structured, record_work_status_followup, resolve_checkpoint, try_args,
 };
@@ -246,26 +246,6 @@ fn status_pulls_filtered_only_lists_overlapping_prs_unless_full_or_no_paths() {
     assert!(no_paths.contains("PR #101"), "{no_paths}");
     assert!(no_paths.contains("PR #102"), "{no_paths}");
     assert!(no_paths.contains("PR #103"), "{no_paths}");
-}
-
-#[test]
-fn narrative_guidance_is_compact_and_preserves_required_phrases() {
-    assert!(
-        NARRATIVE_GUIDANCE.len() < 300,
-        "NARRATIVE_GUIDANCE grew to {} chars",
-        NARRATIVE_GUIDANCE.len()
-    );
-    for phrase in [
-        "Produce or reuse the return-to-work briefing now",
-        "agentscm_briefing_pending",
-        "agentscm_briefing_prepare",
-        "agentscm_briefing_submit",
-    ] {
-        assert!(
-            NARRATIVE_GUIDANCE.contains(phrase),
-            "missing required phrase: {phrase}"
-        );
-    }
 }
 
 #[test]

@@ -125,30 +125,6 @@ mod tests {
     }
 
     #[test]
-    fn instruction_files_name_no_hub_and_stay_compact() {
-        for target in targets(&ALL, "") {
-            let text = target.build(None).unwrap();
-            assert!(!text.contains("--hub"), "{}", target.path);
-            if !matches!(target.content, Content::Import(_)) {
-                assert!(text.contains("`agentscm quickstart`"), "{}", target.path);
-                assert!(text.contains("`agentscm_start`"), "{}", target.path);
-                assert!(
-                    text.contains("`agentscm_work_checkpoint`"),
-                    "{}",
-                    target.path
-                );
-                assert!(text.contains("`agentscm_done`"), "{}", target.path);
-                assert!(
-                    text.split_whitespace().count() <= 80,
-                    "{} block too large: {} words",
-                    target.path,
-                    text.split_whitespace().count()
-                );
-            }
-        }
-    }
-
-    #[test]
     fn supported_skills_section_only_with_a_lock() {
         let without = render("AGENTS.md");
         assert!(!without.contains("Supported skills"));

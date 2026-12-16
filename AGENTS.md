@@ -1,6 +1,6 @@
 # Agent guidance
 
-Instructions for AI coding agents and the people running them. The human rules are in [CONTRIBUTING.md](CONTRIBUTING.md), and the same ones apply to you.
+Instructions for AI coding agents and people running them; human rules in [CONTRIBUTING.md](CONTRIBUTING.md) also apply.
 
 ## Orient
 
@@ -8,9 +8,10 @@ Instructions for AI coding agents and the people running them. The human rules a
 
 ### While writing cross-platform code and tests
 
-- When a shared hook or client calls a platform-specific module, trace the call on both sides of its `#[cfg]`. Keep shared helpers available to both builds. Match tests to the supported behavior: the native journal is Unix-only, but hook coordination also runs on Windows. See [#465](https://github.com/agentscm/agentscm/pull/465) and [#639](https://github.com/agentscm/agentscm/pull/639).
-- Build filesystem fixtures with a temporary directory and `Path::join`. When testing how a client interprets an absolute path, supply a path that is absolute on the target platform. A leading slash alone does not supply a Windows drive or share. See [#588](https://github.com/agentscm/agentscm/pull/588).
-- For cancellation, retries and lock contention, make the test establish the state it asserts. A refused localhost connection can take seconds on Windows. For SQLite contention, hold the competing writer through the assertion so a timeout and subsequent unlock cannot make the test pass by accident. See [#639](https://github.com/agentscm/agentscm/pull/639) and [#653](https://github.com/agentscm/agentscm/pull/653).
+- **Ban all tautological unit tests:** never write tests where mocks dictate the outcome, assertions echo constants, types or call wiring, or source greps lock down internals. Exercise real behavior that fails when broken; prefer a system fast to fix over one that rarely breaks only because it is too slow to change.
+- When a shared hook or client calls a platform-specific module, trace both sides of its `#[cfg]` and keep shared helpers available to both builds. Match tests to supported behavior: native journal is Unix-only, while hook coordination also runs on Windows ([#465](https://github.com/agentscm/agentscm/pull/465), [#639](https://github.com/agentscm/agentscm/pull/639)).
+- Build filesystem fixtures with a temp directory and `Path::join`. For absolute-path tests, supply a path absolute on the target platform — a leading slash lacks a Windows drive or share ([#588](https://github.com/agentscm/agentscm/pull/588)).
+- For cancellation, retries and lock contention, establish the asserted state directly. A refused localhost connection can take seconds on Windows; for SQLite contention, hold the competing writer through the assertion so an unlock cannot pass by accident ([#639](https://github.com/agentscm/agentscm/pull/639), [#653](https://github.com/agentscm/agentscm/pull/653)).
 
 ## Pre-push checks
 
@@ -20,36 +21,36 @@ Instructions for AI coding agents and the people running them. The human rules a
 
 ## Size every change by tier
 
-A change takes the highest tier any rule below gives it. `/implement` proposes one and stops where it says.
+Highest matching tier rule wins; `/implement` proposes one and stops where it says.
 
 | Tier | Changed lines | Before code |
 |---|---|---|
 | S | under 200 | nothing |
-| M | under 800 | the tier stated in the issue |
-| L | 800 or more, or anything new or sensitive | a plan one maintainer approved in the issue; another maintainer reviews it when they can, and that does not block the work |
+| M | under 800 | tier stated in issue |
+| L | 800+, or anything new or sensitive | plan approved by one maintainer in issue (another reviews non-blocking) |
 
-Count added plus deleted lines outside tests, lockfiles and generated snapshots. Docs count.
+Count added + deleted lines outside tests, lockfiles and generated snapshots (docs count).
 
-**New:** a crate, package or top-level directory; a runtime dependency; an MCP tool, CLI command or subcommand, HTTP route, hook event or skill; a database table, or a config key or environment variable a user or operator sets; a workflow or required check. Adding a field, flag or test to something that exists is not new.
+**New:** a crate, package or top-level directory; a runtime dependency; an MCP tool, CLI command or subcommand, HTTP route, hook event or skill; a database table, or a user/operator config key or environment variable; a workflow or required check. Adding a field, flag or test to something existing is not new.
 
-**Sensitive:** sign-in, tokens and access; migrations, and anything that deletes or rewrites stored records; CI, release and packaging; secrets and rate limits; the edit hook and agent rules (`AGENTS.md`, `.agents/`); licenses and notices. A typo or wording fix there that changes no rule or behavior doesn't make it L.
+**Sensitive:** sign-in, tokens and access; migrations, and anything deleting or rewriting stored records; CI, release and packaging; secrets and rate limits; edit hook and agent rules (`AGENTS.md`, `.agents/`); licenses and notices. Typo/wording fixes changing no rule or behavior don't trigger L.
 
-If a change grows past its tier, stop and ask: split the work, move it up a tier, or drop it.
+If a change exceeds its tier, stop and ask: split, raise tier, or drop.
 
 ## Commands and model levels
 
-- **Slash commands:** When the user types `/<name>` and `.agents/commands/<name>.md` exists, read that file and follow it verbatim (`commit`, `implement`, `pr`, `review`). If a name matches both a built-in skill and `.agents/commands/<name>.md`, the project command file wins.
-- **Model levels:** Subagent prompts use abstract levels mapped to the active harness's latest model family (defaulting to the session model when levels aren't configurable): `standard` (implementation phases, test fixes), `strong` (independent review, retrying a failed phase), `frontier` (`/implement` reconnaissance or a problem `strong` could not resolve).
+- **Slash commands:** For `/<name>`, if `.agents/commands/<name>.md` exists (`commit`, `implement`, `pr`, `review`), follow it verbatim; it overrides matching built-in skills.
+- **Model levels:** Subagent prompts use abstract levels mapped to the active harness's latest model family (else session model): `standard` (implementation phases, test fixes), `strong` (independent review, retrying a failed phase), `frontier` (`/implement` reconnaissance or diagnosis after `strong` fails).
 
 ## Rules
 
-- Work on a feature branch; never commit or push to `main`. Do not enable auto-merge, force-push, bypass hooks or weaken CI, signing or branch protections. Merge only as the next rule allows.
-- Interim merge rule: an agent may merge only a non-draft PR opened by its own owner after every check below passes on `HEAD`, never with `--admin` or bypasses. Judge each check by its newest run (`gh pr checks <PR#> --json name,state,startedAt`): cancelled older runs do not count (re-run if the only run was cancelled). Run `gh pr merge` only after all checks pass.
-- What gates a merge: PR checks (`CI` `static`/`tests`, `Dependency audit` `cargo-deny`, `Workflow lint` `zizmor`, `Documentation site` `build`, `Conventional PR title`, and `Installer` when its paths change) and `Merge batch gate` on `main`. Admission reads only `static`, `tests`, and `Conventional PR title`, so verify all checks (`gh pr checks <PR#>`) before queueing. Queue once green and reviewed; do not wait for attestations.
-- Do not merge `main` into a PR branch unless GitHub reports a conflict. The merge queue already tests each PR against `main` and the entries ahead of it, and every merge of `main` reruns the hosted checks.
-- A 500 or a timeout on a push or a merge means the outcome is unknown. Re-read the remote ref (`git ls-remote origin <branch>`) or the PR (`gh pr view <PR#>`) before retrying, and never force-push to recover.
-- Do not edit `.github/workflows/`, release or packaging files, `AGENTS.md` or `.agents/` unless the task is about them and a maintainer has agreed.
-- Keep changes focused. Preserve other contributors' work and check `git status` before writing. Run only the checks that fit the change, and report exactly what ran and what did not. Never present an incomplete check as passing.
+- Work on a feature branch; never commit or push to `main`. Never enable auto-merge, force-push, bypass hooks or weaken CI, signing or branch protections. Merge only as below.
+- Interim merge rule: an agent may merge only a non-draft PR opened by its own owner after every check below passes on `HEAD`, never with `--admin` or bypasses. Judge each check by its newest run (`gh pr checks <PR#> --json name,state,startedAt`); rerun if the only run was cancelled. Run `gh pr merge` only after all checks pass.
+- Merge gates: PR checks (`CI` `static`/`tests`, `Dependency audit` `cargo-deny`, `Workflow lint` `zizmor`, `Documentation site` `build`, `Conventional PR title`, and `Installer` when its paths change) plus `Merge batch gate` on `main`. Admission reads only `static`, `tests`, and `Conventional PR title`, so verify all checks (`gh pr checks <PR#>`) before queueing. Queue once green and reviewed; do not wait for attestations.
+- Never merge `main` into a PR branch unless GitHub reports a conflict; the merge queue tests against `main` and each merge reruns hosted checks.
+- A 500 or timeout on push or merge leaves outcome unknown: re-read the remote ref (`git ls-remote origin <branch>`) or PR (`gh pr view <PR#>`) before retrying, and never force-push.
+- Never edit `.github/workflows/`, release/packaging files, `AGENTS.md` or `.agents/` unless the task targets them with maintainer sign-off.
+- Keep changes focused. Preserve others' work and check `git status` before writing. Run fitting checks and report what ran and what did not; never report incomplete checks as passing.
 - Use synthetic fixtures. Never commit credentials, personal data, machine-specific paths, transcripts, session links or raw review evidence.
 - Commit and PR text is factual: behavior, reason, validation, limits. An `Assisted-by:` trailer is optional; never use `Co-authored-by` for a tool. Disclose assistance in the PR template.
 - Implementation is Rust. Follow STYLE.md, keep `unsafe` and FFI boundaries narrow and explained, and keep lint exceptions narrow.

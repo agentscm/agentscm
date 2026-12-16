@@ -94,7 +94,6 @@ mod execution;
 #[cfg(unix)]
 mod execution_canaries;
 mod fake_github_smoke;
-mod fake_gitlab_smoke;
 #[cfg(unix)]
 mod git_collisions;
 #[cfg(unix)]

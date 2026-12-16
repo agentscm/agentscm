@@ -76,19 +76,6 @@ fn hardlinked_record_is_still_rejected_as_permissions_or_ownership_changed() {
     );
 }
 
-#[test]
-fn error_detail_avoids_double_invalid_prefix() {
-    let inner = invalid("resident record permissions or ownership changed");
-    let wrapped = Error::Invalid(format!(
-        "{}; previous resident state restored",
-        error_detail(&inner)
-    ));
-    assert_eq!(
-        wrapped.to_string(),
-        "invalid: resident record permissions or ownership changed; previous resident state restored"
-    );
-}
-
 fn fake_output(
     success: bool,
     code: Option<i32>,

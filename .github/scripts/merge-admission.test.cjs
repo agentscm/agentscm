@@ -130,13 +130,6 @@ test('the newest run of each CI check decides when a rerun left an older suite',
   assert.equal(g.statusWrites.at(-1).description, 'PR admission blocked: tests failed');
 });
 
-test('a CI check on an older head never counts', async () => {
-  // Mock-only: in production the real protection is listForRef({ref: head}).
-  const f = fixture(); ci(f, 'static').head_sha = 'e'.repeat(40);
-  await run(f.args);
-  assert.equal(f.writes[1].output.title, 'PR admission pending: waiting for static');
-});
-
 test('CI completion re-evaluates a pending pull request and admits it without a new PR event', async () => {
   const f = fixture();
   for (const name of ['static', 'tests']) Object.assign(ci(f, name), {status: 'in_progress', conclusion: null});
