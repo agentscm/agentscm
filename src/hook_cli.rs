@@ -744,7 +744,16 @@ async fn answer(
             &root,
             &payload,
         ) {
-            Some(slice) => within_context_limit(with_local_note(reply, agent, &payload, &slice)),
+            Some(slice) => {
+                if let (Ok(config), Some(session)) = (config_dir(), session_of(&payload)) {
+                    crate::savings_ledger::record_event(
+                        &config,
+                        session,
+                        crate::savings_ledger::SavingsKind::DiscoverySlice,
+                    );
+                }
+                within_context_limit(with_local_note(reply, agent, &payload, &slice))
+            }
             None => reply,
         }
     } else {
@@ -762,6 +771,11 @@ async fn answer(
         match crate::thrash_breaker::observe_hook(&config, agent, session, &root, &payload, &edited)
         {
             Some(manifest) => {
+                crate::savings_ledger::record_event(
+                    &config,
+                    session,
+                    crate::savings_ledger::SavingsKind::ThrashHalt,
+                );
                 let updated = if matches!(agent, "claude" | "codex")
                     && payload["hook_event_name"]
                         .as_str()
@@ -802,6 +816,14 @@ async fn answer(
         }
         reply
     };
+    if matches!(
+        payload["hook_event_name"].as_str(),
+        Some("SessionEnd" | "sessionEnd")
+    ) && let (Ok(config), Some(session)) = (config_dir(), session_of(&payload))
+        && let Some(receipt) = crate::savings_ledger::session_end_receipt(&config, session)
+    {
+        eprintln!("{receipt}");
+    }
     // The record is written beside the Hub call; the process must not exit before it is.
     if let Some(recording) = host_session {
         let remaining = budget.saturating_duration_since(Instant::now());
