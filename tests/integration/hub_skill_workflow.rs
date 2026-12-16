@@ -411,9 +411,10 @@ async fn valid_run_has_the_same_envelope_over_http_and_mcp_for_a_read_only_token
     let (token, principal) = hub.token(HUB_REPOSITORY, true);
     let events = hub.store.events_after(0, 1000).unwrap().len();
 
+    // The workflow read tools and their wording are listed with ?tools=all, not in the core set.
     let (status, initialized) = hub
         .rpc(
-            "/mcp",
+            "/mcp?tools=all",
             &token,
             json!({
                 "jsonrpc": "2.0",

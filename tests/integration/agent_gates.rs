@@ -42,6 +42,7 @@ fn variant_agent(variant: &str) -> Option<&'static str> {
         .find(|(alias, _)| *alias == variant)
         .map(|(_, agent)| *agent)
         .or_else(|| wired_named(&variant.to_lowercase()))
+        .or_else(|| agentscm::clients::find_mcp(&variant.to_lowercase()).map(|client| client.name))
 }
 
 /// Files whose job is to write or detect each host's own configuration, so every branch in them
@@ -66,8 +67,10 @@ const NOT_AGENTS: [&str; 1] = ["TransportBasis"];
 /// `native_query`; `agent_name` falls back to every agent's label in src/clients.rs;
 /// `native_client` admits every agent there through `generic_native`; and
 /// `provider_cache_accounting` classifies model-provider API token semantics rather than gating a coding agent.
-const NOT_GATES: [(&str, &str); 4] = [
+const NOT_GATES: [(&str, &str); 5] = [
     ("src/team/http.rs", "native_query"),
+    // How setup writes OpenCode's MCP entry; every MCP-only agent gets the same capability.
+    ("src/clients.rs", "enum McpFormat"),
     ("src/hub/advice.rs", "agent_name"),
     ("src/hub/hook.rs", "native_client"),
     ("src/hub/insights.rs", "provider_cache_accounting"),
@@ -635,7 +638,7 @@ fn every_setup_agent_variant_reads_as_a_wired_agent() {
         .collect();
     assert_eq!(
         read,
-        wired().collect::<BTreeSet<_>>(),
+        agentscm::clients::all_setup_names().collect::<BTreeSet<_>>(),
         "src/client_setup.rs `Agent` variants do not all read as agents in src/clients.rs: add \
          the variant's spelling to ALIASES in tests/integration/agent_gates.rs"
     );

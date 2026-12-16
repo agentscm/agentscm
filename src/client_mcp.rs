@@ -238,18 +238,25 @@ fn valid_reply(reply: &Value, id: &Value) -> bool {
         && (object.contains_key("result") ^ object.contains_key("error"))
 }
 
-/// Only a valid supported inbox wait extends the ordinary transport deadline.
+/// Only a valid supported inbox wait, or a start, extends the ordinary transport deadline. A start
+/// waits out the Hub's own 30s request deadline: a start the Hub applies after the client has given
+/// up looks like a failure, and its retry then meets the Work it already made (#1231).
 fn request_timeout(body: &[u8]) -> Duration {
-    let wait = serde_json::from_slice::<Value>(body)
-        .ok()
-        .and_then(|request| {
-            (request["method"] == "tools/call"
-                && request["params"]["name"] == "agentscm_coordination_inbox")
-                .then(|| request["params"]["arguments"]["wait_seconds"].as_u64())
-                .flatten()
-                .filter(|wait| *wait <= 25)
-        });
-    Duration::from_secs(10 + wait.unwrap_or(0))
+    let Ok(request) = serde_json::from_slice::<Value>(body) else {
+        return Duration::from_secs(10);
+    };
+    if request["method"] != "tools/call" {
+        return Duration::from_secs(10);
+    }
+    let extra = match request["params"]["name"].as_str() {
+        Some("agentscm_start") => 25,
+        Some("agentscm_coordination_inbox") => request["params"]["arguments"]["wait_seconds"]
+            .as_u64()
+            .filter(|wait| *wait <= 25)
+            .unwrap_or(0),
+        _ => 0,
+    };
+    Duration::from_secs(10 + extra)
 }
 
 #[derive(Default)]
@@ -1939,11 +1946,16 @@ fn finish_exchange(
             eprintln!("AgentSCM MCP: {}", error.render());
             write_json(writer, &rpc_hub_error(&id, &error))?;
         }
-        (Some(id), Err(_)) => {
-            let error = agentscm::hub::error_envelope::ErrorEnvelope::local(
-                agentscm::hub::error_envelope::ErrorCode::HubUnreachable,
-            );
-            eprintln!("AgentSCM MCP: {}", error.render());
+        (Some(id), Err(err)) => {
+            let cause = mcp_unreachable_cause(&err);
+            // A timed-out request reached the Hub, which may still apply it: say so, not "unreachable".
+            let code = if cause.ends_with("timed out") {
+                agentscm::hub::error_envelope::ErrorCode::RequestTimeout
+            } else {
+                agentscm::hub::error_envelope::ErrorCode::HubUnreachable
+            };
+            let error = agentscm::hub::error_envelope::ErrorEnvelope::local(code);
+            eprintln!("AgentSCM MCP: {} ({cause})", error.render());
             write_json(writer, &rpc_hub_error(&id, &error))?;
         }
     }
@@ -2280,7 +2292,10 @@ mod tests {
             ("tools/call", "agentscm_coordination_inbox", json!(-1), 10),
             ("tools/call", "agentscm_coordination_inbox", json!("25"), 10),
             ("tools/list", "agentscm_coordination_inbox", json!(25), 10),
-            ("tools/call", "agentscm_start", json!(25), 10),
+            ("tools/call", "agentscm_start", json!(25), 35),
+            ("tools/call", "agentscm_start", json!(null), 35),
+            ("tools/list", "agentscm_start", json!(null), 10),
+            ("tools/call", "agentscm_status", json!(25), 10),
         ] {
             let body = serde_json::to_vec(&json!({"method":method,"params":{
                 "name":name,"arguments":{"wait_seconds":wait}}}))
@@ -3992,3 +4007,7 @@ mod update_notice_tests;
 #[cfg(test)]
 #[path = "client_mcp_startup_version_test.rs"]
 mod startup_version_tests;
+
+#[cfg(test)]
+#[path = "client_mcp_timeout_test.rs"]
+mod timeout_tests;

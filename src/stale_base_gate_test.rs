@@ -134,8 +134,13 @@ fn conflicting_branch_is_refused_then_accepted_after_merging_main() {
     );
 
     // Resolve the merge with origin/main -> accepted as Clean.
+    // Expected to stop on the conflict; the identity lets it get there where no global one is set.
     let _ = Command::new(system_git())
         .current_dir(&work)
+        .env("GIT_AUTHOR_NAME", "Test")
+        .env("GIT_AUTHOR_EMAIL", "test@example.com")
+        .env("GIT_COMMITTER_NAME", "Test")
+        .env("GIT_COMMITTER_EMAIL", "test@example.com")
         .args(["merge", "origin/main"])
         .output()
         .unwrap();

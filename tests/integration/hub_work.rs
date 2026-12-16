@@ -1625,7 +1625,29 @@ fn participants_replays_and_takeovers_are_fenced(db: &Db) {
     assert!(taken.took_over);
     assert_eq!(taken.item.generation, 2);
     assert_eq!(taken.item.lead_token, successor.token);
-
+    // A retry of the applied takeover, its reply lost, gets that takeover back; the fence it
+    // carries is stale for anyone else (#1231).
+    let replayed = store
+        .work_start(
+            &successor.token,
+            &takeover(&started.id, "successor", Some(1)),
+            now + 9,
+        )
+        .unwrap();
+    assert!(replayed.conflict.is_none());
+    assert!(replayed.took_over);
+    assert_eq!(replayed.item.generation, 2);
+    let stale = store
+        .work_start(
+            &alice.token,
+            &takeover(&started.id, "lead", Some(1)),
+            now + 9,
+        )
+        .unwrap();
+    assert_eq!(
+        stale.conflict.unwrap().kind,
+        WorkConflictKind::GenerationChanged
+    );
     let historical = store
         .work_checkpoint(&alice.token, &operation, now + 10)
         .unwrap();
@@ -2818,6 +2840,58 @@ fn lead_credential_carries_for_the_same_owner_and_session(db: &Db) {
     assert_eq!(lead_credential_events(&*store, &touch_work.id).len(), 1);
 }
 
+// Blocked Work its lead released holds nothing, so a takeover retry one generation behind is not
+// replayed as a claim (#1231).
+fn a_released_blocked_work_is_no_takeover_replay(db: &Db) {
+    let store = db.open();
+    let alice = agent(&*store, 1);
+    let now = unix_now();
+    let started = store
+        .work_start(&alice.token, &native_start("shared", "shared", "lead"), now)
+        .unwrap()
+        .item;
+    let mut blocker = checkpoint(
+        &started.id,
+        "blocked",
+        1,
+        "lead",
+        CheckpointKind::Blocker,
+        "waiting",
+    );
+    blocker.expected_updated_seq = Some(started.updated_seq);
+    let blocked = store
+        .work_checkpoint(&alice.token, &blocker, now + 1)
+        .unwrap()
+        .item;
+    let released = store
+        .work_transition(
+            &by_agent(&alice),
+            &transition_request(
+                &blocked,
+                "release",
+                WorkTransitionKind::Release,
+                Some("lead"),
+            ),
+            now + 2,
+        )
+        .unwrap()
+        .item;
+    assert_eq!(released.state, WorkState::Blocked);
+    assert_eq!(released.generation, 2);
+    let retried = store
+        .work_start(
+            &alice.token,
+            &takeover(&started.id, "lead", Some(1)),
+            now + 3,
+        )
+        .unwrap();
+    assert!(!retried.took_over);
+    assert_eq!(
+        retried.conflict.unwrap().kind,
+        WorkConflictKind::GenerationChanged
+    );
+}
+
 macro_rules! conformance {
     ($($case:ident),* $(,)?) => {
         mod on_sqlite {
@@ -2832,6 +2906,7 @@ macro_rules! conformance {
 }
 
 conformance!(
+    a_released_blocked_work_is_no_takeover_replay,
     legacy_work_binds_checkout_at_explicit_scope_checkpoint,
     concurrent_disjoint_writers_reserve_one_checkout,
     checkout_reservation_follows_write_scope_and_lease,

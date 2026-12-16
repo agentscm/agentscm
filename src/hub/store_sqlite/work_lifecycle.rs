@@ -191,22 +191,33 @@ fn start_in(
                 "finished work cannot be taken over; reopen it instead".into(),
             ));
         }
-        if item.lead_token == who.token
-            && item.lead_session == start.session
-            && start.takeover_generation.is_none()
-        {
-            if !scope.is_empty() {
+        // A takeover retried after the Hub applied it (the reply was lost to a client timeout) finds
+        // this session leading the generation it made, and gets that takeover's answer back (#1231).
+        // It must still hold the reservation, so released Work is not reported as claimed. A reopen
+        // by this session also lands here; it leads and holds either way, so nothing is lost.
+        let same_lead = item.lead_token == who.token && item.lead_session == start.session;
+        let replayed_takeover = same_lead
+            && start
+                .takeover_generation
+                .is_some_and(|fence| fence.checked_add(1) == Some(item.generation))
+            && matches!(item.state, WorkState::Active | WorkState::Blocked)
+            && work_holds_reservation(tx, &item.id)?;
+        if same_lead && (start.takeover_generation.is_none() || replayed_takeover) {
+            // A replay names the Work, not its paths: check the checkout its takeover bound.
+            if !scope.is_empty() || (replayed_takeover && !item.scope.is_empty()) {
                 item.check_writing_checkout(start.checkout_id.as_deref())?;
             }
             // The description is set when the Work is created; a later start's is not compared, so a lead
-            // resuming Work made before descriptions existed is not refused for adding one.
-            if item.title != start.title
-                || item.scope != scope
-                || item.branch != start.branch
-                || item.worktree != start.worktree
-                || item.next_action != start.next_action
-                || item.depends_on != start.depends_on
-                || item.related_work != start.related_work
+            // resuming Work made before descriptions existed is not refused for adding one. A takeover
+            // keeps the Work's own metadata, so its replay is not compared either.
+            if !replayed_takeover
+                && (item.title != start.title
+                    || item.scope != scope
+                    || item.branch != start.branch
+                    || item.worktree != start.worktree
+                    || item.next_action != start.next_action
+                    || item.depends_on != start.depends_on
+                    || item.related_work != start.related_work)
             {
                 return Ok(WorkStartResult {
                     holder_intents: None,
@@ -237,7 +248,7 @@ fn start_in(
                 item,
                 created: false,
                 joined: false,
-                took_over: false,
+                took_over: replayed_takeover,
                 conflict: None,
                 context: None,
                 coordination_request: None,

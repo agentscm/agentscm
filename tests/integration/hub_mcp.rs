@@ -2856,6 +2856,30 @@ async fn durable_work_surfaces_claim_before_paths_and_preserve_retry_identity() 
         .await;
     assert_eq!(takeover["isError"], false, "{takeover}");
     assert_eq!(takeover["structuredContent"]["work"]["took_over"], true);
+    // The same takeover retried after its reply was lost to a client timeout gets the applied
+    // takeover back: one Work, no second generation bump, the claim still acquired (#1231).
+    let retried = hub
+        .tool_result(
+            &bob,
+            "agentscm_start",
+            json!({
+                "task": "implement durable stand-up",
+                "session": "bob",
+                "work_id": work_id.clone(),
+                "paths": ["src/a.rs"],
+                "branch": "feat/standup",
+                "worktree": "standup-wt",
+                "takeover_generation": generation
+            }),
+        )
+        .await;
+    assert_eq!(retried["isError"], false, "{retried}");
+    assert_eq!(retried["structuredContent"]["claim_acquired"], true);
+    let work = &retried["structuredContent"]["work"];
+    assert_eq!(work["took_over"], true);
+    assert_eq!(work["created"], false);
+    assert_eq!(work["item"]["id"], work_id);
+    assert_eq!(work["item"]["generation"], generation + 1);
     // A takeover keeps the description its creating start gave.
     assert_eq!(
         takeover["structuredContent"]["work"]["item"]["description"],

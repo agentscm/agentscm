@@ -1002,7 +1002,7 @@ fn codex_block(text: &str, label: &str, args: &Value, program: &Path) -> Result<
         )));
     }
     let body = format!(
-        "{BEGIN}\n[mcp_servers.agentscm]\ncommand = {}\nargs = {args}\nenv = {{ XDG_CONFIG_HOME = {}, AGENTSCM_MCP_HOOKS = \"1\" }}\nstartup_timeout_sec = 10\ntool_timeout_sec = 30\n{END}",
+        "{BEGIN}\n[mcp_servers.agentscm]\ncommand = {}\nargs = {args}\nenv = {{ XDG_CONFIG_HOME = {}, AGENTSCM_MCP_HOOKS = \"1\" }}\nstartup_timeout_sec = 10\ntool_timeout_sec = 40\n{END}",
         json!(program_text(program)?),
         json!(mcp_config_home(&crate::hub_cli::config_dir()?)?)
     );
