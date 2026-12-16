@@ -956,6 +956,28 @@ pub(crate) fn registration_host() -> Option<HostIdentity> {
     host(&ancestors).map(host_fingerprint)
 }
 
+fn record_is_live(record: &Record) -> bool {
+    if record.pid == 0 || record.pid > i32::MAX as u32 {
+        return false;
+    }
+    if let Some(host) = WARM.get().filter(|host| host.pid == record.pid) {
+        return host.started == record.started;
+    }
+    if let Some(raw) = &record.raw_start {
+        if let Some((_, _, current_raw)) = cheap_info(record.pid) {
+            // Pid plus raw start time already rule out reuse. The recorded `ps` name is argv[0]
+            // on macOS, which a versioned binary or a rewritten title makes differ from the
+            // kernel's short name, so it is not compared.
+            return current_raw == *raw;
+        }
+        #[cfg(unix)]
+        if pid_is_absent(record.pid) {
+            return false;
+        }
+    }
+    process_of(record.pid).is_some_and(|process| process.started == record.started)
+}
+
 fn qualified_host_in(config: &Path, session: &str) -> Option<HostIdentity> {
     let count = std::fs::read_dir(directory(config))
         .ok()?
@@ -970,13 +992,20 @@ fn qualified_host_in(config: &Path, session: &str) -> Option<HostIdentity> {
     if count != records.len() {
         return None;
     }
+    #[cfg(unix)]
+    if memoizing() && WARM.get().is_none() {
+        // A hook can qualify the host before it asks for a registration host.
+        // SAFETY: getppid has no preconditions.
+        let parent = unsafe { libc::getppid() } as u32;
+        let _ = warm_host(config, session, parent);
+    }
     let mut candidates = records.iter().filter(|record| {
         record.session == session
             && record
                 .proof
                 .as_ref()
                 .is_some_and(|proof| proof["qualified"] == true)
-            && process_of(record.pid).is_some_and(|process| process.started == record.started)
+            && record_is_live(record)
     });
     let found = candidates.next()?;
     if candidates.next().is_some() {
@@ -1002,7 +1031,14 @@ fn qualified_host_in(config: &Path, session: &str) -> Option<HostIdentity> {
         .then_some(identity)
 }
 
-/// No signal is sent: signal zero distinguishes authoritative absence from a denied observation.
+/// Signal zero distinguishes authoritative absence from a denied observation.
+#[cfg(unix)]
+fn pid_is_absent(pid: u32) -> bool {
+    // SAFETY: both callers validate that pid is positive and fits in i32.
+    let result = unsafe { libc::kill(pid as i32, 0) };
+    result == -1 && std::io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH)
+}
+
 pub(crate) fn observe_host(host: &HostIdentity) -> HostObservation {
     let fields = host.started.splitn(4, '\0').collect::<Vec<_>>();
     let [machine, boot, started, name] = fields.as_slice() else {
@@ -1035,13 +1071,8 @@ pub(crate) fn observe_host(host: &HostIdentity) -> HostObservation {
         };
     }
     #[cfg(unix)]
-    {
-        // SAFETY: signal zero only observes a validated positive process ID.
-        if unsafe { libc::kill(host.pid as i32, 0) } == -1
-            && std::io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH)
-        {
-            return HostObservation::Exited;
-        }
+    if pid_is_absent(host.pid) {
+        return HostObservation::Exited;
     }
     HostObservation::Unknown
 }
@@ -2978,4 +3009,4 @@ mod cross_os_tests;
 
 #[cfg(all(test, unix))]
 #[path = "client_session_host_cache_test.rs"]
-mod host_cache_tests;
+mod client_session_host_cache_test;

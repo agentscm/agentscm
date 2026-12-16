@@ -228,6 +228,8 @@ agentscm change-capture unconfigure --root /absolute/repository
 agentscm change-capture forget --root /absolute/repository
 ```
 
+At its configured limits, the spool reclaims accepted and expired records, then evicts the oldest eligible undelivered records with delivery-status tombstones and coalesced `local_retention_expired` gaps. Complete undelivered action pairs are evicted together. In-flight actions and quarantine are protected. If more room is needed, the spool reclaims unreferenced artifacts and old compaction receipts.
+
 `inspect` is a bounded read-only view. It does not recover, clean, change modes, acquire mutation
 authority, or make a copied spool resumable. `export` copies bounded local evidence to a new private
 archive and likewise grants no authority; it refuses the export before creating the destination if

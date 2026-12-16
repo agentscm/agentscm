@@ -612,7 +612,6 @@ fn end_to_end_multi_session_capture_and_delivery_stays_under_max_records() {
         );
         let status = rt.block_on(capture_status(&root)).unwrap();
         assert_eq!(status["healthy"], true, "{status}");
-        assert_eq!(status["store_full"], false, "{status}");
         assert_eq!(status["delivery"]["status"], "healthy", "{status}");
 
         server.abort();
@@ -812,5 +811,281 @@ fn forbidden_stops_the_pass_and_keeps_records_pending() {
                 );
             },
         );
+    });
+}
+
+#[test]
+fn status_keeps_sharing_and_stays_healthy_after_spool_eviction() {
+    client_config::in_isolated_config_home(|config| {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let (hub_url, server) = rt.block_on(spawn_mock_hub(|_, _| MockReply {
+            status: 200,
+            body: r#"{"enabled":true,"opted_out":false,"notified":true,"sharing":true}"#.into(),
+        }));
+        let root = init_git_repo(&config.join("repo"));
+        write_connection(config, &root, &hub_url);
+        let limits = SpoolLimits {
+            max_records: 48,
+            ..SpoolLimits::default()
+        };
+        let spool = LocalSpool::open_with_limits(config.join("spool"), limits).unwrap();
+        save(&[make_binding(
+            &root,
+            &spool,
+            &hub_url,
+            CaptureModeV1::SharedConversation,
+            limits,
+        )])
+        .unwrap();
+        let delivered = sample_event_envelope("status:delivered", "status:delivered", None);
+        spool.append(&delivered).unwrap();
+        assert_eq!(
+            rt.block_on(deliver_pending(&root, &spool))
+                .unwrap()
+                .delivered,
+            1
+        );
+        let before = rt.block_on(capture_status(&root)).unwrap();
+        assert_eq!(before["delivery"]["evicted"], 0, "{before}");
+        assert!(
+            !before["session_start"]
+                .as_str()
+                .unwrap()
+                .contains("dropped locally"),
+            "{before}"
+        );
+        for index in 0..80 {
+            let id = format!("status:{index}");
+            spool
+                .append(&sample_event_envelope(&id, &id, None))
+                .unwrap();
+        }
+        let status = rt.block_on(capture_status(&root)).unwrap();
+        assert_eq!(status["healthy"], true, "{status}");
+        assert_eq!(status["delivery"]["status"], "pending", "{status}");
+        assert!(
+            !status["delivery"]["rejected_records"]
+                .as_array()
+                .unwrap()
+                .is_empty()
+        );
+        let evicted = status["delivery"]["evicted"].as_u64().unwrap();
+        assert!(evicted > 0, "{status}");
+        let session_start = status["session_start"].as_str().unwrap();
+        assert!(session_start.contains("sharing is on"), "{status}");
+        assert!(
+            session_start.contains(&format!(
+                "{evicted} capture records were dropped locally at the spool limit"
+            )),
+            "{status}"
+        );
+        assert!(status.get("store_full").is_none() && status.get("store_full_fix").is_none());
+        server.abort();
+    });
+}
+
+fn age_spool(path: &Path, modified: std::time::SystemTime) {
+    for entry in fs::read_dir(path).unwrap() {
+        let entry = entry.unwrap();
+        if entry.file_type().unwrap().is_dir() {
+            age_spool(&entry.path(), modified);
+        } else {
+            fs::File::open(entry.path())
+                .unwrap()
+                .set_modified(modified)
+                .unwrap();
+        }
+    }
+    fs::File::open(path)
+        .unwrap()
+        .set_modified(modified)
+        .unwrap();
+}
+
+fn managed_spools(config: &Path) -> PathBuf {
+    let directory = config.join("agentscm/capture-spools");
+    fs::create_dir_all(&directory).unwrap();
+    fs::set_permissions(&directory, fs::Permissions::from_mode(0o700)).unwrap();
+    directory
+}
+
+#[test]
+fn sweep_removes_only_idle_and_positively_identified_unbound_spools() {
+    use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+    let temp = tempfile::tempdir().unwrap();
+    let directory = managed_spools(temp.path());
+    let now: SystemTime = UNIX_EPOCH + Duration::from_secs(1_800_000_000);
+    let boundary = now - super::IDLE_SPOOL_AGE;
+    let old = boundary - Duration::from_secs(1);
+    let expired = LocalSpool::open(directory.join("expired")).unwrap();
+    let exact = LocalSpool::open(directory.join("exact")).unwrap();
+    let recent = LocalSpool::open(directory.join("recent")).unwrap();
+    let busy = LocalSpool::open(directory.join("busy")).unwrap();
+    let interrupted_cleanup = LocalSpool::open(directory.join("interrupted-cleanup")).unwrap();
+    fs::remove_file(interrupted_cleanup.root().join("managed-capture.lock")).unwrap();
+    age_spool(interrupted_cleanup.root(), old);
+    let symlink_inside = LocalSpool::open(directory.join("symlink-inside")).unwrap();
+    let wrong_identity = LocalSpool::open(directory.join("wrong-identity")).unwrap();
+    fs::copy(
+        expired.root().join("capture-spool-v4.json"),
+        wrong_identity.root().join("capture-spool-v4.json"),
+    )
+    .unwrap();
+    let non_spool = directory.join("non-spool");
+    fs::create_dir(&non_spool).unwrap();
+    fs::set_permissions(&non_spool, fs::Permissions::from_mode(0o700)).unwrap();
+    for path in [
+        expired.root(),
+        recent.root(),
+        busy.root(),
+        wrong_identity.root(),
+        &non_spool,
+    ] {
+        age_spool(path, old);
+    }
+    age_spool(exact.root(), boundary);
+    let recent_file = recent.root().join("outbox/recent");
+    fs::write(&recent_file, "recent").unwrap();
+    fs::File::open(recent.root().join("outbox"))
+        .unwrap()
+        .set_modified(old)
+        .unwrap();
+    fs::File::open(recent_file)
+        .unwrap()
+        .set_modified(now)
+        .unwrap();
+    let outside = LocalSpool::open(temp.path().join("outside")).unwrap();
+    age_spool(outside.root(), old);
+    let link = directory.join("symlink");
+    std::os::unix::fs::symlink(outside.root(), &link).unwrap();
+    std::os::unix::fs::symlink(outside.root(), symlink_inside.root().join("external")).unwrap();
+    fs::File::open(symlink_inside.root())
+        .unwrap()
+        .set_modified(old)
+        .unwrap();
+    let lock = fs::File::open(busy.root().join("spool.lock")).unwrap();
+    lock.try_lock().unwrap();
+
+    super::sweep_idle_spools(temp.path(), now);
+
+    assert!(!expired.root().exists());
+    assert!(!interrupted_cleanup.root().exists());
+    for path in [
+        exact.root(),
+        recent.root(),
+        busy.root(),
+        wrong_identity.root(),
+        symlink_inside.root(),
+        &non_spool,
+        &link,
+        outside.root(),
+    ] {
+        assert!(path.exists(), "sweep removed {}", path.display());
+    }
+}
+
+#[test]
+fn sweep_expires_dead_followed_bindings_and_resolves_spool_aliases() {
+    use std::time::{Duration, SystemTime};
+
+    client_config::in_isolated_config_home(|config| {
+        let directory = managed_spools(config);
+        let alias = config.join("alias");
+        std::os::unix::fs::symlink(&directory, &alias).unwrap();
+        let now = SystemTime::now();
+        let mut bindings = Vec::new();
+        for (name, follows_hub, checkout_exists) in [
+            ("dead-followed", true, false),
+            ("live-followed", true, true),
+            ("dead-manual", false, false),
+        ] {
+            let root = config.join(name);
+            fs::create_dir(&root).unwrap();
+            if !checkout_exists {
+                fs::remove_dir(&root).unwrap();
+            }
+            let spool = LocalSpool::open(directory.join(name)).unwrap();
+            let mut binding = make_binding(
+                &root,
+                &spool,
+                "http://127.0.0.1:9",
+                CaptureModeV1::MetadataOnly,
+                SpoolLimits::default(),
+            );
+            binding.follows_hub = follows_hub;
+            binding.spool = alias.join(name);
+            bindings.push(binding);
+            age_spool(spool.root(), now - Duration::from_secs(31 * 86_400));
+        }
+        save(&bindings).unwrap();
+
+        super::sweep_idle_spools(config, now);
+
+        let retained = super::load().unwrap();
+        assert_eq!(
+            retained
+                .iter()
+                .map(|binding| &binding.root)
+                .collect::<Vec<_>>(),
+            vec![&bindings[1].root, &bindings[2].root]
+        );
+        assert!(!bindings[0].spool.exists());
+        assert!(bindings[1].spool.exists());
+        assert!(bindings[2].spool.exists());
+    });
+}
+
+#[test]
+fn sweep_leaves_spools_intact_when_binding_config_is_corrupt() {
+    use std::time::{Duration, SystemTime};
+
+    let temp = tempfile::tempdir().unwrap();
+    let spool = LocalSpool::open(managed_spools(temp.path()).join("unclassified")).unwrap();
+    let now = SystemTime::now();
+    age_spool(spool.root(), now - Duration::from_secs(31 * 86_400));
+    fs::write(temp.path().join("agentscm/change-capture.json"), b"{").unwrap();
+
+    super::sweep_idle_spools(temp.path(), now);
+
+    assert!(spool.root().exists());
+}
+
+#[test]
+fn forget_gives_an_old_spool_a_fresh_idle_grace_period() {
+    use std::time::{Duration, SystemTime};
+
+    client_config::in_isolated_config_home(|config| {
+        let root = config.canonicalize().unwrap().join("removed-checkout");
+        let spool = LocalSpool::open(managed_spools(config).join("retained")).unwrap();
+        let mut binding = make_binding(
+            &root,
+            &spool,
+            "http://127.0.0.1:9",
+            CaptureModeV1::MetadataOnly,
+            SpoolLimits::default(),
+        );
+        binding.enabled = false;
+        save(&[binding]).unwrap();
+        age_spool(
+            spool.root(),
+            SystemTime::now() - Duration::from_secs(30 * 86_400),
+        );
+
+        let result = super::forget(super::ForgetArgs { root }).unwrap();
+
+        assert_eq!(result["spool_retained"], true);
+        assert!(super::load().unwrap().is_empty());
+        super::sweep_idle_spools(config, SystemTime::now());
+        assert!(spool.root().exists());
+        let refreshed = fs::metadata(spool.root()).unwrap().modified().unwrap();
+        super::sweep_idle_spools(
+            config,
+            refreshed + super::IDLE_SPOOL_AGE + Duration::from_secs(1),
+        );
+        assert!(!spool.root().exists());
     });
 }

@@ -454,3 +454,76 @@ fn the_worker_adopts_the_launchers_held_lock() {
     drop(adopted);
     assert!(delivery_worker_lock(&path).unwrap().is_some());
 }
+
+#[test]
+fn session_start_reports_active_sharing_after_pending_records_evict() {
+    use super::tests::{batch, binding, hook, loopback};
+
+    client_config::in_isolated_config_home(|config| {
+        let limits = SpoolLimits {
+            max_records: 48,
+            ..SpoolLimits::default()
+        };
+        let spool = LocalSpool::open_with_limits(config.join("spool"), limits).unwrap();
+        for index in 0..100 {
+            spool.append(&batch(index)).unwrap();
+        }
+        let (hub, url) = loopback(config, false);
+        let bound = CaptureBinding {
+            hub: url,
+            capture_mode: CaptureModeV1::SharedConversation,
+            spool_limits: limits,
+            ..binding(config)
+        };
+        let context = hook(&bound, &spool, "SessionStart", Some(&hub)).unwrap();
+        assert!(context.contains("sharing is on"), "{context}");
+        assert!(!context.contains("unconfigure"), "{context}");
+        assert!(
+            agentscm::change_capture::inspect_spool(spool.root())
+                .unwrap()
+                .delivery
+                .unwrap()
+                .rejected_records
+                .iter()
+                .any(|entry| entry.status.is_none())
+        );
+    });
+}
+
+#[test]
+fn sweep_removes_only_stale_delivery_temps() {
+    use std::time::SystemTime;
+
+    let temp = tempfile::tempdir().unwrap();
+    let directory = temp.path().join("agentscm/capture-delivery");
+    fs::create_dir_all(&directory).unwrap();
+    fs::set_permissions(&directory, fs::Permissions::from_mode(0o700)).unwrap();
+    let key = "a".repeat(64);
+    let old_temps = [
+        format!("{key}.requested.tmp-{}", "b".repeat(24)),
+        "tmp-abc".into(),
+        ".tmp-old".into(),
+    ];
+    let markers = [
+        format!("{key}.lock"),
+        format!("{key}.requested"),
+        "unrelated".into(),
+    ];
+    let now = SystemTime::now();
+    let old = now - Duration::from_secs(3601);
+    for name in old_temps.iter().chain(&markers) {
+        let file = fs::File::create(directory.join(name)).unwrap();
+        file.set_modified(old).unwrap();
+    }
+    let fresh = directory.join(format!("{key}.requested.tmp-{}", "c".repeat(24)));
+    fs::File::create(&fresh).unwrap().set_modified(now).unwrap();
+    let link = directory.join("tmp-link");
+    std::os::unix::fs::symlink(directory.join(&markers[0]), &link).unwrap();
+
+    super::sweep_delivery_temps(temp.path(), now);
+
+    assert!(old_temps.iter().all(|name| !directory.join(name).exists()));
+    assert!(markers.iter().all(|name| directory.join(name).exists()));
+    assert!(fresh.exists());
+    assert!(link.is_symlink());
+}

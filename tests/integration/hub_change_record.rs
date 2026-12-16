@@ -162,6 +162,20 @@ impl Db {
 }
 
 fn setup(db: &Db) -> (Arc<dyn Store>, String, String, i64) {
+    let (store, token, work, generation, _) = setup_capture_work(db, false);
+    (store, token, work, generation)
+}
+
+fn setup_capture_work(
+    db: &Db,
+    http: bool,
+) -> (
+    Arc<dyn Store>,
+    String,
+    String,
+    i64,
+    agentscm::team::auth::Secret,
+) {
     let setup_id = NEXT_SETUP.fetch_add(1, Ordering::Relaxed);
     let store = db.open();
     let user = store
@@ -174,7 +188,14 @@ fn setup(db: &Db) -> (Arc<dyn Store>, String, String, i64) {
             "builder",
         )
         .unwrap();
-    let (token, _) = mint_agent_token(&*store, &user.id, "codex", REPO, 3600).unwrap();
+    let (token, secret) = if http {
+        let (token, secret, _) =
+            store::mint_bound_agent_token(&*store, &user.id, "codex", REPO, 77, 3600, false)
+                .unwrap();
+        (token, secret)
+    } else {
+        mint_agent_token(&*store, &user.id, "codex", REPO, 3600).unwrap()
+    };
     let now = unix_now();
     let work = store
         .work_start(
@@ -202,7 +223,7 @@ fn setup(db: &Db) -> (Arc<dyn Store>, String, String, i64) {
         )
         .unwrap()
         .item;
-    (store, token, work.id, work.generation)
+    (store, token, work.id, work.generation, secret)
 }
 
 fn session() -> SessionIdentityV1 {
@@ -2656,4 +2677,132 @@ fn postgres_capture_refusals_take_no_row_lock() {
         );
     }
     tx.rollback().unwrap();
+}
+
+#[tokio::test]
+async fn local_retention_gap_uses_a_fresh_sequence_after_a_lost_response() {
+    use agentscm::backend::LocalBackend;
+    use agentscm::change_capture::{LocalSpool, SpoolLimits};
+    use agentscm::change_record::{CaptureEnvelopeV1, GapReasonV1};
+    use agentscm::hub::{HubState, router};
+
+    let db = Db::sqlite();
+    let (store, token, work_id, generation, secret) = setup_capture_work(&db, true);
+    let temp = TempDir::new().unwrap();
+    let objects = Arc::new(LocalBackend::open(temp.path().join("objects")).unwrap());
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    let app = router(HubState::new(store, objects));
+    let hub = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let client = reqwest::Client::new();
+    let url = format!("{base}/v1/hub/repos/acme%2Fwidgets/change-records/events");
+    let spool = LocalSpool::open_with_limits(
+        temp.path().join("spool"),
+        SpoolLimits {
+            max_records: 48,
+            ..SpoolLimits::default()
+        },
+    )
+    .unwrap();
+    let mut recorded = Vec::new();
+    for index in 0..70 {
+        let id = format!("event:{index}");
+        let sequence = spool.sequence_for("session-1", &id).unwrap();
+        let kind = if index == 0 {
+            CapturedEventKindV1::SessionStarted
+        } else {
+            CapturedEventKindV1::AssistantMessage
+        };
+        let mut batch = event_batch_kind(
+            &work_id,
+            generation,
+            &format!("operation:{index}"),
+            sequence,
+            kind,
+        );
+        batch.events[0].event_id = id;
+        let envelope = CaptureEnvelopeV1::EventBatch(batch.clone());
+        spool.append(&envelope).unwrap();
+        let key = agentscm::checks::sha256(format!("event\0{}", batch.operation_id).as_bytes());
+        std::fs::File::open(spool.root().join("outbox").join(format!("{key}.json")))
+            .unwrap()
+            .set_modified(std::time::UNIX_EPOCH + std::time::Duration::from_secs(index + 1))
+            .unwrap();
+        if index == 0 {
+            let reply = client
+                .post(&url)
+                .bearer_auth(secret.expose())
+                .header("content-type", "application/json")
+                .body(serde_json::to_vec(&batch).unwrap())
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(reply.status(), reqwest::StatusCode::OK);
+            // The Hub committed the first batch, but this spool never receives its acknowledgement.
+        }
+        recorded.push((sequence, envelope));
+    }
+    let pending = spool.pending(100).unwrap();
+    assert!(!pending.contains(&recorded[0].1));
+    assert!(pending.contains(&recorded.last().unwrap().1));
+    let missing: Vec<_> = recorded
+        .iter()
+        .filter(|(_, envelope)| !pending.contains(envelope))
+        .map(|(sequence, _)| *sequence)
+        .collect();
+    let mut delivered_gaps = Vec::new();
+    let mut watermark = recorded[0].0;
+    loop {
+        let page = spool.delivery_page(10, unix_now()).unwrap();
+        if page.is_empty() {
+            break;
+        }
+        for envelope in page {
+            let CaptureEnvelopeV1::EventBatch(batch) = &envelope else {
+                unreachable!()
+            };
+            for event in &batch.events {
+                watermark = watermark.max(event.sequence);
+                if let Some(gap) = &event.gap {
+                    assert!(
+                        !recorded
+                            .iter()
+                            .any(|(sequence, _)| *sequence == event.sequence)
+                    );
+                    delivered_gaps.push(gap.clone());
+                }
+            }
+            let response = client
+                .post(&url)
+                .bearer_auth(secret.expose())
+                .header("content-type", "application/json")
+                .body(serde_json::to_vec(batch).unwrap())
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(
+                response.status(),
+                reqwest::StatusCode::OK,
+                "{}",
+                response.text().await.unwrap()
+            );
+            spool.acknowledge(&envelope).unwrap();
+            spool.advance_delivery_cursor(&envelope).unwrap();
+        }
+    }
+    assert_eq!(delivered_gaps.len(), 1);
+    assert_eq!(delivered_gaps[0].reason, GapReasonV1::LocalRetentionExpired);
+    assert_eq!(delivered_gaps[0].first_missing, *missing.first().unwrap());
+    assert_eq!(delivered_gaps[0].last_missing, *missing.last().unwrap());
+    let record = db
+        .open()
+        .change_record(&token, &work_id, unix_now())
+        .unwrap()
+        .unwrap();
+    assert_eq!(record.sessions.coverage, CoverageV1::Partial);
+    // The Hub counts explicit gap facts as well as unused sequence numbers. The first
+    // batch reached the Hub before the local eviction, and no other evicted batch did.
+    let inferred_holes = watermark as usize - (pending.len() + 1);
+    assert_eq!(record.sessions.gaps, inferred_holes + delivered_gaps.len());
+    hub.abort();
 }

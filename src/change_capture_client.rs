@@ -1,17 +1,17 @@
 //! Private checkout binding, Claude hook installation and replay-safe Hub delivery.
 
 use std::collections::BTreeSet;
-use std::fs::{File, OpenOptions};
-use std::io::Read;
+use std::fs::{self, File, Metadata, OpenOptions};
+use std::io::{self, Read};
 use std::os::fd::AsRawFd;
-use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
+use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 
 use agentscm::change_capture::claude_code::{ActionRuleV1, NativeResultSourceV1};
 use agentscm::change_capture::{
-    CaptureError, ConfiguredRecipeV1, LocalSpool, NamespaceBindOutcome, SpoolClassificationV1,
-    SpoolIdentityV1, SpoolLimits, SpoolNamespaceV1, SpoolUsage, inspect_spool,
+    CaptureError, ConfiguredRecipeV1, FileIdentityV1, LocalSpool, NamespaceBindOutcome,
+    SpoolClassificationV1, SpoolIdentityV1, SpoolLimits, SpoolNamespaceV1, inspect_spool,
 };
 use agentscm::change_record::{
     ActionKindV1, CaptureBatchV1, CaptureEnvelopeV1, CaptureModeV1, CaptureTargetV1,
@@ -277,22 +277,25 @@ fn read_bounded(path: &Path) -> Result<Option<String>> {
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         Err(error) => return Err(error.into()),
     };
+    read_config(file).map(Some)
+}
+
+fn read_config(file: File) -> Result<String> {
     let mut bytes = Vec::new();
     file.take(CONFIG_BYTES + 1).read_to_end(&mut bytes)?;
     if bytes.len() as u64 > CONFIG_BYTES {
         return Err(invalid("change capture config is too large"));
     }
-    String::from_utf8(bytes)
-        .map(Some)
-        .map_err(|_| invalid("change capture config is not UTF-8"))
+    String::from_utf8(bytes).map_err(|_| invalid("change capture config is not UTF-8"))
 }
 
 fn load() -> Result<Vec<CaptureBinding>> {
-    let Some(text) = read_bounded(&config_path()?)? else {
-        return Ok(Vec::new());
-    };
+    read_bounded(&config_path()?)?.map_or_else(|| Ok(Vec::new()), |text| parse_bindings(&text))
+}
+
+fn parse_bindings(text: &str) -> Result<Vec<CaptureBinding>> {
     let config: CaptureConfig =
-        serde_json::from_str(&text).map_err(|_| invalid("change capture config is not valid"))?;
+        serde_json::from_str(text).map_err(|_| invalid("change capture config is not valid"))?;
     if !matches!(config.version, 2..=FOLLOWED_CONFIG_VERSION)
         || config.bindings.len() > MAX_BINDINGS
     {
@@ -305,6 +308,10 @@ fn load() -> Result<Vec<CaptureBinding>> {
 }
 
 fn save(bindings: &[CaptureBinding]) -> Result<()> {
+    save_to(&config_path()?, bindings)
+}
+
+fn save_to(path: &Path, bindings: &[CaptureBinding]) -> Result<()> {
     let extended = bindings.iter().any(|binding| {
         binding.capture_mode == CaptureModeV1::SharedConversation
             || binding.claude_settings.is_some()
@@ -323,7 +330,265 @@ fn save(bindings: &[CaptureBinding]) -> Result<()> {
     if text.len() as u64 > CONFIG_BYTES {
         return Err(invalid("change capture config is too large"));
     }
-    hub_cli::write_private(&config_path()?, &text)
+    hub_cli::write_private(path, &text)
+}
+
+const IDLE_SPOOL_AGE: Duration = Duration::from_secs(14 * 86_400);
+
+pub(crate) fn private_directory(metadata: &Metadata) -> bool {
+    metadata.is_dir() && private_owner(metadata)
+}
+
+fn private_owner(metadata: &Metadata) -> bool {
+    metadata.uid() == unsafe { libc::geteuid() } && metadata.mode() & 0o077 == 0
+}
+
+fn identity(metadata: &Metadata) -> (u64, u64) {
+    (metadata.dev(), metadata.ino())
+}
+
+fn matches_identity(metadata: &Metadata, expected: FileIdentityV1) -> bool {
+    identity(metadata) == (expected.device, expected.inode)
+}
+
+pub(crate) fn older_than(metadata: &Metadata, now: SystemTime, age: Duration) -> bool {
+    metadata
+        .modified()
+        .ok()
+        .and_then(|modified| now.duration_since(modified).ok())
+        .is_some_and(|elapsed| elapsed > age)
+}
+
+fn sweep_file(path: &Path, create_lock: bool) -> io::Result<File> {
+    let file = OpenOptions::new()
+        .read(true)
+        .write(create_lock)
+        .create(create_lock)
+        .mode(0o600)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC)
+        .open(path)?;
+    let metadata = file.metadata()?;
+    if !metadata.is_file() || !private_owner(&metadata) {
+        return Err(io::Error::other("expected a private regular file"));
+    }
+    Ok(file)
+}
+
+fn sweep_lock(path: &Path, create: bool) -> Option<File> {
+    let file = sweep_file(path, create).ok()?;
+    // Uses flock on Unix, the same lock as the connection, binding and spool writers.
+    file.try_lock().ok()?;
+    same_file(path, &file).then_some(file)
+}
+
+fn same_file(path: &Path, file: &File) -> bool {
+    fs::symlink_metadata(path)
+        .ok()
+        .zip(file.metadata().ok())
+        .is_some_and(|(path, open)| identity(&path) == identity(&open))
+}
+
+pub(crate) fn sweep_idle_spools(config: &Path, now: SystemTime) {
+    let directory = config.join("agentscm");
+    let spools = directory.join("capture-spools");
+    let Ok(parent) = fs::symlink_metadata(&spools) else {
+        return;
+    };
+    if !private_directory(&parent) {
+        return;
+    }
+    // Same order as lock_checkout, but opportunistic upkeep never waits for a writer.
+    let Some(_connections) = sweep_lock(&directory.join("connections.lock"), true) else {
+        return;
+    };
+    let Some(_config) = sweep_lock(&directory.join("change-capture.lock"), true) else {
+        return;
+    };
+    let path = directory.join("change-capture.json");
+    let mut bindings = match read_sweep_bindings(&path) {
+        Ok(bindings) => bindings,
+        Err(_) => return,
+    };
+    let mut locations = Vec::with_capacity(bindings.len());
+    for binding in &bindings {
+        let location = match fs::metadata(&binding.spool) {
+            Ok(metadata) => Some(identity(&metadata)),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => None,
+            Err(_) => return,
+        };
+        let gone = binding.follows_hub
+            && fs::symlink_metadata(&binding.root)
+                .is_err_and(|error| error.kind() == io::ErrorKind::NotFound);
+        locations.push((location, gone));
+    }
+
+    let mut expired = 0;
+    let mut remaining = 65_536;
+    for entry in fs::read_dir(&spools)
+        .into_iter()
+        .flatten()
+        .take(1024)
+        .flatten()
+    {
+        let entry = entry.path();
+        let Ok(metadata) = fs::symlink_metadata(&entry) else {
+            continue;
+        };
+        if !private_directory(&metadata) || !older_than(&metadata, now, IDLE_SPOOL_AGE) {
+            continue;
+        }
+        let matches: Vec<_> = bindings
+            .iter()
+            .zip(&locations)
+            .enumerate()
+            .filter(|(_, (binding, (location, _)))| {
+                binding.spool == entry || *location == Some(identity(&metadata))
+            })
+            .map(|(index, (_, (_, gone)))| (index, *gone))
+            .collect();
+        if matches.iter().any(|(_, gone)| !gone) {
+            continue;
+        }
+        if remaining == 0 {
+            break;
+        }
+        let Some((_spool, _managed)) = idle_spool_locks(&entry, &metadata, now, &mut remaining)
+        else {
+            continue;
+        };
+        if !fs::symlink_metadata(&spools).is_ok_and(|current| {
+            private_directory(&current) && identity(&current) == identity(&parent)
+        }) {
+            return;
+        }
+        if !matches.is_empty() {
+            for (index, _) in matches.into_iter().rev() {
+                bindings.remove(index);
+                locations.remove(index);
+            }
+            // A crash may leave an unbound spool for the next sweep. Never publish a binding to
+            // a spool we have already removed.
+            if save_to(&path, &bindings).is_err() {
+                return;
+            }
+        }
+        let _ = fs::remove_dir_all(entry);
+        expired += 1;
+        if expired == 64 {
+            break;
+        }
+    }
+}
+
+fn read_sweep_bindings(path: &Path) -> Result<Vec<CaptureBinding>> {
+    let file = match OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC)
+        .open(path)
+    {
+        Ok(file) => file,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(error) => return Err(error.into()),
+    };
+    if !file.metadata()?.is_file() {
+        return Err(invalid("change capture config is not a regular file"));
+    }
+    parse_bindings(&read_config(file)?)
+}
+
+fn idle_spool_locks(
+    path: &Path,
+    metadata: &Metadata,
+    now: SystemTime,
+    remaining: &mut usize,
+) -> Option<(File, Option<File>)> {
+    let marker_path = path.join("capture-spool-v4.json");
+    let marker = sweep_file(&marker_path, false).ok()?;
+    let mut bytes = Vec::new();
+    let _ = (&marker).take(4097).read_to_end(&mut bytes).ok()?;
+    if bytes.len() > 4096 {
+        return None;
+    }
+    let format: SpoolIdentityV1 = serde_json::from_slice(&bytes).ok()?;
+    if format.version != 4 || !matches_identity(metadata, format.root) {
+        return None;
+    }
+    let spool_path = path.join("spool.lock");
+    let managed_path = path.join("managed-capture.lock");
+    let spool = sweep_lock(&spool_path, false)?;
+    let managed = match fs::symlink_metadata(&managed_path) {
+        Ok(_) => {
+            let managed = sweep_lock(&managed_path, false)?;
+            if !matches_identity(&managed.metadata().ok()?, format.managed_lock) {
+                return None;
+            }
+            Some(managed)
+        }
+        Err(error) if error.kind() == io::ErrorKind::NotFound => None,
+        Err(_) => return None,
+    };
+    if !matches_identity(&spool.metadata().ok()?, format.spool_lock)
+        || !idle_tree(path, metadata.dev(), now, 0, remaining)
+        || !same_file(&marker_path, &marker)
+        || !same_file(&spool_path, &spool)
+        || !match &managed {
+            Some(file) => same_file(&managed_path, file),
+            None => fs::symlink_metadata(&managed_path)
+                .is_err_and(|error| error.kind() == io::ErrorKind::NotFound),
+        }
+        || !fs::symlink_metadata(path).is_ok_and(|current| {
+            private_directory(&current)
+                && matches_identity(&current, format.root)
+                && older_than(&current, now, IDLE_SPOOL_AGE)
+        })
+    {
+        return None;
+    }
+    Some((spool, managed))
+}
+
+fn idle_tree(
+    path: &Path,
+    device: u64,
+    now: SystemTime,
+    depth: usize,
+    remaining: &mut usize,
+) -> bool {
+    if *remaining == 0 || depth > 32 {
+        return false;
+    }
+    *remaining -= 1;
+    let Ok(metadata) = fs::symlink_metadata(path) else {
+        return false;
+    };
+    if metadata.dev() != device || !older_than(&metadata, now, IDLE_SPOOL_AGE) {
+        return false;
+    }
+    if metadata.is_dir() {
+        fs::read_dir(path).is_ok_and(|mut entries| {
+            entries.all(|entry| {
+                entry.is_ok_and(|entry| idle_tree(&entry.path(), device, now, depth + 1, remaining))
+            })
+        })
+    } else {
+        metadata.is_file()
+    }
+}
+
+fn refresh_spool_mtime(path: &Path) {
+    let Ok(directory) = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_DIRECTORY | libc::O_CLOEXEC)
+        .open(path)
+    else {
+        return;
+    };
+    if directory
+        .metadata()
+        .is_ok_and(|metadata| private_directory(&metadata))
+    {
+        let _ = directory.set_modified(SystemTime::now());
+    }
 }
 
 fn validate_binding(binding: &CaptureBinding) -> Result<()> {
@@ -1127,8 +1392,8 @@ pub fn unconfigure(args: UnconfigureArgs) -> Result<Value> {
 }
 
 /// Removes a disabled checkout's binding from the config so the checkout can be set up again for
-/// another repository or Hub. The binding's spool is never touched; its path is returned so the
-/// person can export or delete it. Works for a checkout that has been deleted.
+/// another repository or Hub. Refreshes the spool's idle grace and returns its path for export
+/// or deletion. Works for a checkout that has been deleted.
 pub fn forget(args: ForgetArgs) -> Result<Value> {
     let (root, gone) = binding_root(&args.root)?;
     let _lock = acquire_lock()?;
@@ -1143,6 +1408,7 @@ pub fn forget(args: ForgetArgs) -> Result<Value> {
         ));
     }
     let binding = bindings.remove(position);
+    refresh_spool_mtime(&binding.spool);
     save(&bindings)?;
     let mut result =
         json!({"forgotten": true, "root": root, "spool": binding.spool, "spool_retained": true});
@@ -1308,7 +1574,7 @@ pub(crate) fn binding_for_payload(
 }
 
 /// `change-capture status`: the binding and its spool, and, from the Hub, whether the repository
-/// shares and the mode a session starting now captures in, so a local cap is visible.
+/// shares and the mode a session starting now captures in.
 pub async fn capture_status(root: &Path) -> Result<Value> {
     let root = client_config::canonical_root(root)?;
     let binding = load()?
@@ -1333,14 +1599,6 @@ pub async fn capture_status(root: &Path) -> Result<Value> {
         Ok(inspection) => (Some(inspection), None),
         Err(error) => (None, Some(error.to_string())),
     };
-    let full = inspection.as_ref().is_some_and(|inspection| {
-        SpoolUsage {
-            records: inspection.physical_records,
-            bytes: inspection.physical_bytes,
-            limits: binding.spool_limits,
-        }
-        .is_full()
-    });
     let pending_present = inspection
         .as_ref()
         .map_or(0, |inspection| inspection.pending_count.present);
@@ -1350,12 +1608,13 @@ pub async fn capture_status(root: &Path) -> Result<Value> {
     let delivery_status =
         agentscm::change_capture::SpoolDeliveryStatusV1::classify(delivery_record, pending_present);
     let healthy = state == "active"
-        && !full
         && inspection_error.is_none()
         && matches!(delivery_status, "idle" | "healthy" | "pending");
+    let evicted = delivery_record.map_or(0, |record| record.evicted_records());
     let delivery = json!({
         "status": delivery_status,
         "pending": pending_present,
+        "evicted": evicted,
         "last_attempt_at": delivery_record.and_then(|record| record.last_attempt_at),
         "last_success_at": delivery_record.and_then(|record| record.last_success_at),
         "last_error": delivery_record.and_then(|record| record.last_error.as_deref()),
@@ -1383,7 +1642,7 @@ pub async fn capture_status(root: &Path) -> Result<Value> {
             } else {
                 json!(mode)
             },
-            Some(session_start_lines(mode, &binding, answer, full).join("\n\n")),
+            Some(session_start_lines(mode, &binding, answer, evicted).join("\n\n")),
         )
     } else {
         let reason = hub
@@ -1402,8 +1661,6 @@ pub async fn capture_status(root: &Path) -> Result<Value> {
         "repository_shares": answer.sharing().map(|answer| answer.enabled),
         "effective_mode": effective_mode,
         "session_start": session_start,
-        "store_full": full,
-        "store_full_fix": full.then(|| store_full(&binding)),
         "current_connection": current_connection,
         "root": binding.root,
         "spool": binding.spool,
@@ -1781,38 +2038,20 @@ pub(crate) fn sharing_state(
     }
 }
 
-/// What session start says, and what `status` reports a session starting now would say: whether
-/// this session shares, why not when it does not, and a full store. A full store never says
-/// sharing is on: it records only gaps, so nothing of the conversation reaches the Hub.
+/// Sharing context used by SessionStart and by the status preview.
 pub(crate) fn session_start_lines(
     mode: CaptureModeV1,
     binding: &CaptureBinding,
     hub: SharingAnswer,
-    full: bool,
+    evicted: usize,
 ) -> Vec<String> {
-    let mut lines = Vec::new();
-    if !(full && mode == CaptureModeV1::SharedConversation) {
-        lines.push(sharing_state(mode, binding, hub));
-    }
-    if full {
-        lines.push(store_full(binding));
+    let mut lines = vec![sharing_state(mode, binding, hub)];
+    if evicted > 0 {
+        lines.push(format!(
+            "{evicted} capture records were dropped locally at the spool limit before reaching the Hub; `agentscm change-capture status` lists them."
+        ));
     }
     lines
-}
-
-/// Said when a capture store is still full after upkeep: capture records only gaps until it has
-/// room, so the person needs the command that gives it room.
-pub(crate) fn store_full(binding: &CaptureBinding) -> String {
-    let root = shell_quote(&binding.root.to_string_lossy());
-    let spool = shell_quote(&binding.spool.to_string_lossy());
-    let next = if binding.follows_hub {
-        "the next session starts a new store"
-    } else {
-        "then set capture up again"
-    };
-    format!(
-        "AgentSCM: this checkout's local capture store is full even after removing what the Hub has accepted, so this session records only gaps. To see what it holds, run `agentscm change-capture inspect --spool {spool}`. To start a new store, run `agentscm change-capture unconfigure --root {root}`, then `agentscm change-capture forget --root {root}` ({next}); the old store stays on disk, but records still waiting in it are no longer delivered."
-    )
 }
 
 /// The mode a session captures in now. The Hub's answer can only lower the binding's mode: a
@@ -2246,6 +2485,10 @@ async fn deliver(
             blocked += 1;
         } else if status == 200 {
             if let Err(error) = spool.acknowledge(envelope) {
+                if matches!(error, agentscm::change_capture::CaptureError::NotFound(_)) {
+                    // A capture admission may remove a record already listed for this worker.
+                    continue;
+                }
                 let reason = format!("local capture acknowledge failed: {error}");
                 let _ = spool.record_delivery_failure(envelope, Some(200), &reason, now);
                 let _ = spool.record_delivery_error(&reason, now);
@@ -2563,7 +2806,7 @@ mod tests {
         forget, idle_binding_reason, install_hooks, is_digest, is_identifier, load,
         load_recipe_file, load_recipe_from_file, managed_recipe_invocations, mode_under_hub,
         parse_rule, plan_enable, remove_owned_hooks, save, session_start_context, set_capture_mode,
-        setting_in, sharing_state, store_full, unconfigure, unconfigured_sharing, unknown_sharing,
+        setting_in, sharing_state, unconfigure, unconfigured_sharing, unknown_sharing,
         validate_binding, validate_binding_update,
     };
     use crate::client_config;
@@ -3134,16 +3377,6 @@ mod tests {
             assert!(!kept.contains("local setting"), "{kept}");
             assert!(!kept.contains("set to"), "{kept}");
         }
-        let full = store_full(&binding);
-        assert!(full.contains("records only gaps"), "{full}");
-        assert!(
-            full.contains("inspect --spool '/tmp/agentscm-recipe-spool'"),
-            "{full}"
-        );
-        assert!(
-            full.contains("forget --root '/work/it'\\''s here'"),
-            "{full}"
-        );
     }
 
     #[test]
@@ -3351,84 +3584,6 @@ mod tests {
 
     fn saved_mode() -> CaptureModeV1 {
         load().unwrap()[0].capture_mode
-    }
-
-    #[test]
-    fn status_of_a_store_full_of_unaccepted_records_says_so_and_never_that_sharing_is_on() {
-        use agentscm::change_record::{
-            AgentHarnessV1, CaptureBatchV1, CaptureEnvelopeV1, CapturedEventKindV1,
-            CapturedEventV1, SCHEMA_VERSION_V1, SessionIdentityV1,
-        };
-        client_config::in_isolated_config_home(|config| {
-            let (root, agentscm) = connected_checkout(config);
-            let token = agentscm.join("token");
-            std::fs::write(&token, "agentscm_test_token\n").unwrap();
-            std::fs::set_permissions(&token, std::os::unix::fs::PermissionsExt::from_mode(0o600))
-                .unwrap();
-            let limits = SpoolLimits {
-                max_records: 64,
-                max_total_bytes: 64 * 1024 * 1024,
-                max_artifact_bytes: 1024 * 1024,
-            };
-            let spool = LocalSpool::open_with_limits(config.join("spool"), limits).unwrap();
-            let mut binding = recipe_binding(vec![]);
-            binding.root = root.clone();
-            binding.spool = spool.root().to_owned();
-            binding.spool_identity = Some(spool.identity());
-            binding.repository = "acme/widgets".into();
-            binding.hub = "http://127.0.0.1:9".into();
-            binding.capture_mode = CaptureModeV1::SharedConversation;
-            binding.spool_limits = limits;
-            save(&[binding]).unwrap();
-            // Records the Hub has not accepted, which upkeep never removes, until it refuses more.
-            let mut filled = false;
-            for n in 0..100 {
-                let envelope = CaptureEnvelopeV1::EventBatch(CaptureBatchV1 {
-                    schema_version: SCHEMA_VERSION_V1,
-                    operation_id: format!("op:{n}"),
-                    work_id: "wrk_fixture".into(),
-                    generation: 1,
-                    session: SessionIdentityV1 {
-                        harness: AgentHarnessV1::ClaudeCode,
-                        adapter_version: "1.0.0".into(),
-                        session_id: "session_fixture".into(),
-                        parent_session_id: None,
-                        capture_mode: CaptureModeV1::MetadataOnly,
-                    },
-                    events: vec![CapturedEventV1 {
-                        event_id: format!("event:{n}"),
-                        sequence: 1,
-                        observed_at: 1,
-                        kind: CapturedEventKindV1::SessionEnded,
-                        tool: None,
-                        artifact: None,
-                        setup: None,
-                        gap: None,
-                        boundary: None,
-                        subagent: None,
-                    }],
-                });
-                if spool.append(&envelope).is_err() {
-                    filled = true;
-                    break;
-                }
-            }
-            assert!(filled);
-            let status = tokio::runtime::Builder::new_current_thread()
-                .enable_all()
-                .build()
-                .unwrap()
-                .block_on(super::capture_status(&root))
-                .unwrap();
-            assert_eq!(status["store_full"], true, "{status}");
-            let said = status["session_start"].as_str().unwrap();
-            assert!(said.contains("local capture store is full"), "{said}");
-            assert!(
-                said.contains("agentscm change-capture unconfigure --root"),
-                "{said}"
-            );
-            assert!(!said.contains("sharing is on"), "{said}");
-        });
     }
 
     #[test]

@@ -14,9 +14,10 @@
 # src/agent_task_cli.rs: the caller's task JSON file
 src/agent_task_cli.rs Ok(serde_json::from_slice(&bytes)?)
 
-# src/change_capture_client.rs: the capture config file, the recipe file, the agent's settings file as untyped JSON
+# src/change_capture_client.rs: the capture config file, the recipe file, the agent's settings file as untyped JSON, a managed spool's local identity file
 src/change_capture_client.rs let mut root: Value = serde_json::from_str(&existing)
-src/change_capture_client.rs serde_json::from_str(&text).map_err(|_| invalid("change capture config is not valid"))?;
+src/change_capture_client.rs serde_json::from_str(text).map_err(|_| invalid("change capture config is not valid"))?;
+src/change_capture_client.rs let format: SpoolIdentityV1 = serde_json::from_slice(&bytes).ok()?;
 src/change_capture_client.rs serde_json::from_str(&text).map_err(|_| invalid("configured recipe file is not valid"))?;
 
 # src/client_cli/computer.rs: the local attention file as untyped JSON

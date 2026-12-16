@@ -339,7 +339,7 @@ fn export_refuses_nested_and_oversized_entries_without_touching_source() {
 }
 
 #[test]
-fn spool_limit_fails_without_evicting_retained_evidence() {
+fn byte_limit_evicts_the_oldest_unreferenced_artifact() {
     let temp = TempDir::new().unwrap();
     let spool = LocalSpool::open_with_limits(
         temp.path().join("spool"),
@@ -357,16 +357,15 @@ fn spool_limit_fails_without_evicting_retained_evidence() {
             RetentionClassV1::WorkLocal,
         )
         .unwrap();
-    assert!(
-        spool
-            .retain_artifact(
-                &vec![b'b'; 1800],
-                ArtifactMediaV1::Binary,
-                RetentionClassV1::WorkLocal,
-            )
-            .is_err()
-    );
-    assert_eq!(spool.read_artifact(&first).unwrap(), vec![b'a'; 1800]);
+    let second = spool
+        .retain_artifact(
+            &vec![b'b'; 1800],
+            ArtifactMediaV1::Binary,
+            RetentionClassV1::WorkLocal,
+        )
+        .unwrap();
+    assert!(spool.read_artifact(&first).is_err());
+    assert_eq!(spool.read_artifact(&second).unwrap(), vec![b'b'; 1800]);
 }
 
 fn sample_batch(operation_id: &str, event_id: &str) -> CaptureEnvelopeV1 {
@@ -496,7 +495,17 @@ fn spool_replays_exact_bytes_and_rejects_operation_conflicts() {
 fn acknowledged_compaction_preserves_idempotency_and_completed_actions() {
     let temp = TempDir::new().unwrap();
     let spool = LocalSpool::open(temp.path().join("spool")).unwrap();
-    let event = sample_batch("capture:compact", "event:compact");
+    let CaptureEnvelopeV1::EventBatch(mut batch) = sample_batch("capture:compact", "event:compact")
+    else {
+        unreachable!()
+    };
+    batch.events[0].kind = CapturedEventKindV1::AssistantMessage;
+    let mut end = batch.events[0].clone();
+    end.event_id = "event:compact:end".into();
+    end.kind = CapturedEventKindV1::SessionEnded;
+    end.sequence += 1;
+    batch.events.push(end);
+    let event = CaptureEnvelopeV1::EventBatch(batch);
     assert_eq!(spool.observed_order_for("start:compact").unwrap(), 1);
     let start = sample_action_start("wrk_fixture", "start:compact");
     let finish = sample_action_finish("wrk_fixture", "finish:compact");
@@ -856,32 +865,31 @@ fn finish_capacity_is_reserved_per_work_generation_and_action() {
         .append(&sample_action_start("wrk_second", "start:second"))
         .unwrap();
 
-    let mut fill_index = 0_u32;
-    loop {
-        let mut bytes = format!("before-first-finish-{fill_index}").into_bytes();
-        bytes.resize(2048, b'a');
-        if spool
-            .retain_artifact(&bytes, ArtifactMediaV1::Binary, RetentionClassV1::WorkLocal)
+    // Fill protected bytes up to the point where ordinary capture would consume a finish's
+    // reservation. Unreferenced artifacts would now be evicted and could never exhaust it.
+    let quarantine = spool.root().join("quarantine");
+    let add_pressure = |name: &str, target: u64| {
+        let current = spool.usage().unwrap().bytes;
+        fs::write(
+            quarantine.join(name),
+            vec![b'q'; (target - current) as usize],
+        )
+        .unwrap();
+    };
+    add_pressure("before-first-finish", 15 * 1024);
+    assert!(
+        spool
+            .retain_artifact(
+                &[b'a'; 2048],
+                ArtifactMediaV1::Binary,
+                RetentionClassV1::WorkLocal
+            )
             .is_err()
-        {
-            break;
-        }
-        fill_index += 1;
-    }
+    );
     spool
         .append(&sample_action_finish("wrk_first", "finish:first"))
         .unwrap();
-    loop {
-        let mut bytes = format!("after-first-finish-{fill_index}").into_bytes();
-        bytes.resize(2048, b'b');
-        if spool
-            .retain_artifact(&bytes, ArtifactMediaV1::Binary, RetentionClassV1::WorkLocal)
-            .is_err()
-        {
-            break;
-        }
-        fill_index += 1;
-    }
+    add_pressure("before-second-finish", 47 * 1024);
 
     assert_eq!(
         spool
@@ -2828,23 +2836,18 @@ fn configured_recipe_quota_failure_before_start_never_launches_child() {
         10,
         4096,
     );
-    let mut quota_reached = false;
-    for index in 0..100 {
-        let mut content = format!("quota-{index:04}").into_bytes();
-        content.resize(128, b'q');
-        if spool
-            .retain_artifact(
-                &content,
-                ArtifactMediaV1::Binary,
-                RetentionClassV1::WorkLocal,
-            )
-            .is_err()
-        {
-            quota_reached = true;
-            break;
-        }
+    // Quarantine evidence cannot be reclaimed, so the recipe must never launch.
+    while spool.usage().unwrap().records < MIN_ACTION_CAPTURE_RECORDS - 1 {
+        let count = spool.usage().unwrap().records;
+        fs::write(
+            spool
+                .root()
+                .join("quarantine")
+                .join(format!("protected-{count}")),
+            b"evidence",
+        )
+        .unwrap();
     }
-    assert!(quota_reached);
     assert!(run_configured_recipe(request, &spool).is_err());
     assert!(!marker.exists());
     assert!(
@@ -4623,6 +4626,9 @@ fn ordinary_native_action_records_setup_drift_and_replays_original_finish() {
         .unwrap()
         .remove(&marker_id)
         .unwrap();
+    if let Some(order) = compaction["occurrence_order"].as_array_mut() {
+        order.retain(|id| id.as_str() != Some(&marker_id));
+    }
     let mut unfinished_marker = marker_before_post;
     unfinished_marker["post_fingerprint"] = occurrence_receipt["post_fingerprint"].clone();
     write_private_file(&compaction_path, &serde_json::to_vec(&compaction).unwrap());
@@ -4747,73 +4753,6 @@ fn artifact_quota_failure_keeps_native_finish_and_marks_content_missing() {
         }),
         _ => false,
     }));
-}
-
-#[test]
-fn spool_quota_emits_priority_gap_and_later_event_shows_resume() {
-    let temp = TempDir::new().unwrap();
-    let root = temp.path().join("spool");
-    let limits = SpoolLimits {
-        max_records: 16,
-        max_total_bytes: 64 * 1024,
-        max_artifact_bytes: 4096,
-    };
-    let spool = LocalSpool::open_with_limits(&root, limits).unwrap();
-    let request = capture_request(CaptureModeV1::MetadataOnly);
-    let start = br#"{"hook_event_name":"SessionStart","session_id":"session_fixture","source":"startup","timestamp":"2026-10-24T10:00:00Z"}"#;
-    capture_hook(start, &request, &spool).unwrap();
-    let mut quota_reached = false;
-    for index in 0..100 {
-        let bytes = format!("quota-record-{index:03}");
-        if spool
-            .retain_artifact(
-                bytes.as_bytes(),
-                ArtifactMediaV1::Binary,
-                RetentionClassV1::WorkLocal,
-            )
-            .is_err()
-        {
-            quota_reached = true;
-            break;
-        }
-    }
-    assert!(quota_reached);
-    let prompt = br#"{"hook_event_name":"UserPromptSubmit","session_id":"session_fixture","prompt_id":"quota_prompt","timestamp":"2026-10-24T10:00:01Z","prompt":"kept private"}"#;
-    capture_hook(prompt, &request, &spool).unwrap();
-    let during_quota = spool.pending(20).unwrap();
-    let paused_sequence = during_quota
-        .iter()
-        .filter_map(|envelope| match envelope {
-            CaptureEnvelopeV1::EventBatch(batch) => batch.events.iter().find_map(|event| {
-                event.gap.as_ref().and_then(|gap| {
-                    // A spool with no room says so: this computer's store was full.
-                    (gap.reason == agentscm::change_record::GapReasonV1::LocalRetentionExpired)
-                        .then_some(event.sequence)
-                })
-            }),
-            _ => None,
-        })
-        .next()
-        .expect("quota must remain Hub-visible through reserved metadata headroom");
-
-    let resumed = LocalSpool::open_with_limits(
-        &root,
-        SpoolLimits {
-            max_records: 64,
-            ..limits
-        },
-    )
-    .unwrap();
-    let end = br#"{"hook_event_name":"SessionEnd","session_id":"session_fixture","timestamp":"2026-10-24T10:00:02Z"}"#;
-    capture_hook(end, &request, &resumed).unwrap();
-    assert!(resumed.pending(40).unwrap().iter().any(|envelope| matches!(
-        envelope,
-        CaptureEnvelopeV1::EventBatch(batch)
-            if batch.events.iter().any(|event| {
-                event.kind == CapturedEventKindV1::SessionEnded
-                    && event.sequence > paused_sequence
-            })
-    )));
 }
 
 fn native_recipe_digest_fixture(tool: &str, input: &serde_json::Value) -> String {
@@ -5917,11 +5856,12 @@ fn upkeep_compacts_what_the_hub_accepted_and_keeps_everything_else() {
     let mut filled = false;
     for index in 0..100 {
         let envelope = sample_batch(&format!("accepted:{index}"), &format!("event:{index}"));
-        if spool.append(&envelope).is_err() {
+        spool.append(&envelope).unwrap();
+        spool.acknowledge(&envelope).unwrap();
+        if spool.usage().unwrap().is_full() {
             filled = true;
             break;
         }
-        spool.acknowledge(&envelope).unwrap();
     }
     assert!(filled, "the spool reached its limit");
     let before = spool.usage().unwrap();
@@ -5939,35 +5879,6 @@ fn upkeep_compacts_what_the_hub_accepted_and_keeps_everything_else() {
     spool
         .append(&sample_batch("after-upkeep", "after-upkeep-event"))
         .unwrap();
-}
-
-#[test]
-fn upkeep_never_removes_what_the_hub_has_not_accepted_and_reports_the_store_full() {
-    let temp = TempDir::new().unwrap();
-    let spool = small_spool(&temp);
-    let mut filled = false;
-    for index in 0..100 {
-        if spool
-            .append(&sample_batch(
-                &format!("unaccepted:{index}"),
-                &format!("event:{index}"),
-            ))
-            .is_err()
-        {
-            filled = true;
-            break;
-        }
-    }
-    assert!(filled, "the spool reached its limit");
-    let pending = spool.pending(100).unwrap();
-    let before = spool.usage().unwrap();
-
-    assert!(
-        spool.upkeep(1_782_284_400).unwrap(),
-        "still full: the hook says so"
-    );
-    assert_eq!(spool.usage().unwrap(), before);
-    assert_eq!(spool.pending(100).unwrap(), pending);
 }
 
 fn unix_seconds() -> i64 {
@@ -6230,16 +6141,19 @@ fn fill_with_delivered_bodies(spool: &LocalSpool, uploaded: bool) -> Vec<Artifac
         // Accepted envelopes go at once, so only bodies fill the store.
         spool.compact_acknowledged(100).unwrap();
         named.push(body);
+        if spool.usage().unwrap().needs_upkeep() {
+            break;
+        }
     }
     assert!(
-        spool.usage().unwrap().is_full(),
-        "the spool reached its limit"
+        spool.usage().unwrap().needs_upkeep(),
+        "the spool reached the upkeep threshold"
     );
     named
 }
 
 #[test]
-fn a_store_full_of_bodies_the_hub_never_answered_for_keeps_them_through_upkeep() {
+fn routine_upkeep_keeps_bodies_the_hub_never_answered_for() {
     let temp = TempDir::new().unwrap();
     let spool = small_spool(&temp);
     let named = fill_with_delivered_bodies(&spool, false);
@@ -6251,7 +6165,7 @@ fn a_store_full_of_bodies_the_hub_never_answered_for_keeps_them_through_upkeep()
 }
 
 #[test]
-fn a_store_full_of_uploaded_bodies_becomes_writable_after_upkeep() {
+fn routine_upkeep_reclaims_uploaded_bodies_at_its_threshold() {
     let temp = TempDir::new().unwrap();
     let spool = small_spool(&temp);
     fill_with_delivered_bodies(&spool, true);
@@ -6265,19 +6179,17 @@ fn a_store_full_of_uploaded_bodies_becomes_writable_after_upkeep() {
 }
 
 #[test]
-fn an_event_refused_for_lack_of_room_leaves_a_gap_that_says_the_store_was_full() {
+fn capture_keeps_recording_and_reports_local_retention_loss() {
     let temp = TempDir::new().unwrap();
     let spool = small_spool(&temp);
-    let mut index = 0;
-    while spool
-        .append(&sample_batch(
-            &format!("unaccepted:{index}"),
-            &format!("event:{index}"),
-        ))
-        .is_ok()
-    {
-        index += 1;
-        assert!(index < 100, "the spool reached its limit");
+    for index in 0..100 {
+        let event_id = format!("event:{index}");
+        let mut envelope = sample_batch(&format!("unaccepted:{index}"), &event_id);
+        if let CaptureEnvelopeV1::EventBatch(batch) = &mut envelope {
+            batch.events[0].sequence = spool.sequence_for("session_fixture", &event_id).unwrap();
+            batch.events[0].kind = CapturedEventKindV1::AssistantMessage;
+        }
+        spool.append(&envelope).unwrap();
     }
     let prompt = br#"{"hook_event_name":"UserPromptSubmit","session_id":"session_fixture","prompt_id":"p1","prompt":"hello"}"#;
     capture_hook(
@@ -6290,7 +6202,7 @@ fn an_event_refused_for_lack_of_room_leaves_a_gap_that_says_the_store_was_full()
     assert!(
         captured
             .iter()
-            .all(|(_, event)| event.kind != CapturedEventKindV1::UserPrompt)
+            .any(|(_, event)| event.kind == CapturedEventKindV1::UserPrompt)
     );
     assert!(
         captured.iter().any(|(_, event)| event
@@ -8669,10 +8581,11 @@ fn full_spool_can_still_acknowledge_and_compact_to_recover_capacity() {
     let mut appended = Vec::new();
     for index in 0..100 {
         let envelope = sample_batch(&format!("op:full:{index}"), &format!("evt:full:{index}"));
-        if spool.append(&envelope).is_err() {
+        spool.append(&envelope).unwrap();
+        appended.push(envelope);
+        if spool.usage().unwrap().is_full() {
             break;
         }
-        appended.push(envelope);
     }
     assert!(!appended.is_empty());
 

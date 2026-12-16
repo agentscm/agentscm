@@ -4,7 +4,7 @@
 use std::fs::{self, File};
 use std::io::Read;
 use std::path::{Path, PathBuf};
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 
 use agentscm::change_capture::claude_code::{self, CaptureRequest};
 use agentscm::change_capture::{
@@ -386,6 +386,9 @@ async fn hook_claude() -> Result<i32> {
     // The plugin hook captures for a binding that follows the Hub.
     if binding.follows_hub {
         return Ok(0);
+    }
+    if payload.get("hook_event_name").and_then(Value::as_str) == Some("SessionStart") {
+        let _ = tokio::task::spawn_blocking(sweep_capture_files).await;
     }
     let hub = change_capture_client::CaptureHub::new(connection).ok();
     if let Some(context) = capture_native(
@@ -792,6 +795,9 @@ async fn plugin_capture_inner(
     let found = tokio::task::spawn_blocking({
         let (checkout, connection) = (checkout.clone(), connection.clone());
         move || {
+            if session_start {
+                sweep_capture_files();
+            }
             let followed = change_capture_client::followed_binding(&checkout, &connection, create);
             // A binding with hooks of its own has them for Claude Code only. The other native
             // clients use their installed plugin hook while retaining the binding's mode.
@@ -908,7 +914,11 @@ async fn capture_native(
     );
     let upkeep = tokio::task::spawn_blocking({
         let spool = spool.clone();
-        move || (tidy || spool.usage().is_ok_and(|usage| usage.is_full())) && maintain(&spool)
+        move || {
+            if tidy || spool.usage().is_ok_and(|usage| usage.is_full()) {
+                maintain(&spool);
+            }
+        }
     });
     let (target, sharing) = match hub {
         Some(hub) => tokio::time::timeout_at(deadline, async {
@@ -945,14 +955,9 @@ async fn capture_native(
     let codex_harness = harness == AgentHarnessV1::Codex;
     // A Codex model request is token usage, not an event of the session.
     let model_request = codex_harness && event == Some("PostModelRequest");
-    if session_start {
-        sweep_session_files();
-    }
-    let full = upkeep
-        .await
-        .unwrap_or_else(|_| spool.usage().is_ok_and(|usage| usage.is_full()));
-    let start_lines = |mode: CaptureModeV1| {
-        change_capture_client::session_start_lines(mode, binding, sharing, full)
+    let _ = upkeep.await;
+    let start_lines = |mode| {
+        change_capture_client::session_start_lines(mode, binding, sharing, spool.evicted_records())
     };
     let target = match target {
         Ok(Some(target))
@@ -1363,13 +1368,48 @@ fn session_file(
 /// Session files untouched this long are removed at a session start.
 const SESSION_FILE_SECONDS: u64 = 7 * 24 * 60 * 60;
 
-fn sweep_session_files() {
-    let Some(directory) = crate::hub_cli::config_dir()
-        .ok()
-        .map(|dir| dir.join("agentscm").join("capture-sessions"))
-    else {
+fn sweep_capture_files() {
+    let Ok(config) = crate::hub_cli::config_dir() else {
         return;
     };
+    let now = SystemTime::now();
+    sweep_session_files(&config.join("agentscm/capture-sessions"));
+    sweep_delivery_temps(&config, now);
+    change_capture_client::sweep_idle_spools(&config, now);
+}
+
+fn sweep_delivery_temps(config: &Path, now: SystemTime) {
+    let directory = config.join("agentscm/capture-delivery");
+    if !fs::symlink_metadata(&directory)
+        .is_ok_and(|metadata| change_capture_client::private_directory(&metadata))
+    {
+        return;
+    }
+    for entry in fs::read_dir(directory)
+        .into_iter()
+        .flatten()
+        .take(1024)
+        .flatten()
+    {
+        let name = entry.file_name();
+        let name = name.to_string_lossy();
+        if name.ends_with(".lock") || name.ends_with(".requested") {
+            continue;
+        }
+        if (name.starts_with("tmp-")
+            || name.starts_with(".tmp-")
+            || name.contains(".requested.tmp-"))
+            && fs::symlink_metadata(entry.path()).is_ok_and(|metadata| {
+                metadata.is_file()
+                    && change_capture_client::older_than(&metadata, now, Duration::from_secs(3600))
+            })
+        {
+            let _ = fs::remove_file(entry.path());
+        }
+    }
+}
+
+fn sweep_session_files(directory: &Path) {
     for entry in fs::read_dir(directory).into_iter().flatten().flatten() {
         let stale = entry
             .metadata()
@@ -1453,16 +1493,14 @@ fn take_held_prompts(path: &Option<PathBuf>) -> Vec<Vec<u8>> {
     })
 }
 
-/// Upkeep (`LocalSpool::upkeep`) that fails open. Answers whether the spool is still full, where
-/// capture records only gaps; when upkeep fails, whether it is full as it stands.
-fn maintain(spool: &LocalSpool) -> bool {
+/// Runs proactive upkeep and lets capture continue if a maintenance step fails.
+fn maintain(spool: &LocalSpool) {
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |elapsed| elapsed.as_secs() as i64);
-    spool.upkeep(now).unwrap_or_else(|_| {
+    if spool.upkeep(now).is_err() {
         eprintln!("AgentSCM local capture warning: the capture store could not be tidied");
-        spool.usage().is_ok_and(|usage| usage.is_full())
-    })
+    }
 }
 
 /// Told once per person and repository, in the agent's session context.
@@ -2353,7 +2391,7 @@ mod tests {
     };
 
     /// A metadata-only binding of `root` that has hooks of its own.
-    fn binding(root: &Path) -> CaptureBinding {
+    pub(super) fn binding(root: &Path) -> CaptureBinding {
         CaptureBinding {
             enabled: true,
             root: root.into(),
@@ -2374,7 +2412,7 @@ mod tests {
         }
     }
 
-    fn batch(n: usize) -> CaptureEnvelopeV1 {
+    pub(super) fn batch(n: usize) -> CaptureEnvelopeV1 {
         CaptureEnvelopeV1::EventBatch(CaptureBatchV1 {
             schema_version: SCHEMA_VERSION_V1,
             operation_id: format!("op:{n}"),
@@ -2402,28 +2440,29 @@ mod tests {
         })
     }
 
-    /// A small spool at `root/spool`, filled until it refuses facts; `accepted` acknowledges each.
-    fn filled_spool(root: &Path, accepted: bool) -> LocalSpool {
+    /// A small spool at `root/spool`, filled with acknowledged envelopes up to the upkeep threshold.
+    fn filled_spool(root: &Path) -> LocalSpool {
         let spool = LocalSpool::open_with_limits(root.join("spool"), SMALL).unwrap();
-        fill(&spool, accepted);
+        fill(&spool);
         spool
     }
 
-    fn fill(spool: &LocalSpool, accepted: bool) {
+    fn fill(spool: &LocalSpool) {
         for n in 0..100 {
             let envelope = batch(n);
             if spool.append(&envelope).is_err() {
                 break;
             }
-            if accepted {
-                spool.acknowledge(&envelope).unwrap();
+            spool.acknowledge(&envelope).unwrap();
+            if spool.usage().unwrap().is_full() {
+                break;
             }
         }
         assert!(spool.usage().unwrap().is_full());
     }
 
     /// Runs the capture hook for `event` as Claude Code sends it, and returns its context.
-    fn hook(
+    pub(super) fn hook(
         binding: &CaptureBinding,
         spool: &LocalSpool,
         event: &str,
@@ -2451,7 +2490,7 @@ mod tests {
     #[test]
     fn a_turn_end_compacts_what_the_hub_accepted_so_the_store_keeps_working() {
         crate::client_config::in_isolated_config_home(|config| {
-            let spool = filled_spool(config, true);
+            let spool = filled_spool(config);
             let before = spool.usage().unwrap();
             assert_eq!(hook(&binding(config), &spool, "Stop", None), None);
             let after = spool.usage().unwrap();
@@ -2459,20 +2498,6 @@ mod tests {
                 after.records < before.records && !after.is_full(),
                 "{before:?} -> {after:?}"
             );
-        });
-    }
-
-    #[test]
-    fn a_full_store_and_an_unknown_hub_answer_are_said_at_session_start() {
-        crate::client_config::in_isolated_config_home(|config| {
-            let spool = filled_spool(config, false);
-            let context = hook(&binding(config), &spool, "SessionStart", None).unwrap();
-            assert!(context.contains("local capture store is full"), "{context}");
-            assert!(
-                context.contains("is unknown, because the Hub did not answer in time"),
-                "{context}"
-            );
-            assert!(!context.contains("does not share"), "{context}");
         });
     }
 
@@ -2521,7 +2546,7 @@ mod tests {
 
     /// A client for the loopback Hub (`sharing_hub`), with a token under `config`, and its URL,
     /// which a binding names to have its Work looked up there.
-    fn loopback(config: &Path, target: bool) -> (CaptureHub, String) {
+    pub(super) fn loopback(config: &Path, target: bool) -> (CaptureHub, String) {
         use std::os::unix::fs::PermissionsExt;
         let token = config.join("token");
         std::fs::write(&token, "synthetic-token").unwrap();
@@ -2610,7 +2635,7 @@ mod tests {
                 })
                 .unwrap();
         }
-        fill(&spool, true);
+        fill(&spool);
         let (hub, url) = loopback(config, true);
         let bound = CaptureBinding {
             hub: url,
@@ -2638,26 +2663,6 @@ mod tests {
             "{events:?}"
         );
         assert!(spool.deferred(100).unwrap().is_empty());
-    }
-
-    #[test]
-    fn a_full_store_never_says_sharing_is_on_at_session_start() {
-        crate::client_config::in_isolated_config_home(|config| {
-            let spool = filled_spool(config, false);
-            let (hub, url) = loopback(config, false);
-            let shared = CaptureBinding {
-                hub: url,
-                capture_mode: CaptureModeV1::SharedConversation,
-                ..binding(config)
-            };
-            let context = hook(&shared, &spool, "SessionStart", Some(&hub)).unwrap();
-            assert!(context.contains("local capture store is full"), "{context}");
-            assert!(
-                context.contains("agentscm change-capture unconfigure --root"),
-                "{context}"
-            );
-            assert!(!context.contains("sharing is on"), "{context}");
-        });
     }
 
     /// Runs the capture hook for a Codex `payload` of the fixture session.

@@ -1,6 +1,6 @@
 //! Bounded, private and crash-safe local capture spool.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::ffi::{CStr, CString, OsStr, OsString};
 use std::fs::{self, DirBuilder, File, OpenOptions};
 use std::io::{Read, Write};
@@ -18,8 +18,8 @@ use sha2::{Digest, Sha256};
 use crate::change_capture::{CaptureError, Result};
 use crate::change_record::{
     ActionFinishV1, ActionKindV1, ActionStartV1, ArtifactMediaV1, ArtifactRefV1, CaptureBatchV1,
-    CaptureEnvelopeV1, CaptureModeV1, CapturedEventKindV1, ContentAvailabilityV1, CoverageV1,
-    GapReasonV1, RetentionClassV1, SourceBindingV1, ToolKindV1,
+    CaptureEnvelopeV1, CaptureModeV1, CapturedEventKindV1, CapturedEventV1, ContentAvailabilityV1,
+    CoverageV1, GapFactV1, GapReasonV1, RetentionClassV1, SourceBindingV1, ToolKindV1,
 };
 use crate::checks::sha256;
 
@@ -50,6 +50,42 @@ const BODY_LEDGER: &str = "bodies-v1.log";
 const MAX_BODY_REMOVALS: usize = 500;
 const MAX_OBSERVATION_REMOVALS: usize = 500;
 const DELIVERY_STATUS_FILE: &str = "delivery-status-v1.json";
+const RETENTION_EVICTION: &str = "retention-eviction-v1.json";
+const RETENTION_GAP_PREFIX: &str = "retention:gap:";
+const CAPACITY_EVICTION_REASON: &str = "evicted locally at capture spool capacity limit";
+
+/// A bounded write-ahead record for removing one undelivered envelope or a complete action pair.
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct RetentionEviction {
+    keys: Vec<String>,
+    previous_gap: Option<String>,
+    gap: Option<CaptureBatchV1>,
+    start_operation: Option<String>,
+    observations: Vec<String>,
+    at: i64,
+}
+
+impl RetentionEviction {
+    fn valid(&self) -> bool {
+        (1..=2).contains(&self.keys.len())
+            && self
+                .keys
+                .iter()
+                .chain(&self.previous_gap)
+                .all(|key| valid_digest(key))
+            && self.gap.as_ref().is_none_or(|gap| {
+                gap.validate().is_ok() && gap.operation_id.starts_with(RETENTION_GAP_PREFIX)
+            })
+            && self
+                .start_operation
+                .as_ref()
+                .is_none_or(|id| bounded_identifier(id, 255))
+            && self.observations.len() <= 2
+            && self.observations.iter().all(|key| valid_digest(key))
+            && self.at >= 0
+    }
+}
 /// Per-record refusal counts and backoff, kept apart from the 64-entry display list in the status
 /// file so every record in a full spool is tracked.
 const DELIVERY_REFUSALS_FILE: &str = "delivery-refusals-v1.json";
@@ -57,10 +93,8 @@ const MAX_REFUSAL_BYTES_PER_RECORD: u64 = 256;
 const MAX_DELIVERY_FAILURE_ENTRIES: usize = 64;
 const MAX_DELIVERY_REASON_BYTES: usize = 256;
 /// The refusals of a spool with no room left, as opposed to any other bound.
-const STORE_RECORDS_FULL: &str =
-    "local capture spool record limit reached; acknowledge/export or increase the explicit limit";
-const STORE_BYTES_FULL: &str =
-    "local capture spool byte limit reached; no retained data was evicted";
+const STORE_RECORDS_FULL: &str = "local capture spool record limit reached after reclamation";
+const STORE_BYTES_FULL: &str = "local capture spool byte limit reached after reclamation";
 const MAX_EXPORT_ANCHOR_ATTEMPTS: usize = 8;
 const SPOOL_DIRECTORIES: [&str; 11] = [
     "artifacts",
@@ -165,9 +199,8 @@ impl SpoolUsage {
             || self.is_full()
     }
 
-    /// Inside the metadata headroom, where new facts are refused and capture records only gaps.
-    /// shortcut: a lower bound, since appends also reserve room for each open action start; count
-    /// those too if a spool with many open actions is seen refusing facts while not "full".
+    /// Inside ordinary capture’s metadata headroom, where upkeep should run before admission.
+    /// A lower bound because admission also reserves room for every outstanding action finish.
     pub fn is_full(&self) -> bool {
         let records = BASE_METADATA_RESERVE_RECORDS.min(self.limits.max_records / 4);
         let bytes = BASE_METADATA_RESERVE_BYTES.min(self.limits.max_total_bytes / 4);
@@ -397,6 +430,15 @@ pub struct SpoolDeliveryStatusV1 {
 }
 
 impl SpoolDeliveryStatusV1 {
+    /// Retained tombstones of records evicted locally at the spool limit, which the Hub never
+    /// refused. Bounded by the tombstone list, so older evictions roll out of the count.
+    pub fn evicted_records(&self) -> usize {
+        self.rejected_records
+            .iter()
+            .filter(|record| record.status.is_none())
+            .count()
+    }
+
     /// Classifies delivery health from persisted delivery status and the pending outbox count:
     /// `"idle"`, `"healthy"`, `"pending"`, `"never_attempted"`, `"failing"`, or `"blocked"`.
     pub fn classify(delivery: Option<&Self>, pending_present: usize) -> &'static str {
@@ -478,6 +520,8 @@ pub struct SpoolExportManifestV1 {
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 struct CompactedEnvelopeV1 {
+    #[serde(default, skip_serializing_if = "zero_ordinal")]
+    ordinal: u64,
     digest: String,
     /// Action receipts, native occurrence events, and provider-history gaps stay available for
     /// replay-safe state transitions. Ordinary event batches need only their exact digest after
@@ -525,6 +569,167 @@ struct CompactionStateV1 {
     /// file was consumed after a durable terminal receipt.
     #[serde(default)]
     native_occurrences: BTreeMap<String, NativeOccurrenceReceiptV1>,
+    #[serde(default, skip_serializing_if = "VecDeque::is_empty")]
+    observation_order: VecDeque<String>,
+    #[serde(default, skip_serializing_if = "VecDeque::is_empty")]
+    occurrence_order: VecDeque<String>,
+}
+
+impl CompactionStateV1 {
+    fn restore_fifo_order(&mut self) {
+        fn fill<T>(order: &mut VecDeque<String>, items: &BTreeMap<String, T>) {
+            if order.len() != items.len() {
+                let known: BTreeSet<_> = order.iter().cloned().collect();
+                let mut legacy: VecDeque<_> = items
+                    .keys()
+                    .filter(|key| !known.contains(*key))
+                    .cloned()
+                    .collect();
+                legacy.append(order);
+                *order = legacy;
+            }
+        }
+        // Legacy receipts have no insertion time. Keep their deterministic order ahead of new receipts.
+        fill(&mut self.observation_order, &self.observations);
+        fill(&mut self.occurrence_order, &self.native_occurrences);
+    }
+
+    fn receipt_count(&self) -> usize {
+        self.entries.len() + self.observations.len() + self.native_occurrences.len()
+    }
+
+    fn bounded_bytes(
+        &mut self,
+        max_entries: usize,
+        max_bytes: u64,
+        protected: &BTreeSet<String>,
+        protected_observations: &BTreeSet<String>,
+    ) -> Result<Vec<u8>> {
+        self.trim_entries(self.entries.len().saturating_sub(max_entries), protected);
+        trim_fifo(
+            &mut self.observation_order,
+            &mut self.observations,
+            protected_observations,
+            65_536,
+        );
+        loop {
+            let bytes = serde_json::to_vec(self)?;
+            if bytes.len() as u64 <= max_bytes
+                && self.entries.len() <= max_entries
+                && self.observations.len() <= 65_536
+                && self.native_occurrences.len() <= MAX_SEQUENCE_EVENTS
+            {
+                return Ok(bytes);
+            }
+            let count = (self.receipt_count() / 8).max(1);
+            if self.trim_receipts(count, protected, protected_observations) == 0 {
+                return Err(CaptureError::Limit(
+                    "protected capture receipts exceed the compaction bound".into(),
+                ));
+            }
+        }
+    }
+
+    fn trim_receipts(
+        &mut self,
+        count: usize,
+        protected: &BTreeSet<String>,
+        protected_observations: &BTreeSet<String>,
+    ) -> usize {
+        let before = self.receipt_count();
+        self.trim_entries(count, protected);
+        let limit = self.observations.len().saturating_sub(count);
+        trim_fifo(
+            &mut self.observation_order,
+            &mut self.observations,
+            protected_observations,
+            limit,
+        );
+        let limit = self.native_occurrences.len().saturating_sub(count);
+        trim_fifo(
+            &mut self.occurrence_order,
+            &mut self.native_occurrences,
+            &BTreeSet::new(),
+            limit,
+        );
+        before - self.receipt_count()
+    }
+
+    fn trim_entries(&mut self, count: usize, protected: &BTreeSet<String>) {
+        if count == 0 {
+            return;
+        }
+        let mut starts = BTreeMap::new();
+        let mut finishes = BTreeMap::new();
+        for (key, entry) in &self.entries {
+            match &entry.envelope {
+                Some(CaptureEnvelopeV1::ActionStart(start)) => {
+                    starts.insert(action_key_start(start), key.clone());
+                }
+                Some(CaptureEnvelopeV1::ActionFinish(finish)) => {
+                    finishes.insert(action_key_finish(finish), key.clone());
+                }
+                _ => {}
+            }
+        }
+        let mut removed = BTreeSet::new();
+        let mut fifo: Vec<_> = self
+            .entries
+            .iter()
+            .map(|(key, entry)| (entry.ordinal, key))
+            .collect();
+        fifo.sort_unstable();
+        for (_, key) in fifo {
+            if removed.len() >= count {
+                break;
+            }
+            if protected.contains(key) || removed.contains(key) {
+                continue;
+            }
+            let pair = match self
+                .entries
+                .get(key)
+                .and_then(|entry| entry.envelope.as_ref())
+            {
+                Some(CaptureEnvelopeV1::ActionStart(start)) => {
+                    let Some(finish) = finishes.get(&action_key_start(start)) else {
+                        continue;
+                    };
+                    Some(finish)
+                }
+                Some(CaptureEnvelopeV1::ActionFinish(finish)) => {
+                    starts.get(&action_key_finish(finish))
+                }
+                _ => None,
+            };
+            if let Some(pair) = pair {
+                if protected.contains(pair) {
+                    continue;
+                }
+                removed.insert(pair.clone());
+            }
+            removed.insert(key.clone());
+        }
+        for key in removed {
+            self.entries.remove(&key);
+        }
+    }
+}
+
+fn trim_fifo<T>(
+    order: &mut VecDeque<String>,
+    items: &mut BTreeMap<String, T>,
+    protected: &BTreeSet<String>,
+    limit: usize,
+) {
+    order.retain(|key| {
+        if items.len() > limit && !protected.contains(key) {
+            items.remove(key);
+            false
+        } else {
+            true
+        }
+    });
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
@@ -830,7 +1035,7 @@ pub(crate) struct ReadOnlySpool {
     namespace: SpoolNamespaceV1,
 }
 
-#[derive(Default, Deserialize, Serialize)]
+#[derive(Clone, Default, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 struct SequenceState {
     next: u64,
@@ -1404,9 +1609,7 @@ impl LocalSpool {
         })?;
         let compaction = serde_json::to_vec(&CompactionStateV1 {
             version: 1,
-            entries: BTreeMap::new(),
-            observations: BTreeMap::new(),
-            native_occurrences: BTreeMap::new(),
+            ..CompactionStateV1::default()
         })?;
         let order = serde_json::to_vec(&ObservedOrderStateV1 {
             version: 1,
@@ -1516,6 +1719,7 @@ impl LocalSpool {
         {
             let _lock = spool.lock()?;
             recover_spool_temps(&spool.root, spool.limits)?;
+            spool.recover_retention_eviction()?;
             recover_compacted_remainders(&spool)?;
         }
         Ok(spool)
@@ -2093,17 +2297,22 @@ impl LocalSpool {
             }
             Some(_) => {}
             None => {
-                if state.native_occurrences.len() >= MAX_SEQUENCE_EVENTS {
-                    return Err(CaptureError::Limit(
-                        "native occurrence compact receipt limit reached; export is required"
-                            .into(),
-                    ));
-                }
+                state.restore_fifo_order();
+                state.occurrence_order.push_back(marker_id.to_owned());
                 state
                     .native_occurrences
                     .insert(marker_id.to_owned(), receipt);
-                let replacement = serde_json::to_vec(&state)?;
-                self.reserve_replace(&compaction_path, replacement.len() as u64)?;
+                let replacement = state.bounded_bytes(
+                    self.limits.max_records.saturating_mul(16).min(65_536),
+                    self.limits.max_total_bytes / 2,
+                    &BTreeSet::new(),
+                    &BTreeSet::new(),
+                )?;
+                if !state.native_occurrences.contains_key(marker_id) {
+                    return Err(CaptureError::Limit(
+                        "native occurrence receipt exceeds the compaction bound".into(),
+                    ));
+                }
                 atomic_replace(&compaction_path, &replacement)?;
             }
         }
@@ -2680,6 +2889,10 @@ impl LocalSpool {
     /// Returns how many were deleted.
     pub fn prune_deferred(&self, now: i64) -> Result<usize> {
         let _lock = self.lock()?;
+        self.prune_deferred_locked(now)
+    }
+
+    fn prune_deferred_locked(&self, now: i64) -> Result<usize> {
         let mut records = deferred_records(&self.root, self.limits.max_records)?;
         records.sort_by_key(|record| std::cmp::Reverse(record.receipt_order));
         let mut unbound = 0usize;
@@ -2724,6 +2937,10 @@ impl LocalSpool {
         // Not the managed-capture lock: a Post hook holds it through a whole Git capture. A Post
         // still running uses its own copy of the claim and treats a removed file as removed.
         let _lock = self.lock()?;
+        self.expire_claims_locked(now)
+    }
+
+    fn expire_claims_locked(&self, now: i64) -> Result<usize> {
         let attempted = recipe_attempt_markers(&self.root, self.limits.max_records)?;
         let directory = self.root.join("managed-invocations");
         let mut removed = 0usize;
@@ -2791,22 +3008,6 @@ impl LocalSpool {
     /// and `append` is never raced. Returns how many files were deleted.
     pub fn prune_observations(&self, now: i64) -> Result<usize> {
         let observations_dir = self.root.join("observations");
-        let past_grace = |path: &Path| -> Result<bool> {
-            let modified = match fs::symlink_metadata(path) {
-                Ok(metadata)
-                    if metadata.file_type().is_file() && !metadata.file_type().is_symlink() =>
-                {
-                    metadata.modified()?
-                }
-                Ok(_) => return Ok(false),
-                Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(false),
-                Err(error) => return Err(error.into()),
-            };
-            let modified = modified
-                .duration_since(UNIX_EPOCH)
-                .map_or(0, |age| i64::try_from(age.as_secs()).unwrap_or(i64::MAX));
-            Ok(now.saturating_sub(modified) >= OBSERVATION_GRACE_SECONDS)
-        };
         // Fast path: skip the spool lock and full outbox/marker scan when no observation file is
         // old enough to prune.
         let has_aged_candidate = match fs::read_dir(&observations_dir) {
@@ -2817,7 +3018,8 @@ impl LocalSpool {
                         continue;
                     };
                     if entry.file_name().to_str().is_some_and(valid_digest)
-                        && past_grace(&entry.path()).unwrap_or(false)
+                        && past_file_grace(&entry.path(), now, OBSERVATION_GRACE_SECONDS)
+                            .unwrap_or(false)
                     {
                         found = true;
                         break;
@@ -2831,10 +3033,21 @@ impl LocalSpool {
             return Ok(0);
         }
         let _lock = self.lock()?;
+        self.prune_observations_locked(now)
+    }
+
+    fn prune_observations_locked(&self, now: i64) -> Result<usize> {
+        let observations_dir = self.root.join("observations");
         let scan_limit = self.limits.max_records.max(65_536);
         let mut candidates = Vec::new();
         for name in regular_file_names(&observations_dir, scan_limit)? {
-            if valid_digest(&name) && past_grace(&observations_dir.join(&name))? {
+            if valid_digest(&name)
+                && past_file_grace(
+                    &observations_dir.join(&name),
+                    now,
+                    OBSERVATION_GRACE_SECONDS,
+                )?
+            {
                 candidates.push(name);
             }
         }
@@ -3069,14 +3282,13 @@ impl LocalSpool {
         }
         let shared = retention == RetentionClassV1::SharedApproved;
         let ledger_path = self.root.join(BODY_LEDGER);
-        // The body ledger exists before the first body it tracks and is only ever moved to
-        // quarantine, which leaves every body untracked, so without it no file found here can be
-        // freed.
+        // Without a ledger, an existing non-shared body needs no update. A concurrent capture
+        // admission can still evict an unreferenced body before this caller appends its envelope.
         if !shared && found.iter().all(|exists| *exists) && !ledger_path.exists() {
             return Ok(references);
         }
         let _lock = self.lock()?;
-        let (ledger_bytes, ledger) = self.load_body_ledger()?;
+        let (mut ledger_bytes, ledger) = self.load_body_ledger()?;
         let mut new = Vec::new();
         let mut seen = std::collections::HashSet::new();
         let mut recorded = BTreeSet::<String>::new();
@@ -3113,10 +3325,23 @@ impl LocalSpool {
                 .sum::<u64>()
                 .saturating_add(records.len() as u64);
             let ledger_record = !records.is_empty() && !ledger_path.exists();
-            self.reserve_artifact(total, new.len() + usize::from(ledger_record))?;
+            let reserve = || self.reserve_artifact(total, new.len() + usize::from(ledger_record));
+            if self.admit_with_reclamation(reserve, None, || {
+                let mut protected = references
+                    .iter()
+                    .map(|reference| reference.digest.clone())
+                    .collect();
+                if media == ArtifactMediaV1::Json && retention == RetentionClassV1::WorkLocal {
+                    for bytes in items {
+                        protect_snapshot_blobs(&mut protected, bytes);
+                    }
+                }
+                protected
+            })? {
+                (ledger_bytes, _) = self.load_body_ledger()?;
+            }
         }
-        // Recorded before the files: a non-shared reference to a tracked body guards it before it
-        // is returned, and a body file the ledger does not name is never freed.
+        // Record local retention before returning a tracked body so routine upkeep will keep it.
         append_body_records(&self.root, &ledger_path, &ledger_bytes, &records)?;
         for (path, bytes) in &new {
             atomic_write(path, bytes)?;
@@ -3189,10 +3414,21 @@ impl LocalSpool {
             return Ok(0);
         }
         let _lock = self.lock()?;
+        self.free_uploaded_bodies_locked(now, &BTreeSet::new())
+    }
+
+    fn free_uploaded_bodies_locked(&self, now: i64, protected: &BTreeSet<String>) -> Result<usize> {
+        let ledger_path = self.root.join(BODY_LEDGER);
+        if !ledger_path.exists() {
+            return Ok(0);
+        }
         let (_, ledger) = self.load_body_ledger()?;
         let artifacts = self.root.join("artifacts");
         let mut candidates = BTreeSet::new();
         for digest in ledger.shared.difference(&ledger.local) {
+            if protected.contains(digest) {
+                continue;
+            }
             let modified = match fs::symlink_metadata(artifacts.join(digest)) {
                 Ok(metadata) => metadata.modified()?,
                 Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
@@ -3214,11 +3450,20 @@ impl LocalSpool {
         if removed.is_empty() {
             return Ok(0);
         }
+        self.remove_artifacts_locked(&ledger, &removed)?;
+        Ok(removed.len())
+    }
+
+    fn remove_artifacts_locked(
+        &self,
+        ledger: &BodyLedger,
+        removed: &BTreeSet<String>,
+    ) -> Result<()> {
         let mut kept = String::new();
-        for digest in ledger.shared.difference(&removed) {
+        for digest in ledger.shared.difference(removed) {
             kept.push_str(&format!("s {digest}\n"));
         }
-        for digest in &ledger.local {
+        for digest in ledger.local.difference(removed) {
             kept.push_str(&format!("l {digest}\n"));
         }
         for (tag, facts) in [("d", &ledger.declared), ("r", &ledger.uploaded)] {
@@ -3228,18 +3473,16 @@ impl LocalSpool {
                 }
             }
         }
-        // The ledger shrinks before the files go, so a crash between leaves untracked files,
-        // which are kept, never a tracked name for a file that is gone. Not reserved: it shrinks.
-        atomic_replace(&ledger_path, kept.as_bytes())?;
-        for digest in &removed {
-            match fs::remove_file(artifacts.join(digest)) {
-                Ok(()) => {}
-                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-                Err(error) => return Err(error.into()),
-            }
+        let ledger_path = self.root.join(BODY_LEDGER);
+        if ledger_path.exists() {
+            atomic_replace(&ledger_path, kept.as_bytes())?;
         }
-        File::open(&artifacts)?.sync_all()?;
-        Ok(removed.len())
+        let artifacts = self.root.join("artifacts");
+        for digest in removed {
+            remove_if_present(&artifacts.join(digest))?;
+        }
+        File::open(artifacts)?.sync_all()?;
+        Ok(())
     }
 
     /// Returns a non-retained reference for a failed local retention attempt. This keeps content
@@ -3257,6 +3500,11 @@ impl LocalSpool {
             retention,
             availability: ContentAvailabilityV1::Missing,
         }
+    }
+
+    /// [`SpoolDeliveryStatusV1::evicted_records`] for this spool, read without the lock.
+    pub fn evicted_records(&self) -> usize {
+        load_delivery_status_for_write(&self.root).evicted_records()
     }
 
     pub fn read_artifact(&self, reference: &ArtifactRefV1) -> Result<Vec<u8>> {
@@ -3318,7 +3566,7 @@ impl LocalSpool {
             };
         }
         let mut state = load_observed_order_state(&order_path, self.limits.max_total_bytes)?;
-        let original_state = serde_json::to_vec(&state)?;
+        let mut original_state = serde_json::to_vec(&state)?;
         let mut allocated = false;
         let order = if let Some(order) = state.orders.get(&start.operation_id) {
             *order
@@ -3353,7 +3601,7 @@ impl LocalSpool {
                 ))
             };
         }
-        let order_bytes = serde_json::to_vec(&state)?;
+        let mut order_bytes = serde_json::to_vec(&state)?;
         if order_bytes.len() as u64 > self.limits.max_total_bytes / 4 {
             return Err(CaptureError::Limit(
                 "observed action order exceeds its byte bound".into(),
@@ -3364,17 +3612,28 @@ impl LocalSpool {
             outstanding.insert(action_key_start(&start));
             Ok(outstanding.len())
         };
-        self.reserve_with_action_capacity(
-            (envelope_bytes.len() as u64).saturating_add(if allocated {
-                order_bytes.len() as u64
-            } else {
-                0
-            }),
-            1 + usize::from(allocated),
-            outstanding,
-            BASE_METADATA_RESERVE_BYTES.min(self.limits.max_total_bytes / 4),
-            BASE_METADATA_RESERVE_RECORDS.min(self.limits.max_records / 4),
-        )?;
+        let reserve = || {
+            self.reserve_with_action_capacity(
+                (envelope_bytes.len() as u64).saturating_add(if allocated {
+                    order_bytes.len() as u64
+                } else {
+                    0
+                }),
+                1 + usize::from(allocated),
+                outstanding,
+                BASE_METADATA_RESERVE_BYTES.min(self.limits.max_total_bytes / 4),
+                BASE_METADATA_RESERVE_RECORDS.min(self.limits.max_records / 4),
+            )
+        };
+        if self.admit_with_reclamation(reserve, Some(&envelope), BTreeSet::new)? && allocated {
+            // Compaction and eviction may have removed other orders while making room.
+            let mut reclaimed =
+                load_observed_order_state(&order_path, self.limits.max_total_bytes)?;
+            original_state = serde_json::to_vec(&reclaimed)?;
+            reclaimed.next = reclaimed.next.max(state.next);
+            reclaimed.orders.insert(start.operation_id.clone(), order);
+            order_bytes = serde_json::to_vec(&reclaimed)?;
+        }
         if allocated {
             atomic_replace(&order_path, &order_bytes)?;
         }
@@ -3480,9 +3739,9 @@ impl LocalSpool {
                 ))
             };
         }
-        // Upkeep frees shared bodies under this lock, so a body retained before it may be gone.
-        // Each tracked body is declared for this batch's Work before the batch is written, so
-        // upkeep keeps it until the Hub has answered 204 for that Work.
+        // The body and its envelope are retained separately. Another admission can reclaim an
+        // unreferenced body between those operations. Declare shared bodies for this Work before
+        // writing the envelope so routine upkeep waits for the Hub's 204.
         let mut declared = String::new();
         let ledger_path = self.root.join(BODY_LEDGER);
         let mut ledger_bytes = Vec::new();
@@ -3490,16 +3749,19 @@ impl LocalSpool {
             let work = sha256(batch.work_id.as_bytes());
             let mut ledger = None;
             for artifact in batch.events.iter().filter_map(|event| {
-                event.artifact.as_ref().filter(|artifact| {
-                    artifact.retention == RetentionClassV1::SharedApproved
-                        && artifact.availability == ContentAvailabilityV1::Local
-                })
+                event
+                    .artifact
+                    .as_ref()
+                    .filter(|artifact| artifact.availability == ContentAvailabilityV1::Local)
             }) {
                 if !self.root.join("artifacts").join(&artifact.digest).exists() {
                     // A Limit, so the capture hook records a gap for the event.
                     return Err(CaptureError::Limit(
                         "a conversation body this event names is no longer retained".into(),
                     ));
+                }
+                if artifact.retention != RetentionClassV1::SharedApproved {
+                    continue;
                 }
                 if ledger.is_none() && ledger_path.exists() {
                     let (bytes, loaded) = self.load_body_ledger()?;
@@ -3518,11 +3780,18 @@ impl LocalSpool {
                 }
             }
         }
-        self.reserve_envelope(
-            envelope,
-            (bytes.len() as u64).saturating_add(declared.len() as u64),
-            priority,
-        )?;
+        let reserve = || {
+            self.reserve_envelope(
+                envelope,
+                (bytes.len() as u64).saturating_add(declared.len() as u64),
+                priority,
+            )
+        };
+        if self.admit_with_reclamation(reserve, Some(envelope), BTreeSet::new)?
+            && !declared.is_empty()
+        {
+            (ledger_bytes, _) = self.load_body_ledger()?;
+        }
         append_body_records(&self.root, &ledger_path, &ledger_bytes, &declared)?;
         atomic_write(&path, &bytes)?;
         Ok(AppendOutcome::Stored)
@@ -3536,6 +3805,7 @@ impl LocalSpool {
         }
         let _lock = self.lock()?;
         recover_spool_temps(&self.root, self.limits)?;
+        self.recover_retention_eviction()?;
         recover_compacted_remainders(self)?;
         let mut names = regular_file_names(&self.root.join("outbox"), self.limits.max_records)?;
         names.sort();
@@ -3573,6 +3843,7 @@ impl LocalSpool {
         }
         let _lock = self.lock()?;
         recover_spool_temps(&self.root, self.limits)?;
+        self.recover_retention_eviction()?;
         let cursor = load_delivery_cursor(&self.root)?;
         // Records backing off after a Hub refusal are skipped, not counted, until
         // `next_attempt_at`, so they cannot crowd due records out of the page.
@@ -3607,18 +3878,9 @@ impl LocalSpool {
         backing_off: &BTreeSet<String>,
     ) -> Result<Option<Vec<CaptureEnvelopeV1>>> {
         let entries = self.delivery_entries(trust_index)?;
-        let start = match cursor {
-            Some(cursor) => entries
-                .iter()
-                .position(|entry| entry.key == cursor)
-                .ok_or_else(|| {
-                    CaptureError::Conflict(
-                        "delivery cursor does not name a retained envelope".into(),
-                    )
-                })?
-                .saturating_add(1),
-            None => 0,
-        };
+        let start = cursor
+            .and_then(|cursor| entries.iter().position(|entry| entry.key == cursor))
+            .map_or(0, |index| index + 1);
         let mut page = Vec::new();
         for offset in 0..entries.len() {
             let entry = &entries[(start + offset) % entries.len()];
@@ -3757,10 +4019,9 @@ impl LocalSpool {
         let bytes = serde_json::to_vec(envelope)?;
         let key = envelope_key(envelope);
         let _lock = self.lock()?;
-        let retained = read_bounded(
-            &self.root.join("outbox").join(format!("{key}.json")),
-            self.limits.max_total_bytes,
-        )?;
+        let Some(retained) = self.retained_delivery_bytes(&key)? else {
+            return Ok(());
+        };
         if retained != bytes {
             return Err(CaptureError::Conflict(
                 "delivery cursor envelope differs from retained bytes".into(),
@@ -3850,6 +4111,9 @@ impl LocalSpool {
         let key = envelope_key(envelope);
         let reason = sanitize_delivery_reason(reason);
         let _lock = self.lock()?;
+        if self.retained_delivery_bytes(&key)?.is_none() {
+            return Ok(0);
+        }
         let mut status = load_delivery_status_for_write(&self.root);
         prune_missing_delivery_failures(&self.root, &mut status);
         status.last_attempt_at = Some(now);
@@ -3920,30 +4184,89 @@ impl LocalSpool {
         reason: &str,
         now: i64,
     ) -> Result<()> {
-        self.acknowledge(envelope)?;
+        let bytes = serde_json::to_vec(envelope)?;
         let key = envelope_key(envelope);
-        let reason = sanitize_delivery_reason(reason);
         let _lock = self.lock()?;
-        let mut status = load_delivery_status_for_write(&self.root);
-        status
-            .failed_records
-            .retain(|entry| entry.envelope_key != key);
-        let mut refusals = load_delivery_refusals(&self.root, self.limits);
-        let counted = refusals.remove(&key).map_or(1, |refusal| refusal.refusals);
-        persist_delivery_refusals(&self.root, &refusals)?;
-        if status.rejected_records.len() >= MAX_DELIVERY_FAILURE_ENTRIES {
-            status.rejected_records.remove(0);
-            status.rejected_records_omitted = status.rejected_records_omitted.saturating_add(1);
+        if self.retained_delivery_bytes(&key)?.is_none() {
+            return Ok(());
         }
-        status.rejected_records.push(DeliveryFailureV1 {
-            envelope_key: key,
-            status: Some(http_status),
-            reason,
-            attempts: counted,
-            last_attempted_at: now,
-        });
-        status.last_attempt_at = Some(now);
-        persist_delivery_status(&self.root, &status)
+        self.acknowledge_locked(&key, &bytes)?;
+        self.tombstone_locked(&[key], None, Some(http_status), reason, now)
+    }
+
+    fn tombstone_locked(
+        &self,
+        keys: &[String],
+        superseded: Option<&String>,
+        http_status: Option<u16>,
+        reason: &str,
+        now: i64,
+    ) -> Result<()> {
+        let mut status = load_delivery_status_for_write(&self.root);
+        let mut refusals = load_delivery_refusals(&self.root, self.limits);
+        let mut changed_refusals = false;
+        for key in keys {
+            let last_attempt = status
+                .failed_records
+                .iter()
+                .find(|entry| &entry.envelope_key == key)
+                .map_or(0, |entry| entry.last_attempted_at);
+            status
+                .failed_records
+                .retain(|entry| &entry.envelope_key != key);
+            let counted = refusals.remove(key);
+            changed_refusals |= counted.is_some();
+            if status
+                .rejected_records
+                .iter()
+                .any(|entry| &entry.envelope_key == key)
+            {
+                continue;
+            }
+            if status.rejected_records.len() >= MAX_DELIVERY_FAILURE_ENTRIES {
+                status.rejected_records.remove(0);
+                status.rejected_records_omitted = status.rejected_records_omitted.saturating_add(1);
+            }
+            status.rejected_records.push(DeliveryFailureV1 {
+                envelope_key: key.clone(),
+                status: http_status,
+                reason: sanitize_delivery_reason(reason),
+                attempts: counted.map_or(u32::from(http_status.is_some()), |entry| entry.refusals),
+                last_attempted_at: if http_status.is_some() {
+                    now
+                } else {
+                    last_attempt
+                },
+            });
+        }
+        if let Some(key) = superseded {
+            status
+                .failed_records
+                .retain(|entry| &entry.envelope_key != key);
+            changed_refusals |= refusals.remove(key).is_some();
+        }
+        if http_status.is_some() {
+            status.last_attempt_at = Some(now);
+        }
+        if status.failed_records.is_empty() {
+            status.failed_records_omitted = 0;
+        }
+        persist_delivery_status(&self.root, &status)?;
+        if changed_refusals {
+            persist_delivery_refusals(&self.root, &refusals)?;
+        }
+        Ok(())
+    }
+
+    fn retained_delivery_bytes(&self, key: &str) -> Result<Option<Vec<u8>>> {
+        let path = self.root.join("outbox").join(format!("{key}.json"));
+        match read_bounded(&path, self.limits.max_total_bytes) {
+            Ok(bytes) => Ok(Some(bytes)),
+            Err(CaptureError::Io(error)) if error.kind() == std::io::ErrorKind::NotFound => {
+                Ok(None)
+            }
+            Err(error) => Err(error),
+        }
     }
 
     /// Durably records a pass- or worker-level delivery error (e.g. unreachable Hub, 5xx, auth or
@@ -3984,6 +4307,10 @@ impl LocalSpool {
         let bytes = serde_json::to_vec(envelope)?;
         let key = envelope_key(envelope);
         let _lock = self.lock()?;
+        self.acknowledge_locked(&key, &bytes)
+    }
+
+    fn acknowledge_locked(&self, key: &str, bytes: &[u8]) -> Result<AppendOutcome> {
         let retained = match read_bounded(
             &self.root.join("outbox").join(format!("{key}.json")),
             self.limits.max_total_bytes,
@@ -3991,12 +4318,15 @@ impl LocalSpool {
             Ok(retained) => retained,
             Err(CaptureError::Io(error)) if error.kind() == std::io::ErrorKind::NotFound => {
                 let state = self.compaction_state()?;
-                let Some(compacted) = state.entries.get(&key) else {
+                let Some(compacted) = state.entries.get(key) else {
+                    if key_was_evicted(&self.root, key) {
+                        return Ok(AppendOutcome::Duplicate);
+                    }
                     return Err(CaptureError::NotFound(
                         "capture envelope is not retained locally".into(),
                     ));
                 };
-                return if compacted.digest == sha256(&bytes) {
+                return if compacted.digest == sha256(bytes) {
                     Ok(AppendOutcome::Duplicate)
                 } else {
                     Err(CaptureError::Conflict(
@@ -4011,14 +4341,14 @@ impl LocalSpool {
                 "acknowledgement differs from the retained envelope".into(),
             ));
         }
-        if exact_acknowledgement(&self.root, &key, &bytes)? {
+        if exact_acknowledgement(&self.root, key, bytes)? {
             return Ok(AppendOutcome::Duplicate);
         }
         // Acknowledgement markers are bounded by `outbox/` and enable `compact_acknowledged` to
         // reclaim both the outbox envelope and this marker. Allowing them at or above the record
         // cap prevents a full spool from deadlocking delivery.
         let marker = self.root.join("acknowledged").join(key);
-        atomic_write(&marker, sha256(&bytes).as_bytes())?;
+        atomic_write(&marker, sha256(bytes).as_bytes())?;
         Ok(AppendOutcome::Stored)
     }
 
@@ -4034,7 +4364,12 @@ impl LocalSpool {
             )));
         }
         let _lock = self.lock()?;
+        self.compact_acknowledged_locked(limit)
+    }
+
+    fn compact_acknowledged_locked(&self, limit: usize) -> Result<CompactionReport> {
         recover_spool_temps(&self.root, self.limits)?;
+        self.recover_retention_eviction()?;
         recover_compacted_remainders(self)?;
         let acknowledged: BTreeSet<String> =
             regular_file_names(&self.root.join("acknowledged"), self.limits.max_records)?
@@ -4078,7 +4413,9 @@ impl LocalSpool {
             };
             let bytes = serde_json::to_vec(envelope)?;
             let expected_envelope = retain_compacted_envelope(envelope).then(|| envelope.clone());
-            if compacted.digest != sha256(&bytes) || compacted.envelope != expected_envelope {
+            if compacted.digest != sha256(&bytes)
+                || (compacted.envelope.is_some() && compacted.envelope != expected_envelope)
+            {
                 return Err(CaptureError::Conflict(
                     "compacted envelope identity conflicts with retained bytes".into(),
                 ));
@@ -4111,16 +4448,7 @@ impl LocalSpool {
         }
 
         let max_entries = self.limits.max_records.saturating_mul(16).min(65_536);
-        let new_entries = selected
-            .iter()
-            .filter(|key| !state.entries.contains_key(*key))
-            .count();
-        if state.entries.len().saturating_add(new_entries) > max_entries {
-            return Err(CaptureError::Limit(
-                "local capture compaction index reached its configured bound; export the spool or increase the explicit limit"
-                    .into(),
-            ));
-        }
+        state.restore_fifo_order();
         let mut unselected_observation_keys = BTreeSet::new();
         for (_, envelope) in &all_retained {
             unselected_observation_keys.extend(envelope_observation_keys(envelope));
@@ -4130,8 +4458,15 @@ impl LocalSpool {
                 unselected_observation_keys.extend(envelope_observation_keys(envelope));
             }
         }
+        let mut ordinal = state
+            .entries
+            .values()
+            .map(|entry| entry.ordinal)
+            .max()
+            .unwrap_or(0);
         let mut removed_bytes = 0_u64;
         let mut removed_observations = BTreeSet::new();
+        let mut protected_observations = BTreeSet::new();
         let mut removed_ephemeral_observations = BTreeSet::new();
         for key in &selected {
             let envelope = by_key.get(key).ok_or_else(|| {
@@ -4139,8 +4474,15 @@ impl LocalSpool {
             })?;
             let bytes = serde_json::to_vec(envelope)?;
             let compacted = CompactedEnvelopeV1 {
+                ordinal: ordinal.saturating_add(1),
                 digest: sha256(&bytes),
-                envelope: retain_compacted_envelope(envelope).then(|| envelope.clone()),
+                envelope: (retain_compacted_envelope(envelope)
+                    && (matches!(
+                        envelope,
+                        CaptureEnvelopeV1::ActionStart(_) | CaptureEnvelopeV1::ActionFinish(_)
+                    ) || (bytes.len() as u64).saturating_add(256)
+                        <= self.limits.max_total_bytes / 2))
+                    .then(|| envelope.clone()),
             };
             if let Some(existing) = state.entries.get(key)
                 && (existing.digest != compacted.digest || existing.envelope != compacted.envelope)
@@ -4149,7 +4491,10 @@ impl LocalSpool {
                     "compacted envelope identity conflicts with retained bytes".into(),
                 ));
             }
-            state.entries.insert(key.clone(), compacted);
+            if !state.entries.contains_key(key) {
+                ordinal = compacted.ordinal;
+                state.entries.insert(key.clone(), compacted);
+            }
             removed_bytes = removed_bytes
                 .saturating_add(bytes.len() as u64)
                 .saturating_add(64);
@@ -4177,16 +4522,20 @@ impl LocalSpool {
                                 "native observation fingerprint is invalid".into(),
                             ));
                         }
-                        if let Some(existing) = state
+                        match state
                             .observations
                             .insert(observation_key.clone(), fingerprint.clone())
-                            && existing != fingerprint
                         {
-                            return Err(CaptureError::Conflict(
-                                "compacted native observation conflicts with retained history"
-                                    .into(),
-                            ));
+                            Some(existing) if existing != fingerprint => {
+                                return Err(CaptureError::Conflict(
+                                    "compacted native observation conflicts with retained history"
+                                        .into(),
+                                ));
+                            }
+                            Some(_) => {}
+                            None => state.observation_order.push_back(observation_key.clone()),
                         }
+                        protected_observations.insert(observation_key);
                         if removed_observations.insert(observation_path) {
                             removed_bytes = removed_bytes.saturating_add(64);
                         }
@@ -4220,19 +4569,39 @@ impl LocalSpool {
                 }
             }
         }
-        if state.observations.len() > 65_536 {
-            return Err(CaptureError::Limit(
-                "local capture observation index reached its configured bound; export the spool or increase the explicit limit"
-                    .into(),
-            ));
-        }
-        let state_bytes = serde_json::to_vec(&state)?;
-        if state_bytes.len() as u64 > self.limits.max_total_bytes / 2 {
-            return Err(CaptureError::Limit(
-                "local capture compaction index reached its byte bound; export the spool or increase the explicit limit"
-                    .into(),
-            ));
-        }
+        let state_bytes = match state.bounded_bytes(
+            max_entries,
+            self.limits.max_total_bytes / 2,
+            &selected,
+            &protected_observations,
+        ) {
+            Ok(bytes) => bytes,
+            Err(CaptureError::Limit(_)) if limit > 2 => {
+                // A smaller page lets today’s receipts fit beside any protected starts.
+                return self.compact_acknowledged_locked((limit / 2).max(2));
+            }
+            Err(CaptureError::Limit(_)) => {
+                // If a minimal page still exceeds the receipt budget, keep non-action digests.
+                // The acknowledged payload is already on the Hub.
+                for key in &selected {
+                    if let Some(entry) = state.entries.get_mut(key)
+                        && matches!(
+                            entry.envelope,
+                            Some(CaptureEnvelopeV1::EventBatch(_) | CaptureEnvelopeV1::Usage(_))
+                        )
+                    {
+                        entry.envelope = None;
+                    }
+                }
+                state.bounded_bytes(
+                    max_entries,
+                    self.limits.max_total_bytes / 2,
+                    &selected,
+                    &protected_observations,
+                )?
+            }
+            Err(error) => return Err(error),
+        };
         let (current_records, current_bytes) = usage(&self.root, self.limits.max_records)?;
         let cursor_path = self.root.join("delivery-cursor-v1.json");
         let cursor_compacted = load_delivery_cursor(&self.root)?
@@ -4297,14 +4666,84 @@ impl LocalSpool {
         if let Some((_, sequence)) = log.iter().find(|(logged, _)| *logged == digest) {
             return Ok(*sequence);
         }
-        let sequence = next_sequence(&state, &log)?;
+        let mut sequence = next_sequence(&state, &log)?;
+        let trimmed = state.events.len().saturating_add(log.len()) >= MAX_SEQUENCE_EVENTS;
+        self.trim_sequence_log_at_ceiling(session_id, &state, &log)?;
         drop(log);
+        if trimmed {
+            state = load_sequence_state(&path)?;
+        }
+        let state_write = if state.event_log {
+            0
+        } else {
+            state.event_log = true;
+            let size = serde_json::to_vec(&state)?.len() as u64;
+            state.event_log = false;
+            size
+        };
+        let reserve = || {
+            self.reserve(
+                SEQUENCE_LOG_RECORD as u64 + state_write,
+                usize::from(!log_path.exists()) + usize::from(state_write > 0),
+            )
+        };
+        if self.admit_with_reclamation(reserve, None, BTreeSet::new)? {
+            state = load_sequence_state(&path)?;
+            let log = self.sequence_log(&log_path, state.next)?;
+            sequence = next_sequence(&state, &log)?;
+        }
         if !state.event_log {
             state.event_log = true;
             save_sequence_state(&path, &state, self)?;
         }
-        self.append_sequence_record(&log_path, state.next, digest, sequence)?;
+        self.append_sequence_record(&log_path, state.next, digest, sequence, false)?;
         Ok(sequence)
+    }
+
+    fn trim_sequence_log_at_ceiling(
+        &self,
+        session: &str,
+        state: &SequenceState,
+        log: &[(String, u64)],
+    ) -> Result<()> {
+        if state.events.len().saturating_add(log.len()) < MAX_SEQUENCE_EVENTS {
+            return Ok(());
+        }
+        if log.len() > MAX_SEQUENCE_EVENTS / 2 {
+            rewrite_sequence_log(&self.session_log_path(session), &log[log.len() / 2..])?;
+        } else {
+            // The old JSON map precedes every log entry. Its monotonic next value stays intact.
+            let mut state = state.clone();
+            let mut events: Vec<_> = state.events.into_iter().collect();
+            events.sort_unstable_by_key(|(_, sequence)| *sequence);
+            state.events = events.drain(events.len() / 2..).collect();
+            atomic_replace(
+                &self.session_state_path(session),
+                &serde_json::to_vec(&state)?,
+            )?;
+        }
+        Ok(())
+    }
+
+    fn trim_sequence_logs(&self, reserve: &impl Fn() -> Result<()>) -> Result<()> {
+        for entry in fs::read_dir(&self.root)? {
+            let entry = entry?;
+            let path = entry.path();
+            if path.extension() != Some(OsStr::new("events"))
+                || !entry.file_name().to_str().is_some_and(appended_root_record)
+            {
+                continue;
+            }
+            let log = self.sequence_log(&path, 1)?;
+            if log.len() > 1 {
+                // Keep the high water and the newest replay identities under byte pressure.
+                rewrite_sequence_log(&path, &log[log.len() - (log.len() / 2).min(128)..])?;
+                if !needs_capacity(reserve())? {
+                    break;
+                }
+            }
+        }
+        Ok(())
     }
 
     /// The parsed `.events` log, reused while the installed file keeps the stamp it was parsed at.
@@ -4339,6 +4778,7 @@ impl LocalSpool {
         floor: u64,
         digest: String,
         sequence: u64,
+        check_capacity: bool,
     ) -> Result<()> {
         let record = format!("{digest} {sequence:020}\n");
         debug_assert_eq!(record.len(), SEQUENCE_LOG_RECORD);
@@ -4352,7 +4792,9 @@ impl LocalSpool {
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => true,
             Err(error) => return Err(error.into()),
         };
-        self.reserve(record.len() as u64, usize::from(created))?;
+        if check_capacity {
+            self.reserve(record.len() as u64, usize::from(created))?;
+        }
         let mut file = OpenOptions::new()
             .append(true)
             .create(true)
@@ -4401,8 +4843,10 @@ impl LocalSpool {
         let _lock = self.lock()?;
         let mut state = load_sequence_state(&path)?;
         let log = self.sequence_log(&log_path, state.next)?;
+        self.trim_sequence_log_at_ceiling(session_id, &state, &log)?;
         let sequence = next_sequence(&state, &log)?;
         drop(log);
+        state = load_sequence_state(&path)?;
         state.uncertain_occurrences = state
             .uncertain_occurrences
             .checked_add(1)
@@ -4420,7 +4864,13 @@ impl LocalSpool {
         // The counter is durable before the record, so a crash never reissues this identity.
         state.event_log = true;
         save_sequence_state(&path, &state, self)?;
-        self.append_sequence_record(&log_path, state.next, sha256(event_id.as_bytes()), sequence)?;
+        self.append_sequence_record(
+            &log_path,
+            state.next,
+            sha256(event_id.as_bytes()),
+            sequence,
+            true,
+        )?;
         Ok(event_id)
     }
 
@@ -4819,8 +5269,10 @@ impl LocalSpool {
     }
 
     fn lock(&self) -> Result<SpoolLock> {
-        let file = self.acquire_bound_lock("spool.lock", self.identity.spool_lock, false)?;
-        Ok(SpoolLock(file))
+        let lock =
+            SpoolLock(self.acquire_bound_lock("spool.lock", self.identity.spool_lock, false)?);
+        self.recover_retention_eviction()?;
+        Ok(lock)
     }
 
     fn acquire_bound_lock(
@@ -4902,6 +5354,513 @@ impl LocalSpool {
         retained_envelope(self, kind, operation_id)
     }
 
+    /// Slow path for top-level capture admissions. The caller already holds the spool lock.
+    fn admit_with_reclamation(
+        &self,
+        reserve: impl Fn() -> Result<()>,
+        incoming: Option<&CaptureEnvelopeV1>,
+        protect: impl FnOnce() -> BTreeSet<String>,
+    ) -> Result<bool> {
+        if !needs_capacity(reserve())? {
+            return Ok(false);
+        }
+        let mut protected = protect();
+        if let Some(envelope) = incoming {
+            self.protect_envelope_artifacts(&mut protected, envelope);
+        }
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |time| time.as_secs() as i64);
+        self.recover_retention_eviction()?;
+        self.prune_deferred_locked(now)?;
+        self.expire_claims_locked(now)?;
+        if !needs_capacity(reserve())? {
+            return Ok(true);
+        }
+        let acknowledged = self.root.join("acknowledged");
+        while fs::read_dir(&acknowledged)?.next().is_some() {
+            let report = self.compact_acknowledged_locked(MAX_COMPACTION_PAGE)?;
+            if !needs_capacity(reserve())? {
+                return Ok(true);
+            }
+            if report.envelopes == 0 {
+                break;
+            }
+        }
+        self.prune_observations_locked(now)?;
+        while self.free_uploaded_bodies_locked(now, &protected)? != 0 {
+            if !needs_capacity(reserve())? {
+                return Ok(true);
+            }
+        }
+        if !needs_capacity(reserve())? {
+            return Ok(true);
+        }
+        // This index is disposable and can make delivery progress expensive when left at the cap.
+        remove_if_present(&self.root.join(DELIVERY_INDEX))?;
+        if !needs_capacity(reserve())? {
+            return Ok(true);
+        }
+
+        let (claims, observations) = self.retention_claims(&mut protected)?;
+        let mut outbox: BTreeMap<_, _> = retained_envelopes(&self.root, self.limits)?
+            .into_iter()
+            .collect();
+        // Bodies the outbox still names, counted so an eviction frees exactly the bodies only it
+        // referenced.
+        let mut references = BTreeMap::<String, usize>::new();
+        for record in outbox.values() {
+            for digest in self.envelope_artifacts(record) {
+                *references.entry(digest).or_default() += 1;
+            }
+        }
+        let (_, mut ledger) = self.load_body_ledger()?;
+        // Removing a body nothing names loses no record, so those go first, oldest first.
+        let artifacts = self.root.join("artifacts");
+        let mut bodies = Vec::new();
+        for name in regular_file_names(&artifacts, MAX_PHYSICAL_RECORDS)? {
+            if valid_digest(&name) && !protected.contains(&name) && !references.contains_key(&name)
+            {
+                let info = fs::metadata(artifacts.join(&name))?;
+                bodies.push((info.modified()?, name));
+            }
+        }
+        bodies.sort_unstable();
+        for (_, digest) in bodies {
+            self.remove_bodies_locked(&mut ledger, &BTreeSet::from([digest]))?;
+            if !needs_capacity(reserve())? {
+                return Ok(true);
+            }
+        }
+        let bytes_full =
+            || matches!(reserve(), Err(CaptureError::Limit(reason)) if reason == STORE_BYTES_FULL);
+        if bytes_full() {
+            self.trim_compaction_for_admission(&reserve)?;
+            if !needs_capacity(reserve())? {
+                return Ok(true);
+            }
+        }
+
+        let mut starts = BTreeMap::<_, usize>::new();
+        for envelope in outbox.values() {
+            if let CaptureEnvelopeV1::ActionStart(start) = envelope {
+                *starts.entry(action_key_start(start)).or_default() += 1;
+            }
+        }
+        let mut finishes = BTreeMap::<_, Vec<_>>::new();
+        let mut eligible = Vec::new();
+        for (key, envelope) in &outbox {
+            let bytes = serde_json::to_vec(envelope)?;
+            if exact_acknowledgement(&self.root, key, &bytes)? || claims.contains(key) {
+                continue;
+            }
+            match envelope {
+                CaptureEnvelopeV1::ActionFinish(finish) => {
+                    finishes
+                        .entry(action_key_finish(finish))
+                        .or_default()
+                        .push(key.clone());
+                    continue;
+                }
+                CaptureEnvelopeV1::EventBatch(batch)
+                    if batch.operation_id.starts_with(RETENTION_GAP_PREFIX) =>
+                {
+                    continue;
+                }
+                _ => {}
+            }
+            let modified =
+                fs::metadata(self.root.join("outbox").join(format!("{key}.json")))?.modified()?;
+            eligible.push((modified, key.clone()));
+        }
+        eligible.sort_unstable();
+        for (_, key) in eligible {
+            let Some(envelope) = outbox.get(&key) else {
+                continue;
+            };
+            let mut keys = vec![key.clone()];
+            let mut previous_gap = None;
+            let mut gap = None;
+            let mut start_operation = None;
+            match envelope {
+                CaptureEnvelopeV1::ActionStart(start) => {
+                    // Ambiguous duplicates and half-pairs stay in the outbox.
+                    let identity = action_key_start(start);
+                    if starts.get(&identity) != Some(&1) {
+                        continue;
+                    }
+                    let Some([finish]) = finishes.get(&identity).map(Vec::as_slice) else {
+                        continue;
+                    };
+                    if incoming.is_some_and(|record| {
+                        matches!(record, CaptureEnvelopeV1::ActionFinish(next)
+                            if action_key_finish(next) == identity)
+                    }) {
+                        continue;
+                    }
+                    keys.push(finish.clone());
+                    start_operation = Some(start.operation_id.clone());
+                }
+                CaptureEnvelopeV1::EventBatch(batch) => {
+                    let (replacement, old) = self.retention_gap(batch, &outbox, incoming, now)?;
+                    gap = Some(replacement);
+                    previous_gap = old;
+                }
+                _ => {}
+            }
+            let mut remove_observations = BTreeSet::new();
+            let mut evicted = Vec::new();
+            for key in &keys {
+                if let Some(record) = outbox.remove(key) {
+                    remove_observations.extend(envelope_observation_keys(&record));
+                    evicted.push(record);
+                }
+            }
+            if let Some(key) = &previous_gap {
+                outbox.remove(key);
+            }
+            let mut freed = BTreeSet::new();
+            for record in &evicted {
+                for digest in self.envelope_artifacts(record) {
+                    let Some(count) = references.get_mut(&digest) else {
+                        continue;
+                    };
+                    *count -= 1;
+                    if *count == 0 {
+                        references.remove(&digest);
+                        if !protected.contains(&digest) {
+                            freed.insert(digest);
+                        }
+                    }
+                }
+            }
+            if !remove_observations.is_empty() {
+                remove_observations.retain(|key| !observations.contains(key));
+                for record in outbox.values().chain(incoming) {
+                    for key in envelope_observation_keys(record) {
+                        remove_observations.remove(&key);
+                    }
+                }
+            }
+            let eviction = RetentionEviction {
+                keys,
+                previous_gap,
+                gap,
+                start_operation,
+                observations: remove_observations.into_iter().collect(),
+                at: now,
+            };
+            atomic_write(
+                &self.root.join(RETENTION_EVICTION),
+                &serde_json::to_vec(&eviction)?,
+            )?;
+            self.finish_retention_eviction(&eviction)?;
+            // After the tombstone, so a crash here leaves only orphans the next admission sweeps.
+            if !freed.is_empty() {
+                self.remove_bodies_locked(&mut ledger, &freed)?;
+            }
+            if let Some(gap) = eviction.gap {
+                let record = CaptureEnvelopeV1::EventBatch(gap);
+                outbox.insert(envelope_key(&record), record);
+            }
+            if !needs_capacity(reserve())? {
+                return Ok(true);
+            }
+        }
+        if bytes_full() {
+            self.trim_sequence_logs(&reserve)?;
+        }
+        reserve()?;
+        Ok(true)
+    }
+
+    fn envelope_artifacts(&self, envelope: &CaptureEnvelopeV1) -> BTreeSet<String> {
+        let mut digests = BTreeSet::new();
+        self.protect_envelope_artifacts(&mut digests, envelope);
+        digests
+    }
+
+    fn remove_bodies_locked(
+        &self,
+        ledger: &mut BodyLedger,
+        removed: &BTreeSet<String>,
+    ) -> Result<()> {
+        self.remove_artifacts_locked(ledger, removed)?;
+        ledger.shared.retain(|key| !removed.contains(key));
+        ledger.local.retain(|key| !removed.contains(key));
+        ledger.declared.retain(|(key, _)| !removed.contains(key));
+        ledger.uploaded.retain(|(key, _)| !removed.contains(key));
+        Ok(())
+    }
+
+    fn trim_compaction_for_admission(&self, reserve: &impl Fn() -> Result<()>) -> Result<()> {
+        let path = self.root.join("compaction-v1.json");
+        let mut state = load_compaction_state(&self.root, self.limits.max_total_bytes)?;
+        state.restore_fifo_order();
+        let empty = BTreeSet::new();
+        while needs_capacity(reserve())? {
+            let count = (state.receipt_count() / 8).max(1);
+            if state.trim_receipts(count, &empty, &empty) == 0 {
+                break;
+            }
+            atomic_replace(&path, &serde_json::to_vec(&state)?)?;
+        }
+        Ok(())
+    }
+
+    fn protect_source_artifact(&self, protected: &mut BTreeSet<String>, source: &SourceBindingV1) {
+        if let SourceBindingV1::Git {
+            captured_snapshot: Some(snapshot),
+            ..
+        } = source
+        {
+            protected.insert(snapshot.digest.clone());
+            if let Ok(bytes) = self.read_artifact(snapshot) {
+                protect_snapshot_blobs(protected, &bytes);
+            }
+        }
+    }
+
+    fn protect_envelope_artifacts(
+        &self,
+        protected: &mut BTreeSet<String>,
+        envelope: &CaptureEnvelopeV1,
+    ) {
+        match envelope {
+            CaptureEnvelopeV1::EventBatch(batch) => {
+                for event in &batch.events {
+                    protected.extend(
+                        event
+                            .artifact
+                            .iter()
+                            .map(|artifact| artifact.digest.clone()),
+                    );
+                    protected.extend(
+                        event
+                            .setup
+                            .iter()
+                            .map(|setup| setup.artifact.digest.clone()),
+                    );
+                }
+            }
+            CaptureEnvelopeV1::ActionStart(start) => {
+                self.protect_source_artifact(protected, &start.source)
+            }
+            CaptureEnvelopeV1::ActionFinish(finish) => {
+                protected.extend(
+                    finish
+                        .output_artifacts
+                        .iter()
+                        .map(|artifact| artifact.digest.clone()),
+                );
+            }
+            CaptureEnvelopeV1::Usage(_) => {}
+        }
+    }
+
+    fn retention_claims(
+        &self,
+        artifacts: &mut BTreeSet<String>,
+    ) -> Result<(BTreeSet<String>, BTreeSet<String>)> {
+        let mut markers = recipe_attempt_markers(&self.root, self.limits.max_records)?;
+        let directory = self.root.join("managed-invocations");
+        for name in regular_file_names(&directory, self.limits.max_records)? {
+            let marker: ManagedInvocationV1 =
+                serde_json::from_slice(&read_bounded(&directory.join(name), MAX_DEFERRED_BYTES)?)?;
+            validate_managed_invocation(&marker)?;
+            markers.insert(marker.marker_id);
+            if let Some(source) = &marker.source {
+                self.protect_source_artifact(artifacts, source);
+            }
+        }
+        let mut claims = BTreeSet::new();
+        let mut observations = BTreeSet::new();
+        for marker in markers {
+            insert_marker_observation_keys(&mut observations, &marker);
+            for (kind, operation) in [
+                ("start", format!("native:start:{marker}")),
+                ("finish", format!("native:finish:{marker}")),
+                ("start", format!("recipe:start:{marker}")),
+                ("finish", format!("recipe:finish:{marker}")),
+                ("event", format!("managed:event:{marker}:pre")),
+                ("event", format!("managed:event:{marker}:post")),
+                ("event", format!("native:event:{marker}:pre")),
+                ("event", format!("native:event:{marker}:post")),
+            ] {
+                claims.insert(envelope_key_parts(kind, &operation));
+            }
+        }
+        Ok((claims, observations))
+    }
+
+    fn retention_gap(
+        &self,
+        evicted: &CaptureBatchV1,
+        outbox: &BTreeMap<String, CaptureEnvelopeV1>,
+        incoming: Option<&CaptureEnvelopeV1>,
+        now: i64,
+    ) -> Result<(CaptureBatchV1, Option<String>)> {
+        let mut first = u64::MAX;
+        let mut last = 0;
+        for event in &evicted.events {
+            first = first.min(event.sequence);
+            last = last.max(event.sequence);
+            if let Some(gap) = &event.gap {
+                first = first.min(gap.first_missing);
+                last = last.max(gap.last_missing);
+            }
+        }
+        let mut previous_gap = None;
+        let mut high_water = last;
+        for (key, envelope) in outbox
+            .iter()
+            .map(|(key, envelope)| (Some(key), envelope))
+            .chain(incoming.map(|envelope| (None, envelope)))
+        {
+            let CaptureEnvelopeV1::EventBatch(batch) = envelope else {
+                continue;
+            };
+            if batch.session.session_id != evicted.session.session_id {
+                continue;
+            }
+            high_water = high_water.max(batch.events.last().map_or(0, |event| event.sequence));
+            if let Some(key) = key
+                && batch.work_id == evicted.work_id
+                && batch.generation == evicted.generation
+                && batch.operation_id.starts_with(RETENTION_GAP_PREFIX)
+                && let [event] = batch.events.as_slice()
+                && let Some(gap) = &event.gap
+                && !exact_acknowledgement(&self.root, key, &serde_json::to_vec(envelope)?)?
+            {
+                first = first.min(gap.first_missing);
+                last = last.max(gap.last_missing);
+                previous_gap = Some(key.clone());
+            }
+        }
+        let session = &evicted.session.session_id;
+        let log_path = self.session_log_path(session);
+        let state = load_sequence_state(&self.session_state_path(session))?;
+        let log = self.sequence_log(&log_path, state.next)?;
+        let unused = next_sequence(&state, &log)?;
+        let sequence = unused.max(high_water.saturating_add(1));
+        if sequence >= i64::MAX as u64 {
+            return Err(CaptureError::Limit("session sequence overflow".into()));
+        }
+        let id = sha256(
+            format!(
+                "{}\0{}\0{session}\0{sequence}",
+                evicted.work_id, evicted.generation
+            )
+            .as_bytes(),
+        );
+        let event_id = format!("evt:{id}");
+        let gap = CaptureBatchV1 {
+            schema_version: evicted.schema_version,
+            operation_id: format!("{RETENTION_GAP_PREFIX}{id}"),
+            work_id: evicted.work_id.clone(),
+            generation: evicted.generation,
+            session: evicted.session.clone(),
+            events: vec![CapturedEventV1 {
+                event_id: event_id.clone(),
+                sequence,
+                observed_at: now,
+                kind: CapturedEventKindV1::Gap,
+                tool: None,
+                artifact: None,
+                setup: None,
+                gap: Some(GapFactV1 {
+                    first_missing: first,
+                    last_missing: last,
+                    reason: GapReasonV1::LocalRetentionExpired,
+                }),
+                boundary: None,
+                subagent: None,
+            }],
+        };
+        gap.validate()
+            .map_err(|error| CaptureError::Invalid(error.to_string()))?;
+        // The sequence is durable before the new operation can become visible to delivery.
+        self.trim_sequence_log_at_ceiling(session, &state, &log)?;
+        self.append_sequence_record(
+            &log_path,
+            state.next,
+            sha256(event_id.as_bytes()),
+            sequence,
+            false,
+        )?;
+        Ok((gap, previous_gap))
+    }
+
+    fn recover_retention_eviction(&self) -> Result<()> {
+        let bytes = match read_bounded(&self.root.join(RETENTION_EVICTION), MAX_DEFERRED_BYTES) {
+            Ok(bytes) => bytes,
+            Err(CaptureError::Io(error)) if error.kind() == std::io::ErrorKind::NotFound => {
+                return Ok(());
+            }
+            Err(error) => return Err(error),
+        };
+        let eviction: RetentionEviction = serde_json::from_slice(&bytes)?;
+        if !eviction.valid() {
+            return Err(CaptureError::Invalid(
+                "invalid local capture eviction record".into(),
+            ));
+        }
+        self.finish_retention_eviction(&eviction)
+    }
+
+    fn finish_retention_eviction(&self, eviction: &RetentionEviction) -> Result<()> {
+        let outbox = self.root.join("outbox");
+        let acknowledged = self.root.join("acknowledged");
+        let observations = self.root.join("observations");
+        self.tombstone_locked(
+            &eviction.keys,
+            eviction.previous_gap.as_ref(),
+            None,
+            CAPACITY_EVICTION_REASON,
+            eviction.at,
+        )?;
+        for key in eviction.keys.iter().chain(&eviction.previous_gap) {
+            remove_if_present(&outbox.join(format!("{key}.json")))?;
+            remove_if_present(&acknowledged.join(key))?;
+        }
+        if let Some(gap) = &eviction.gap {
+            let envelope = CaptureEnvelopeV1::EventBatch(gap.clone());
+            let key = envelope_key(&envelope);
+            let path = outbox.join(format!("{key}.json"));
+            let bytes = serde_json::to_vec(&envelope)?;
+            if !path.exists() {
+                atomic_write(&path, &bytes)?;
+            } else if read_bounded(&path, self.limits.max_total_bytes)? != bytes {
+                return Err(CaptureError::Conflict(
+                    "local retention gap conflicts with retained bytes".into(),
+                ));
+            }
+        }
+        if let Some(start) = &eviction.start_operation {
+            let path = self.root.join("order-v1.json");
+            let mut state = load_observed_order_state(&path, self.limits.max_total_bytes)?;
+            if state.orders.remove(start).is_some() {
+                atomic_replace(&path, &serde_json::to_vec(&state)?)?;
+            }
+        }
+        for key in &eviction.observations {
+            remove_if_present(&observations.join(key))?;
+        }
+        let cursor = load_delivery_cursor(&self.root)?;
+        if cursor.as_ref().is_some_and(|key| {
+            eviction.keys.contains(key) || eviction.previous_gap.as_ref() == Some(key)
+        }) {
+            remove_if_present(&self.root.join("delivery-cursor-v1.json"))?;
+        }
+        remove_if_present(&self.root.join(DELIVERY_INDEX))?;
+        for directory in [&outbox, &acknowledged, &observations, &self.root] {
+            File::open(directory)?.sync_all()?;
+        }
+        remove_if_present(&self.root.join(RETENTION_EVICTION))?;
+        File::open(&self.root)?.sync_all()?;
+        Ok(())
+    }
+
     fn reserve(&self, additional_bytes: u64, additional_records: usize) -> Result<()> {
         let outstanding = || outstanding_actions(&self.root, self.limits.max_records);
         self.reserve_with_action_capacity(additional_bytes, additional_records, outstanding, 0, 0)
@@ -4980,6 +5939,16 @@ impl LocalSpool {
         base_reserved_bytes: u64,
         base_reserved_records: usize,
     ) -> Result<()> {
+        if additional_bytes > self.limits.max_total_bytes {
+            return Err(CaptureError::Limit(
+                "capture write exceeds the total spool byte limit".into(),
+            ));
+        }
+        if additional_records > self.limits.max_records {
+            return Err(CaptureError::Limit(
+                "capture write exceeds the total spool record limit".into(),
+            ));
+        }
         let (records, bytes, outbox) = usage_with_outbox(&self.root)?;
         let fits = |outstanding_actions: usize| -> Result<()> {
             let reserved_records = outstanding_actions.saturating_add(base_reserved_records);
@@ -5232,15 +6201,23 @@ pub fn inspect_spool(root: impl AsRef<Path>) -> Result<SpoolInspectionV1> {
         );
     }
     if let Some(status) = &delivery {
-        let dropped = status.rejected_records.len() + status.rejected_records_omitted;
-        if dropped > 0 {
-            push_issue(
-                &mut issues,
-                &mut issues_omitted,
-                &format!(
-                    "{dropped} capture records were dropped after the Hub refused them; see delivery.rejected_records"
-                ),
-            );
+        let evicted = status.evicted_records();
+        let refused = status.rejected_records.len().saturating_sub(evicted);
+        for (count, reason) in [
+            (evicted, "were evicted locally at the spool limit"),
+            (refused, "were dropped after the Hub refused them"),
+            (
+                status.rejected_records_omitted,
+                "have older eviction or refusal details omitted",
+            ),
+        ] {
+            if count > 0 {
+                push_issue(
+                    &mut issues,
+                    &mut issues_omitted,
+                    &format!("{count} capture records {reason}; see delivery.rejected_records"),
+                );
+            }
         }
     }
     match SpoolDeliveryStatusV1::classify(delivery.as_ref(), pending_present) {
@@ -6614,14 +7591,16 @@ fn load_sequence_log(path: &Path, floor: u64) -> Result<Vec<(String, u64)>> {
     Ok(records)
 }
 
-/// The next unused sequence across a session's frozen whole map and its append-only log, under
-/// the same retention bound the whole map enforced.
-fn next_sequence(state: &SequenceState, log: &[(String, u64)]) -> Result<u64> {
-    if state.events.len().saturating_add(log.len()) >= MAX_SEQUENCE_EVENTS || state.next == 0 {
-        return Err(CaptureError::Limit(
-            "session sequence map reached its retention bound".into(),
-        ));
+fn rewrite_sequence_log(path: &Path, log: &[(String, u64)]) -> Result<()> {
+    let mut bytes = Vec::with_capacity(log.len() * SEQUENCE_LOG_RECORD);
+    for (digest, sequence) in log {
+        writeln!(bytes, "{digest} {sequence:020}")?;
     }
+    atomic_replace(path, &bytes)
+}
+
+/// The next unused sequence across a session’s frozen whole map and its append-only log.
+fn next_sequence(state: &SequenceState, log: &[(String, u64)]) -> Result<u64> {
     let sequence = match log.last() {
         Some((_, last)) => last.checked_add(1),
         None => Some(state.next),
@@ -6724,6 +7703,71 @@ fn delivery_key(envelope: &CaptureEnvelopeV1) -> (u8, &str, i64, &str, u64, &str
     }
 }
 
+fn needs_capacity(result: Result<()>) -> Result<bool> {
+    match result {
+        Ok(()) => Ok(false),
+        Err(CaptureError::Limit(message))
+            if message == STORE_BYTES_FULL || message == STORE_RECORDS_FULL =>
+        {
+            Ok(true)
+        }
+        Err(error) => Err(error),
+    }
+}
+
+fn remove_if_present(path: &Path) -> Result<()> {
+    match fs::remove_file(path) {
+        Ok(()) => Ok(()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(error.into()),
+    }
+}
+
+fn past_file_grace(path: &Path, now: i64, grace: i64) -> Result<bool> {
+    let modified = match fs::symlink_metadata(path) {
+        Ok(metadata) if metadata.file_type().is_file() => metadata.modified()?,
+        Ok(_) => return Ok(false),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(error) => return Err(error.into()),
+    };
+    let modified = modified
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |age| i64::try_from(age.as_secs()).unwrap_or(i64::MAX));
+    Ok(now.saturating_sub(modified) >= grace)
+}
+
+fn protect_snapshot_blobs(protected: &mut BTreeSet<String>, bytes: &[u8]) {
+    #[derive(Deserialize)]
+    struct Snapshot {
+        head: String,
+        entries: Vec<Entry>,
+    }
+    #[derive(Deserialize)]
+    struct Entry {
+        artifact: Option<ArtifactRefV1>,
+    }
+    if let Ok(snapshot) = serde_json::from_slice::<Snapshot>(bytes)
+        && matches!(snapshot.head.len(), 40 | 64)
+    {
+        protected.extend(
+            snapshot
+                .entries
+                .into_iter()
+                .filter_map(|entry| entry.artifact)
+                .map(|artifact| artifact.digest)
+                .filter(|digest| valid_digest(digest)),
+        );
+    }
+}
+
+fn key_was_evicted(root: &Path, key: &str) -> bool {
+    load_delivery_status_for_write(root)
+        .rejected_records
+        .iter()
+        .any(|record| record.envelope_key == key && record.status.is_none())
+}
+
+/// Reads and validates all retained outbox envelopes under the spool lock.
 fn retained_envelopes(
     root: &Path,
     limits: SpoolLimits,
@@ -6966,9 +8010,7 @@ fn load_compaction_state_cached(
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
             return Ok(Arc::new(CompactionStateV1 {
                 version: 1,
-                entries: BTreeMap::new(),
-                observations: BTreeMap::new(),
-                native_occurrences: BTreeMap::new(),
+                ..CompactionStateV1::default()
             }));
         }
         Err(error) => return Err(error.into()),
@@ -7014,8 +8056,19 @@ fn compacted_observed_order(state: &CompactionStateV1, operation_id: &str) -> Re
     Ok(Some(start.observed_order))
 }
 
+fn zero_ordinal(ordinal: &u64) -> bool {
+    *ordinal == 0
+}
+
+fn valid_fifo<T>(order: &VecDeque<String>, items: &BTreeMap<String, T>) -> bool {
+    order.iter().collect::<BTreeSet<_>>().len() == order.len()
+        && order.iter().all(|key| items.contains_key(key))
+}
+
 fn valid_compaction_state(state: &CompactionStateV1) -> bool {
     state.version == 1
+        && valid_fifo(&state.observation_order, &state.observations)
+        && valid_fifo(&state.occurrence_order, &state.native_occurrences)
         && state.entries.len() <= 65_536
         && state.observations.len() <= 65_536
         && state.native_occurrences.len() <= MAX_SEQUENCE_EVENTS
@@ -8589,6 +9642,8 @@ fn valid_recovered_temp(
                 .ok()
                 .is_some_and(|cursor| cursor.version == 1 && valid_digest(&cursor.envelope_key))
         }
+        None if target == RETENTION_EVICTION => serde_json::from_slice::<RetentionEviction>(bytes)
+            .is_ok_and(|eviction| eviction.valid()),
         None if target == DELIVERY_STATUS_FILE => {
             serde_json::from_slice::<SpoolDeliveryStatusV1>(bytes)
                 .ok()
@@ -9163,6 +10218,7 @@ fn append_body_records(root: &Path, path: &Path, existing: &[u8], records: &str)
 /// Root-level append-only records, counted under the same limits as every other record.
 fn appended_root_record(name: &str) -> bool {
     name == DELIVERY_INDEX
+        || name == RETENTION_EVICTION
         || name == BODY_LEDGER
         || name
             .strip_prefix("session-")
@@ -9172,6 +10228,7 @@ fn appended_root_record(name: &str) -> bool {
 
 #[cfg(test)]
 mod tests {
+    use super::spool_test::ordered_start;
     use super::*;
 
     #[test]
@@ -9329,31 +10386,6 @@ mod tests {
             pre_fingerprint: Some("6".repeat(64)),
             post_fingerprint: Some("7".repeat(64)),
             route: Some(NativeOccurrenceRouteV1::Managed),
-        }
-    }
-
-    fn ordered_start(operation_id: &str) -> ActionStartV1 {
-        ActionStartV1 {
-            schema_version: crate::change_record::SCHEMA_VERSION_V1,
-            operation_id: operation_id.into(),
-            work_id: "wrk_quota".into(),
-            generation: 1,
-            session_id: "session_quota".into(),
-            action_id: format!("act:{operation_id}"),
-            source: SourceBindingV1::Native {
-                repository: "example/repository".into(),
-                revision: "1".repeat(64),
-                change_id: "change_quota".into(),
-                context_digest: "2".repeat(64),
-                source_generation: 1,
-            },
-            kind: ActionKindV1::Execution,
-            recipe_provenance: crate::change_record::RecipeProvenanceV1::ObservedNativeInput,
-            recipe_digest: "3".repeat(64),
-            setup_digest: "4".repeat(64),
-            started_at: 1,
-            observed_order: 0,
-            observation_scope_id: None,
         }
     }
 

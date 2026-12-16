@@ -38,9 +38,10 @@ Capture has three modes per checkout. A checkout you configure yourself defaults
 
 The spool has finite operator-configured record, total-byte, and per-artifact limits and never
 silently evicts retained evidence the Hub does not hold: the only bodies upkeep removes are shared
-bodies the Hub answered for (see Upkeep below). Defaults are 4,096 records, 64 MiB total, and
+bodies the Hub answered for (see Upkeep below). Only admission at capacity evicts such evidence, and it
+leaves a tombstone and a note. Defaults are 4,096 records, 64 MiB total, and
 16 MiB per artifact. Three derived files at the spool root count toward those limits:
-`session-<digest>.events`, an append-only log of the sequences a session has issued (older
+`session-<digest>.events`, a rolling log of the sequences a session has issued (older
 whole-map session files are still read), `delivery-index-v1.jsonl`, a delivery-order index that is
 rebuilt from the outbox whenever it is missing, torn or disagrees with an envelope, and
 `bodies-v1.log`, the ledger of shared bodies upkeep may free. Configuration refuses an action-capable spool below 48 records or 64 KiB total because
@@ -52,46 +53,21 @@ shape fits; larger captures still stop honestly at their configured record or by
 include the permanent spool and managed-capture lock inodes, observation scope, order and
 compaction indexes, and the managed-format initialization commit. Initialization admits the
 entire fixed layout before writing it and writes the format commit last. A crash before that commit
-leaves a nonempty spool that is refused without repair or migration. Metadata
-headroom is reserved for finishing started actions and recording an explicit gap when quota
-pressure pauses ordinary capture: `local_retention_expired` when the spool has no room left, so the
-Hub can say that this computer's store was full, and `capture_interrupted` for any other bound. A
-later retained event at a
-higher session sequence shows that capture resumed; the gap remains and coverage does not return to
-complete. If content cannot be retained, the receipt records `missing` availability and a gap
-instead of losing the completion.
+leaves a nonempty spool that is refused without repair or migration. Metadata headroom is reserved for finishing started actions and recording a gap when protected records or a single oversized write prevent capture. When content cannot be retained, the hook records `missing` availability and a gap while preserving the completion.
 
-Acknowledgement hides an envelope from delivery without immediately deleting it. Explicit local
-compaction can replace acknowledged ordinary event envelopes with exact idempotency digests and
-completed action pairs with compact retained receipts. Usage records and provider-history gap
-envelopes retain their full original contents in the replay index. Managed recipe Pre/Post events
-retain their full original Work, generation, and session envelope alongside the action receipts so
-target or timestamp changes cannot turn a provider-occurrence replay into new work. This finite
-replay index is never silently pruned: when its configured record or byte bound is reached,
-compaction refuses and requires explicit export or a larger spool. Compaction never removes pending
-envelopes, incomplete action starts, artifacts, deferred diagnostics, or the source metadata needed
-by an outstanding action. An acknowledgement does not prove that the Hub holds a body: delivery
-acknowledges a batch without uploading its bodies once its binding no longer shares, and a shared
-body with nothing redacted is the same file as a local body with the same bytes. So upkeep frees
-only shared bodies it has proof for (see below), and never any other local artifact. Recoverable
-fully written temporary files are completed under the spool lock in every private spool directory
+Acknowledgement hides an envelope from delivery and makes it eligible for compaction. Ordinary event batches keep idempotency digests. Completed action pairs and replayable envelopes keep full receipts while space permits, including their original routing facts and the action’s observed order. Compaction reclaims the corresponding active order entries. The receipt index trims its oldest entries at its record and byte bounds and protects starts whose finishes have yet to compact. Legacy receipts lack insertion times and are trimmed in deterministic key order before new receipts.
+
+Recoverable fully written temporary files are completed under the spool lock in every private spool directory
 after a crash. Exact duplicates are removed and malformed or
 ambiguous files are moved into a private quarantine. Quarantine files count toward the configured
 record and byte limits and are never deleted automatically. Inspect them with `change-capture
 quarantine`; `change-capture prune-quarantine` deletes only exact opaque names selected by the
 operator. A committed spool may reopen above its configured write cap after crash debris is
-quarantined so bounded inspection and explicit pruning remain available. Every ordinary admission
-still counts the complete physical usage and refuses until capacity is restored; recovery itself has
-a fixed physical-record scan bound. Active writer temporary files are protected by the spool lock
-and are never quarantine prune targets. Nothing the Hub has not accepted, and no quarantine file, is
-ever deleted from the local spool automatically; upkeep (below) removes only acknowledged records,
-sanitized deferred facts, which are never uploaded, tool-call claims, local bookkeeping that is
-never uploaded either, and shared bodies the Hub holds or no event names. The Hub copies of shared
-bodies expire on their own (see [retention and deletion](#retention-and-deletion)).
+quarantined so bounded inspection and explicit pruning remain available. Ordinary admission counts all physical records, including quarantine. Recovery has a fixed physical-record scan bound. Active writer temporary files are protected by the spool lock. The Hub copies of shared bodies expire on their own (see [retention and deletion](#retention-and-deletion)).
 
 **Upkeep.** A spool holds 4,096 records and 64 MiB by default. A hook that captures an event tidies
 its spool beside its Hub lookups and before it writes the event, so a spool that filled with what
-the Hub has accepted makes room before the event is refused; delivery comes after. Session start and
+the Hub has accepted makes room before the event is admitted. Delivery comes after. Session start and
 turn end tidy a spool past 80% of its record or byte limit; every other event tidies only a full
 one. Upkeep deletes sanitized deferred facts that nothing will read again: one bound to a session
 observed under another session's id is kept for 7 days, until that session has emitted the gap it
@@ -113,37 +89,23 @@ or intent-review artifact); nothing has retained it for an hour; and for every W
 names it, the Hub answered HTTP 204 to that body's upload for that Work. A body no event names (its
 event was refused or never written) goes after the hour. Neither an acknowledgement nor compaction
 is proof, because delivery acknowledges without uploading once a binding stops sharing: a body the
-Hub never answered for stays, however old, because it is the only copy. The facts sit in a small
+Hub never answered for stays during routine upkeep. Capacity-driven admission can reclaim
+it once no retained record needs it. The facts sit in a small
 ledger at the spool root, `bodies-v1.log`: the body was created by a shared retain, also kept as
 local content, named by an event of a Work (written before the event), and answered 204 for a Work.
 The check and the removal happen under the spool lock. An event that names a shared body that is no
 longer there is not written; the capture hook records a gap for it instead. A ledger that cannot be
-read is moved to quarantine and a new one is started, which leaves the bodies it named on disk for
-good. Bodies kept before this ledger existed are never freed, because nothing says whether local
-content shares their file. Once a body is freed, the local [repository
+read is moved to quarantine and a new one is started. Routine upkeep leaves the untracked
+bodies on disk. Once a body is freed, the local [repository
 explorer](repository-explorer.md) shows it as missing; the Hub copy is the one to read.
 An import (`import-claude`, `import-codex`) retains every body before it appends any batch, so a very long import on raised
 limits, whose store a live session tidies meanwhile, can stop with a refusal; run it again. A later
 batch of the same Work that names a body already answered 204 adds no new fact, so the body can be
 freed while that batch is still pending; this matters only if the Hub then loses its copy.
 
-If the spool is still full after upkeep (inside the
-headroom kept for gaps, where new facts are refused), the session-start context says so instead of
-saying that sharing is on, because capture then records only gaps, and names the commands that help:
-`change-capture inspect --spool <spool>` to see what it holds, and `unconfigure` then `forget` to
-start a new store. The old store stays on disk, but records still waiting in it are no longer
-delivered. `change-capture status` reports the same: its `session_start` is that sentence,
-`store_full` and `store_full_fix` say it as fields, and `healthy` is `false`. During compaction,
-visible-history and associated-hook `observations/` files whose envelopes have been accepted and
-compacted are deleted; during upkeep (including when `acknowledged/` is empty), unreferenced
-observation files older than `OBSERVATION_GRACE_SECONDS` (one hour) are pruned while observations
-needed by pending outbox envelopes, live claims, or recipe attempts stay. Acknowledgements,
-body-upload receipts, and shrinking compaction passes still proceed on a full spool so accepted
-records can recover capacity. Each session's own sequence and association
-records are not expired yet, local conversation bodies, shared bodies the Hub never answered for
-and bodies kept before the ledger stay until the store is exported or replaced, and the compaction
-index keeps a receipt of every compacted envelope until its bound, so a checkout that runs many
-thousands of tool calls can still fill its store; that is when the commands above are needed.
+**Admission at capacity.** If a capture write needs space after routine upkeep, the spool first clears expired claims, deferred hooks and observations, compacts acknowledged envelopes, and frees uploaded bodies eligible for routine upkeep. Next it removes the oldest artifacts no retained envelope names, including local conversation bodies and shared bodies awaiting upload, then trims old compaction receipts. Only then does it evict the oldest eligible undelivered envelopes by outbox modification time, breaking ties by envelope key. A complete undelivered action start and finish are removed together. An unfinished start, a finish whose start was acknowledged, and records needed by live claims or recipe attempts are protected. Quarantine stays in place. Evicting an envelope also removes the bodies only it named, so one eviction frees its whole footprint rather than orphaning a body.
+
+Local evictions leave bounded tombstones in `delivery-status-v1.json`. For event batches, the spool coalesces the lost sequence span into one pending `local_retention_expired` gap per Work, generation and session. The gap has a fresh sequence so it can reach the Hub even if a discarded batch was accepted before its acknowledgement was lost. The gap makes the session’s coverage partial. Only event batches get a gap: an evicted action start and finish pair or usage record leaves a local tombstone and nothing tells the Hub it is missing. `change-capture status` reports the retained eviction count as `delivery.evicted`, and SessionStart adds one line while any eviction tombstone remains. Long-running sessions retain their sequence high-water mark and trim their oldest sequence replay identities as needed. Use `change-capture inspect --spool <spool>` to see retained records and eviction reasons.
 
 The compaction index is the durable commit point. Crash recovery completes its exact envelope,
 acknowledgement, native-observation, active-order, and delivery-cursor cleanup. A cursor naming
@@ -235,6 +197,8 @@ are dropped to make room (their spools stay on disk). `unconfigure` and `forget`
 followed binding like any other, and a disabled one is never re-created by the plugin hook;
 re-enabling it with `configure` gives it hooks of its own.
 
+On `SessionStart`, local upkeep sweeps managed spools under `capture-spools/` that have been idle for more than 14 days and are either unbound or belong to a followed binding whose checkout no longer exists. The sweep removes the dead followed binding before deleting its spool. Manual bindings keep their spools until you run `forget`. Session start also removes temporary files in `capture-delivery/` older than one hour.
+
 From the plugin hook, local capture has a bounded budget: 2.5 seconds (4 at session start).
 Blocking local spool and Git work runs separately so it cannot starve the coordination deadline.
 A target lookup that runs out leaves a sanitized deferred fact instead of the event.
@@ -257,8 +221,8 @@ limit, the worker runs upkeep immediately. Delivery attempts, pass-level errors,
 per-envelope rejection reasons are persisted in `delivery-status-v1.json` at the spool root so
 `change-capture inspect` and `change-capture status` (`healthy` and `delivery.status`:
 `idle`, `healthy`, `pending`, `never_attempted`, `failing`, `blocked`) surface unattempted,
-blocked, or failing outbox records. `healthy` is `true` only when `state` is `active`, the spool
-is not full, inspection succeeded, and `delivery.status` is `idle`, `healthy`, or `pending`
+blocked, or failing outbox records. `healthy` is `true` when `state` is `active`, inspection
+succeeded, and `delivery.status` is `idle`, `healthy`, or `pending`
 (fresh records queued after a prior attempt with no error). Hooks do not wait for backlog uploads,
 and a worker does not make an unavailable Hub block an edit.
 
@@ -314,8 +278,7 @@ another repository or Hub) also lowers a `shared-conversation` binding for that 
 confirmation. This includes a binding that follows the Hub; its session-start context then names
 `unconfigure` and `forget`, which let the next session follow the repository again. Capture hooks
 and delivery do nothing for a binding whose connection is absent.
-`forget` never deletes the spool: it prints the spool path (and `spool_retained: true`) so you can
-`export` or delete it yourself.
+`forget` prints the retained spool path (and `spool_retained: true`) so you can `export` or delete it yourself. It refreshes the idle grace period so a managed spool can be swept only after more than 14 days of idle time following `forget`.
 
 What leaves the machine, and when:
 
@@ -438,8 +401,7 @@ an object. Identical bodies from the same author in one Work are stored once, un
 declaration, so a later identical body shares that entry and its expiry.
 
 Turning sharing off does not recall anything: copies already uploaded stay until they expire or
-are deleted. The local spool copy is removed only by spool [upkeep](#privacy-boundary), once the
-Hub holds the body or no event names it. Backups, exports or copies a reader
+are deleted. The local spool can remove a body during [upkeep or capacity-driven admission](#privacy-boundary). Backups, exports or copies a reader
 made before expiry are outside the Hub's control.
 
 ## Claude Code adapter
