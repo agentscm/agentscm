@@ -456,12 +456,20 @@ pub async fn run(command: HubCommand, data_dir: &std::path::Path) -> Result<()> 
             name,
             hours,
         } => {
-            let secret = local_token(&database_url()?, &repo, &login, &name, hours)?;
+            let url = database_url()?;
+            let secret =
+                tokio::task::spawn_blocking(move || local_token(&url, &repo, &login, &name, hours))
+                    .await
+                    .map_err(|_| invalid("local token task failed"))??;
             println!("{secret}");
             Ok(())
         }
         HubCommand::Page { repo, login, bind } => {
-            println!("{}", page_link(&database_url()?, &repo, &login, bind)?);
+            let url = database_url()?;
+            let link = tokio::task::spawn_blocking(move || page_link(&url, &repo, &login, bind))
+                .await
+                .map_err(|_| invalid("local page task failed"))??;
+            println!("{link}");
             Ok(())
         }
         HubCommand::Token { command } => token(command).await,

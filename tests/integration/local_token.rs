@@ -74,3 +74,82 @@ async fn a_local_token_works_in_its_repository_on_the_hub_that_serves_the_databa
         "{other}"
     );
 }
+
+#[test]
+fn local_token_and_page_do_not_panic_under_postgres_url() {
+    // Regression test for #1194: calling sync postgres::Client inside #[tokio::main] without
+    // spawn_blocking panicked with "Cannot start a runtime from within a runtime" (exit 101).
+    let unreachable_pg = "postgresql://postgres:synthetic-secret@127.0.0.1:1/hub?sslmode=disable";
+    for args in [
+        &[
+            "--no-telemetry",
+            "hub",
+            "local-token",
+            "--repo",
+            "acme/widgets",
+            "--login",
+            "maya",
+        ][..],
+        &[
+            "--no-telemetry",
+            "hub",
+            "page",
+            "--repo",
+            "acme/widgets",
+            "--login",
+            "maya",
+        ][..],
+    ] {
+        let output = Command::new(env!("CARGO_BIN_EXE_agentscm"))
+            .args(args)
+            .env_clear()
+            .env("AGENTSCM_DATABASE_URL", unreachable_pg)
+            .output()
+            .unwrap();
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(!output.status.success(), "{args:?}: {output:?}");
+        assert_ne!(
+            output.status.code(),
+            Some(101),
+            "must not panic on postgres URL: {stderr}"
+        );
+        assert!(
+            !stderr.contains("Cannot start a runtime from within a runtime")
+                && !stderr.contains("panicked"),
+            "unexpected tokio/postgres panic: {stderr}"
+        );
+        assert!(
+            !stderr.contains("synthetic-secret"),
+            "password leaked in error: {stderr}"
+        );
+    }
+
+    #[cfg(unix)]
+    if let Some(pg) = crate::hub_pg::PgSchema::create() {
+        let _store = store::open(&pg.url).unwrap();
+        let token = local_token(&pg.url, "acme/widgets");
+        assert!(!token.is_empty());
+
+        let page = Command::new(env!("CARGO_BIN_EXE_agentscm"))
+            .args([
+                "--no-telemetry",
+                "hub",
+                "page",
+                "--repo",
+                "acme/widgets",
+                "--login",
+                "maya",
+            ])
+            .env_clear()
+            .env("AGENTSCM_DATABASE_URL", &pg.url)
+            .output()
+            .unwrap();
+        assert!(page.status.success(), "{page:?}");
+        let link = String::from_utf8(page.stdout).unwrap();
+        assert!(
+            link.trim()
+                .starts_with("http://127.0.0.1:7332/local/#token="),
+            "{link}"
+        );
+    }
+}

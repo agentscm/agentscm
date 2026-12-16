@@ -359,3 +359,80 @@ fn real_engine_20_task_ab_eval_meets_4pct_net_cut_and_50ms_median() {
         "net bucket-weighted cut {net_cut_pct:.2}% below 4.0% Go gate"
     );
 }
+
+#[test]
+fn cold_cache_query_prioritization_finds_deep_paths_past_alphabetical_padding() {
+    let dir = TempDir::new().expect("tempdir");
+    let padding_dir = dir.path().join("aaa_padding");
+    fs::create_dir_all(&padding_dir).unwrap();
+    // Large enough padding corpus so indexing every file exceeds the tight cold budget.
+    let pad_body: String = (0..60)
+        .map(|k| format!("pub fn padding_helper_{k:02}(x: u64) -> u64 {{ x + {k} }}\n"))
+        .collect();
+    let padding_count = 1_000usize;
+    for i in 0..padding_count {
+        fs::write(
+            padding_dir.join(format!("file_{i:04}.rs")),
+            format!("pub struct PaddingStruct_{i:04} {{ pub v: u64 }}\n{pad_body}"),
+        )
+        .unwrap();
+    }
+
+    let sites_dir = dir.path().join("sites/agentscm.ai/src");
+    fs::create_dir_all(&sites_dir).unwrap();
+    fs::write(
+        sites_dir.join("analytics.js"),
+        "export function trackPageConversion(eventName) {\n  return { eventName };\n}\n",
+    )
+    .unwrap();
+
+    let engine_dir = dir.path().join("engine/src");
+    fs::create_dir_all(&engine_dir).unwrap();
+    fs::write(
+        engine_dir.join("thrash_breaker.rs"),
+        "pub struct ThrashBreaker { pub hits: u32 }\npub fn record_thrash_event(b: &mut ThrashBreaker) -> u32 { b.hits += 1; b.hits }\n",
+    )
+    .unwrap();
+
+    // 1. Cold DiscoveryCache miss must find deep JS path in a single walk within SLICE_BUDGET.
+    let cache = DiscoveryCache::new();
+    let js_slice = cache
+        .slice_for_prompt(
+            dir.path(),
+            "Where is trackPageConversion defined in analytics.js?",
+            SLICE_BUDGET,
+        )
+        .expect("cold analytics slice");
+    assert!(
+        js_slice.contains("sites/agentscm.ai/src/analytics.js"),
+        "expected deep analytics.js hit: {js_slice}"
+    );
+    assert!(
+        js_slice.contains("trackPageConversion"),
+        "expected trackPageConversion symbol: {js_slice}"
+    );
+
+    // 2. Cold single-pass build_for_prompt must find deep Rust path even when prompt contains
+    //    extension/noise terms (`rs`, `in`) that appear in all 1,000 padding paths, while cutting
+    //    off padding under a tight budget.
+    let (idx, rs_slice) = LiveWorktreeIndex::build_for_prompt(
+        dir.path(),
+        "Fix bug in thrash_breaker.rs record_thrash_event",
+        Duration::from_millis(25),
+    )
+    .expect("cold build_for_prompt");
+    let rs_slice = rs_slice.expect("cold thrash_breaker slice");
+    assert!(
+        rs_slice.contains("engine/src/thrash_breaker.rs"),
+        "expected deep thrash_breaker.rs hit: {rs_slice}"
+    );
+    assert!(
+        rs_slice.contains("record_thrash_event"),
+        "expected record_thrash_event symbol: {rs_slice}"
+    );
+    assert!(
+        idx.indexed_file_count() < padding_count + 2,
+        "expected tight budget to truncate padding files (indexed {})",
+        idx.indexed_file_count()
+    );
+}

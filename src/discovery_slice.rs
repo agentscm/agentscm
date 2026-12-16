@@ -4,7 +4,7 @@
 //! growth. Designed to be served in-memory by `client_daemon.rs` within `<50ms` p95, emitting a
 //! deterministic `<=400`-token user-turn suffix map that never mutates static system prefixes.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::fs::{self, File};
 use std::io::Read;
 use std::path::{Path, PathBuf};
@@ -79,17 +79,34 @@ pub struct LiveWorktreeIndex {
 }
 
 impl LiveWorktreeIndex {
-    /// Build an initial in-memory index of `root` within `budget` (fail-open on errors).
-    pub fn build(root: &Path, budget: Duration) -> Option<Self> {
-        let canon = fs::canonicalize(root).ok()?;
-        let mut idx = Self {
+    fn empty(canon: PathBuf) -> Self {
+        Self {
             root: canon,
             files: BTreeMap::new(),
             df: HashMap::new(),
             total_doc_len: 0,
-        };
+        }
+    }
+
+    /// Build an initial in-memory index of `root` within `budget` (fail-open on errors).
+    pub fn build(root: &Path, budget: Duration) -> Option<Self> {
+        let canon = fs::canonicalize(root).ok()?;
+        let mut idx = Self::empty(canon);
         idx.refresh(budget);
         Some(idx)
+    }
+
+    /// Build an index for `root` in a single pass prioritizing `prompt` terms, and render a
+    /// deterministic `<=400`-token discovery slice within `budget`.
+    pub fn build_for_prompt(
+        root: &Path,
+        prompt: &str,
+        budget: Duration,
+    ) -> Option<(Self, Option<String>)> {
+        let canon = fs::canonicalize(root).ok()?;
+        let mut idx = Self::empty(canon);
+        let slice = idx.slice_for_prompt(prompt, budget);
+        Some((idx, slice))
     }
 
     pub fn indexed_file_count(&self) -> usize {
@@ -99,40 +116,59 @@ impl LiveWorktreeIndex {
     /// Re-scan the live working tree within `budget`, updating any modified or newly added files
     /// and removing deleted files so uncommitted edits are always reflected.
     pub fn refresh(&mut self, budget: Duration) {
-        let started = Instant::now();
-        let mut seen = BTreeMap::new();
-        let mut stack = vec![self.root.clone()];
-        let mut count = 0usize;
+        self.refresh_with_terms(&[], budget);
+    }
 
-        while let Some(dir) = stack.pop() {
-            if started.elapsed() >= budget || count >= MAX_INDEXED_FILES {
+    /// Re-scan the live working tree within `budget`, reading/indexing paths that match `terms`
+    /// first so cold invocations in large monorepos do not starve deep directories.
+    pub fn refresh_with_terms(&mut self, terms: &[String], budget: Duration) {
+        let started = Instant::now();
+        // Reserve part of the refresh budget when query terms are present so walking a huge tree
+        // cannot starve opening and indexing the matching paths found so far.
+        let walk_budget = if terms.is_empty() {
+            budget
+        } else {
+            budget.mul_f32(0.6)
+        };
+        let mut seen = BTreeMap::new();
+        let mut priority_dirs = VecDeque::new();
+        let mut normal_dirs = VecDeque::from([self.root.clone()]);
+        let mut count = 0usize;
+        let mut truncated = false;
+
+        while let Some(dir) = priority_dirs
+            .pop_front()
+            .or_else(|| normal_dirs.pop_front())
+        {
+            if started.elapsed() >= walk_budget || count >= MAX_INDEXED_FILES {
+                truncated = true;
                 break;
             }
             let Ok(entries) = fs::read_dir(&dir) else {
                 continue;
             };
             for entry in entries.flatten() {
-                if started.elapsed() >= budget || count >= MAX_INDEXED_FILES {
+                if started.elapsed() >= walk_budget || count >= MAX_INDEXED_FILES {
+                    truncated = true;
                     break;
                 }
                 let path = entry.path();
-                let Ok(meta) = fs::symlink_metadata(&path) else {
-                    continue;
-                };
-                if meta.file_type().is_symlink() {
-                    continue;
-                }
                 let name = entry.file_name();
-                let Some(name_str) = name.to_str() else {
+                let (Some(name_str), Some(is_dir)) = (name.to_str(), entry_is_dir(&entry, &path))
+                else {
                     continue;
                 };
-                if meta.is_dir() {
+                if is_dir {
                     if !SKIP_DIRS.contains(&name_str) && !name_str.starts_with('.') {
-                        stack.push(path);
+                        if !terms.is_empty() && path_match_priority(name_str, terms) > 1 {
+                            priority_dirs.push_back(path);
+                        } else {
+                            normal_dirs.push_back(path);
+                        }
                     }
                     continue;
                 }
-                if !meta.is_file() || meta.len() > MAX_FILE_BYTES || !is_source_path(&path) {
+                if !is_source_path(&path) {
                     continue;
                 }
                 let Ok(rel) = path.strip_prefix(&self.root) else {
@@ -140,12 +176,15 @@ impl LiveWorktreeIndex {
                 };
                 let rel_str = rel.to_string_lossy().replace('\\', "/");
                 count += 1;
-                seen.insert(rel_str, (path, meta.len(), meta.modified().ok()));
+                seen.insert(rel_str, path);
             }
         }
 
-        // Only prune deleted files when the walk completed within budget.
-        let walk_complete = stack.is_empty() && count < MAX_INDEXED_FILES;
+        // Only prune deleted files when the walk completed without hitting budget or file cap.
+        let walk_complete = !truncated
+            && priority_dirs.is_empty()
+            && normal_dirs.is_empty()
+            && count < MAX_INDEXED_FILES;
         let mut changed = false;
         if walk_complete {
             let before = self.files.len();
@@ -153,10 +192,33 @@ impl LiveWorktreeIndex {
             changed |= self.files.len() != before;
         }
 
-        for (rel, (abs, len, mtime)) in seen {
+        let mut candidates: Vec<(u32, String, PathBuf)> = seen
+            .into_iter()
+            .map(|(rel, abs)| {
+                let priority = if terms.is_empty() {
+                    0
+                } else {
+                    path_match_priority(&rel, terms)
+                };
+                (priority, rel, abs)
+            })
+            .collect();
+        if !terms.is_empty() {
+            candidates.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+        }
+
+        for (_, rel, abs) in candidates {
             if started.elapsed() >= budget {
                 break;
             }
+            let Ok(meta) = fs::symlink_metadata(&abs) else {
+                continue;
+            };
+            if meta.file_type().is_symlink() || !meta.is_file() || meta.len() > MAX_FILE_BYTES {
+                continue;
+            }
+            let len = meta.len();
+            let mtime = meta.modified().ok();
             let fresh = self
                 .files
                 .get(&rel)
@@ -303,10 +365,14 @@ impl LiveWorktreeIndex {
     /// Refresh live working-tree freshness within `budget` and render a deterministic
     /// `<=400`-token user-turn suffix discovery slice.
     pub fn slice_for_prompt(&mut self, prompt: &str, budget: Duration) -> Option<String> {
+        if budget.is_zero() {
+            return None;
+        }
         let started = Instant::now();
+        let q_terms = tokenize_query(prompt);
         let refresh_budget = budget.mul_f32(0.75);
-        self.refresh(refresh_budget);
-        if started.elapsed() >= budget {
+        self.refresh_with_terms(&q_terms, refresh_budget);
+        if self.files.is_empty() || started.elapsed() >= budget.saturating_mul(2) {
             return None;
         }
         let hits = self.query(prompt, MAX_RESULTS);
@@ -409,6 +475,19 @@ fn redact_str(s: &str) -> String {
     let mut v = Value::String(s.to_owned());
     agentscm::redact::redact_json(&mut v);
     v.as_str().unwrap_or("").to_owned()
+}
+
+fn entry_is_dir(entry: &fs::DirEntry, path: &Path) -> Option<bool> {
+    if let Ok(ft) = entry.file_type() {
+        if ft.is_symlink() {
+            return None;
+        }
+        if ft.is_dir() || ft.is_file() {
+            return Some(ft.is_dir());
+        }
+    }
+    let meta = fs::symlink_metadata(path).ok()?;
+    (!meta.file_type().is_symlink() && (meta.is_dir() || meta.is_file())).then_some(meta.is_dir())
 }
 
 fn is_source_path(path: &Path) -> bool {
@@ -576,6 +655,44 @@ fn extract_enum_variant(line: &str) -> Option<String> {
     }
 }
 
+fn path_match_priority(rel: &str, terms: &[String]) -> u32 {
+    const PATH_NOISE_2: &[&str] = &[
+        "an", "as", "at", "be", "by", "do", "he", "if", "in", "is", "it", "me", "my", "no", "of",
+        "on", "or", "so", "to", "up", "us", "we",
+    ];
+    let filename = rel.rsplit('/').next().unwrap_or(rel);
+    let stem = filename.rsplit_once('.').map_or(filename, |(s, _)| s);
+    let stem_tokens = tokenize_text(stem);
+    let path_tokens = tokenize_text(rel);
+    let file_lower = filename.to_ascii_lowercase();
+    let rel_lower = rel.to_ascii_lowercase();
+    let mut score = 0u32;
+
+    for term in terms {
+        if SOURCE_EXTS.iter().any(|ext| *ext == term) {
+            if path_tokens.iter().any(|pt| pt == term) {
+                score += 1;
+            }
+            continue;
+        }
+        if PATH_NOISE_2.contains(&term.as_str()) {
+            continue;
+        }
+        if stem_tokens.iter().any(|st| st == term) {
+            score += 20;
+        } else if path_tokens.iter().any(|pt| pt == term) {
+            score += 10;
+        } else if term.len() >= 4 {
+            if file_lower.contains(term) {
+                score += 12;
+            } else if rel_lower.contains(term) {
+                score += 6;
+            }
+        }
+    }
+    score
+}
+
 fn tokenize_query(prompt: &str) -> Vec<String> {
     const STOP: &[&str] = &[
         "the", "and", "for", "with", "that", "this", "from", "into", "when", "what", "where",
@@ -659,8 +776,8 @@ impl DiscoveryCache {
         {
             guard.remove(&oldest);
         }
-        let mut idx = LiveWorktreeIndex::build(&canon, budget.mul_f32(0.75))?;
-        let slice = idx.slice_for_prompt(prompt, budget.mul_f32(0.25));
+        let mut idx = LiveWorktreeIndex::empty(canon.clone());
+        let slice = idx.slice_for_prompt(prompt, budget);
         guard.insert(canon, (now, idx));
         slice
     }

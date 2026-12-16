@@ -2474,3 +2474,119 @@ async fn hook_fails_open_with_unredacted_update_note_when_hub_refuses_below_min_
     let _ = stop_tx.send(());
     let _ = server.await;
 }
+
+#[test]
+fn user_prompt_submit_emits_discovery_slice_for_claude_client_connection() {
+    let setup_repo = |root: &std::path::Path| {
+        std::fs::create_dir_all(root.join("src")).unwrap();
+        std::fs::write(
+            root.join("src/thrash_breaker.rs"),
+            "pub struct ThrashBreaker { pub streak: u32 }\n\
+             pub fn record_thrash_event(breaker: &mut ThrashBreaker) -> u32 {\n\
+                 breaker.streak += 1;\n\
+                 breaker.streak\n\
+             }\n",
+        )
+        .unwrap();
+    };
+
+    let run_claude_prompt = |dir: &TempDir, root: &std::path::Path, session: &str| {
+        let path_env = std::env::var("PATH").unwrap_or_default();
+        let payload = json!({
+            "hook_event_name": "UserPromptSubmit",
+            "session_id": session,
+            "cwd": root,
+            "prompt": "Where is record_thrash_event implemented on ThrashBreaker?"
+        });
+        run_with(
+            &["claude", "--client-connection"],
+            &[("PATH", path_env.as_str())],
+            dir,
+            payload.to_string().as_bytes(),
+        )
+    };
+
+    // 1. Unconnected scratch git repo: UserPromptSubmit still emits discovery slice.
+    let unconnected_home = home();
+    let unconnected_repo = unconnected_home.path().join("scratch");
+    std::fs::create_dir_all(&unconnected_repo).unwrap();
+    let status = Command::new("git")
+        .current_dir(&unconnected_repo)
+        .args(["init", "--quiet"])
+        .status()
+        .unwrap();
+    assert!(status.success());
+    setup_repo(&unconnected_repo);
+
+    // First turn may include the one-time fail-open note; second turn isolates the slice cleanly.
+    for (turn, session) in [(1, "prompt-unconnected"), (2, "prompt-unconnected")] {
+        let run = run_claude_prompt(&unconnected_home, &unconnected_repo, session);
+        assert_eq!(run.code, Some(0), "turn {turn} failed: {}", run.stdout);
+        let reply = run.json();
+        assert_eq!(
+            reply.pointer("/hookSpecificOutput/hookEventName"),
+            Some(&json!("UserPromptSubmit")),
+            "turn {turn}: {reply}"
+        );
+        let ctx = reply
+            .pointer("/hookSpecificOutput/additionalContext")
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        assert!(
+            ctx.contains("src/thrash_breaker.rs"),
+            "turn {turn}: {reply}"
+        );
+        assert!(ctx.contains("record_thrash_event"), "turn {turn}: {reply}");
+        if turn == 2 {
+            assert!(
+                reply.get("systemMessage").is_none(),
+                "muted second prompt must not emit systemMessage: {reply}"
+            );
+        }
+    }
+
+    // 2. Connected scratch git repo against stub Hub: emits suffix-only discovery slice.
+    #[cfg(unix)]
+    {
+        let (hub, _seen) = serve(|_| (200, json!({})));
+        let connected_home = home();
+        let connected_repo = connected_checkout(&connected_home, &hub);
+        setup_repo(&connected_repo);
+
+        let run = run_claude_prompt(&connected_home, &connected_repo, "prompt-connected");
+        assert_eq!(run.code, Some(0), "{}", run.stdout);
+        let reply = run.json();
+        assert_eq!(
+            reply.pointer("/hookSpecificOutput/hookEventName"),
+            Some(&json!("UserPromptSubmit")),
+            "{reply}"
+        );
+        let ctx = reply
+            .pointer("/hookSpecificOutput/additionalContext")
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        assert!(ctx.contains("src/thrash_breaker.rs"), "{reply}");
+        assert!(ctx.contains("record_thrash_event"), "{reply}");
+        assert!(
+            reply.get("systemMessage").is_none(),
+            "connected prompt must keep static system prefixes untouched: {reply}"
+        );
+
+        // Cursor beforeSubmitPrompt must stay silent (validator rejects additional_context).
+        let cursor_payload = json!({
+            "hook_event_name": "beforeSubmitPrompt",
+            "conversation_id": "cursor-prompt-1",
+            "workspace_roots": [connected_repo],
+            "prompt": "Where is record_thrash_event implemented on ThrashBreaker?"
+        });
+        let path_env = std::env::var("PATH").unwrap_or_default();
+        let cursor_run = run_with(
+            &["cursor", "--client-connection"],
+            &[("PATH", path_env.as_str())],
+            &connected_home,
+            cursor_payload.to_string().as_bytes(),
+        );
+        assert_eq!(cursor_run.code, Some(0));
+        assert_eq!(cursor_run.json(), json!({}));
+    }
+}

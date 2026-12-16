@@ -4822,10 +4822,16 @@ fn context_reply_with(agent: &str, payload: &Value, note: Option<&str>) -> Value
     let event = payload["hook_event_name"].as_str();
     let text = |text: &str| text.to_owned();
     match (agent, event, note) {
-        ("claude" | "codex" | "copilot", Some(name @ ("PreToolUse" | "SessionStart")), Some(r)) => {
+        (
+            "claude" | "codex" | "copilot",
+            Some(name @ ("PreToolUse" | "SessionStart" | "UserPromptSubmit")),
+            Some(r),
+        ) => {
             json!({"hookSpecificOutput": {"hookEventName": name, "additionalContext": text(r)}})
         }
-        ("copilot", Some("sessionStart"), Some(r)) => json!({"additionalContext": text(r)}),
+        ("copilot", Some("sessionStart" | "userPromptSubmitted"), Some(r)) => {
+            json!({"additionalContext": text(r)})
+        }
         ("copilot", None, Some(r)) if is_session_start(agent, payload) => {
             json!({"additionalContext": text(r)})
         }

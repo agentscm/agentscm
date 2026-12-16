@@ -106,3 +106,41 @@ fn outdated_client_warning_compares_semver_and_names_agentscm_update() {
     assert!(warning.contains("older than Hub 999.0.0"), "{warning}");
     assert!(warning.contains("agentscm update"), "{warning}");
 }
+
+#[test]
+fn user_prompt_submit_emits_context_for_claude_codex_copilot_and_skips_cursor() {
+    let slice = "Live worktree discovery slice (suffix-only, <=400 tok):\n- src/a.rs:1 fn f()";
+    for agent in ["claude", "codex", "copilot"] {
+        let reply = context_reply(
+            agent,
+            &json!({"hook_event_name": "UserPromptSubmit"}),
+            slice,
+        );
+        assert_eq!(
+            reply,
+            json!({
+                "hookSpecificOutput": {
+                    "hookEventName": "UserPromptSubmit",
+                    "additionalContext": slice
+                }
+            }),
+            "{agent}"
+        );
+    }
+    assert_eq!(
+        context_reply(
+            "copilot",
+            &json!({"hook_event_name": "userPromptSubmitted"}),
+            slice
+        ),
+        json!({"additionalContext": slice})
+    );
+    assert_eq!(
+        context_reply(
+            "cursor",
+            &json!({"hook_event_name": "beforeSubmitPrompt"}),
+            slice
+        ),
+        json!({})
+    );
+}
