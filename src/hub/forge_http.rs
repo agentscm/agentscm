@@ -185,6 +185,10 @@ impl From<SendError> for HubError {
     }
 }
 
+/// The fixed causes of a failed send, for callers that classify them.
+pub const TIMED_OUT: &str = "timed out";
+pub const COULD_NOT_CONNECT: &str = "could not connect";
+
 /// Like [`send`], keeping the response headers.
 pub async fn send_full(request: reqwest::RequestBuilder, max_bytes: usize) -> Result<Full> {
     Ok(send_capped(request, max_bytes).await?)
@@ -198,9 +202,9 @@ pub async fn send_capped(
     // Fixed text only: a reqwest error can carry the URL and its query.
     let failed = |error: reqwest::Error| {
         let what = if error.is_timeout() {
-            "timed out"
+            TIMED_OUT
         } else if error.is_connect() {
-            "could not connect"
+            COULD_NOT_CONNECT
         } else {
             "failed"
         };

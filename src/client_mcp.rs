@@ -309,13 +309,12 @@ async fn forward(
     let reply = send_full(request, RESPONSE_BYTES)
         .await
         .map_err(|error| match error {
-            agentscm::hub::HubError::Unavailable(message) => {
-                let cause = message
+            agentscm::hub::HubError::Unavailable(message) => exchange_error(
+                message
                     .strip_prefix("forge request ")
                     .or_else(|| message.strip_prefix("forge response "))
-                    .unwrap_or(&message);
-                agentscm::Error::Invalid(cause.to_owned())
-            }
+                    .unwrap_or(&message),
+            ),
             other => map_hub_error(other),
         })?;
     Ok((reply.status, json_content_type(&reply.headers), reply.body))
@@ -1754,10 +1753,36 @@ static TOOLS_CHANGED: std::sync::LazyLock<Value> = std::sync::LazyLock::new(
 
 const NOT_CONNECTED: &str = "This checkout is not connected to an AgentSCM Hub yet. Tools stay unlisted in dormant mode until you connect and restart your session (or set AGENTSCM_MCP_TOOLS=core).";
 
+/// Classify a failed send once, where its class is known; the envelope message keeps the cause.
+fn exchange_error(cause: &str) -> agentscm::Error {
+    use agentscm::hub::error_envelope::ErrorCode;
+    let code = match cause {
+        forge_http::TIMED_OUT => ErrorCode::RequestTimeout,
+        forge_http::COULD_NOT_CONNECT => ErrorCode::HubUnreachable,
+        _ => ErrorCode::Unavailable,
+    };
+    let mut envelope = agentscm::hub::error_envelope::ErrorEnvelope::local(code);
+    envelope.message = format!("{} ({cause})", envelope.message.trim_end_matches('.'));
+    agentscm::Error::Hub(Box::new(envelope))
+}
+
 fn mcp_unreachable_cause(error: &agentscm::Error) -> String {
     match error {
         agentscm::Error::Invalid(msg) => msg.trim().to_owned(),
-        agentscm::Error::Hub(envelope) => envelope.message.trim().to_owned(),
+        // `exchange_error` ends its message with the cause in parentheses.
+        agentscm::Error::Hub(envelope) => {
+            let message = envelope.message.trim();
+            let ours = ["hub_unreachable", "request_timeout", "unavailable"];
+            ours.contains(&envelope.code.as_str())
+                .then(|| {
+                    message
+                        .rsplit_once(" (")
+                        .and_then(|(_, c)| c.strip_suffix(')'))
+                })
+                .flatten()
+                .unwrap_or(message)
+                .to_owned()
+        }
         other => other.to_string(),
     }
 }
@@ -1947,15 +1972,18 @@ fn finish_exchange(
             write_json(writer, &rpc_hub_error(&id, &error))?;
         }
         (Some(id), Err(err)) => {
-            let cause = mcp_unreachable_cause(&err);
-            // A timed-out request reached the Hub, which may still apply it: say so, not "unreachable".
-            let code = if cause.ends_with("timed out") {
-                agentscm::hub::error_envelope::ErrorCode::RequestTimeout
-            } else {
-                agentscm::hub::error_envelope::ErrorCode::HubUnreachable
+            // A local error is not a Hub outage: report it under its own message.
+            let error = match err {
+                agentscm::Error::Hub(envelope) => *envelope,
+                other => {
+                    let mut envelope = agentscm::hub::error_envelope::ErrorEnvelope::local(
+                        agentscm::hub::error_envelope::ErrorCode::InvalidResponse,
+                    );
+                    envelope.message = format!("local error: {}", mcp_unreachable_cause(&other));
+                    envelope
+                }
             };
-            let error = agentscm::hub::error_envelope::ErrorEnvelope::local(code);
-            eprintln!("AgentSCM MCP: {} ({cause})", error.render());
+            eprintln!("AgentSCM MCP: {}", error.render());
             write_json(writer, &rpc_hub_error(&id, &error))?;
         }
     }
