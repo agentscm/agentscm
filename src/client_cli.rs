@@ -546,7 +546,7 @@ fn hub_check_text(check: &crate::client_status::HubCheck, now: i64) -> String {
 /// Waiting for the GitHub App install needs someone at a terminal to press Enter.
 fn terminal_wait(ui: &Ui) -> Option<AppWait<'_>> {
     use std::io::IsTerminal;
-    std::io::stdin().is_terminal().then_some(AppWait {
+    (std::io::stdin().is_terminal() && std::io::stdout().is_terminal()).then_some(AppWait {
         ui,
         install_url: None,
     })

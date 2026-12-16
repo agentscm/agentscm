@@ -13,7 +13,17 @@ use serde::Serialize;
 use sha2::{Digest, Sha256};
 
 const MAX_EXECUTABLE_BYTES: u64 = 128 * 1024 * 1024;
+// Unoptimized debug builds carry line-table debuginfo and exceed 128 MiB on Linux.
+const MAX_DEBUG_EXECUTABLE_BYTES: u64 = 512 * 1024 * 1024;
 const MAX_MANIFEST_BYTES: usize = 1024 * 1024;
+
+const fn current_exe_limit() -> u64 {
+    if cfg!(debug_assertions) {
+        MAX_DEBUG_EXECUTABLE_BYTES
+    } else {
+        MAX_EXECUTABLE_BYTES
+    }
+}
 const EXECUTABLE_NAME: &str = if cfg!(windows) {
     "agentscm.exe"
 } else {
@@ -82,12 +92,29 @@ struct Verifier {
 /// Create a new v1 directory only. A successful manifest is written after its members.
 /// On failure a partial directory can remain; callers must not treat it as complete.
 pub fn package_native(output: &Path) -> Result<NativeBundle> {
-    package_native_from_executable(output, &std::env::current_exe()?)
+    package_native_from_executable_with_limit(
+        output,
+        &std::env::current_exe()?,
+        current_exe_limit(),
+    )
 }
 
+#[cfg(test)]
 fn package_native_from_executable(output: &Path, executable: &Path) -> Result<NativeBundle> {
+    package_native_from_executable_with_limit(output, executable, MAX_EXECUTABLE_BYTES)
+}
+
+fn package_native_from_executable_with_limit(
+    output: &Path,
+    executable: &Path,
+    max_self_executable_bytes: u64,
+) -> Result<NativeBundle> {
     create_output(output)?;
-    let mut files = vec![copy_executable(executable, output, MAX_EXECUTABLE_BYTES)?];
+    let mut files = vec![copy_executable(
+        executable,
+        output,
+        max_self_executable_bytes,
+    )?];
     write_main_materials(output, &mut files)?;
     let manifest = native_bundle("agentscm.native-bundle/v1", files, None);
     write_member(
@@ -105,17 +132,36 @@ fn package_native_from_executable(output: &Path, executable: &Path) -> Result<Na
 /// the output directory is created. The retained handle is copied but never executed.
 pub fn package_native_with_verifier(output: &Path, verifier: &Path) -> Result<NativeBundle> {
     let verifier = open_verifier(verifier)?;
-    package_native_with_open_verifier(output, verifier, &std::env::current_exe()?)
+    package_native_with_open_verifier_with_limit(
+        output,
+        verifier,
+        &std::env::current_exe()?,
+        current_exe_limit(),
+    )
 }
 
+#[cfg(test)]
 fn package_native_with_open_verifier(
+    output: &Path,
+    verifier: File,
+    executable: &Path,
+) -> Result<NativeBundle> {
+    package_native_with_open_verifier_with_limit(output, verifier, executable, MAX_EXECUTABLE_BYTES)
+}
+
+fn package_native_with_open_verifier_with_limit(
     output: &Path,
     mut verifier: File,
     executable: &Path,
+    max_self_executable_bytes: u64,
 ) -> Result<NativeBundle> {
     create_output(output)?;
 
-    let mut files = vec![copy_executable(executable, output, MAX_EXECUTABLE_BYTES)?];
+    let mut files = vec![copy_executable(
+        executable,
+        output,
+        max_self_executable_bytes,
+    )?];
     write_main_materials(output, &mut files)?;
     create_material_directories(output)?;
     files.push(copy_open_executable(
@@ -130,7 +176,7 @@ fn package_native_with_open_verifier(
         files.push(bundle_file(material.destination, material.bytes, false));
     }
     sync_material_directories(output)?;
-    check_v2_payload_budget(&files)?;
+    check_v2_payload_budget(&files, max_self_executable_bytes)?;
     let manifest = native_bundle(
         "agentscm.native-bundle/v2",
         files,
@@ -160,7 +206,12 @@ fn package_native_with_verifier_after_check(
     after_initial_check: impl FnOnce(),
 ) -> Result<NativeBundle> {
     let verifier = open_verifier_after_check(verifier, after_initial_check)?;
-    package_native_with_open_verifier(output, verifier, &std::env::current_exe()?)
+    package_native_with_open_verifier_with_limit(
+        output,
+        verifier,
+        &std::env::current_exe()?,
+        current_exe_limit(),
+    )
 }
 
 fn create_output(output: &Path) -> Result<()> {
@@ -216,7 +267,7 @@ fn bundle_file(path: &'static str, bytes: &[u8], executable: bool) -> BundleFile
     }
 }
 
-fn check_v2_payload_budget(files: &[BundleFile]) -> Result<()> {
+fn check_v2_payload_budget(files: &[BundleFile], max_self_executable_bytes: u64) -> Result<()> {
     let main_material_bytes = MAIN_MATERIALS
         .iter()
         .map(|(_, bytes)| bytes.len() as u64)
@@ -227,8 +278,8 @@ fn check_v2_payload_budget(files: &[BundleFile]) -> Result<()> {
         .map(|material| material.bytes.len() as u64)
         .try_fold(main_material_bytes, |total, bytes| total.checked_add(bytes))
         .ok_or_else(|| Error::Limit("native bundle payload size overflow".into()))?;
-    let maximum = MAX_EXECUTABLE_BYTES
-        .checked_mul(2)
+    let maximum = max_self_executable_bytes
+        .checked_add(MAX_EXECUTABLE_BYTES)
         .and_then(|bytes| bytes.checked_add(compiled_bytes))
         .ok_or_else(|| Error::Limit("native bundle payload size overflow".into()))?;
     let actual = files

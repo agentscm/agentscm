@@ -416,12 +416,8 @@ pub(crate) fn instructions_state(root: &Path, names: &[String]) -> Vec<String> {
 /// they change committed files, so they are previewed and written only on a yes in a terminal.
 pub(crate) fn offer_after_setup(root: &Path, names: &[String], diff: bool) {
     let ui = Ui { yes: false };
-    offer(
-        root,
-        names,
-        std::io::stdin().is_terminal().then_some(&ui),
-        diff,
-    );
+    let interactive = std::io::stdin().is_terminal() && std::io::stdout().is_terminal();
+    offer(root, names, interactive.then_some(&ui), diff);
 }
 
 /// `offer_after_setup` with the terminal to ask in, if any. Without one, after a no, or when

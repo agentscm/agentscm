@@ -543,6 +543,23 @@ fn native_v2_stdout_failure_keeps_the_existing_destination_unreusable() {
     assert!(!directory.path().join("not-a-repository").exists());
 }
 
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[test]
+fn native_v2_rejects_oversized_portable_verifier() {
+    let directory = TempDir::new().unwrap();
+    let verifier = directory.path().join("oversized-verifier");
+    File::create(&verifier)
+        .unwrap()
+        .set_len(128 * 1024 * 1024 + 1)
+        .unwrap();
+    let output = directory.path().join("bundle");
+    let result = run_with_verifier(&directory, &output, &verifier);
+    assert!(!result.status.success());
+    let body: Value = serde_json::from_slice(&result.stderr).unwrap();
+    assert_eq!(body["error_kind"], "limit");
+    assert!(!output.exists());
+}
+
 #[cfg(not(any(target_os = "macos", target_os = "linux")))]
 #[test]
 fn native_v2_is_explicitly_unavailable_without_the_safe_input_profile() {
