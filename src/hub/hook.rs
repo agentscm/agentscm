@@ -23,6 +23,7 @@ use tokio::time::{Instant, timeout_at};
 use super::advice::{agent_name, unknown};
 use super::agent_rules::NO_BYPASS;
 use super::catchup::{CatchupPreview, CatchupPreviewQuery};
+use super::context_source::{self as cs, Moment};
 use super::coordination::CoordinationInbox;
 use super::coordination::{
     CoordinationInboxQuery, CoordinationRequest, CoordinationStatus, PickupState,
@@ -952,7 +953,7 @@ async fn hook(
                 // The lead of Work whose merged pull request closed its issue hears it once. The
                 // claim is the delivery, so it runs only where the text is kept. It runs after the
                 // person's messages and under its own short bound, so it cannot starve them.
-                let (scope, name) = merged_scope;
+                let (scope, name) = merged_scope.clone();
                 if context && outcome.status != "unknown" && !scope.read_only {
                     let sub_deadline = Instant::now() + MERGED_NOTICE_BUDGET;
                     let store = state.store.clone();
@@ -988,6 +989,10 @@ async fn hook(
                             }
                         }
                     }
+                }
+                if call.kind == Kind::Check && call.reports() && !call.child {
+                    let (s, n) = &merged_scope;
+                    tool_context(&state, deadline, s, n, &mut outcome).await;
                 }
                 // Marked only now that the text is kept and rendered: a failed or denied delivery,
                 // or a reply that carries no text (Cursor's and Copilot CLI's preToolUse), does not
@@ -1069,6 +1074,22 @@ async fn hook(
             }
         }
     }
+    if failure.is_none()
+        && call.kind == Kind::Activity
+        && (call.notice.is_some() || call.reports())
+        && !call.child
+        && state.context_source.is_some()
+        && let (Some(tok), Some(nat)) = (measured.0.clone(), call.session.clone())
+    {
+        let auth = authenticate(&state, Some(tok), measured.1.clone());
+        if let Ok(Ok(p)) = timeout_at(deadline, auth).await {
+            let (store, id) = (state.store.clone(), p.token_id.clone());
+            let f = move || store.session_name_for(&id, Some(&nat), unix_now());
+            if let Ok(Ok(s)) = timeout_at(deadline, blocking(&state, f)).await {
+                tool_context(&state, deadline, &p, &s, &mut outcome).await;
+            }
+        }
+    }
     if outcome.status == "unknown" {
         count_fail_open();
         // Said once per session; later failures are silent no-ops. A reply that carries no
@@ -1142,6 +1163,24 @@ async fn hook(
         );
     }
     Ok(response)
+}
+
+async fn tool_context(st: &HubState, dl: Instant, p: &Principal, s: &str, out: &mut Outcome) {
+    if let Some(src) = &st.context_source
+        && !p.read_only
+        && out.deny.is_none()
+        && out.status != "unknown"
+        && let Ok(lines) = timeout_at(dl, src.lines(Moment::ToolCheck, p, s)).await
+        && let Some(block) = cs::render(&lines)
+    {
+        if !out.text.is_empty() {
+            out.text.push('\n');
+        }
+        out.text.push_str(&block);
+        if out.status == "clean" {
+            out.status = "fyi";
+        }
+    }
 }
 
 /// Claims the owner finish lines of a start reply that the rendered text still shows, outside the
@@ -2875,7 +2914,14 @@ impl Call {
                     head.push_str(notice.line());
                 }
                 let (current_status, operator_context, memory) = if self.silent_mode {
-                    (None, Vec::new(), None)
+                    let lines = match &state.context_source {
+                        Some(s) if !self.child && !principal.read_only => {
+                            let sid = advice.touched.session.as_str();
+                            s.lines(Moment::SessionStart, &principal, sid).await
+                        }
+                        _ => Vec::new(),
+                    };
+                    (None, lines, None)
                 } else {
                     let store = state.store.clone();
                     let setup = state.onboarding.clone();
@@ -2927,7 +2973,7 @@ impl Call {
                 // dynamic SessionStart summaries are omitted; active edit/coordination notices
                 // are delivered on turn-tail hooks (PreToolUse/PostToolUse/UserPromptSubmit).
                 let mut text = if self.silent_mode {
-                    String::new()
+                    cs::render(&operator_context).unwrap_or_default()
                 } else {
                     render_start_summary(
                         current_status.as_ref(),

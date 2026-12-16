@@ -2538,10 +2538,13 @@ async fn call(
             }
         }
     }
-    // The operator's context source adds its lines to a start that went through and names its
-    // session. A missing answer adds nothing and changes nothing above.
-    if name == "agentscm_start"
-        && !principal.read_only
+    // The operator's context source adds its lines to a start or preflight that went through and
+    // names its session. A missing answer adds nothing and changes nothing above.
+    if let Some(moment) = match name {
+        "agentscm_start" => Some(super::context_source::Moment::WorkStart),
+        "agentscm_work_preflight" => Some(super::context_source::Moment::WorkPreflight),
+        _ => None,
+    } && !principal.read_only
         && value["isError"] != true
         && let Some(source) = &state.context_source
         && let Some(requested) = native_session.map(str::to_owned)
@@ -2552,7 +2555,6 @@ async fn call(
         })
         .await;
         if let Ok(session) = resolved {
-            let moment = super::context_source::Moment::WorkStart;
             let lines = source.lines(moment, principal, &session).await;
             if let Some(block) = super::context_source::render(&lines) {
                 // A host that gives its agent the structured reply shows no text block, so

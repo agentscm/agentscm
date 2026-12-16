@@ -283,7 +283,7 @@ async fn session_start_keeps_coordination_summary_before_operator_data() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_successful_start_carries_the_block_and_a_preflight_does_not() {
+async fn a_successful_start_and_preflight_carry_the_block() {
     let (url, seen) = answering_source().await;
     let hub = Hub::start(Some(&url)).await;
     let secret = hub.token(false);
@@ -296,9 +296,32 @@ async fn a_successful_start_carries_the_block_and_a_preflight_does_not() {
                 "request_key": "context-source", "paths": ["src/widget.rs"]}),
         )
         .await;
-    assert!(preflight["content"].is_array(), "{preflight}");
-    assert!(!preflight.to_string().contains(HEADER), "{preflight}");
-    assert_eq!(seen.calls(), 0);
+    assert_eq!(preflight["isError"], false, "{preflight}");
+    let block = block();
+    let preflight_parts = texts(&preflight);
+    assert_eq!(
+        preflight_parts
+            .iter()
+            .filter(|part| **part == block)
+            .count(),
+        1,
+        "{preflight}"
+    );
+    assert_eq!(
+        preflight["structuredContent"]["operator_context"], block,
+        "{preflight}"
+    );
+    assert_eq!(seen.calls(), 1);
+    let (authorization, mut body) = seen.last();
+    assert_eq!(authorization, format!("Bearer {SECRET}"));
+    take_session_key(&mut body);
+    assert_eq!(
+        body,
+        json!({"moment": "work_preflight",
+            "repository": {"provider": "github", "host": "github.com",
+                "full_name": REPOSITORY, "id": REPOSITORY_ID},
+            "session": SESSION, "login": "ana"})
+    );
 
     let started = hub
         .mcp(
@@ -310,7 +333,6 @@ async fn a_successful_start_carries_the_block_and_a_preflight_does_not() {
         .await;
     assert_eq!(started["isError"], false, "{started}");
     let parts = texts(&started);
-    let block = block();
     assert_eq!(
         parts.iter().filter(|part| **part == block).count(),
         1,
@@ -322,12 +344,8 @@ async fn a_successful_start_carries_the_block_and_a_preflight_does_not() {
         started["structuredContent"]["operator_context"], block,
         "{started}"
     );
-    assert!(
-        preflight["structuredContent"]["operator_context"].is_null(),
-        "{preflight}"
-    );
 
-    assert_eq!(seen.calls(), 1);
+    assert_eq!(seen.calls(), 2);
     let (authorization, mut body) = seen.last();
     assert_eq!(authorization, format!("Bearer {SECRET}"));
     take_session_key(&mut body);

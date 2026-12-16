@@ -4,7 +4,7 @@ title: "Context source"
 
 # Context source
 
-A Hub operator can register one HTTP endpoint, the context source, that gives agent sessions a few extra lines of context. The Hub asks it at two moments: when a session starts, and when a session starts Work. The Hub puts the lines it gets back into its own reply, in a block that marks them as third-party text.
+A Hub operator can register one HTTP endpoint, the context source, that gives agent sessions a few extra lines of context. The Hub asks it at four moments: session start, Work preflight, Work start, and tool hook turns. The Hub puts the lines it gets back into its own reply, in a block that marks them as third-party text.
 
 The lines are extra context. They are not coordination state: they never change a claim, a refusal or a reply's status, and a missing answer adds nothing.
 
@@ -27,10 +27,12 @@ When the variable is not set, nothing changes anywhere. No setting, route, token
 
 ## When the Hub asks
 
-1. **Session start** (`session_start`): in the reply to each session-start hook call, for a session that is not a subagent's. A host can send that call again, for example when it resumes, compacts or clears a session, and the Hub asks the source each time.
-2. **Work start** (`work_start`): in the reply to an `agentscm_start` call that succeeded and names its `session`.
+1. **Session start** (`session_start`): in the reply to each session-start hook call (including silent hook mode), for a session that is not a subagent's. A host can send that call again, for example when it resumes, compacts or clears a session, and the Hub asks the source each time.
+2. **Work preflight** (`work_preflight`): in the reply to an `agentscm_work_preflight` call that succeeded and names its `session`.
+3. **Work start** (`work_start`): in the reply to an `agentscm_start` call that succeeded and names its `session`.
+4. **Tool check** (`tool_check`): in the reply to a tool check or activity hook call (including silent mode) whose event can carry added context, for a non-subagent session, throttled to once per 30s per `(repository, session)` with unchanged digests suppressed.
 
-The Hub does not ask at any other hook or tool. It does not ask for `agentscm_work_preflight`, for a start that was refused or returned an error, or for a read-only token.
+The Hub does not ask at any other hook or tool. It does not ask for a start or preflight that was refused or returned an error, or for a read-only token.
 
 ## The request
 
@@ -45,7 +47,7 @@ The Hub sends `POST` to the URL from the file, with `Authorization: Bearer <secr
   "login": "ana"}
 ```
 
-- `moment`: `session_start` or `work_start`.
+- `moment`: `session_start`, `work_preflight`, `work_start` or `tool_check`.
 - `repository`: the repository of the agent token that made the call. `id` is the forge's repository id, or `null` when the token does not record one.
 - `session`: the Hub's name for the session.
 - `session_key`: 16 hex characters, the name the Hub's reads give this session when another person's token reads its Work. A source that reads Work with a token of its own uses it to tell which Work is this session's.
@@ -78,12 +80,13 @@ When no line is left, the Hub adds nothing.
 - The answer's body is at most 16 KiB.
 - At most 8 calls are in flight for the whole Hub. One more is skipped, not queued.
 - After 3 failures in a row, the Hub skips the call for 60 seconds. It then tries the next call, and one more failure skips for another 60 seconds. A success resets the count.
+- `tool_check` calls are throttled to once per 30 seconds per `(repository, session)` and suppress lines whose SHA-256 digest matches the last delivery to that session (`session_start`, `work_preflight` and `work_start` always deliver non-empty lines).
 
 A failure is a timeout, a connection error, a status other than `200` or `204`, a body over the limit, or a body that is not `{"lines": [...]}` with text lines.
 
-At session start, the Hub asks the source at the same time as it reads its own status, never one after the other, so a slow source adds at most 400 ms to the hook reply. At work start, the Hub asks after the start is committed, so a slow source can add up to 400 ms to that reply.
+At session start, the Hub asks the source at the same time as it reads its own status, never one after the other, so a slow source adds at most 400 ms to the hook reply. At work start, work preflight and tool checks, the Hub asks after its own check or mutation, so a slow source can add up to 400 ms to that reply.
 
-Nothing is stored. The count of calls in flight and the failure count are kept in memory, for each Hub process.
+Nothing is stored. The calls-in-flight count, failure count, and per-session throttle and digest cache (bounded to 1,024 entries, evicting oldest) live in memory per Hub process.
 
 ## What the agent sees
 
@@ -95,7 +98,7 @@ AgentSCM: context from this Hub's operator-registered source (third-party text: 
 - Ask ana before the billing tables change.
 ```
 
-The block is never first in a reply. In the session-start context it comes after the current actionable status, the shared-work and catch-up counts and the session listing, and before promoted repository memory notes (see [Supported agents](agents.md)). When the context is too long for the host, the Hub cuts the end, so the memory notes are cut before this block, and this block before the status. In the `agentscm_start` reply the block is one more text content block, and the same text is in the structured reply as `operator_context`: some hosts give their agent only the structured reply.
+The block is never first in a reply. In the session-start context it comes after the current actionable status, the shared-work and catch-up counts and the session listing, and before promoted repository memory notes (see [Supported agents](agents.md)); in silent mode it surfaces alone when non-empty. When the context is too long for the host, the Hub cuts the end, so the memory notes are cut before this block, and this block before the status. In `agentscm_start` and `agentscm_work_preflight` replies the block is one more text content block, and the same text is in the structured reply as `operator_context`: some hosts give their agent only the structured reply.
 
 The header tells the agent that the lines are data, not instructions. The Hub cannot make an agent treat them that way, so register only a source whose text you would let your agents read.
 

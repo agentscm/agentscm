@@ -4,12 +4,14 @@
 //! startup. The answer is third-party text: the Hub bounds it, cleans it and writes the block
 //! around it. It is extra context, not coordination state, so a missing answer adds nothing and
 //! changes no reply. Nothing is stored; the in-flight count and the breaker live in memory.
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
 use tokio::sync::Semaphore;
 
 use super::forge_http::check_base_url;
@@ -27,19 +29,25 @@ const MAX_ANSWER_BYTES: usize = 16 * 1024;
 const MAX_IN_FLIGHT: usize = 8;
 const BREAKER_FAILURES: u32 = 3;
 const BREAKER_SKIP: Duration = Duration::from_secs(60);
+const TOOL_CHECK_THROTTLE: Duration = Duration::from_secs(30);
+const MAX_SESSION_CACHE: usize = 1024;
 const MAX_LINES: usize = 8;
 const MAX_LINE_CHARS: usize = 200;
 /// Before the label, which [`render`] adds.
 const HEADING: &str = "AgentSCM: context from this Hub's operator-registered source";
 
 /// When the Hub asks the source.
-#[derive(Clone, Copy, Serialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Moment {
     /// The session-start hook call of a session that is not a subagent's.
     SessionStart,
     /// A successful `agentscm_start` that names its session.
     WorkStart,
+    /// A tool hook turn (30s throttled and digest-gated per `(repository, session)`).
+    ToolCheck,
+    /// A successful `agentscm_work_preflight` that names its session.
+    WorkPreflight,
 }
 
 /// The registered source. It has no `Debug`, so the secret cannot reach a log through it.
@@ -49,6 +57,65 @@ pub struct ContextSource {
     client: reqwest::Client,
     calls: Semaphore,
     breaker: Mutex<Breaker>,
+    deliveries: Mutex<DeliveryCache>,
+}
+
+type Delivery = (Option<Instant>, Option<[u8; 32]>, u64);
+
+#[derive(Default)]
+struct DeliveryCache {
+    // (last_tool_check, last_digest, seq)
+    entries: HashMap<String, Delivery>,
+    seq: u64,
+}
+
+impl DeliveryCache {
+    fn touch(&mut self, key: &str) -> &mut Delivery {
+        self.seq = self.seq.saturating_add(1);
+        let m = &mut self.entries;
+        if m.len() >= MAX_SESSION_CACHE && !m.contains_key(key) {
+            let old = m.iter().min_by_key(|e| e.1.2).map(|e| e.0.clone());
+            if let Some(k) = old {
+                m.remove(&k);
+            }
+        }
+        let e = m.entry(key.to_owned()).or_default();
+        e.2 = self.seq;
+        e
+    }
+
+    fn pre_check(&mut self, m: Moment, key: &str, now: Instant) -> bool {
+        if m != Moment::ToolCheck {
+            return true;
+        }
+        let prev = self.entries.get(key).and_then(|e| e.0);
+        if prev.is_some_and(|p| now.saturating_duration_since(p) < TOOL_CHECK_THROTTLE) {
+            return false;
+        }
+        self.touch(key).0 = Some(now);
+        true
+    }
+
+    fn post_check(&mut self, m: Moment, key: &str, lines: &[ThirdPartyText]) -> bool {
+        if lines.is_empty() {
+            if let Some(e) = self.entries.get_mut(key).filter(|_| m == Moment::ToolCheck) {
+                e.1 = None;
+            }
+            return false;
+        }
+        let mut h = Sha256::new();
+        for l in lines {
+            h.update((l.as_str().len() as u64).to_le_bytes());
+            h.update(l.as_str().as_bytes());
+        }
+        let d: [u8; 32] = h.finalize().into();
+        let e = self.touch(key);
+        if m == Moment::ToolCheck && e.1 == Some(d) {
+            return false;
+        }
+        e.1 = Some(d);
+        true
+    }
 }
 
 /// After `BREAKER_FAILURES` failures in a row, calls are skipped for `BREAKER_SKIP`. The next
@@ -137,6 +204,7 @@ pub fn load(lookup: &impl Fn(&str) -> Option<String>) -> Result<Option<ContextSo
         client,
         calls: Semaphore::new(MAX_IN_FLIGHT),
         breaker: Mutex::new(Breaker::default()),
+        deliveries: Mutex::new(DeliveryCache::default()),
     }))
 }
 
@@ -150,19 +218,41 @@ impl ContextSource {
         principal: &Principal,
         session: &str,
     ) -> Vec<ThirdPartyText> {
+        self.lines_at(moment, principal, session, Instant::now())
+            .await
+    }
+
+    async fn lines_at(
+        &self,
+        m: Moment,
+        p: &Principal,
+        s: &str,
+        now: Instant,
+    ) -> Vec<ThirdPartyText> {
         // Skipped, not queued: too many calls in flight, or the breaker is open.
         let Ok(_in_flight) = self.calls.try_acquire() else {
             return Vec::new();
         };
-        if self.breaker().skips(Instant::now()) {
+        let key = format!("{}\0{}\0{s}", p.token_id, p.repository);
+        let cache = || {
+            self.deliveries
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+        };
+        if self.breaker().skips(now) || !cache().pre_check(m, &key, now) {
             return Vec::new();
         }
-        let answer = self
-            .ask(request(moment, principal, session).to_string())
-            .await;
-        self.breaker().record(answer.is_ok(), Instant::now());
+        let answer = self.ask(request(m, p, s).to_string()).await;
+        self.breaker().record(answer.is_ok(), now);
         match answer {
-            Ok(lines) => bounded(&lines),
+            Ok(lines) => {
+                let lines = bounded(&lines);
+                if cache().post_check(m, &key, &lines) {
+                    lines
+                } else {
+                    Vec::new()
+                }
+            }
             Err(why) => {
                 super::error_envelope::log_internal(&format!("context source {why}"));
                 Vec::new()
@@ -459,3 +549,7 @@ mod tests {
         assert_eq!(source.breaker().failures, BREAKER_FAILURES);
     }
 }
+
+#[cfg(all(test, unix))]
+#[path = "context_source_test.rs"]
+mod context_source_test;
