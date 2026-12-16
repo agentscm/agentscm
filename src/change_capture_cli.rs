@@ -107,11 +107,67 @@ fn launch_delivery_worker(
     lock: &Path,
     remaining_attempts: Option<usize>,
 ) -> Result<()> {
+    // The locked descriptor is handed to the worker, so the lock is never free in between and a
+    // concurrent hook cannot start a second worker.
     let Some(probe) = delivery_worker_lock(lock)? else {
         return Ok(());
     };
-    drop(probe);
+    start_delivery_worker(root, remaining_attempts, probe)
+}
+
+/// Names the descriptor of the delivery lock the launching hook handed to the worker.
+const LOCK_FD_ENV: &str = "AGENTSCM_DELIVERY_LOCK_FD";
+
+/// The lock a launching hook handed down: the inherited descriptor, when it is `path`'s file.
+fn inherited_lock(path: &Path) -> Option<File> {
+    use std::os::fd::FromRawFd;
+    use std::os::unix::fs::MetadataExt;
+    let fd: i32 = std::env::var(LOCK_FD_ENV)
+        .ok()?
+        .parse()
+        .ok()
+        .filter(|fd| *fd > 2)?;
+    // SAFETY: the descriptor is only inspected until it is checked to be the lock file.
+    let file = std::mem::ManuallyDrop::new(unsafe { File::from_raw_fd(fd) });
+    let (held, named) = (file.metadata().ok()?, fs::metadata(path).ok()?);
+    if (held.dev(), held.ino()) != (named.dev(), named.ino()) {
+        return None;
+    }
+    // Close-on-exec again, so a successor worker is not handed this one.
+    // SAFETY: fcntl on a descriptor this process holds.
+    unsafe { libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC) };
+    Some(std::mem::ManuallyDrop::into_inner(file))
+}
+
+// Test seam: a stand-in worker keeps the lock, as the child's would, instead of a process.
+#[cfg(test)]
+static TEST_WORKERS: std::sync::Mutex<Vec<(PathBuf, File)>> = std::sync::Mutex::new(Vec::new());
+
+#[cfg(test)]
+fn start_delivery_worker(root: &Path, _: Option<usize>, probe: File) -> Result<()> {
+    TEST_WORKERS.lock().unwrap().push((root.to_owned(), probe));
+    Ok(())
+}
+
+#[cfg(not(test))]
+fn start_delivery_worker(
+    root: &Path,
+    remaining_attempts: Option<usize>,
+    probe: File,
+) -> Result<()> {
+    use std::os::fd::AsRawFd;
+    use std::os::unix::process::CommandExt;
     let mut worker = std::process::Command::new(std::env::current_exe()?);
+    let fd = probe.as_raw_fd();
+    worker.env(LOCK_FD_ENV, fd.to_string());
+    // SAFETY: only async-signal-safe fcntl runs between fork and exec; the child alone loses
+    // close-on-exec, so the held flock follows it and this process drops its copy afterwards.
+    unsafe {
+        worker.pre_exec(move || match libc::fcntl(fd, libc::F_SETFD, 0) {
+            -1 => Err(std::io::Error::last_os_error()),
+            _ => Ok(()),
+        });
+    }
     worker
         .args([
             "--no-telemetry",
@@ -130,6 +186,7 @@ fn launch_delivery_worker(
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null());
     spawn_delivery_worker(worker)?;
+    drop(probe);
     Ok(())
 }
 
@@ -153,8 +210,12 @@ fn spawn_delivery_worker(mut worker: std::process::Command) -> Result<u32> {
         .map_err(|_| Error::Invalid("capture delivery worker did not start".into()))??)
 }
 
-fn schedule_delivery(root: &Path) -> Result<()> {
+fn schedule_delivery(root: &Path, outbox_empty: bool) -> Result<()> {
     let (lock, requested) = delivery_worker_paths(root)?;
+    // Nothing to deliver and no wake left for a worker to consume: do not start one.
+    if outbox_empty && !requested.try_exists()? {
+        return Ok(());
+    }
     // Atomic replacement cannot lose a wake to a worker unlinking its previous marker.
     crate::hub_cli::write_private(&requested, "")?;
     launch_delivery_worker(root, &lock, None)
@@ -167,7 +228,13 @@ async fn delivery_worker(
 ) -> Result<()> {
     let root = crate::client_config::canonical_root(root)?;
     let (lock_path, requested) = delivery_worker_paths(&root)?;
-    let Some(lock) = delivery_worker_lock(&lock_path)? else {
+    // ponytail: the launching hook hands its held lock down; where that is unavailable the
+    // worker takes the lock itself and exits if another holds it.
+    let lock = match inherited_lock(&lock_path) {
+        Some(lock) => Some(lock),
+        None => delivery_worker_lock(&lock_path)?,
+    };
+    let Some(lock) = lock else {
         return Ok(());
     };
     let result = drain_delivery(&root, &requested, deadline, remaining_attempts).await;
@@ -829,7 +896,7 @@ async fn capture_native(
             }
         },
     };
-    let deliver = || async { schedule_delivery(&binding.root) };
+    let deliver = || async { schedule_delivery(&binding.root, !spool.has_pending()) };
     // Upkeep runs beside the Hub lookups, and this event is written only after it, so a spool
     // that filled with what the Hub has accepted makes room first; a separate process delivers
     // pending records afterwards. Session start and turn end tidy from 80% of a limit;
@@ -1495,13 +1562,13 @@ mod tests {
             let (path, requested) = delivery_worker_paths(&root).unwrap();
             let lock = delivery_worker_lock(&path).unwrap().unwrap();
             assert!(delivery_worker_lock(&path).unwrap().is_none());
-            schedule_delivery(&root).unwrap();
-            schedule_delivery(&root).unwrap();
+            schedule_delivery(&root, false).unwrap();
+            schedule_delivery(&root, false).unwrap();
             assert!(requested.exists());
             // Removing a previous request and replacing it while the worker holds the lock
             // leaves the fresh request visible after release.
             fs::remove_file(&requested).unwrap();
-            schedule_delivery(&root).unwrap();
+            schedule_delivery(&root, false).unwrap();
             drop(lock);
             assert!(requested.exists());
             assert!(delivery_worker_lock(&path).unwrap().is_some());

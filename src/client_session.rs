@@ -118,8 +118,15 @@ fn complete_table(text: &str) -> Option<Table> {
     (!table.is_empty()).then_some(table)
 }
 
+#[cfg(test)]
+thread_local! {
+    static PS_SPAWNS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 #[cfg(unix)]
 fn ps_output(format: &str) -> Option<Vec<u8>> {
+    #[cfg(test)]
+    PS_SPAWNS.with(|count| count.set(count.get() + 1));
     let output = std::process::Command::new("ps")
         .args(["-axww", "-o", format])
         .env("LC_ALL", "C")
@@ -131,8 +138,32 @@ fn ps_output(format: &str) -> Option<Vec<u8>> {
     (output.status.success() && output.stdout.len() <= 4 * 1024 * 1024).then_some(output.stdout)
 }
 
+/// Set by a hook invocation, which is short-lived and asks for the process table from several
+/// places. Long-lived processes (`client run`, `hook-wait`) never set it and read fresh.
+static HOOK_MEMO: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Lets this process reuse one process table and one warm host for the rest of its life.
+pub(crate) fn memoize_for_hook() {
+    HOOK_MEMO.store(true, std::sync::atomic::Ordering::Relaxed);
+}
+
+fn memoizing() -> bool {
+    HOOK_MEMO.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// The process table: read once in a hook, fresh every time elsewhere.
+fn table() -> Option<std::borrow::Cow<'static, Table>> {
+    use std::borrow::Cow;
+    static TABLE: std::sync::OnceLock<Option<Table>> = std::sync::OnceLock::new();
+    if memoizing() {
+        TABLE.get_or_init(read_table).as_ref().map(Cow::Borrowed)
+    } else {
+        read_table().map(Cow::Owned)
+    }
+}
+
 #[cfg(unix)]
-fn table() -> Option<Table> {
+fn read_table() -> Option<Table> {
     let bytes = ps_output("pid=,ppid=,lstart=,comm=")?;
     complete_table(std::str::from_utf8(&bytes).ok()?)
 }
@@ -145,8 +176,119 @@ fn command_table() -> Option<Table> {
 }
 
 #[cfg(not(unix))]
-fn table() -> Option<Table> {
+fn read_table() -> Option<Table> {
     None
+}
+
+/// The host a warm hook verified without `ps`; lookups by its pid need no process table.
+/// Only set while memoizing, so a long-lived process never trusts a stale host.
+static WARM: std::sync::OnceLock<Process> = std::sync::OnceLock::new();
+
+/// A process's parent, name and raw start time, read without spawning anything.
+/// ponytail: macOS and Linux only; elsewhere the memoized `ps` table is used.
+fn cheap_info(pid: u32) -> Option<(u32, String, String)> {
+    #[cfg(target_os = "macos")]
+    {
+        // SAFETY: proc_bsdinfo is plain data, and proc_pidinfo writes at most its size.
+        let mut info: libc::proc_bsdinfo = unsafe { std::mem::zeroed() };
+        let size = std::mem::size_of::<libc::proc_bsdinfo>() as libc::c_int;
+        // SAFETY: the buffer is `size` bytes and valid for the call.
+        let read = unsafe {
+            libc::proc_pidinfo(
+                i32::try_from(pid).ok()?,
+                libc::PROC_PIDTBSDINFO,
+                0,
+                (&mut info as *mut libc::proc_bsdinfo).cast(),
+                size,
+            )
+        };
+        if read != size {
+            return None;
+        }
+        let name = info.pbi_comm.iter().take_while(|byte| **byte != 0);
+        let name = String::from_utf8(name.map(|byte| *byte as u8).collect()).ok()?;
+        Some((
+            info.pbi_ppid,
+            name,
+            format!("{}.{}", info.pbi_start_tvsec, info.pbi_start_tvusec),
+        ))
+    }
+    #[cfg(target_os = "linux")]
+    {
+        let text = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+        let (open, close) = (text.find('(')?, text.rfind(')')?);
+        let mut fields = text.get(close + 1..)?.split_whitespace();
+        let parent = fields.nth(1)?.parse().ok()?;
+        // Ticks since boot repeat across reboots, and the record outlives one.
+        let started = format!("{}:{}", boot_identity()?, fields.nth(17)?);
+        Some((parent, text.get(open + 1..close)?.to_owned(), started))
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    {
+        let _ = pid;
+        None
+    }
+}
+
+/// The host of the hook below `from`, when `session`'s start record names it and its pid and
+/// raw start time still match: no `ps`. Anything else (an old record, a reused pid, a pid
+/// that is gone) is `None`, and the caller reads the process table instead.
+#[cfg(unix)]
+fn warm_host(config: &Path, session: &str, from: u32) -> Option<Process> {
+    if memoizing()
+        && let Some(host) = WARM.get()
+    {
+        return Some(host.clone());
+    }
+    let (mut pid, mut found) = (from, None);
+    for _ in 0..MAX_ANCESTORS {
+        let (parent, name, raw) = cheap_info(pid)?;
+        if !SHELLS.contains(&name.trim_start_matches('-')) {
+            found = Some((pid, raw));
+            break;
+        }
+        pid = parent;
+    }
+    let (host, raw) = found?;
+    let file = directory(config).join(format!("{host}.{}", tag(session)));
+    let found = read_record(&file).filter(|record| {
+        record.pid == host && record.session == session && record.raw_start.as_deref() == Some(&raw)
+    })?;
+    let process = Process {
+        pid: host,
+        started: found.started,
+        name: found.name?,
+    };
+    if memoizing() {
+        let _ = WARM.set(process.clone());
+    }
+    Some(process)
+}
+
+/// `ancestors()` for a hook of `session`: its host alone when `warm_host` knows it.
+fn ancestors_for(config: &Path, session: &str) -> Vec<Process> {
+    #[cfg(unix)]
+    {
+        // SAFETY: getppid has no preconditions.
+        let parent = unsafe { libc::getppid() } as u32;
+        if let Some(host) = warm_host(config, session, parent) {
+            return vec![host];
+        }
+    }
+    let _ = (config, session);
+    ancestors()
+}
+
+/// One process by id: the warm host, else the process table. The outer `None` is "no table".
+fn lookup(pid: u32) -> Option<Option<Process>> {
+    match WARM.get().filter(|host| host.pid == pid) {
+        Some(host) => Some(Some(host.clone())),
+        None => Some(table()?.get(&pid).map(|(_, process)| process.clone())),
+    }
+}
+
+fn process_of(pid: u32) -> Option<Process> {
+    lookup(pid).flatten()
 }
 
 /// The ancestors of `pid`, nearest first.
@@ -185,9 +327,15 @@ pub(crate) async fn hook_agent<'a>(configured: &'a str, payload: &Value) -> Opti
     let foreign_environment = ["CURSOR_VERSION", "CURSOR_PROJECT_DIR", "DEVIN_PROJECT_DIR"]
         .iter()
         .any(|key| std::env::var_os(key).is_some_and(|value| !value.is_empty()));
+    let warm = crate::hub_cli::config_dir()
+        .ok()
+        .zip(crate::hook_cli::session_of(payload).map(str::to_owned));
     let ancestors = tokio::time::timeout(
         std::time::Duration::from_millis(200),
-        tokio::task::spawn_blocking(ancestors),
+        tokio::task::spawn_blocking(move || match warm {
+            Some((config, session)) => ancestors_for(&config, &session),
+            None => ancestors(),
+        }),
     )
     .await
     .ok()
@@ -306,12 +454,42 @@ struct Record {
     session: String,
     file: PathBuf,
     proof: Option<Value>,
+    /// Warm-hook identity from session start; records written earlier lack it.
+    raw_start: Option<String>,
+    name: Option<String>,
+}
+
+/// One record file, when it is readable and named for a host pid.
+fn read_record(file: &Path) -> Option<Record> {
+    use std::io::Read;
+    let pid = file
+        .file_name()?
+        .to_str()?
+        .split('.')
+        .next()?
+        .parse()
+        .ok()?;
+    let mut text = String::new();
+    private_file(file)
+        .ok()?
+        .take(RECORD_BYTES)
+        .read_to_string(&mut text)
+        .ok()?;
+    let record: Value = serde_json::from_str(&text).ok()?;
+    Some(Record {
+        pid,
+        started: record["started"].as_str()?.to_owned(),
+        session: record["session"].as_str()?.to_owned(),
+        file: file.to_owned(),
+        proof: record.get("proof").cloned(),
+        raw_start: record["raw_start"].as_str().map(str::to_owned),
+        name: record["name"].as_str().map(str::to_owned),
+    })
 }
 
 /// Every readable record. One file per host and session, so adding or removing a session
 /// never rewrites another's file.
 fn records(directory: &Path) -> Vec<Record> {
-    use std::io::Read;
     if private_directory(directory).is_err() {
         return Vec::new();
     }
@@ -320,30 +498,7 @@ fn records(directory: &Path) -> Vec<Record> {
         .flatten()
         .flatten()
         .take(MAX_RECORDS)
-        .filter_map(|entry| {
-            let file = entry.path();
-            let pid = file
-                .file_name()?
-                .to_str()?
-                .split('.')
-                .next()?
-                .parse()
-                .ok()?;
-            let mut text = String::new();
-            private_file(&file)
-                .ok()?
-                .take(RECORD_BYTES)
-                .read_to_string(&mut text)
-                .ok()?;
-            let record: Value = serde_json::from_str(&text).ok()?;
-            Some(Record {
-                pid,
-                started: record["started"].as_str()?.to_owned(),
-                session: record["session"].as_str()?.to_owned(),
-                file,
-                proof: record.get("proof").cloned(),
-            })
-        })
+        .filter_map(|entry| read_record(&entry.path()))
         .collect()
 }
 
@@ -367,7 +522,8 @@ pub(crate) fn record_under(directory: &Path, host: &Process, session: &str) -> s
     let mut file = tempfile::NamedTempFile::new_in(directory)?;
     // A fresh start may reuse both the native session ID and the same host process.
     let association = nonce()?;
-    let record = json!({"started": host.started, "session": session, "association": association});
+    let record = json!({"started": host.started, "session": session, "association": association,
+        "raw_start": cheap_info(host.pid).map(|(_, _, raw)| raw), "name": host.name});
     file.write_all(record.to_string().as_bytes())?;
     file.persist(directory.join(format!("{}.{}", host.pid, tag(session))))?;
     Ok(())
@@ -693,10 +849,7 @@ pub(crate) fn observe_event(
     event_id: &str,
     fresh_start: bool,
 ) -> std::io::Result<Option<HostIdentity>> {
-    let Some(table) = table() else {
-        return Ok(None);
-    };
-    let ancestors = chain(&table, std::process::id());
+    let ancestors = ancestors_for(config, session);
     let Some(process) = ancestors.iter().find(|process| native_host(process, agent)) else {
         return Ok(None);
     };
@@ -785,6 +938,11 @@ pub(crate) fn qualified_host(session: &str) -> Option<HostIdentity> {
     qualified_host_in(&config, session)
 }
 
+/// `registration_host` for a hook of `session`, which reads no process table when warm.
+pub(crate) fn registration_host_for(config: &Path, session: &str) -> Option<HostIdentity> {
+    host(&ancestors_for(config, session)).map(host_fingerprint)
+}
+
 pub(crate) fn registration_host() -> Option<HostIdentity> {
     let ancestors = ancestors();
     host(&ancestors).map(host_fingerprint)
@@ -804,16 +962,13 @@ fn qualified_host_in(config: &Path, session: &str) -> Option<HostIdentity> {
     if count != records.len() {
         return None;
     }
-    let table = table()?;
     let mut candidates = records.iter().filter(|record| {
         record.session == session
-            && table
-                .get(&record.pid)
-                .is_some_and(|(_, process)| process.started == record.started)
             && record
                 .proof
                 .as_ref()
                 .is_some_and(|proof| proof["qualified"] == true)
+            && process_of(record.pid).is_some_and(|process| process.started == record.started)
     });
     let found = candidates.next()?;
     if candidates.next().is_some() {
@@ -857,10 +1012,10 @@ pub(crate) fn observe_host(host: &HostIdentity) -> HostObservation {
     {
         return HostObservation::Exited;
     }
-    let Some(table) = table() else {
+    let Some(found) = lookup(host.pid) else {
         return HostObservation::Unknown;
     };
-    if let Some((_, process)) = table.get(&host.pid) {
+    if let Some(process) = found {
         return if process.started == *started {
             if process.name == *name {
                 HostObservation::Same
@@ -2817,3 +2972,7 @@ mod tests {
 #[cfg(test)]
 #[path = "client_session_stale_test.rs"]
 mod stale_tests;
+
+#[cfg(all(test, unix))]
+#[path = "client_session_host_cache_test.rs"]
+mod host_cache_tests;

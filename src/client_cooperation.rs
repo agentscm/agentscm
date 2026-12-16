@@ -470,7 +470,7 @@ pub(crate) async fn prepare(
     if context.revoked {
         return Ok(());
     }
-    let registration_host = client_session::registration_host();
+    let registration_host = client_session::registration_host_for(&config, session);
     if fresh_start {
         context.start_nonce = client_session::nonce()?;
         context.observed_at = unix_now();

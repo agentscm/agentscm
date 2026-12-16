@@ -323,6 +323,7 @@ pub fn arm_watchdog(args: &[String]) {
 
 /// Never returns: prints the agent's reply and exits 0.
 pub async fn run_unparsed(args: Vec<String>) -> ! {
+    crate::client_session::memoize_for_hook();
     arm_watchdog(&args);
     let (agent, flag_url, repo) = parse_args(&args);
     let client_connection = args.iter().any(|arg| arg == "--client-connection");
@@ -4569,7 +4570,7 @@ fn unknown_failure(agent: &str, payload: &Value, failure: &HookFailure) -> Value
 }
 
 /// The payload's session id, under the names the supported agents use.
-fn session_of(payload: &Value) -> Option<&str> {
+pub(crate) fn session_of(payload: &Value) -> Option<&str> {
     ["session_id", "conversation_id", "sessionId"]
         .into_iter()
         .filter_map(|key| payload[key].as_str())

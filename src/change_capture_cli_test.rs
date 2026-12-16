@@ -389,3 +389,68 @@ fn stale_records_are_sent_at_most_three_times_then_never() {
         server.abort();
     });
 }
+
+#[cfg(unix)]
+#[test]
+fn delivery_spawns_no_worker_for_empty_outbox_or_held_lock() {
+    use super::{TEST_WORKERS, schedule_delivery};
+    let started = |root: &Path| {
+        TEST_WORKERS
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(r, _)| r == root)
+            .count()
+    };
+    crate::client_config::in_isolated_config_home(|config| {
+        let root = config.join("repo");
+        schedule_delivery(&root, true).unwrap();
+        assert_eq!(started(&root), 0);
+        // Concurrent hooks with work to deliver start one worker between them.
+        std::thread::scope(|scope| {
+            for _ in 0..8 {
+                scope.spawn(|| schedule_delivery(&root, false).unwrap());
+            }
+        });
+        assert_eq!(started(&root), 1);
+        // The held lock (the stand-in worker) blocks further starts, empty outbox or not.
+        schedule_delivery(&root, false).unwrap();
+        schedule_delivery(&root, true).unwrap();
+        assert_eq!(started(&root), 1);
+    });
+}
+
+#[test]
+fn only_acknowledged_envelopes_are_not_pending_and_start_no_worker() {
+    use super::{TEST_WORKERS, schedule_delivery};
+    crate::client_config::in_isolated_config_home(|config| {
+        let root = config.join("repo");
+        let spool = LocalSpool::open(config.join("spool")).unwrap();
+        let dir = config.join("spool");
+        fs::write(dir.join("outbox/a.json"), "{}").unwrap();
+        fs::write(dir.join("acknowledged/a"), "x").unwrap();
+        assert!(!spool.has_pending());
+        schedule_delivery(&root, !spool.has_pending()).unwrap();
+        assert!(TEST_WORKERS.lock().unwrap().iter().all(|(r, _)| r != &root));
+        fs::write(dir.join("outbox/b.json"), "{}").unwrap();
+        assert!(spool.has_pending());
+    });
+}
+
+#[test]
+fn the_worker_adopts_the_launchers_held_lock() {
+    use super::{LOCK_FD_ENV, delivery_worker_lock, inherited_lock};
+    use std::os::fd::AsRawFd;
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("lock");
+    let probe = delivery_worker_lock(&path).unwrap().unwrap();
+    // SAFETY: a dup of a live descriptor stands for the one the child inherits.
+    let inherited = unsafe { libc::dup(probe.as_raw_fd()) };
+    unsafe { std::env::set_var(LOCK_FD_ENV, inherited.to_string()) };
+    let adopted = inherited_lock(&path).expect("adopted");
+    // The launcher drops its copy after spawning: the lock never becomes free.
+    drop(probe);
+    assert!(delivery_worker_lock(&path).unwrap().is_none());
+    drop(adopted);
+    assert!(delivery_worker_lock(&path).unwrap().is_some());
+}

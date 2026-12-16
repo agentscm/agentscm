@@ -2645,6 +2645,23 @@ impl LocalSpool {
         Ok(records.into_iter().map(|record| record.hook).collect())
     }
 
+    /// Whether any outbox envelope lacks an acknowledgement marker: directory reads and one
+    /// stat per entry, no lock, no parsing. Anything unreadable counts as pending, so a
+    /// delivery worker still looks.
+    pub fn has_pending(&self) -> bool {
+        let Ok(names) = std::fs::read_dir(self.root.join("outbox")) else {
+            return true;
+        };
+        let acknowledged = self.root.join("acknowledged");
+        names.into_iter().any(|entry| {
+            entry.map_or(true, |entry| {
+                let name = entry.file_name();
+                let key = name.to_str().map(|name| name.trim_end_matches(".json"));
+                key.is_none_or(|key| !matches!(acknowledged.join(key).try_exists(), Ok(true)))
+            })
+        })
+    }
+
     /// Physical records and bytes the spool holds now, against its limits.
     pub fn usage(&self) -> Result<SpoolUsage> {
         let _lock = self.lock()?;
