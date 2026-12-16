@@ -141,6 +141,11 @@ fn brace_delta(line: &str) -> i32 {
 }
 
 fn parse_unit(lang: MergeLang, src: &str) -> Result<ParsedUnit, &'static str> {
+    if src.contains("/*")
+        || (lang == MergeLang::Rust && (src.contains("r\"") || src.contains("r#")))
+    {
+        return Err("unsupported_comment_or_raw_string");
+    }
     let mut unit = ParsedUnit::default();
     let lines: Vec<&str> = src.lines().collect();
     let mut i = 0;

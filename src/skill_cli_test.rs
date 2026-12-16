@@ -123,3 +123,142 @@ fn cap_marker_requires_nonempty_session_and_separates_agents() {
     let codex = cap_marker(dir.path(), StopAgent::Codex, "feat/x", "s1").unwrap();
     assert_ne!(claude, codex);
 }
+
+fn run_git_test(dir: &Path, args: &[&str]) {
+    let out = Process::new("git")
+        .current_dir(dir)
+        .args(args)
+        .env("GIT_AUTHOR_NAME", "Test")
+        .env("GIT_AUTHOR_EMAIL", "test@example.com")
+        .env("GIT_COMMITTER_NAME", "Test")
+        .env("GIT_COMMITTER_EMAIL", "test@example.com")
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "git {args:?} failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
+fn setup_stale_base_repo(
+    base_src: &str,
+    feature_src: &str,
+    main_src: &str,
+    enable_gate: bool,
+) -> (tempfile::TempDir, PathBuf) {
+    let root = tempfile::tempdir().unwrap();
+    let bare = root.path().join("origin.git");
+    let work = root.path().join("work");
+    let other = root.path().join("other");
+    std::fs::create_dir_all(&bare).unwrap();
+    run_git_test(&bare, &["init", "--bare", "-b", "main"]);
+    run_git_test(
+        root.path(),
+        &["clone", bare.to_str().unwrap(), work.to_str().unwrap()],
+    );
+    std::fs::write(work.join("shared.rs"), base_src).unwrap();
+    run_git_test(&work, &["add", "shared.rs"]);
+    run_git_test(&work, &["commit", "-m", "initial"]);
+    run_git_test(&work, &["push", "-u", "origin", "main"]);
+
+    run_git_test(&work, &["checkout", "-b", "feat/work"]);
+    std::fs::write(work.join("shared.rs"), feature_src).unwrap();
+    run_git_test(&work, &["commit", "-am", "feature change"]);
+
+    run_git_test(
+        root.path(),
+        &["clone", bare.to_str().unwrap(), other.to_str().unwrap()],
+    );
+    std::fs::write(other.join("shared.rs"), main_src).unwrap();
+    run_git_test(&other, &["commit", "-am", "main advance"]);
+    run_git_test(&other, &["push", "origin", "main"]);
+
+    if enable_gate {
+        std::fs::create_dir_all(work.join(".agentscm")).unwrap();
+        std::fs::write(work.join(".agentscm/stale-base-gate"), b"enabled\n").unwrap();
+    }
+    (root, work)
+}
+
+fn stop_payload(cwd: &Path, session_id: &str, stop_hook_active: bool) -> Vec<u8> {
+    json!({
+        "hook_event_name": "Stop",
+        "session_id": session_id,
+        "cwd": cwd,
+        "stop_hook_active": stop_hook_active,
+    })
+    .to_string()
+    .into_bytes()
+}
+
+#[tokio::test]
+async fn stop_auto_merges_additive_rust_conflict_when_stale_base_gate_enabled() {
+    let base = "use std::fmt;\n\nfn base() -> i32 {\n    0\n}\n";
+    let feature = "use std::collections::BTreeSet;\nuse std::fmt;\n\nfn base() -> i32 {\n    0\n}\n\nfn from_feature() -> i32 {\n    1\n}\n";
+    let main_src = "use std::fmt;\nuse std::path::PathBuf;\n\nfn base() -> i32 {\n    0\n}\n\nfn from_main() -> i32 {\n    2\n}\n";
+
+    // Without .agentscm/stale-base-gate, stop returns {} without touching the branch.
+    let (_r_off, work_off) = setup_stale_base_repo(base, feature, main_src, false);
+    let data_off = tempfile::tempdir().unwrap();
+    let payload_off = stop_payload(&work_off, "sess-off", false);
+    let out_off = stop(data_off.path(), StopAgent::Claude, &payload_off[..]).await;
+    assert_eq!(out_off, json!({}));
+    assert!(
+        !std::fs::read_to_string(work_off.join("shared.rs"))
+            .unwrap()
+            .contains("from_main")
+    );
+
+    // With .agentscm/stale-base-gate enabled, stop auto-merges cleanly at 0 LLM tokens.
+    let (_r_on, work_on) = setup_stale_base_repo(base, feature, main_src, true);
+    let data_on = tempfile::tempdir().unwrap();
+    let payload_on = stop_payload(&work_on, "sess-ast", false);
+    let out_on = stop(data_on.path(), StopAgent::Claude, &payload_on[..]).await;
+    assert_eq!(out_on, json!({}));
+
+    let merged = std::fs::read_to_string(work_on.join("shared.rs")).unwrap();
+    assert!(merged.contains("use std::collections::BTreeSet;"));
+    assert!(merged.contains("use std::path::PathBuf;"));
+    assert!(merged.contains("fn from_feature() -> i32"));
+    assert!(merged.contains("fn from_main() -> i32"));
+    assert!(!merged.contains("<<<<<<<"));
+}
+
+#[tokio::test]
+async fn stop_blocks_same_symbol_conflict_and_releases_after_max_refusals() {
+    let base = "fn value() -> i32 { 1 }\n";
+    let feature = "fn value() -> i32 { 2 }\n";
+    let main_src = "fn value() -> i32 { 3 }\n";
+    let (_root, work) = setup_stale_base_repo(base, feature, main_src, true);
+    let data_dir = tempfile::tempdir().unwrap();
+
+    // First refusal: blocks with imperative line naming shared.rs and merge command.
+    let p1 = stop_payload(&work, "sess-block", false);
+    let out1 = stop(data_dir.path(), StopAgent::Claude, &p1[..]).await;
+    assert_eq!(out1["decision"], json!("block"));
+    let reason1 = out1["reason"].as_str().unwrap_or("");
+    assert!(reason1.contains("shared.rs"), "reason1={reason1}");
+    assert!(
+        reason1.contains("git fetch origin main && git merge origin/main"),
+        "reason1={reason1}"
+    );
+    assert!(!work.join(".git/MERGE_HEAD").exists());
+
+    // Second refusal on the same HEAD: still blocks (MAX_STALE_BASE_REFUSALS = 2).
+    let p2 = stop_payload(&work, "sess-block", true);
+    let out2 = stop(data_dir.path(), StopAgent::Claude, &p2[..]).await;
+    assert_eq!(out2["decision"], json!("block"));
+
+    // Third attempt on the exact same HEAD: cap reached -> releases cleanly ({}).
+    let p3 = stop_payload(&work, "sess-block", true);
+    let out3 = stop(data_dir.path(), StopAgent::Claude, &p3[..]).await;
+    assert_eq!(out3, json!({}));
+
+    // Advancing HEAD resets the per-HEAD refusal cap so a new commit is checked fresh.
+    std::fs::write(work.join("shared.rs"), "fn value() -> i32 { 4 }\n").unwrap();
+    run_git_test(&work, &["commit", "-am", "another feature edit"]);
+    let p4 = stop_payload(&work, "sess-block", false);
+    let out4 = stop(data_dir.path(), StopAgent::Claude, &p4[..]).await;
+    assert_eq!(out4["decision"], json!("block"));
+}

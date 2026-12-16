@@ -8,6 +8,9 @@ use std::process::Command as Process;
 use std::time::Duration;
 
 use agentscm::forge::encode_path_segment;
+use agentscm::git_collisions::{
+    StaleBaseCheckRequest, StaleBaseVerdict, stale_base_gate_enabled, stale_base_stop_check,
+};
 use agentscm::hub::forge_http;
 use agentscm::skill_workflow::supported::{
     self, AdoptionStatus, Assurance, CatalogEntry, Detail, Evidence, EvidenceKind, GateState,
@@ -1318,6 +1321,28 @@ async fn decide(
     }
 }
 
+fn refusal_path(data_dir: &Path, root: &Path, parts: &[&str]) -> PathBuf {
+    use sha2::{Digest, Sha256};
+    let canon = std::fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
+    let mut h = Sha256::new();
+    h.update(canon.as_os_str().as_encoded_bytes());
+    for p in parts {
+        h.update([0]);
+        h.update(p.as_bytes());
+    }
+    let k = agentscm::store::hex_encode(&h.finalize());
+    data_dir.join("stale-base-refusals").join(k)
+}
+
+fn read_refusals(path: &Path, head: &str) -> u32 {
+    let ok = std::fs::metadata(path).is_ok_and(|m| m.is_file() && m.len() <= MAX_MARKER_BYTES);
+    let s = ok.then(|| std::fs::read_to_string(path).ok()).flatten();
+    match s.as_deref().and_then(|s| s.split_once('\n')) {
+        Some((h, n)) if h == head => n.trim().parse().unwrap_or(0),
+        _ => 0,
+    }
+}
+
 pub async fn stop(data_dir: &Path, agent: StopAgent, mut stdin: impl Read) -> Value {
     let mut bytes = Vec::new();
     if stdin
@@ -1342,7 +1367,8 @@ pub async fn stop(data_dir: &Path, agent: StopAgent, mut stdin: impl Read) -> Va
         Ok(None) => Vec::new(),
         Err(e) => return allow(format!("unreadable lock file: {e}")),
     };
-    if skills.is_empty() {
+    let stale_base_enabled = stale_base_gate_enabled(&root);
+    if skills.is_empty() && !stale_base_enabled {
         return json!({});
     }
     let Some(branch) = current_branch(&root) else {
@@ -1409,6 +1435,66 @@ pub async fn stop(data_dir: &Path, agent: StopAgent, mut stdin: impl Read) -> Va
     let reviewer = input.session_id.as_deref().is_some_and(|session| {
         reviewer_marker(&root, &branch, session).is_some_and(|marker| marker.exists())
     });
+    if !reviewer && stale_base_enabled {
+        #[cfg(unix)]
+        fn is_exec(p: &Path) -> bool {
+            use std::os::unix::fs::PermissionsExt as _;
+            std::fs::metadata(p).is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
+        }
+        #[cfg(not(unix))]
+        fn is_exec(p: &Path) -> bool {
+            std::fs::metadata(p).is_ok_and(|m| m.is_file())
+        }
+        let git_exe = std::env::var_os("PATH")
+            .into_iter()
+            .flat_map(|p| std::env::split_paths(&p).collect::<Vec<_>>())
+            .filter(|d| d.is_absolute())
+            .map(|d| d.join(if cfg!(unix) { "git" } else { "git.exe" }))
+            .chain(cfg!(unix).then(|| PathBuf::from("/usr/bin/git")))
+            .find(|p| is_exec(p));
+        if let Some(git) = git_exe {
+            let budget = guard.remaining_warm_budget().min(STOP_BUDGET);
+            let p = refusal_path(data_dir, &root, &[agent.name(), &branch, session_key]);
+            let prior = local_head.as_deref().map_or(0, |h| read_refusals(&p, h));
+            let req = StaleBaseCheckRequest {
+                git,
+                repository: root.clone(),
+                remote: "origin".into(),
+                default_branch: default.clone(),
+                target_branch: default.clone(),
+                enabled: true,
+                human_driven: false,
+                host_has_stop_hook: true,
+                peer_only_conflict: false,
+                prior_refusals_for_head: prior,
+                timeout: budget,
+            };
+            if let Ok(StaleBaseVerdict::Refuse {
+                head_sha: h,
+                imperative_line: l,
+                ..
+            }) = tokio::task::spawn_blocking(move || stale_base_stop_check(&req)).await
+            {
+                let n = read_refusals(&p, &h).saturating_add(1);
+                let _ = crate::hub_cli::write_private(&p, &format!("{h}\n{n}"));
+                let reason = with_release_hint(&l);
+                let res = json!({"failures": [], "next_action": reason});
+                let mut out = guard
+                    .finish(&res, "Run `agentscm skill status`.", MAX_REASON)
+                    .unwrap_or_else(allow);
+                if out["decision"] == "block" {
+                    out["reason"] = json!(reason);
+                }
+                return out;
+            }
+        }
+    }
+    if skills.is_empty() {
+        let res = json!({"receipt": "allow", "workspace_changed_during_run": false});
+        return guard
+            .finish(&res, "Run `agentscm skill status`.", MAX_REASON)
+            .unwrap_or_else(allow);
+    }
     let decided = tokio::time::timeout(
         STOP_BUDGET,
         decide(&root, &branch, &default, &skills, reviewer),

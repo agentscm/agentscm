@@ -2170,6 +2170,128 @@ fn format_stale_base_imperative(remote: &str, default_branch: &str, paths: &[Str
     )
 }
 
+fn try_ast_auto_merge(
+    git: &Git,
+    req: &StaleBaseCheckRequest,
+    head: &str,
+    base: &str,
+    paths: &[String],
+) -> Option<()> {
+    use crate::ast_merge::{AstMergeOutcome, MergeLang, commutative_ast_merge};
+    fn safe_imports(s: &str) -> bool {
+        let mut seen = BTreeSet::new();
+        s.lines().map(str::trim).all(|l| {
+            let imp = l.strip_prefix("pub ").unwrap_or(l);
+            let Some(r) = imp
+                .strip_prefix("use ")
+                .or_else(|| imp.strip_prefix("import "))
+            else {
+                return true;
+            };
+            if r.contains(['{', '*', ',']) || r.contains(" as ") {
+                return false;
+            }
+            let leaf = r
+                .split_once(" from ")
+                .map_or(r.trim_end_matches(';'), |(a, _)| a);
+            let name = leaf.rsplit("::").next().unwrap_or("").trim();
+            !name.is_empty() && !name.contains(char::is_whitespace) && seen.insert(name)
+        })
+    }
+    let safe_lang = |p: &str| {
+        crate::store::validate_path(p).ok()?;
+        (!p.split('/').any(|s| s.eq_ignore_ascii_case(".git"))).then(|| MergeLang::from_path(p))?
+    };
+    if paths.is_empty() || paths.iter().any(|p| safe_lang(p).is_none()) {
+        return None;
+    }
+    let run = |args: &[&str]| git.run(args, None, OUTPUT).ok();
+    let mb_args = ["merge-base", "--all", "--end-of-options", base, head];
+    let mb = git.text(&mb_args).ok()?;
+    (!mb.is_empty() && !mb.contains('\n')).then_some(())?;
+    let blob =
+        |r: &str, p: &str| String::from_utf8(run(&["cat-file", "blob", &format!("{r}:{p}")])?).ok();
+    let mut merged = Vec::with_capacity(paths.len());
+    for p in paths {
+        let (ours, theirs) = (blob(head, p)?, blob(base, p)?);
+        let out = commutative_ast_merge(safe_lang(p)?, &blob(&mb, p)?, &ours, &theirs);
+        let AstMergeOutcome::Merged { content, .. } = out else {
+            return None;
+        };
+        if !safe_imports(&content) {
+            return None;
+        }
+        merged.push((p.as_str(), content));
+    }
+    run(&["status", "--porcelain", "--untracked-files=no"]).filter(|o| o.is_empty())?;
+    (git.text(&["rev-parse", "HEAD"]).ok().as_deref() == Some(head)).then_some(())?;
+    let abort = || {
+        let dl = Some(Instant::now() + std::time::Duration::from_secs(5));
+        let c = Git {
+            exe: git.exe,
+            repository: git.repository,
+            deadline: dl,
+        };
+        let _ = c.run(&["merge", "--abort"], None, OUTPUT);
+    };
+    let id = git
+        .text(&["log", "-1", "--format=%an%n%ae", head])
+        .unwrap_or_default();
+    let (n, e) = id
+        .split_once('\n')
+        .map(|(n, e)| (n.trim(), e.trim()))
+        .filter(|(n, e)| !n.is_empty() && !e.is_empty())
+        .unwrap_or(("AgentSCM", "agentscm@localhost"));
+    let (nc, ec) = (format!("user.name={n}"), format!("user.email={e}"));
+    let merge = [
+        "-c",
+        &nc,
+        "-c",
+        &ec,
+        "merge",
+        "--no-commit",
+        "--no-ff",
+        "--end-of-options",
+        base,
+    ];
+    if git.run_code(&merge, None, OUTPUT, true).is_err() {
+        abort();
+        return None;
+    }
+    let applied = (|| -> Option<()> {
+        let unmerged: BTreeSet<String> = nul_fields(&run(&["ls-files", "--unmerged", "-z"])?)
+            .map(|r| {
+                let (m, p) = r.split_once('\t')?;
+                matches!(m.split_whitespace().next(), Some("100644" | "100755"))
+                    .then(|| p.to_owned())
+            })
+            .collect::<Option<_>>()?;
+        if unmerged != paths.iter().cloned().collect::<BTreeSet<_>>() {
+            return None;
+        }
+        let repo_canon = std::fs::canonicalize(&req.repository).ok()?;
+        for (path, content) in &merged {
+            let target = req.repository.join(path);
+            let ok = std::fs::symlink_metadata(&target).is_ok_and(|m| m.file_type().is_file())
+                && std::fs::canonicalize(&target).ok() == Some(repo_canon.join(path));
+            ok.then(|| std::fs::write(&target, content).ok())??;
+        }
+        let mut add = vec!["add", "--"];
+        add.extend(paths.iter().map(String::as_str));
+        run(&add)?;
+        let (r, d) = (&req.remote, &req.default_branch);
+        let msg = format!("Merge {r}/{d} via commutative AST union");
+        let mut cmd = vec!["-c", &nc, "-c", &ec, "-c", "commit.gpgsign=false"];
+        cmd.extend(["commit", "--no-edit", "-m", &msg]);
+        run(&cmd)?;
+        Some(())
+    })();
+    if applied.is_none() {
+        abort();
+    }
+    applied
+}
+
 /// Evaluates whether the current `HEAD` conflicts with the fetched default base branch (#883).
 ///
 /// Reuses `merge_tree()` and `unmerged_paths()` from this module. Honors every non-refusal guard:
@@ -2285,6 +2407,11 @@ pub fn stale_base_stop_check(req: &StaleBaseCheckRequest) -> StaleBaseVerdict {
                         .collect()
                 })
                 .unwrap_or_default();
+            if verdict["conflicted_paths_total"].as_u64() == Some(conflicted_paths.len() as u64)
+                && try_ast_auto_merge(&git, req, &head_sha, &base_sha, &conflicted_paths).is_some()
+            {
+                return StaleBaseVerdict::Clean;
+            }
             let imperative_line =
                 format_stale_base_imperative(&req.remote, &req.default_branch, &conflicted_paths);
             StaleBaseVerdict::Refuse {

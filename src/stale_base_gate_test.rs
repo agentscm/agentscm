@@ -207,3 +207,110 @@ fn non_refusal_guards_and_fetch_failure_let_agent_finish() {
         StaleBaseVerdict::Unknown { .. }
     ));
 }
+
+fn setup_additive_rust_conflict() -> (tempfile::TempDir, PathBuf) {
+    let root = tempdir().unwrap();
+    let bare = root.path().join("origin.git");
+    let work = root.path().join("work");
+    let other = root.path().join("other");
+    std::fs::create_dir_all(&bare).unwrap();
+    run_git(&bare, &["init", "--bare", "-b", "main"]);
+
+    run_git(
+        root.path(),
+        &["clone", bare.to_str().unwrap(), work.to_str().unwrap()],
+    );
+    let base = "use std::fmt;\n\nfn base() -> i32 {\n    0\n}\n";
+    std::fs::write(work.join("shared.rs"), base).unwrap();
+    run_git(&work, &["add", "shared.rs"]);
+    run_git(&work, &["commit", "-m", "initial"]);
+    run_git(&work, &["push", "-u", "origin", "main"]);
+
+    // Feature branch appends a new import and function in the same region as main.
+    run_git(&work, &["checkout", "-b", "feat/work"]);
+    let feature = "use std::collections::BTreeSet;\nuse std::fmt;\n\nfn base() -> i32 {\n    0\n}\n\nfn from_feature() -> i32 {\n    1\n}\n";
+    std::fs::write(work.join("shared.rs"), feature).unwrap();
+    run_git(&work, &["commit", "-am", "feature addition"]);
+
+    // Main branch appends a different import and function in the exact same lines.
+    run_git(
+        root.path(),
+        &["clone", bare.to_str().unwrap(), other.to_str().unwrap()],
+    );
+    let main_src = "use std::fmt;\nuse std::path::PathBuf;\n\nfn base() -> i32 {\n    0\n}\n\nfn from_main() -> i32 {\n    2\n}\n";
+    std::fs::write(other.join("shared.rs"), main_src).unwrap();
+    run_git(&other, &["commit", "-am", "main addition"]);
+    run_git(&other, &["push", "origin", "main"]);
+
+    (root, work)
+}
+
+#[test]
+fn additive_non_overlapping_rust_edits_auto_merge_cleanly() {
+    let (_root, work) = setup_additive_rust_conflict();
+    let req = base_req(&work);
+
+    assert_eq!(stale_base_stop_check(&req), StaleBaseVerdict::Clean);
+
+    let merged = std::fs::read_to_string(work.join("shared.rs")).unwrap();
+    assert!(merged.contains("use std::collections::BTreeSet;"));
+    assert!(merged.contains("use std::fmt;"));
+    assert!(merged.contains("use std::path::PathBuf;"));
+    assert!(merged.contains("fn base() -> i32"));
+    assert!(merged.contains("fn from_feature() -> i32"));
+    assert!(merged.contains("fn from_main() -> i32"));
+    assert!(!merged.contains("<<<<<<<"));
+
+    let status = Command::new(system_git())
+        .current_dir(&work)
+        .args(["status", "--porcelain"])
+        .output()
+        .unwrap();
+    assert!(
+        status.stdout.is_empty(),
+        "working tree must be clean after auto-merge"
+    );
+
+    let subject = Command::new(system_git())
+        .current_dir(&work)
+        .args(["log", "-1", "--format=%s"])
+        .output()
+        .unwrap();
+    assert_eq!(
+        String::from_utf8_lossy(&subject.stdout).trim(),
+        "Merge origin/main via commutative AST union"
+    );
+
+    // Merge commit has two parents (HEAD and origin/main).
+    let parents = Command::new(system_git())
+        .current_dir(&work)
+        .args(["rev-list", "--parents", "-n", "1", "HEAD"])
+        .output()
+        .unwrap();
+    assert_eq!(
+        String::from_utf8_lossy(&parents.stdout)
+            .split_whitespace()
+            .count(),
+        3
+    );
+}
+
+#[test]
+fn dirty_tracked_worktree_skips_ast_auto_merge_and_refuses() {
+    let (_root, work) = setup_additive_rust_conflict();
+    let req = base_req(&work);
+
+    let dirty = "// uncommitted local edit\nfn local_wip() {}\n";
+    std::fs::write(work.join("shared.rs"), dirty).unwrap();
+
+    let verdict = stale_base_stop_check(&req);
+    assert!(
+        matches!(verdict, StaleBaseVerdict::Refuse { .. }),
+        "dirty tracked worktree must refuse without auto-merging, got {verdict:?}"
+    );
+    assert_eq!(
+        std::fs::read_to_string(work.join("shared.rs")).unwrap(),
+        dirty
+    );
+    assert!(!work.join(".git/MERGE_HEAD").exists());
+}
