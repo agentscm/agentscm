@@ -1498,8 +1498,13 @@ async fn list(
         let current = if hub {
             candidates
         } else {
-            let (readable, missed) =
-                super::login::devices::readable(&state, &user, candidates).await;
+            let (readable, missed) = super::login::devices::readable(
+                &state,
+                &user,
+                candidates,
+                tokio::time::Instant::now() + state.repository_list_budget,
+            )
+            .await;
             unchecked = (missed > 0).then_some(missed);
             readable
         };

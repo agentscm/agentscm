@@ -30,7 +30,7 @@ use super::super::store::{
 };
 use super::super::sync::find_repository;
 use super::super::work::WorkOverviewQuery;
-use super::super::{HubError, HubState};
+use super::super::{HubError, HubState, Result};
 use super::{ApiResult, Human, Login, bearer_human_session, bind_bearer_session, random_hex};
 use crate::team::auth::generate_secret;
 
@@ -913,8 +913,9 @@ async fn web_read_token(
 
 /// At most this many role checks of one repository list are with the forge at once.
 const LIST_CONCURRENCY: usize = 8;
-/// A repository list stops waiting for the forge after this long; the rest count as unchecked.
-const LIST_DEADLINE: Duration = Duration::from_secs(10);
+/// The whole repository list (access decision, forge role checks and per-repository counts) stops
+/// after this long, under the web UI's 15 second timeout.
+pub(in crate::hub) const LIST_BUDGET: Duration = Duration::from_secs(12);
 /// Live intents and sessions read per repository for its counts.
 const LIST_LIVE_LIMIT: usize = 500;
 
@@ -933,8 +934,13 @@ struct Listed {
 
 /// [`Listed`] for `owner`: every repository on their Git host that passes [`readable`], or,
 /// with an embedder, the ones it grants there.
-async fn listed(state: &HubState, owner: &User, decision: &Decision) -> ApiResult<Listed> {
-    listed_filtered(state, owner, decision, None).await
+async fn listed(
+    state: &HubState,
+    owner: &User,
+    decision: &Decision,
+    deadline: tokio::time::Instant,
+) -> ApiResult<Listed> {
+    listed_filtered(state, owner, decision, None, deadline).await
 }
 
 async fn listed_filtered(
@@ -942,6 +948,7 @@ async fn listed_filtered(
     owner: &User,
     decision: &Decision,
     allowed_repositories: Option<&[String]>,
+    deadline: tokio::time::Instant,
 ) -> ApiResult<Listed> {
     let host = owner.identity.host.clone();
     let mut read_only = HashSet::new();
@@ -977,7 +984,7 @@ async fn listed_filtered(
     let complete = candidates.len() <= super::MAX_SIGN_IN_PROBES;
     candidates.truncate(super::MAX_SIGN_IN_PROBES);
     let (repositories, unchecked) = match decision {
-        Decision::HubRules => readable(state, owner, candidates).await,
+        Decision::HubRules => readable(state, owner, candidates, deadline).await,
         Decision::Refused | Decision::Granted(_) => (candidates, 0),
     };
     Ok(Listed {
@@ -1012,7 +1019,13 @@ async fn session_value_metrics(
         unchecked,
         complete: repositories_complete,
         ..
-    } = listed(&state, &owner, &decision).await?;
+    } = listed(
+        &state,
+        &owner,
+        &decision,
+        tokio::time::Instant::now() + state.repository_list_budget,
+    )
+    .await?;
     if let Some(name) = &query.repository {
         readable.retain(|r| &r.full_name == name);
         if readable.is_empty() {
@@ -1044,14 +1057,21 @@ async fn session_value_metrics(
 
 async fn session_repositories(
     State(state): State<HubState>,
-    super::HumanSession(human): super::HumanSession,
+    mut parts: Parts,
 ) -> ApiResult<Json<Value>> {
+    let deadline = tokio::time::Instant::now() + state.repository_list_budget;
+    let super::HumanSession(human) = tokio::time::timeout_at(
+        deadline,
+        super::HumanSession::from_request_parts(&mut parts, &state),
+    )
+    .await
+    .map_err(|_| list_out_of_time())??;
     if human.browser.is_none() {
         return Err(super::forbidden().with_message(
             "Only the Hub's web pages ask for this; agents get tokens through this computer's sign-in",
         ));
     }
-    repositories_for_owner(state, human.user, false).await
+    repositories_for_owner(state, human.user, false, deadline).await
 }
 
 /// A signed-in computer can inspect the same repositories for its tray work view. The server
@@ -1059,41 +1079,62 @@ async fn session_repositories(
 /// connected app reads the same list for its person.
 async fn device_repositories(
     State(state): State<HubState>,
-    DeviceOrApp(device): DeviceOrApp,
+    mut parts: Parts,
 ) -> ApiResult<Json<Value>> {
+    let deadline = tokio::time::Instant::now() + state.repository_list_budget;
+    let DeviceOrApp(device) = tokio::time::timeout_at(
+        deadline,
+        DeviceOrApp::from_request_parts(&mut parts, &state),
+    )
+    .await
+    .map_err(|_| list_out_of_time())??;
     if device.is_cloud() {
         return Err(ApiError::new(StatusCode::FORBIDDEN, "cloud_not_allowed").with_message(
             "A cloud credential can only mint repository tokens and coordinate allowed repositories",
         ));
     }
-    repositories_for_owner(state, device.owner, true).await
+    repositories_for_owner(state, device.owner, true, deadline).await
+}
+
+/// The 503 a repository list answers when its budget ends before it has what it needs.
+fn list_out_of_time() -> ApiError {
+    ApiError::from(HubError::Unavailable(
+        "the repository list ran out of time".into(),
+    ))
 }
 
 async fn repositories_for_owner(
     state: HubState,
     owner: User,
     include_work: bool,
+    deadline: tokio::time::Instant,
 ) -> ApiResult<Json<Value>> {
-    let decision = access::decide(&state, &owner).await?;
     let via = if include_work {
         "device_repositories"
     } else {
         "session_repositories"
     };
-    admitted(&state, &owner, &decision, via).await?;
     let Listed {
         repositories: readable,
         unchecked,
         complete,
         read_only,
-    } = listed(&state, &owner, &decision).await?;
+    } = tokio::time::timeout_at(deadline, async {
+        let decision = access::decide(&state, &owner).await?;
+        admitted(&state, &owner, &decision, via).await?;
+        listed(&state, &owner, &decision, deadline).await
+    })
+    .await
+    .map_err(|_| list_out_of_time())??;
     // Every listed repository is on the person's own forge host; the summary already names the provider.
     let host = owner.identity.host.clone();
     let store = state.store.clone();
     let setup = state.onboarding.clone();
-    let mut rows = blocking(&state, move || {
-        let now = unix_now();
-        let revision_key = if include_work {
+    let now = unix_now();
+    let mut revision_key: Option<Option<String>> = None;
+    let (mut rows, late) = rows_by(&state, deadline, readable, move |repo| {
+        // Read once, at the first row, on the store thread.
+        if include_work && revision_key.is_none() {
             const KEY: &str = "device_attention_revision_key_v1";
             let key = match store.get_setting(KEY)? {
                 Some(key) => key,
@@ -1103,165 +1144,163 @@ async fn repositories_for_owner(
                     store.get_or_create_setting(KEY, candidate.expose(), "system")?
                 }
             };
-            (key.len() == 64 && key.bytes().all(|byte| byte.is_ascii_hexdigit())).then_some(key)
-        } else {
-            None
+            revision_key = Some(
+                (key.len() == 64 && key.bytes().all(|byte| byte.is_ascii_hexdigit()))
+                    .then_some(key),
+            );
+        }
+        let attention_key = revision_key.as_ref().and_then(|key| key.as_deref());
+        let overview = store.repository_work_overview(
+            &owner,
+            &repo.full_name,
+            repo.repository_id,
+            &WorkOverviewQuery::default(),
+            now,
+        )?;
+        // `live_sessions` and `repository_events` read only the repository and forge of a
+        // principal: this one names the repository the role check just allowed, with no token.
+        let scope = Principal {
+            token_id: String::new(),
+            name: String::new(),
+            repository: repo.full_name.clone(),
+            repository_id: Some(repo.repository_id),
+            expires_at: now,
+            read_only: true,
+            owner: owner.clone(),
         };
-        let mut rows = Vec::with_capacity(readable.len());
-        for repo in readable {
-            let overview = store.repository_work_overview(
+        let intents = store.live_intents_scoped(&scope, now, LIST_LIVE_LIMIT + 1)?;
+        let sessions = store.live_sessions(&scope, now, LIST_LIVE_LIMIT + 1)?;
+        let last_event_at = store
+            .repository_events(&scope, None, 1)?
+            .first()
+            .map(|row| row.event.at);
+        let status = super::super::viewer::shown(
+            super::super::work_http::actionable_status::read_person(
+                &*store,
+                &setup,
                 &owner,
                 &repo.full_name,
                 repo.repository_id,
-                &WorkOverviewQuery::default(),
                 now,
-            )?;
-            // `live_sessions` and `repository_events` read only the repository and forge of a
-            // principal: this one names the repository the role check just allowed, with no token.
-            let scope = Principal {
-                token_id: String::new(),
-                name: String::new(),
-                repository: repo.full_name.clone(),
-                repository_id: Some(repo.repository_id),
-                expires_at: now,
-                read_only: true,
-                owner: owner.clone(),
-            };
-            let intents = store.live_intents_scoped(&scope, now, LIST_LIVE_LIMIT + 1)?;
-            let sessions = store.live_sessions(&scope, now, LIST_LIVE_LIMIT + 1)?;
-            let last_event_at = store
-                .repository_events(&scope, None, 1)?
-                .first()
-                .map(|row| row.event.at);
-            let status = super::super::viewer::shown(
-                super::super::work_http::actionable_status::read_person(
-                    &*store,
-                    &setup,
-                    &owner,
-                    &repo.full_name,
-                    repo.repository_id,
-                    now,
-                )?,
-                &owner.id,
-            );
-            let facts = Facts {
-                status,
-                live_complete: intents.len() <= LIST_LIVE_LIMIT
-                    && sessions.len() <= LIST_LIVE_LIMIT,
-                overview,
-                intents,
-                sessions,
-                last_event_at,
-            };
-            const PANEL_WORK_LIMIT: usize = 20;
-            const PANEL_LIVE_LIMIT: usize = 40;
-            let work_complete =
-                facts.status.complete && facts.status.work.len() <= PANEL_WORK_LIMIT && facts.status.actions.len() <= PANEL_WORK_LIMIT;
-            let live_complete = facts.live_complete
-                && facts.sessions.len().saturating_add(facts.intents.len()) <= PANEL_LIVE_LIMIT;
-            let work = if include_work {
-                facts
-                    .status
-                    .work
-                    .iter()
-                    .take(PANEL_WORK_LIMIT)
-                    .map(|item| {
-                        json!({
-                            "agent": super::super::work_http::actionable_status::recipient_label(&item.recipient),
-                            "title": item.title,
-                            "state": item.state,
-                            "claim_status": item.freshness,
-                            "next_action": item.action,
-                            "needs_you": item.needs_you,
-                            "recipient": item.recipient,
-                            "reconciliation": item.reconciliation,
-                            "limits": item.limits,
-                        })
+            )?,
+            &owner.id,
+        );
+        let facts = Facts {
+            status,
+            live_complete: intents.len() <= LIST_LIVE_LIMIT
+                && sessions.len() <= LIST_LIVE_LIMIT,
+            overview,
+            intents,
+            sessions,
+            last_event_at,
+        };
+        const PANEL_WORK_LIMIT: usize = 20;
+        const PANEL_LIVE_LIMIT: usize = 40;
+        let work_complete =
+            facts.status.complete && facts.status.work.len() <= PANEL_WORK_LIMIT && facts.status.actions.len() <= PANEL_WORK_LIMIT;
+        let live_complete = facts.live_complete
+            && facts.sessions.len().saturating_add(facts.intents.len()) <= PANEL_LIVE_LIMIT;
+        let work = if include_work {
+            facts
+                .status
+                .work
+                .iter()
+                .take(PANEL_WORK_LIMIT)
+                .map(|item| {
+                    json!({
+                        "agent": super::super::work_http::actionable_status::recipient_label(&item.recipient),
+                        "title": item.title,
+                        "state": item.state,
+                        "claim_status": item.freshness,
+                        "next_action": item.action,
+                        "needs_you": item.needs_you,
+                        "recipient": item.recipient,
+                        "reconciliation": item.reconciliation,
+                        "limits": item.limits,
                     })
-                    .chain(facts.status.actions.iter().take(PANEL_WORK_LIMIT).map(|action| json!({
-                        "agent": action.recipients.iter().map(super::super::work_http::actionable_status::recipient_label).collect::<Vec<_>>().join(", "),
-                        "title": action.action,
-                        "state": "action",
-                        "claim_status": "unknown",
-                        "next_action": action.action,
-                        "needs_you": action.needs_you,
-                        "recipients": action.recipients,
-                        "limits": action.limits,
-                    })))
-                    .collect::<Vec<_>>()
-            } else {
-                Vec::new()
-            };
-            let live = if include_work {
-                let held: std::collections::BTreeSet<&str> = facts
-                    .sessions
+                })
+                .chain(facts.status.actions.iter().take(PANEL_WORK_LIMIT).map(|action| json!({
+                    "agent": action.recipients.iter().map(super::super::work_http::actionable_status::recipient_label).collect::<Vec<_>>().join(", "),
+                    "title": action.action,
+                    "state": "action",
+                    "claim_status": "unknown",
+                    "next_action": action.action,
+                    "needs_you": action.needs_you,
+                    "recipients": action.recipients,
+                    "limits": action.limits,
+                })))
+                .collect::<Vec<_>>()
+        } else {
+            Vec::new()
+        };
+        let live = if include_work {
+            let held: std::collections::BTreeSet<&str> = facts
+                .sessions
+                .iter()
+                .filter_map(|session| session.intent.as_deref())
+                .collect();
+            let mut live = facts
+                .sessions
+                .iter()
+                .take(PANEL_LIVE_LIMIT)
+                .map(|session| {
+                    // A session row names its owner by login, one person on this forge host.
+                    json!({
+                        "agent": super::super::viewer::shown_label(
+                            session.agent.clone(),
+                            session.owner == owner.login,
+                        ),
+                        "task": session.task,
+                        "source": "session",
+                    })
+                })
+                .collect::<Vec<_>>();
+            live.extend(
+                facts
+                    .intents
                     .iter()
-                    .filter_map(|session| session.intent.as_deref())
-                    .collect();
-                let mut live = facts
-                    .sessions
-                    .iter()
-                    .take(PANEL_LIVE_LIMIT)
-                    .map(|session| {
-                        // A session row names its owner by login, one person on this forge host.
+                    .filter(|intent| !held.contains(intent.id.as_str()))
+                    .take(PANEL_LIVE_LIMIT.saturating_sub(live.len()))
+                    .map(|intent| {
                         json!({
                             "agent": super::super::viewer::shown_label(
-                                session.agent.clone(),
-                                session.owner == owner.login,
+                                intent.agent.clone(),
+                                intent.owner.id == owner.id,
                             ),
-                            "task": session.task,
-                            "source": "session",
+                            "task": intent.task,
+                            "source": "intent",
                         })
-                    })
-                    .collect::<Vec<_>>();
-                live.extend(
-                    facts
-                        .intents
-                        .iter()
-                        .filter(|intent| !held.contains(intent.id.as_str()))
-                        .take(PANEL_LIVE_LIMIT.saturating_sub(live.len()))
-                        .map(|intent| {
-                            json!({
-                                "agent": super::super::viewer::shown_label(
-                                    intent.agent.clone(),
-                                    intent.owner.id == owner.id,
-                                ),
-                                "task": intent.task,
-                                "source": "intent",
-                            })
-                        }),
-                );
-                live
-            } else {
-                Vec::new()
-            };
-            let only_reads = read_only.contains(&repo.id);
-            let summary = summarize(
-                repo.full_name,
-                repo.repository_id,
-                owner.identity.provider.clone(),
-                &facts,
+                    }),
             );
-            let revision = if include_work && summary.needs_you > 0 {
-                revision_key
-                    .as_deref()
-                    .map(|key| attention_revision(&facts.status, key))
-            } else {
-                None
-            };
-            rows.push((
-                summary,
-                work,
-                live,
-                work_complete,
-                live_complete,
-                revision,
-                only_reads,
-            ));
-        }
-        Ok(rows)
+            live
+        } else {
+            Vec::new()
+        };
+        let only_reads = read_only.contains(&repo.id);
+        let summary = summarize(
+            repo.full_name,
+            repo.repository_id,
+            owner.identity.provider.clone(),
+            &facts,
+        );
+        let revision = if include_work && summary.needs_you > 0 {
+            attention_key.map(|key| attention_revision(&facts.status, key))
+        } else {
+            None
+        };
+        Ok((
+            summary,
+            work,
+            live,
+            work_complete,
+            live_complete,
+            revision,
+            only_reads,
+        ))
     })
     .await?;
+    let unchecked = unchecked + late;
+    let complete = complete && unchecked == 0;
     // What needs a person first, then stuck work, then the newest activity.
     rows.sort_by(|(a, ..), (b, ..)| {
         (b.needs_you > 0)
@@ -1293,6 +1332,45 @@ async fn repositories_for_owner(
     Ok(Json(json!({"repositories": rows, "unchecked": unchecked,
         "complete": complete, "checked_at": unix_now()})))
 }
+
+/// Builds one row per item on a store thread and returns the rows built by `deadline`, with how
+/// many items were not. A row still being read then is left behind and counted, so the reply
+/// never waits for it.
+async fn rows_by<T, R>(
+    state: &HubState,
+    deadline: tokio::time::Instant,
+    items: Vec<T>,
+    mut build: impl FnMut(T) -> Result<R> + Send + 'static,
+) -> ApiResult<(Vec<R>, usize)>
+where
+    T: Send + 'static,
+    R: Send + 'static,
+{
+    let total = items.len();
+    let sink = std::sync::Arc::new(std::sync::Mutex::new(Vec::with_capacity(total)));
+    let rows = sink.clone();
+    let stop = deadline.into_std();
+    let built = blocking(state, move || {
+        for item in items {
+            if std::time::Instant::now() >= stop {
+                break;
+            }
+            let row = build(item)?;
+            rows.lock().unwrap_or_else(|e| e.into_inner()).push(row);
+        }
+        Ok(())
+    });
+    if let Ok(done) = tokio::time::timeout_at(deadline, built).await {
+        done?;
+    }
+    let rows = std::mem::take(&mut *sink.lock().unwrap_or_else(|e| e.into_inner()));
+    let late = total - rows.len();
+    Ok((rows, late))
+}
+
+#[cfg(test)]
+#[path = "devices_budget_test.rs"]
+mod budget_tests;
 
 /// Work items the agent read lists per repository, and in all.
 const AGENT_WORK_PER_REPOSITORY: usize = 10;
@@ -1354,7 +1432,14 @@ pub(in crate::hub) async fn agent_repositories(
         unchecked,
         complete: all_candidates,
         ..
-    } = listed_filtered(state, &owner, &decision, effective_allowed).await?;
+    } = listed_filtered(
+        state,
+        &owner,
+        &decision,
+        effective_allowed,
+        tokio::time::Instant::now() + state.repository_list_budget,
+    )
+    .await?;
     readable.sort_by(|a, b| a.full_name.cmp(&b.full_name));
     let store = state.store.clone();
     let (rows, work_complete) = blocking(state, move || {
@@ -1452,6 +1537,7 @@ pub(in crate::hub) async fn readable(
     state: &HubState,
     owner: &User,
     candidates: Vec<ConnectedRepository>,
+    deadline: tokio::time::Instant,
 ) -> (Vec<ConnectedRepository>, usize) {
     // An embedder answers for every repository at once, and its answer is never cached.
     match access::decide(state, owner).await {
@@ -1465,7 +1551,6 @@ pub(in crate::hub) async fn readable(
         }
         Err(_) => return (Vec::new(), candidates.len()),
     }
-    let deadline = tokio::time::Instant::now() + LIST_DEADLINE;
     let mut pending = candidates.into_iter();
     let mut checks = tokio::task::JoinSet::new();
     let (mut allowed, mut unchecked) = (Vec::new(), 0);

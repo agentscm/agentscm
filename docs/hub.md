@@ -344,16 +344,19 @@ the Hub. The self-hosted Hub serves one [read-only local page](local-page.md) at
 - `GET /v1/hub/session/repositories` (cookie only; experimental) lists the connected repositories
   on the person's forge host that they can read now.
   Each of the first 200 passes the same allow-list and role check as `POST /v1/hub/session/read-token`,
-  through that repository's connection credential, at most 8 at a time and for at most 10
-  seconds; no token is stored. A Hub admin gets the same check, not every repository. The reply is
+  through that repository's connection credential, at most 8 at a time; no token is stored. The
+  whole list has one budget of 12 seconds, under the web pages' 15 second timeout. It starts when
+  the request arrives and includes the sign-in check. A list whose sign-in check or access decision
+  cannot be made in time answers 503 `unavailable`, retryable. A Hub admin gets the same check, not every repository. The reply is
   `{"repositories": [...], "unchecked", "complete", "checked_at"}`, worst first. Each row has
   `repository`, `repository_id`, `provider`, `unfinished` (`total`, `moving`, `stuck`),
   `needs_you`, `agents`, `last_activity_at` (or `null`) and `complete` (false when a list was cut
   short, so counts are lower bounds): counts only, never titles, paths or people. `needs_you`
   is the shared status count of what asks this person (see [shared actionable status](standup.md#shared-actionable-status)): their own agent waiting for them, Work its agent reported blocked, a handover with an unresolved blocker, a failed required check, a stopped workflow gate and an agent setup problem. What agents settle between themselves is not counted: quiet or paused work, a routine handover, a merged task still to close, declared-scope overlaps, a file two agents hold, a pull request over a held file and a request from one agent to another. A refused role or a
   repository no longer connected is left out and not recorded as a refused sign-in; one the forge
-  could not answer for in time is counted in `unchecked`, never named. `complete` is false past
-  200 connected repositories. A `hub login` session gets 403 `forbidden`. The Hub keeps each
+  could not answer for in time is counted in `unchecked`, never named. So is a repository whose
+  counts were not read when the budget ran out, including one still being read then. `complete`
+  is false past 200 connected repositories or whenever `unchecked` is above 0. A `hub login` session gets 403 `forbidden`. The Hub keeps each
   person's forge answer (readable or not) for a repository for 90 seconds and reuses it for every
   repository list (this one, the device list, the agent list and value metrics) and for reads
   of dismissals and agent messages, so a granted or lost access shows there within 90

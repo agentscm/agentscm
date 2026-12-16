@@ -237,6 +237,8 @@ struct Env {
     apps: Option<String>,
     /// An embedder's access rules for the next `serve`.
     access: Option<Arc<dyn Access>>,
+    /// A shorter repository list budget for the next `serve`.
+    list_budget: Option<std::time::Duration>,
     http: reqwest::Client,
     dir: TempDir,
 }
@@ -258,6 +260,7 @@ impl Env {
             workspace: None,
             apps: None,
             access: None,
+            list_budget: None,
             http: reqwest::Client::builder().no_proxy().build().unwrap(),
             dir,
         };
@@ -326,6 +329,10 @@ impl Env {
         };
         let state = match &self.access {
             Some(access) => state.with_access(access.clone()),
+            None => state,
+        };
+        let state = match self.list_budget {
+            Some(budget) => state.with_repository_list_budget(budget),
             None => state,
         };
         sync::start(&state).await.unwrap();
@@ -4168,6 +4175,7 @@ async fn a_web_sign_in_lists_the_repositories_it_can_read_now_with_counts_only()
     assert_eq!(status, 200, "{body}");
     assert_eq!(body["repositories"], json!([]));
     assert_eq!(body["unchecked"], 3);
+    assert_eq!(body["complete"], false, "{body}");
     env.fake.lock().unwrap().hub_reads_roles = true;
 
     // Those failures were not kept: the next list asks the forge again.
@@ -6931,4 +6939,52 @@ async fn web_session_can_create_agent_token_with_csrf() {
     assert_eq!(who["token"]["name"], "cloud-sandbox");
     assert_eq!(who["token"]["repository"], REPO);
     assert_eq!(who["token"]["read_only"], false);
+}
+
+/// An embedder's rules that, once armed, answer `delay` late, the way a slow access service would.
+struct SlowGrants {
+    inner: Grants,
+    delay: Mutex<std::time::Duration>,
+}
+
+impl Access for SlowGrants {
+    fn grants(&self, person: &store::User) -> agentscm::hub::Result<Option<Vec<Grant>>> {
+        let delay = *self.delay.lock().unwrap();
+        std::thread::sleep(delay);
+        self.inner.grants(person)
+    }
+}
+
+#[tokio::test]
+async fn a_repository_list_whose_access_decision_outlasts_its_budget_answers_unavailable() {
+    let mut env = Env::start("github").await;
+    let slow = Arc::new(SlowGrants {
+        inner: Grants {
+            store: env.store.clone(),
+            people: Mutex::new(HashMap::from([(ALICE, vec![(REPO, Level::Contribute)])])),
+        },
+        delay: Mutex::new(std::time::Duration::ZERO),
+    });
+    env.access = Some(slow.clone());
+    env.list_budget = Some(std::time::Duration::from_millis(300));
+    env.hub = env.serve("").await;
+    let cookie = web_sign_in(&env, ALICE).await;
+    let path = "/v1/hub/session/repositories";
+    let (status, body) = with_cookie(&env.hub, Method::GET, path, &cookie, None).await;
+    assert_eq!(status, 200, "{body}");
+
+    // The access service now takes far longer than the budget, and keeps taking it through
+    // the assertions below, starting with the request's own session check.
+    let delay = std::time::Duration::from_secs(4);
+    *slow.delay.lock().unwrap() = delay;
+    let started = std::time::Instant::now();
+    let (status, body) = with_cookie(&env.hub, Method::GET, path, &cookie, None).await;
+    let waited = started.elapsed();
+    assert_eq!(status, 503, "{body}");
+    assert_eq!(body["error"], "unavailable", "{body}");
+    assert_eq!(body["retryable"], true, "{body}");
+    assert!(
+        waited < delay,
+        "answered after {waited:?}, not at the budget"
+    );
 }

@@ -385,6 +385,8 @@ pub struct HubState {
     workspace_execution: Option<Arc<workspace_execution::ExecutionService>>,
     #[cfg(unix)]
     publication_processing_timeout: std::time::Duration,
+    /// How long one repository list may take in all.
+    repository_list_budget: std::time::Duration,
 }
 
 impl HubState {
@@ -418,6 +420,7 @@ impl HubState {
             workspace_execution: None,
             #[cfg(unix)]
             publication_processing_timeout: workspace_publication::PROCESSING_TIMEOUT,
+            repository_list_budget: login::devices::LIST_BUDGET,
         }
     }
 
@@ -608,6 +611,12 @@ impl HubState {
     #[cfg(unix)]
     pub fn with_publication_processing_timeout(mut self, limit: std::time::Duration) -> Self {
         self.publication_processing_timeout = limit;
+        self
+    }
+
+    /// Replaces the 12-second budget of one repository list.
+    pub fn with_repository_list_budget(mut self, budget: std::time::Duration) -> Self {
+        self.repository_list_budget = budget;
         self
     }
 }
