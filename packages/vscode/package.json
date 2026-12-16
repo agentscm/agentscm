@@ -1,0 +1,39 @@
+{
+  "name": "agentscm",
+  "displayName": "AgentSCM",
+  "description": "Coordinate coding agents across your workspace with AgentSCM.",
+  "version": "0.1.0",
+  "publisher": "agentscm",
+  "license": "FSL-1.1-ALv2",
+  "repository": {"type": "git", "url": "https://github.com/agentscm/agentscm.git"},
+  "homepage": "https://github.com/agentscm/agentscm",
+  "engines": {"vscode": "^1.95.0"},
+  "categories": ["Other"],
+  "activationEvents": ["onStartupFinished"],
+  "main": "./out/extension.js",
+  "contributes": {
+    "commands": [
+      {"command": "agentscm.connect", "title": "AgentSCM: Connect Workspace"},
+      {"command": "agentscm.signIn", "title": "AgentSCM: Sign In to Hub"},
+      {"command": "agentscm.showStatus", "title": "AgentSCM: Show Connection Status"}
+    ],
+    "configuration": {
+      "title": "AgentSCM",
+      "properties": {
+        "agentscm.hubUrl": {"type": "string", "default": "", "scope": "machine", "description": "Default AgentSCM Hub URL (for example https://hub.example.com)."},
+        "agentscm.binaryPath": {"type": "string", "default": "", "scope": "machine", "description": "Optional path to the agentscm CLI binary."},
+        "agentscm.autoBootstrap": {"type": "boolean", "default": true, "scope": "machine", "description": "Automatically download the verified agentscm release binary when missing locally."}
+      }
+    }
+  },
+  "scripts": {
+    "compile": "tsc -p .",
+    "check": "tsc --noEmit",
+    "test": "npm run compile && node --test test/*.test.js"
+  },
+  "devDependencies": {
+    "@types/node": "^22.0.0",
+    "@types/vscode": "^1.95.0",
+    "typescript": "^5.9.3"
+  }
+}
