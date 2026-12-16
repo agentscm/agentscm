@@ -9,6 +9,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use super::advice::agent_name;
+use super::error_envelope::ErrorCode;
 use super::intent::display;
 use super::store::Store;
 use super::viewer::Shown;
@@ -16,13 +17,13 @@ use super::work::{
     ClaimStatus, WorkItem, WorkParticipant, WorkPathOverlap, WorkRole, WorkState, validate_id,
 };
 use super::work_lifecycle::{
-    ActorVia, MAX_OTHER_OWNER_PARTICIPANTS, MergeStatus, OperationalRow, OutcomeValue,
-    ReservationStatus, WorkActorKind, WorkOperationalV1, WorkTransitionKind, decide_transition,
-    operational_page,
+    ActorVia, LifecycleShape, MAX_OTHER_OWNER_PARTICIPANTS, MergeStatus, OperationalRow,
+    OutcomeValue, Refusal, ReservationStatus, WorkActorKind, WorkOperationalV1, WorkTransitionKind,
+    decide_transition, operational_page, remedies_for,
 };
 use super::work_transition::{
-    MAX_PARTICIPANTS, ParticipantRef, WorkLifecycleReader, WorkTransitionActor,
-    WorkTransitionRequest, WorkTransitionResult,
+    MAX_PARTICIPANTS, OperationalSelect, ParticipantRef, TransitionRefusal, WorkLifecycleReader,
+    WorkTransitionActor, WorkTransitionRequest, WorkTransitionResult,
 };
 use super::{HubError, Result};
 use crate::third_party::ThirdPartyText;
@@ -565,6 +566,9 @@ pub struct BatchItemV1 {
     pub message: Option<String>,
     /// How to retry this item, or why not to.
     pub retry: String,
+    /// The Work after a refusal; absent when the caller cannot read it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub current: Option<Box<RefusedWorkV1>>,
     pub result: Option<WorkTransitionResult>,
 }
 
@@ -831,7 +835,6 @@ fn decide(
         } else {
             ActorVia::Agent
         };
-        use super::work_lifecycle::{LifecycleShape, Refusal};
         let lifecycle = LifecycleShape::from_state_and_held(item.state, subject.held());
         return match decide_transition(kind, actor, via, lifecycle) {
             Err(Refusal::NotAuthorized) => refusal(
@@ -1536,70 +1539,192 @@ fn effects(
     effects
 }
 
-/// A stable code and retry advice for one refused or failed batch item.
-fn classify_failure(error: &HubError) -> (BatchOutcome, &'static str, String, &'static str) {
-    const REREAD: &str = "Read the Work again (agentscm_work_status with its work_id), then retry with its current generation and updated_seq and a new operation_id if the change still applies.";
-    match error {
+/// The Work as it stands after a refusal, read through the refused caller's own access.
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct RefusedWorkV1 {
+    pub generation: i64,
+    pub updated_seq: i64,
+    pub state: WorkState,
+    pub reservation: ReservationStatus,
+    pub allowed_transitions: Vec<WorkTransitionKind>,
+    pub may_act: MayActV1,
+}
+
+/// Who may request the refused transition. Never a token or a session.
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct MayActV1 {
+    /// Of `lead`, `owner` and `admin`.
+    pub roles: Vec<WorkActorKind>,
+    pub owner: String,
+    pub lead_agent: String,
+}
+
+/// One refused or failed transition: a stable code, what happened and what to change.
+pub(super) struct Refused {
+    pub outcome: BatchOutcome,
+    pub code: &'static str,
+    pub message: String,
+    pub retry: String,
+    pub current: Option<Box<RefusedWorkV1>>,
+}
+
+/// None when the caller reads no such Work; an error when the read itself fails.
+fn current_work(
+    store: &dyn Store,
+    actor: &WorkTransitionActor<'_>,
+    work_id: &str,
+    kind: WorkTransitionKind,
+    now: i64,
+) -> Result<Option<Box<RefusedWorkV1>>> {
+    let reader = match *actor {
+        WorkTransitionActor::Agent { token } => WorkLifecycleReader::Token(token),
+        WorkTransitionActor::Person {
+            user,
+            repository,
+            repository_id,
+            ..
+        }
+        | WorkTransitionActor::Policy {
+            owner: user,
+            repository,
+            repository_id,
+        } => WorkLifecycleReader::Person {
+            owner: user,
+            repository,
+            repository_id,
+        },
+    };
+    let Some(item) = store.work_get_scoped(&reader, work_id, now)? else {
+        return Ok(None);
+    };
+    let view = store.work_operational(&reader, &OperationalSelect::One(work_id), now)?;
+    Ok(view.work.into_iter().next().map(|work| {
+        let held = work.reservation.status != ReservationStatus::None;
+        let lifecycle = LifecycleShape::from_state_and_held(work.state, held);
+        // The owner acts in person or through an agent, whichever way this caller came.
+        let roles = [
+            (WorkActorKind::Lead, &[ActorVia::Agent][..]),
+            (WorkActorKind::Owner, &[ActorVia::Agent, ActorVia::Person]),
+            (WorkActorKind::Admin, &[ActorVia::Person]),
+        ]
+        .into_iter()
+        .filter(|&(role, vias)| {
+            vias.iter().any(|&via| {
+                !matches!(
+                    decide_transition(kind, role, via, lifecycle),
+                    Err(Refusal::NotAuthorized)
+                )
+            })
+        })
+        .map(|(role, _)| role)
+        .collect();
+        Box::new(RefusedWorkV1 {
+            generation: work.generation,
+            updated_seq: work.updated_seq,
+            state: work.state,
+            reservation: work.reservation.status,
+            allowed_transitions: remedies_for(lifecycle),
+            may_act: MayActV1 {
+                roles,
+                owner: item.owner_login,
+                lead_agent: agent_name(&item.lead_agent),
+            },
+        })
+    }))
+}
+
+/// Says why a transition failed, by the error's typed cause.
+pub(super) fn refused(
+    store: &dyn Store,
+    actor: &WorkTransitionActor<'_>,
+    work_id: &str,
+    kind: WorkTransitionKind,
+    error: &HubError,
+    now: i64,
+) -> Refused {
+    if matches!(error, HubError::Busy | HubError::Unavailable(_)) {
+        return Refused {
+            outcome: BatchOutcome::Unavailable,
+            code: "unavailable",
+            message: "The Hub could not finish this item.".to_owned(),
+            retry: "Retry this item with the same operation_id: if it applied, the retry returns its receipt and changes nothing.".to_owned(),
+            current: None,
+        };
+    }
+    let read = current_work(store, actor, work_id, kind, now);
+    let missing = matches!(read, Ok(None));
+    let current = read.ok().flatten();
+    const FENCES: &str = "Set generation and expected_updated_seq to current.generation and current.updated_seq, use a new operation_id, and resend if the change still applies.";
+    let (code, message, retry) = match error {
         HubError::Unauthorized => (
-            BatchOutcome::Refused,
             "unauthorized",
             "This caller may not change this Work.".to_owned(),
-            "Do not retry: ask its lead or owner, or a Hub administrator for a release.",
+            "Do not retry from here: ask an agent of the owner or the lead (current.may_act), or a Hub administrator for a release. A read-only token changes nothing.",
         ),
-        HubError::Busy | HubError::Unavailable(_) => (
-            BatchOutcome::Unavailable,
-            "unavailable",
-            "The Hub could not finish this item.".to_owned(),
-            "Retry this item with the same operation_id: if it applied, the retry returns its receipt and changes nothing.",
+        HubError::Transition(cause, detail) => match cause {
+            TransitionRefusal::NotAuthorized => (
+                "not_authorized",
+                "This caller may not request this transition.".to_owned(),
+                "Do not retry from here: only the roles in current.may_act can request it.",
+            ),
+            TransitionRefusal::WrongState => (
+                "wrong_state",
+                "The Work's state does not allow this transition.".to_owned(),
+                "Choose a transition from current.allowed_transitions and use a new operation_id.",
+            ),
+            TransitionRefusal::NoReservation => (
+                "no_reservation",
+                "The Work holds no active scope.".to_owned(),
+                "There is nothing to release; choose a transition from current.allowed_transitions and use a new operation_id.",
+            ),
+            TransitionRefusal::GenerationChanged => ("generation_changed", detail.clone(), FENCES),
+            TransitionRefusal::WorkChanged => ("work_changed", detail.clone(), FENCES),
+            TransitionRefusal::OperationReused => (
+                "operation_reused",
+                "This operation_id was already used for a different request.".to_owned(),
+                "Use a new operation_id for a different request; the earlier one stays as it was.",
+            ),
+        },
+        HubError::Rejected(rejection) if rejection.code() == ErrorCode::SessionRequired => (
+            "session_required",
+            "An agent changes Work only from a named session.".to_owned(),
+            "Set session to your current agent session ID (the AgentSCM SessionStart context shows it) and resend. The lead session, or a session of the Work owner's agent, may act.",
         ),
-        HubError::Invalid(message) => {
-            let code = if message.contains("generation is fenced") {
-                "generation_changed"
-            } else if message.contains("updated_seq") {
-                "work_changed"
-            } else if message.contains("operation_id was already used") {
-                "operation_reused"
-            } else if message.contains("may not request") {
-                "not_authorized"
-            } else if message.contains("does not allow") {
-                "wrong_state"
-            } else if message.contains("holds no reservation") {
-                "no_reservation"
-            } else if message.contains("unknown work item") {
-                "not_found"
-            } else {
-                "invalid"
-            };
-            let retry = match code {
-                "generation_changed" | "work_changed" => REREAD,
-                "operation_reused" => {
-                    "Use a new operation_id for a different request; the earlier one stays as it was."
-                }
-                _ => "Do not retry unchanged: the request itself was refused.",
-            };
-            let message = match code {
-                "generation_changed" => {
-                    "Another change advanced the Work's generation first; nothing changed."
-                        .to_owned()
-                }
-                "work_changed" => "The Work changed after it was read; nothing changed.".to_owned(),
-                "operation_reused" => {
-                    "This operation_id was already used for a different request.".to_owned()
-                }
-                "not_authorized" => "This caller may not request this transition.".to_owned(),
-                "wrong_state" => "The Work's state does not allow this transition.".to_owned(),
-                "no_reservation" => "The Work holds no active scope.".to_owned(),
-                "not_found" => "No such Work in this repository.".to_owned(),
-                _ => "The request was refused.".to_owned(),
-            };
-            (BatchOutcome::Refused, code, message, retry)
+        // The session lifecycle check is the only source of this code on an agent transition.
+        HubError::Rejected(rejection)
+            if rejection.code() == ErrorCode::InvalidOrChanged
+                && matches!(actor, WorkTransitionActor::Agent { .. }) =>
+        {
+            (
+                "invalid_session",
+                "The named session has ended or was replaced.".to_owned(),
+                "Set session to the ID of your current live session and resend. If it is this one, call agentscm_start again first.",
+            )
         }
-        _ => (
-            BatchOutcome::Refused,
+        _ if missing => (
+            "not_found",
+            "No such Work in this repository.".to_owned(),
+            "Check work_id and the repository this token is connected to.",
+        ),
+        HubError::Invalid(detail) => (
+            "invalid",
+            super::error_envelope::server_message(detail),
+            "Correct what the message names, then resend.",
+        ),
+        other => (
             "refused",
-            "The Hub refused this transition.".to_owned(),
+            super::error_envelope::from_hub_error(other).message,
             "Do not retry unchanged.",
         ),
+    };
+    Refused {
+        outcome: BatchOutcome::Refused,
+        code,
+        message,
+        retry: retry.to_owned(),
+        current,
     }
 }
 
@@ -1659,18 +1784,20 @@ pub fn apply_batch_with_transport(
                     code: None,
                     message: None,
                     retry: retry.to_owned(),
+                    current: None,
                     result: Some(result),
                 }
             }
             Err(error) => {
-                let (outcome, code, message, retry) = classify_failure(&error);
+                let why = refused(store, actor, &entry.work_id, entry.transition, &error, now);
                 BatchItemV1 {
                     work_id: entry.work_id.clone(),
                     operation_id: entry.operation_id.clone(),
-                    outcome,
-                    code: Some(code.to_owned()),
-                    message: Some(message),
-                    retry: retry.to_owned(),
+                    outcome: why.outcome,
+                    code: Some(why.code.to_owned()),
+                    message: Some(why.message),
+                    retry: why.retry,
+                    current: why.current,
                     result: None,
                 }
             }
@@ -2369,24 +2496,6 @@ mod tests {
         let apply = apply_call(RemedyKind::Handover, &subject, &caller, Some(&keep), None);
         assert_eq!(apply.arguments["scope"], json!(["src/a.rs"]));
         assert_eq!(apply.arguments["expected_updated_seq"], 9);
-    }
-
-    #[test]
-    fn batch_failures_say_what_happened_and_how_to_retry() {
-        let (outcome, code, _, retry) = classify_failure(&HubError::Invalid(
-            "transition generation is fenced; current generation is 5".to_owned(),
-        ));
-        assert_eq!(
-            (outcome, code),
-            (BatchOutcome::Refused, "generation_changed")
-        );
-        assert!(retry.contains("current generation"));
-        let (outcome, code, _, retry) = classify_failure(&HubError::Busy);
-        assert_eq!((outcome, code), (BatchOutcome::Unavailable, "unavailable"));
-        assert!(retry.contains("same operation_id"));
-        let (_, code, message, _) = classify_failure(&HubError::Unauthorized);
-        assert_eq!(code, "unauthorized");
-        assert!(!message.is_empty());
     }
 
     #[test]

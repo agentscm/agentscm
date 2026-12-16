@@ -105,6 +105,7 @@ pub fn from_hub_error(error: &HubError) -> ErrorEnvelope {
             _ => ErrorCode::InvalidRequest,
         },
         HubError::Rejected(rejection) => rejection.code,
+        HubError::Transition(..) => ErrorCode::InvalidRequest,
         HubError::Input(_) => ErrorCode::InvalidRequest,
         HubError::Unauthorized => ErrorCode::Unauthorized,
         HubError::Busy => ErrorCode::Busy,

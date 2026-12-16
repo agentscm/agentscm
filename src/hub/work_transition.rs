@@ -305,6 +305,17 @@ pub(super) struct Acting {
     pub agent: Option<(String, String, String)>,
 }
 
+/// Why a transition was refused, set where the refusal is decided.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TransitionRefusal {
+    NotAuthorized,
+    WrongState,
+    NoReservation,
+    GenerationChanged,
+    WorkChanged,
+    OperationReused,
+}
+
 /// Derives the actor kind from the current item, or None when the caller has no standing.
 /// A lead is checked first, so a lead that is also the owner acts as the lead.
 pub(super) fn classify(
@@ -318,7 +329,7 @@ pub(super) fn classify(
             if who.read_only {
                 return Err(HubError::Unauthorized);
             }
-            let session = session.ok_or_else(|| invalid("session is required for an agent"))?;
+            let session = session.ok_or_else(HubError::session_required)?;
             let kind = if item.lead_token == who.token && item.lead_session == session {
                 WorkActorKind::Lead
             } else if who.owner.id == item.owner {
@@ -385,24 +396,40 @@ pub(super) fn check(
     debug_assert_eq!(item.state, lifecycle.work_state());
     decide_transition(request.transition, acting.kind, acting.via, lifecycle).map_err(
         |refusal| {
-            invalid(match refusal {
-                Refusal::NotAuthorized => "this actor may not request this transition",
-                Refusal::WrongState => "the Work state does not allow this transition",
-                Refusal::NoReservation => "the Work holds no reservation",
-            })
+            let (cause, message) = match refusal {
+                Refusal::NotAuthorized => (
+                    TransitionRefusal::NotAuthorized,
+                    "this actor may not request this transition",
+                ),
+                Refusal::WrongState => (
+                    TransitionRefusal::WrongState,
+                    "the Work state does not allow this transition",
+                ),
+                Refusal::NoReservation => (
+                    TransitionRefusal::NoReservation,
+                    "the Work holds no reservation",
+                ),
+            };
+            HubError::Transition(cause, message.to_owned())
         },
     )?;
     if item.generation != request.generation {
-        return Err(HubError::Invalid(format!(
-            "transition generation is fenced; current generation is {}",
-            item.generation
-        )));
+        return Err(HubError::Transition(
+            TransitionRefusal::GenerationChanged,
+            format!(
+                "transition generation is fenced; current generation is {}",
+                item.generation
+            ),
+        ));
     }
     if item.updated_seq != request.expected_updated_seq && !only_joins_since {
-        return Err(HubError::Invalid(format!(
-            "transition receipt expired or work changed; current updated_seq is {}",
-            item.updated_seq
-        )));
+        return Err(HubError::Transition(
+            TransitionRefusal::WorkChanged,
+            format!(
+                "transition receipt expired or work changed; current updated_seq is {}",
+                item.updated_seq
+            ),
+        ));
     }
     Ok(())
 }

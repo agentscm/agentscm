@@ -629,8 +629,28 @@ pub fn read(
         setup,
         principal,
         &WorkLifecycleReader::Token(&principal.token_id),
+        None,
         now,
     )
+}
+
+pub(crate) const NO_SUCH_WORK: &str =
+    "No Work with that work_id in this repository that this token may read.";
+
+/// [`read`] for the one Work named, listed by default or not. None when the token reads no such
+/// Work.
+pub(crate) fn read_work(
+    store: &dyn Store,
+    setup: &Observations,
+    principal: &Principal,
+    work_id: &str,
+    now: i64,
+) -> Result<Option<ActionableStatus>> {
+    let reader = WorkLifecycleReader::Token(&principal.token_id);
+    if store.work_get_scoped(&reader, work_id, now)?.is_none() {
+        return Ok(None);
+    }
+    read_scoped(store, setup, principal, &reader, Some(work_id), now).map(Some)
 }
 
 /// Internal role-checked person read. Never infer person authority from an empty token.
@@ -663,6 +683,7 @@ pub(crate) fn read_person(
             repository,
             repository_id,
         },
+        None,
         now,
     )
 }
@@ -672,6 +693,7 @@ fn read_scoped(
     setup: &Observations,
     principal: &Principal,
     reader: &WorkLifecycleReader<'_>,
+    only: Option<&str>,
     now: i64,
 ) -> Result<ActionableStatus> {
     let query = WorkOverviewQuery {
@@ -736,6 +758,17 @@ fn read_scoped(
             selected.insert(item.id.clone(), Some(item.clone()));
         } else {
             limits.insert("work_truncated".to_owned());
+        }
+    }
+    if let Some(id) = only {
+        selected = BTreeMap::from([(id.to_owned(), None)]);
+        // What the default list omitted says nothing about the one Work asked for.
+        for limit in [
+            "work_truncated",
+            "overlaps_truncated",
+            "reservation_holders_truncated",
+        ] {
+            limits.remove(limit);
         }
     }
     let ids = selected.keys().cloned().collect::<Vec<_>>();
@@ -858,7 +891,11 @@ fn read_scoped(
         }
         work.push(row);
     }
-    for request in &requests.requests {
+    for request in requests
+        .requests
+        .iter()
+        .filter(|r| only.is_none_or(|id| r.targets.iter().any(|t| t.work_id == id)))
+    {
         if !request.responses_complete {
             limits.insert("request_responses_truncated".into());
         }
@@ -976,6 +1013,9 @@ fn read_scoped(
     actions.extend(waiting);
     if !waiting_complete {
         limits.insert("session_waiting_unavailable".into());
+    }
+    if let Some(id) = only {
+        actions.retain(|a| a.work_ids.iter().any(|w| w == id));
     }
     work.sort_by(|a, b| a.work_id.cmp(&b.work_id));
     actions.sort_by(|a, b| a.id.cmp(&b.id));

@@ -1134,7 +1134,7 @@ fn tool_list(read_only: bool, tool_set: ToolSet) -> Value {
              "run_id": {"type": "string", "minLength": 1, "maxLength": 64,
                  "description": "Retained native workflow run ID."}}), &["run_id"])}
     );
-    let status = json!({"name":"agentscm_work_status", "annotations":{"readOnlyHint":true}, "description":"Read shared deterministic status: current states, named recipients, personal actions, held reservations and evidence coverage. Missing prose never prevents this answer; read time is not provider freshness.", "inputSchema":schema(json!({}), &[])});
+    let status = json!({"name":"agentscm_work_status", "annotations":{"readOnlyHint":true}, "description":"Read shared deterministic status: current states, named recipients, personal actions, held reservations and evidence coverage. Missing prose never prevents this answer; read time is not provider freshness.", "inputSchema":schema(json!({"work_id":{"type":"string","description":"Show only this Work, including one the default list hides."}}), &[])});
     let briefing = json!(
         {"name": "agentscm_work_briefing",
          "description": "Reads a bounded snapshot of unfinished shared work and changes since this token's acknowledged cursor. Writer tokens get a durable delivery to page and acknowledge with agentscm_work_ack; read-only tokens get a pure read.",
@@ -2894,6 +2894,12 @@ struct EmptyArgs {}
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
+struct StatusArgs {
+    work_id: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 struct MemoryWriteArgs {
     body: String,
 }
@@ -3512,9 +3518,10 @@ async fn call_inner(
         );
     }
     if name == "agentscm_work_status" {
-        if let Err(error) = try_args::<EmptyArgs>(arguments) {
-            return Ok(invalid_args(name, &error));
-        }
+        let args = match try_args::<StatusArgs>(arguments) {
+            Ok(value) => value,
+            Err(error) => return Ok(invalid_args(name, &error)),
+        };
         let status_session = headers
             .get(super::cooperation::SESSION_HEADER)
             .and_then(|v| v.to_str().ok())
@@ -3525,7 +3532,12 @@ async fn call_inner(
         let scope = principal.clone();
         return Ok(
             match blocking(state, move || {
-                super::work_http::actionable_status::read(&*store, &setup, &scope, unix_now())
+                use super::work_http::actionable_status::{NO_SUCH_WORK, read, read_work};
+                match &args.work_id {
+                    Some(id) => read_work(&*store, &setup, &scope, id, unix_now())?
+                        .ok_or_else(|| HubError::Invalid(NO_SUCH_WORK.to_owned())),
+                    None => read(&*store, &setup, &scope, unix_now()),
+                }
             })
             .await
             {
@@ -4840,12 +4852,26 @@ async fn work_transition(
     let token = principal.token_id.clone();
     match blocking(state, move || {
         let now = unix_now();
-        let mut result = store.work_transition_with_transport(
-            &WorkTransitionActor::Agent { token: &token },
+        let actor = WorkTransitionActor::Agent { token: &token };
+        let mut result = match store.work_transition_with_transport(
+            &actor,
             &request,
             incarnation.as_deref(),
             now,
-        )?;
+        ) {
+            Ok(result) => result,
+            Err(error) => {
+                let why = super::work_recovery::refused(
+                    &*store,
+                    &actor,
+                    &request.work_id,
+                    request.transition,
+                    &error,
+                    now,
+                );
+                return Ok(Err((error, why)));
+            }
+        };
         if let Some(conflict) = &mut result.conflict {
             conflict.operational = super::work_http::operational_for_overlaps(
                 &*store,
@@ -4857,11 +4883,12 @@ async fn work_transition(
         result.holder_intents = Some(super::work_intent::for_transition(
             &*store, &token, &result, now,
         ));
-        Ok(result)
+        Ok(Ok(result))
     })
     .await
     {
-        Ok(result) => {
+        Ok(Err((error, why))) => refused_transition(error, why),
+        Ok(Ok(result)) => {
             let result = shown(result, &principal.owner.id);
             let mut value = structured(&result);
             append_overlap_notice(&mut value, "reopen", &result.overlaps);
@@ -4869,6 +4896,28 @@ async fn work_transition(
         }
         Err(error) => work_failure(&error),
     }
+}
+
+/// The batch's code, message and retry advice on the single tool's error.
+fn refused_transition(error: HubError, why: super::work_recovery::Refused) -> Value {
+    let error = match error {
+        HubError::Invalid(message) | HubError::Transition(_, message) => {
+            HubError::invalid_or_changed(message)
+        }
+        other => other,
+    };
+    let mut envelope = error_envelope::from_hub_error(&error);
+    envelope.message = format!("{} {}", why.message, why.retry);
+    envelope.details.insert("retry".into(), json!(why.retry));
+    if let Some(current) = why.current {
+        envelope.details.insert("current".into(), json!(current));
+    }
+    let mut value = envelope.mcp();
+    // `kind` mirrors `code` on every Hub error.
+    for field in ["kind", "code"] {
+        value["structuredContent"]["error"][field] = json!(why.code);
+    }
+    value
 }
 
 async fn work_ack(state: &HubState, principal: &Principal, ack: BriefingAck) -> Value {
@@ -5035,7 +5084,7 @@ fn change_record_result(response: ChangeRecordResponseV1) -> Value {
 }
 
 fn work_failure(error: &HubError) -> Value {
-    let mut result = if let HubError::Invalid(message) = error {
+    let mut result = if let HubError::Invalid(message) | HubError::Transition(_, message) = error {
         hub_failure(&HubError::invalid_or_changed(message.clone()))
     } else {
         hub_failure(error)

@@ -2244,6 +2244,30 @@ async fn work_transition_releases_replays_and_fences_the_old_session() {
         .tool_result(&bob, "agentscm_work_transition", release.clone())
         .await;
     assert_eq!(refused["isError"], true, "{refused}");
+    // The single tool refuses with the batch's code, message, retry advice and current values.
+    let mut stale = release.clone();
+    stale["operation_id"] = json!("rel-stale");
+    stale["expected_updated_seq"] = json!(item["updated_seq"].as_i64().unwrap() + 1000);
+    let refused = hub
+        .tool_result(&alice, "agentscm_work_transition", stale)
+        .await;
+    assert_eq!(refused["isError"], true, "{refused}");
+    let error = &refused["structuredContent"]["error"];
+    assert_eq!(error["code"], "work_changed", "{refused}");
+    assert_eq!(error["kind"], "work_changed", "{refused}");
+    let message = error["message"].as_str().unwrap();
+    assert!(message.contains("current updated_seq is"), "{refused}");
+    assert!(
+        error["retry"]
+            .as_str()
+            .unwrap()
+            .contains("current.updated_seq"),
+        "{refused}"
+    );
+    assert_eq!(
+        error["current"]["updated_seq"], item["updated_seq"],
+        "{refused}"
+    );
     let tools = hub
         .rpc_at(
             "/mcp?tools=all",
@@ -2319,6 +2343,26 @@ async fn work_transition_releases_replays_and_fences_the_old_session() {
             json!({"task": "rival", "session": "session-b", "paths": ["src/billing.rs"]}),
         )
         .await;
+    // Status by work_id returns that Work's row alone, and refuses an ID that reads nothing.
+    let one = hub
+        .tool_result(&alice, "agentscm_work_status", json!({"work_id": work_id}))
+        .await;
+    let rows = one["structuredContent"]["work"].as_array().unwrap();
+    assert_eq!(rows.len(), 1, "{one}");
+    assert_eq!(rows[0]["work_id"], work_id.as_str(), "{one}");
+    assert_eq!(rows[0]["generation"], result["item"]["generation"], "{one}");
+    let unknown = hub
+        .tool_result(
+            &alice,
+            "agentscm_work_status",
+            json!({"work_id": "wrk_00000000000000000000000000000000"}),
+        )
+        .await;
+    assert_eq!(unknown["isError"], true, "{unknown}");
+    assert!(
+        unknown.to_string().contains("this token may read"),
+        "{unknown}"
+    );
     assert_eq!(
         taken["structuredContent"]["work"]["created"], true,
         "{taken}"

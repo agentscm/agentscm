@@ -1046,7 +1046,7 @@ impl From<HubError> for Refusal {
         match error {
             HubError::Unauthorized => Self::Ended,
             HubError::Busy => Self::Busy,
-            HubError::Invalid(_) => Self::Rejected,
+            HubError::Invalid(_) | HubError::Transition(..) => Self::Rejected,
             _ => Self::Unavailable,
         }
     }

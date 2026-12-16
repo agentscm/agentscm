@@ -1724,7 +1724,7 @@ fn batch_keeps_the_native_fence(db: &Db) {
         apply_batch_with_transport(&*store, &actor, &batch, Some(&first.incarnation), now + 6)
             .unwrap();
     assert_eq!(result.items[0].outcome, BatchOutcome::Refused);
-    assert_eq!(result.items[0].code.as_deref(), Some("refused"));
+    assert_eq!(result.items[0].code.as_deref(), Some("invalid_session"));
     assert_eq!(work(&*store, &alice, &item.id, now + 6), before);
     let owner = store.user_by_id(&item.owner).unwrap().unwrap();
     let policy = WorkTransitionActor::Policy {

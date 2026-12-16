@@ -604,7 +604,9 @@ fn assert_input_field<T>(result: Result<T, HubError>, field: &str) {
 
 fn assert_invalid<T>(result: Result<T, HubError>, message: &str) {
     match result {
-        Err(HubError::Invalid(actual)) => assert_eq!(actual, message),
+        Err(HubError::Invalid(actual) | HubError::Transition(_, actual)) => {
+            assert_eq!(actual, message)
+        }
         Err(HubError::Rejected(rejection)) => assert_eq!(rejection.message(), message),
         _ => panic!("expected invalid {message:?}"),
     }
@@ -4699,7 +4701,7 @@ fn transition_matrix_covers_every_actor_and_kind(db: &Db) {
             let outcome = store.work_transition(&actor, &request, now + 100 + n);
             let label = format!("{kind:?} column {column}");
             if !allowed {
-                assert!(matches!(outcome, Err(HubError::Invalid(_))), "{label}");
+                assert!(matches!(outcome, Err(HubError::Transition(..))), "{label}");
                 assert_eq!(
                     serde_json::to_value(current_item(&*store, &alice, &item.id, now + 200))
                         .unwrap(),
@@ -4788,8 +4790,12 @@ fn transition_state_rules_refuse_without_mutation(db: &Db) {
         edit(&mut request);
         store.work_transition(&by_agent(&alice), &request, now + 5)
     };
-    let invalid =
-        |result: Result<_, HubError>| assert!(matches!(result, Err(HubError::Invalid(_))));
+    let invalid = |result: Result<_, HubError>| {
+        assert!(matches!(
+            result,
+            Err(HubError::Invalid(_) | HubError::Transition(..))
+        ))
+    };
     // Reopen needs finished Work; a stale generation or sequence is fenced.
     invalid(try_it(&item, "r0", Reopen, &|_| {}));
     invalid(try_it(&item, "g", Release, &|r| r.generation += 1));
@@ -6953,7 +6959,9 @@ fn release_one_of_three(db: &Db) {
 
 fn assert_refused_naming<T>(result: Result<T, HubError>, text: &str) {
     match result {
-        Err(HubError::Invalid(actual)) => assert!(actual.contains(text), "{actual}"),
+        Err(HubError::Invalid(actual) | HubError::Transition(_, actual)) => {
+            assert!(actual.contains(text), "{actual}")
+        }
         Err(HubError::Rejected(rejection)) => assert!(rejection.message().contains(text)),
         _ => panic!("expected a refusal naming {text:?}"),
     }

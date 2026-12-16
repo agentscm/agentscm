@@ -8,6 +8,7 @@ use std::sync::Arc;
 use agentscm::backend::LocalBackend;
 use agentscm::hub::catchup::CatchupPreviewQuery;
 use agentscm::hub::publish::{Create, NewPublication, Update, derive_id};
+use agentscm::hub::session_lifecycle::{EndReason, LifecycleEnd, LifecycleRegister};
 use agentscm::hub::store::{
     ForgeIdentity, Store, mint_agent_token, mint_bound_agent_token, unix_now,
 };
@@ -1104,6 +1105,126 @@ fn transitions_cli_applies_a_batch_with_per_item_outcomes_and_recovery_subcomman
         stderr.contains("1 of 2 transitions were not applied"),
         "{stderr}"
     );
+}
+
+/// An owner with only the CLI: each refusal says what to change until the Work completes. The
+/// finished Work then leaves the default status and is still read by its ID.
+#[test]
+fn an_owner_completes_work_from_refusals_and_reads_it_by_id() {
+    let hub = Hub::start();
+    let client = hub.bound_client(903, "synthetic-owner", 101);
+    let now = unix_now();
+    let lead = hub
+        .store
+        .lifecycle_register(
+            &client.token_id,
+            &LifecycleRegister {
+                session: "old-session".into(),
+                start_nonce: "nonce".into(),
+                operation_id: "register".into(),
+                observed_at: now,
+                expected_incarnation: None,
+                qualified: true,
+            },
+            now,
+        )
+        .unwrap();
+    let started = client.start(
+        r#"{"request_key":"owner-cli","title":"Merged task","session":"old-session","scope":["src/done.rs"]}"#,
+    );
+    assert!(started.status.success(), "{started:?}");
+    let start: WorkStartResult = serde_json::from_slice(&started.stdout).unwrap();
+    let id = start.item.id.clone();
+
+    let attempt = |operation: &str, session: Option<&str>, generation: i64, seq: i64| {
+        let batch = serde_json::json!({"session": session, "items": [
+            {"work_id": id, "operation_id": operation, "generation": generation,
+             "expected_updated_seq": seq, "transition": "complete", "reason": "it merged"}
+        ]});
+        let out = client.request("transitions", &batch.to_string());
+        let result: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+        result["items"][0].clone()
+    };
+    let fences = |item: &serde_json::Value| {
+        (
+            item["current"]["generation"].as_i64().unwrap(),
+            item["current"]["updated_seq"].as_i64().unwrap(),
+        )
+    };
+    let retry = |item: &serde_json::Value| item["retry"].as_str().unwrap().to_owned();
+
+    // Guessed fences and no session: the refusal asks for a session.
+    let refused = attempt("one", None, start.item.generation, 1);
+    assert_eq!(refused["code"], "session_required", "{refused}");
+    assert!(retry(&refused).contains("Set session"), "{refused}");
+
+    hub.store
+        .lifecycle_end(
+            &client.token_id,
+            &LifecycleEnd {
+                session: "old-session".into(),
+                incarnation: lead.incarnation,
+                operation_id: "end".into(),
+                observed_at: now,
+                reason: EndReason::ExplicitEnd,
+                work: hub
+                    .store
+                    .lifecycle_fences(&client.token_id, "old-session", now)
+                    .unwrap(),
+            },
+            now,
+        )
+        .unwrap();
+    let (generation, seq) = fences(&refused);
+    let refused = attempt("two", Some("old-session"), generation, seq);
+    assert_eq!(refused["code"], "invalid_session", "{refused}");
+    assert!(
+        retry(&refused).contains("current live session"),
+        "{refused}"
+    );
+
+    // A live session with the fence still guessed, then the values the refusal carries.
+    let (generation, _) = fences(&refused);
+    let refused = attempt("three", Some("new-session"), generation, 1);
+    assert_eq!(refused["code"], "work_changed", "{refused}");
+    let (generation, seq) = fences(&refused);
+    let applied = attempt("four", Some("new-session"), generation, seq);
+    assert_eq!(applied["outcome"], "applied", "{applied}");
+
+    let status = |reader: &Client, args: &[&str]| {
+        Command::new(env!("CARGO_BIN_EXE_agentscm"))
+            .args(["work", "status", "--json"])
+            .args(args)
+            .env_clear()
+            .env("HOME", reader.config.path())
+            .env("XDG_CONFIG_HOME", reader.config.path())
+            .env("AGENTSCM_HUB_URL", &reader.url)
+            .env("AGENTSCM_HUB_TOKEN_FILE", &reader.token_file)
+            .output()
+            .unwrap()
+    };
+    let rows = |out: Output| {
+        assert!(out.status.success(), "{out:?}");
+        let status: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+        status["work"].as_array().unwrap().clone()
+    };
+    assert!(rows(status(&client, &[])).is_empty());
+    let one = rows(status(&client, &["--work-id", &id]));
+    assert_eq!(one.len(), 1);
+    assert_eq!(one[0]["work_id"], id.as_str());
+    assert_eq!(one[0]["state"], "retired");
+    assert!(one[0]["updated_seq"].as_i64().unwrap() > seq);
+
+    // Another repository's token learns no more than for an ID that does not exist.
+    let outsider = hub.bound_client(904, "synthetic-outsider", 999);
+    let unknown = "wrk_00000000000000000000000000000000";
+    for (reader, work_id) in [(&outsider, id.as_str()), (&client, unknown)] {
+        let out = status(reader, &["--work-id", work_id]);
+        assert!(!out.status.success(), "{out:?}");
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(stderr.contains("this token may read"), "{stderr}");
+        assert!(!stderr.contains("Merged task"), "{stderr}");
+    }
 }
 
 #[test]

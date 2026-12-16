@@ -6,12 +6,15 @@ use std::sync::Arc;
 
 use agentscm::hub::HubError;
 use agentscm::hub::catchup::CatchupQuery;
+use agentscm::hub::session_lifecycle::{EndReason, LifecycleEnd, LifecycleRegister};
 use agentscm::hub::store::{self, ForgeIdentity, Store, User, mint_bound_agent_token, unix_now};
 use agentscm::hub::work::{
     BriefingQuery, CLAIM_STALE_SECONDS as LEASE_SECONDS, CheckpointKind, WorkCheckpoint, WorkItem,
     WorkRepositoryScope, WorkRole, WorkStart, WorkState,
 };
-use agentscm::hub::work_lifecycle::{ActivityStatus, ReservationStatus, WorkTransitionKind};
+use agentscm::hub::work_lifecycle::{
+    ActivityStatus, ReservationStatus, WorkActorKind, WorkTransitionKind,
+};
 use agentscm::hub::work_recovery::{
     BatchItemV1, BatchOutcome, BatchTransitionItem, FindingKind, RecoveryBucket, RecoveryCaller,
     RecoveryQuery, RefusalCode, RemedyKind, RemedyPreviewRequest, Standing, WorkRecoveryV1,
@@ -568,7 +571,7 @@ fn a_partly_applied_batch_explains_each_item_and_retries_safely(db: &Db) {
     assert_eq!(first.items[0].outcome, BatchOutcome::Applied);
     assert_eq!(first.items[1].outcome, BatchOutcome::Refused);
     assert_eq!(first.items[1].code.as_deref(), Some("work_changed"));
-    assert!(first.items[1].retry.contains("current generation"));
+    assert!(first.items[1].retry.contains("current.generation"));
     assert_eq!((first.applied, first.not_applied), (1, 1));
     let again = apply_batch(&*store, &actor, &batch, now + 3).unwrap();
     assert_eq!(again.items[0].outcome, BatchOutcome::Replayed);
@@ -1118,7 +1121,9 @@ fn takeover(
 
 fn assert_invalid(result: Result<impl std::fmt::Debug, HubError>, text: &str) {
     match result {
-        Err(HubError::Invalid(message)) => assert!(message.contains(text), "{message}"),
+        Err(HubError::Invalid(message) | HubError::Transition(_, message)) => {
+            assert!(message.contains(text), "{message}")
+        }
         other => panic!("expected a refusal containing {text:?}, got {other:?}"),
     }
 }
@@ -1618,7 +1623,7 @@ fn an_admin_inventories_every_owner_and_owners_see_their_own(db: &Db) {
         ),
     ] {
         match refused {
-            Err(HubError::Invalid(message)) => assert!(
+            Err(HubError::Invalid(message) | HubError::Transition(_, message)) => assert!(
                 message.contains("Hub administrator") || message.contains("work_id"),
                 "{message}"
             ),
@@ -2323,7 +2328,246 @@ fn a_lead_credential_carry_among_joins_still_refuses(db: &Db) {
     assert_eq!(refused.items[0].code.as_deref(), Some("work_changed"));
 }
 
+/// Applies one transition as a batch from `session` and returns its item.
+fn attempt(
+    store: &dyn Store,
+    actor: &WorkTransitionActor<'_>,
+    session: Option<&str>,
+    entry: BatchTransitionItem,
+    now: i64,
+) -> BatchItemV1 {
+    let batch = WorkTransitionBatch {
+        session: session.map(str::to_owned),
+        items: vec![entry],
+    };
+    apply_batch(store, actor, &batch, now)
+        .unwrap()
+        .items
+        .remove(0)
+}
+
+/// A refusal with this code whose retry advice mentions `advice`.
+fn assert_refused(got: &BatchItemV1, code: &str, advice: &str) {
+    assert_eq!(got.outcome, BatchOutcome::Refused, "{got:?}");
+    assert_eq!(got.code.as_deref(), Some(code), "{got:?}");
+    assert!(got.retry.contains(advice), "{got:?}");
+}
+
+fn one_work(store: &dyn Store, who: &Agent) -> WorkItem {
+    store
+        .work_start(&who.token, &start("a", "s-a", "src/a/**"), unix_now())
+        .unwrap()
+        .item
+}
+
+/// Each stale fence names itself and carries the values that make the same request apply.
+fn a_stale_fence_refusal_carries_the_current_fences(db: &Db) {
+    let store = db.open();
+    let alice = agent(&*store, 1);
+    let work = one_work(&*store, &alice);
+    let now = unix_now();
+    for (operation, generation, seq, code, message) in [
+        (
+            "old-generation",
+            work.generation + 1,
+            work.updated_seq,
+            "generation_changed",
+            "current generation is",
+        ),
+        (
+            "old-seq",
+            work.generation,
+            work.updated_seq + 1000,
+            "work_changed",
+            "current updated_seq is",
+        ),
+    ] {
+        let entry = item(
+            &work.id,
+            operation,
+            generation,
+            seq,
+            WorkTransitionKind::Release,
+        );
+        let got = attempt(&*store, &as_agent(&alice), Some("s-a"), entry, now);
+        assert_refused(&got, code, "current.generation");
+        assert!(got.message.as_deref().unwrap().contains(message), "{got:?}");
+        let current = got.current.unwrap();
+        assert_eq!(
+            (current.generation, current.updated_seq),
+            (work.generation, work.updated_seq)
+        );
+    }
+    let entry = item(
+        &work.id,
+        "fresh",
+        work.generation,
+        work.updated_seq + 1000,
+        WorkTransitionKind::Release,
+    );
+    let got = attempt(&*store, &as_agent(&alice), Some("s-a"), entry, now);
+    let current = got.current.unwrap();
+    let entry = item(
+        &work.id,
+        "retry",
+        current.generation,
+        current.updated_seq,
+        WorkTransitionKind::Release,
+    );
+    let applied = attempt(&*store, &as_agent(&alice), Some("s-a"), entry, now);
+    assert_eq!(applied.outcome, BatchOutcome::Applied, "{applied:?}");
+}
+
+/// Another owner and an administrator are told who may act, and no session or token.
+fn a_permission_refusal_names_who_may_act(db: &Db) {
+    let store = db.open();
+    let alice = agent(&*store, 1);
+    let bob = agent(&*store, 2);
+    let work = one_work(&*store, &alice);
+    let now = unix_now();
+    let entry = |operation: &str| {
+        item(
+            &work.id,
+            operation,
+            work.generation,
+            work.updated_seq,
+            WorkTransitionKind::Complete,
+        )
+    };
+    let got = attempt(&*store, &as_agent(&bob), Some("s-b"), entry("bob"), now);
+    assert_refused(&got, "unauthorized", "current.may_act");
+    let may_act = got.current.clone().unwrap().may_act;
+    assert_eq!(may_act.owner, alice.user.login);
+    assert_eq!(may_act.roles, [WorkActorKind::Lead, WorkActorKind::Owner]);
+    let wire = serde_json::to_string(&got).unwrap();
+    assert!(
+        !wire.contains("s-a") && !wire.contains(&alice.token),
+        "{wire}"
+    );
+
+    let admin = WorkTransitionActor::Person {
+        user: &bob.user,
+        repository: REPO,
+        repository_id: REPOSITORY_ID,
+        is_admin: true,
+    };
+    let got = attempt(&*store, &admin, None, entry("admin"), now);
+    assert_refused(&got, "not_authorized", "current.may_act");
+
+    let got = attempt(&*store, &as_agent(&alice), Some("s-a"), entry("owner"), now);
+    assert_eq!(got.outcome, BatchOutcome::Applied, "{got:?}");
+}
+
+/// A finished Work lists what still applies, and that transition applies.
+fn a_wrong_state_refusal_lists_the_allowed_transitions(db: &Db) {
+    let store = db.open();
+    let alice = agent(&*store, 1);
+    let work = one_work(&*store, &alice);
+    finish(&*store, &alice, &work, "s-a", unix_now());
+    let done = current(&*store, &alice, &work.id, unix_now());
+    let entry =
+        |operation: &str, kind| item(&work.id, operation, done.generation, done.updated_seq, kind);
+    let got = attempt(
+        &*store,
+        &as_agent(&alice),
+        Some("s-a"),
+        entry("again", WorkTransitionKind::Abandon),
+        unix_now(),
+    );
+    assert_refused(&got, "wrong_state", "current.allowed_transitions");
+    let allowed = got.current.unwrap().allowed_transitions;
+    assert_eq!(allowed, [WorkTransitionKind::Reopen]);
+    // The owner signed in as a person cannot reopen, but is told their agent can.
+    let got = attempt(
+        &*store,
+        &WorkTransitionActor::Person {
+            user: &alice.user,
+            repository: REPO,
+            repository_id: REPOSITORY_ID,
+            is_admin: false,
+        },
+        None,
+        entry("person", allowed[0]),
+        unix_now(),
+    );
+    assert_refused(&got, "not_authorized", "current.may_act");
+    let roles = got.current.unwrap().may_act.roles;
+    assert_eq!(roles, [WorkActorKind::Lead, WorkActorKind::Owner]);
+    let got = attempt(
+        &*store,
+        &as_agent(&alice),
+        Some("s-a"),
+        entry("reopen", allowed[0]),
+        unix_now(),
+    );
+    assert_eq!(got.outcome, BatchOutcome::Applied, "{got:?}");
+}
+
+/// An agent that names no session, or an ended one, is told to name its live session; naming
+/// it applies.
+fn a_session_refusal_says_which_session_to_name(db: &Db) {
+    let store = db.open();
+    let alice = agent(&*store, 1);
+    let now = unix_now();
+    let view = store
+        .lifecycle_register(
+            &alice.token,
+            &LifecycleRegister {
+                session: "s-a".into(),
+                start_nonce: "nonce".into(),
+                operation_id: "register".into(),
+                observed_at: now,
+                expected_incarnation: None,
+                qualified: true,
+            },
+            now,
+        )
+        .unwrap();
+    let work = one_work(&*store, &alice);
+    store
+        .lifecycle_end(
+            &alice.token,
+            &LifecycleEnd {
+                session: "s-a".into(),
+                incarnation: view.incarnation,
+                operation_id: "end".into(),
+                observed_at: now,
+                reason: EndReason::ExplicitEnd,
+                work: store.lifecycle_fences(&alice.token, "s-a", now).unwrap(),
+            },
+            now,
+        )
+        .unwrap();
+    let work = current(&*store, &alice, &work.id, now);
+    let entry = |operation: &str| {
+        item(
+            &work.id,
+            operation,
+            work.generation,
+            work.updated_seq,
+            WorkTransitionKind::Complete,
+        )
+    };
+    let got = attempt(&*store, &as_agent(&alice), None, entry("none"), now);
+    assert_refused(&got, "session_required", "current agent session ID");
+    let got = attempt(&*store, &as_agent(&alice), Some("s-a"), entry("ended"), now);
+    assert_refused(&got, "invalid_session", "current live session");
+    assert!(got.current.is_some(), "{got:?}");
+    let got = attempt(
+        &*store,
+        &as_agent(&alice),
+        Some("s-resumed"),
+        entry("live"),
+        now,
+    );
+    assert_eq!(got.outcome, BatchOutcome::Applied, "{got:?}");
+}
+
 conformance!(
+    a_stale_fence_refusal_carries_the_current_fences,
+    a_permission_refusal_names_who_may_act,
+    a_wrong_state_refusal_lists_the_allowed_transitions,
+    a_session_refusal_says_which_session_to_name,
     an_owner_retires_an_obsolete_hold_and_keeps_its_follow_up,
     the_owner_resumes_expired_work_after_a_session_restart,
     another_owners_live_conflict_is_identified_not_taken,

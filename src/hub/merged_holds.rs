@@ -753,7 +753,7 @@ pub fn release_settled(
                 Ok(_) => Ok(true),
                 // The fence moved or the Work no longer holds. The claim stays only when a
                 // re-read shows the hold is gone; otherwise it is given back for a later run.
-                Err(error @ super::HubError::Invalid(_)) => {
+                Err(error @ (super::HubError::Invalid(_) | super::HubError::Transition(..))) => {
                     settle_refused_release(store, &reader, &item.id, now);
                     Err(error)
                 }
@@ -767,7 +767,7 @@ pub fn release_settled(
             Ok(true) => released.push(item.id.clone()),
             Ok(false) => {}
             // A fence the Work moved past, or a hold already gone: nothing to release.
-            Err(super::HubError::Invalid(_)) => {}
+            Err(super::HubError::Invalid(_) | super::HubError::Transition(..)) => {}
             Err(error) => super::error_envelope::log_internal(&error),
         }
     }
@@ -1235,7 +1235,7 @@ fn complete_one(
     match attempt() {
         Ok(done) => done,
         // The fence moved or the Work finished meanwhile: a later call reads it again.
-        Err(super::HubError::Invalid(_)) => false,
+        Err(super::HubError::Invalid(_) | super::HubError::Transition(..)) => false,
         Err(error) => {
             super::error_envelope::log_internal(&error);
             false

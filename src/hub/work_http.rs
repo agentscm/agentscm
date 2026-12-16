@@ -1004,18 +1004,35 @@ async fn acknowledge(
     Ok(Json(json!({"acknowledged": true})))
 }
 
+#[derive(serde::Deserialize)]
+struct StatusQuery {
+    work_id: Option<String>,
+}
+
 async fn actionable_status(
     State(state): State<HubState>,
     Reader(principal): Reader,
+    query: std::result::Result<Query<StatusQuery>, QueryRejection>,
 ) -> Result<Json<actionable_status::ActionableStatus>, ApiError> {
+    let work_id = query.map_err(|_| ApiError::invalid())?.0.work_id;
     let store = state.store.clone();
     let setup = state.onboarding.clone();
-    Ok(Json(
-        blocking(&state, move || {
-            let mut status = actionable_status::read(&*store, &setup, &principal, unix_now())?;
+    blocking(&state, move || {
+        let status = match &work_id {
+            Some(id) => actionable_status::read_work(&*store, &setup, &principal, id, unix_now())?,
+            None => Some(actionable_status::read(
+                &*store,
+                &setup,
+                &principal,
+                unix_now(),
+            )?),
+        };
+        Ok(status.map(|mut status| {
             status.show(Viewer(&principal.owner.id));
-            Ok(status)
-        })
-        .await?,
-    ))
+            status
+        }))
+    })
+    .await?
+    .map(Json)
+    .ok_or_else(|| ApiError::not_found().with_message(actionable_status::NO_SUCH_WORK))
 }

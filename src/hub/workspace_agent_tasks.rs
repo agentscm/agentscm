@@ -67,6 +67,7 @@ impl WorkspaceGuard<'_> {
                 "workspace task authorization unavailable",
             )),
             HubError::Invalid(_)
+            | HubError::Transition(..)
             | HubError::Rejected(_)
             | HubError::Input(_)
             | HubError::WorkCheckpointSequenceConflict { .. }
@@ -1121,7 +1122,12 @@ async fn mcp(
             json!({"jsonrpc":"2.0","id":id,"result":{"content":[{"type":"text","text":"AgentSCM task request conflicted with current state; inspect task status or recovery"}],"isError":true}}),
         )
         .into_response(),
-        Err(HubError::Invalid(_) | HubError::Rejected(_) | HubError::Input(_)) => axum::Json(
+        Err(
+            HubError::Invalid(_)
+            | HubError::Transition(..)
+            | HubError::Rejected(_)
+            | HubError::Input(_),
+        ) => axum::Json(
             json!({"jsonrpc":"2.0","id":id,"result":{"content":[{"type":"text","text":"AgentSCM task request was invalid or not found"}],"isError":true}}),
         )
         .into_response(),

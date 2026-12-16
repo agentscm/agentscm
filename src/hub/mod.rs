@@ -148,6 +148,8 @@ pub(super) const STORE_WAIT_MS_ENV: &str = "AGENTSCM_STORE_WAIT_MS";
 #[derive(Debug)]
 pub enum HubError {
     Invalid(String),
+    /// A Work transition refusal: reads like `Invalid`, with its cause.
+    Transition(work_transition::TransitionRefusal, String),
     Rejected(error_envelope::ReviewedRejection),
     Input(Vec<error_envelope::InputProblem>),
     Unauthorized,
@@ -183,7 +185,9 @@ pub type Result<T> = std::result::Result<T, HubError>;
 impl fmt::Display for HubError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::Invalid(message) => write!(f, "invalid: {message}"),
+            Self::Invalid(message) | Self::Transition(_, message) => {
+                write!(f, "invalid: {message}")
+            }
             Self::Rejected(rejection) => f.write_str(&rejection.message),
             Self::Input(_) => f.write_str("invalid request fields"),
             Self::Unauthorized => write!(f, "authentication required"),

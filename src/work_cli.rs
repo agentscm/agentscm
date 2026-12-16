@@ -38,6 +38,9 @@ pub enum WorkCommand {
         /// Print the versioned shared JSON response.
         #[arg(long)]
         json: bool,
+        /// Show only this Work, including one the default list hides.
+        #[arg(long)]
+        work_id: Option<String>,
     },
     /// Inspect exact Work subjects, scope overlaps and the merge watermark without claiming work.
     Preflight {
@@ -444,10 +447,9 @@ pub async fn run(command: WorkCommand) -> Result<()> {
     };
     let hub = Hub::connect(timeout)?;
     let (reply, claim_conflict) = match command {
-        WorkCommand::Status { json } => {
-            let reply = hub
-                .call(Method::GET, "/v1/hub/standup/status", None)
-                .await?;
+        WorkCommand::Status { json, work_id } => {
+            let path = query_path("/v1/hub/standup/status", json!({"work_id":work_id}))?;
+            let reply = hub.call(Method::GET, &path, None).await?;
             reply::print(
                 &reply,
                 json,

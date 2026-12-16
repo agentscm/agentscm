@@ -318,7 +318,8 @@ pub(super) fn replay_transition(
     envelope: &str,
 ) -> Result<WorkTransitionResult> {
     if op.request != envelope {
-        return Err(HubError::Invalid(
+        return Err(HubError::Transition(
+            super::work_transition::TransitionRefusal::OperationReused,
             "operation_id was already used for another request".into(),
         ));
     }
