@@ -6,17 +6,18 @@ title: "Install"
 
 > The Community Edition is in public beta (`0.x`). Setup writes nothing to your Git repositories, hooks fail open if the Hub is unreachable, and Hub database migrations run automatically on startup (back up before upgrading). See the [changelog](../CHANGELOG.md) for release notes. For a managed Hub with a web UI, see [AgentSCM Hosted](https://agentscm.ai/hosted/) (private, closed beta).
 
-One command sets up this computer, once, for all your projects. It runs a coordination Hub for you
-and your agents, signs you in, and connects every coding agent it finds: Claude Code, Codex,
-Cursor, GitHub Copilot, Gemini CLI, Factory Droid, Qwen Code, Junie CLI, Crush, Grok Build's
-terminal app and Antigravity. It writes nothing to your repositories.
+One command sets up this computer, once, for all your projects. It installs `agentscm`, runs or
+joins a coordination Hub, signs you in, and connects every supported coding agent it finds (11
+hooked harnesses and 7 MCP-only harnesses). It writes nothing to your repositories.
 
 ```sh
-npx agentscm
+curl -fsSL https://agentscm.ai/install.sh | sh
 ```
 
-You need macOS or Linux, Node.js 18 or newer, and Git. On [Windows](#windows) the CLI runs but does
-not set up agents yet. Want to look first? [See it in action](scripted-demo.md): one command, no
+On macOS and Linux you need `curl` (or `wget` with `AGENTSCM_VERSION`) and Git—no Node.js
+required; quickstart adds `~/.agentscm/bin` to your `PATH`. On [Windows](#windows), `quickstart` and
+`client setup` wire all 18 harnesses via `npx agentscm` in PowerShell (Node.js 18+) or a downloaded
+release binary. Want to look first? [See it in action](scripted-demo.md): one command, no
 account and nothing to set up.
 
 ## Choose your path
@@ -25,7 +26,7 @@ account and nothing to set up.
 |---|---|---|---|
 | **PR reviewer** | Reviewers and maintainers inspecting pull requests | Nothing (zero-install) | Read the Hub's coordination and workflow commit statuses directly on the GitHub PR (org-managed local-validation summaries live in [AgentSCM Hosted](hosted-vs-community.md)). |
 | **Zero-binary remote MCP** | Teammates or cloud clients without a local helper | Nothing (zero-binary) | Point the MCP client at `POST /mcp` on the Hub with OAuth 2.1 (or a Hub UI Bearer token fallback) and `?repo=owner/name`. Advice only; see [member onboarding](team-member-onboarding.md#zero-binary-remote-mcp). |
-| **Guided local hooks** | Developers authoring locally with supported agents | `npx agentscm` / `agentscm client setup` | Installs the local helper, native hooks/plugins, and local MCP proxy for automatic pre-edit overlap notes and guardrails. |
+| **Guided local hooks** | Developers authoring locally with supported agents | `install.sh` / `agentscm client setup` | Installs the local helper, native hooks/plugins, and local MCP proxy for automatic pre-edit overlap notes and guardrails. |
 | **Signed PR checks (Hosted)** | Teams running org-trusted signed local PR checks | [AgentSCM Hosted](hosted-vs-community.md) | Org-managed signed PR check attestation, reconciliation and device enrollment live in Hosted; Community Edition provides Rust [local CI plan contracts](advanced/local-ci-plans.md) without a top-level CLI runner. |
 
 ## Let your coding agent set it up
@@ -44,20 +45,20 @@ Rules for the whole task:
 - Run each command as written. If a command or flag is refused, show me the error instead of trying a different one.
 
 1. Check this computer and tell me the result of each:
-   - It runs macOS or Linux.
-   - `node --version` prints 18 or newer.
+   - It runs macOS or Linux (on Windows, stop and ask me to run `npx agentscm --yes --local --hub-runtime docker --github-login LOGIN` in PowerShell with Docker running, or pass `--hub-url URL` instead of `--local --github-login LOGIN`).
+   - `curl --version` prints a version.
    - `git --version` prints a version.
    If any check fails, tell me what to install and stop.
 
 2. Find my GitHub login with `gh api user -q .login`. If `gh` is missing or not signed in, ask me for my GitHub login. It becomes the administrator of my Hub. Use it as LOGIN below.
 
-3. Run `npx agentscm --yes --local --github-login LOGIN`. You have no terminal for its questions, so `--yes` takes the recommended answers and `--local` runs the Hub on this computer. On Linux or an Intel Mac, first check that Docker is running, and add `--hub-runtime docker`.
+3. Run `curl -fsSL https://agentscm.ai/install.sh | sh -s -- --yes --local --github-login LOGIN`. You have no terminal for its questions, so `--yes` takes the recommended answers and `--local` runs the Hub on this computer. On Linux or an Intel Mac, first check that Docker is running, and add `--hub-runtime docker`.
 
 4. The setup needs me twice in the browser: once to create and install a GitHub App for my Hub, and once to sign in. Whenever it prints a link or a code, show it to me, tell me what to do there, and wait until I say I am done. If it exits after printing the GitHub App link, run the same command again once I have installed the app. If it tells me to run a command in my own terminal, give me that exact command and wait.
 
 5. When it finishes, show me its summary, including any agent it could not set up. Then tell me to fully quit and reopen my coding agents, and in Codex to run `/hooks` once and trust the AgentSCM hooks. After that, inside any repository, I can ask an agent: "Get started with AgentSCM".
 
-To undo everything later, run `npx agentscm uninstall`.
+To undo everything later, run `agentscm uninstall`.
 ```
 
 The prompt uses `--local` and `--github-login`: without a terminal, quickstart needs every choice as
@@ -65,7 +66,7 @@ a flag (see [other flags](setup-guide.md#other-flags)).
 
 ## Set up this computer
 
-`npx agentscm` runs a Hub on this computer for you and your agents, signs you in and sets up every coding
+`curl -fsSL https://agentscm.ai/install.sh | sh` (or `agentscm quickstart`) runs a Hub on this computer for you and your agents, signs you in and sets up every coding
 agent it finds. On the first run it opens a page on your machine where you create a GitHub App for
 your Hub (two clicks: **Create**, then **Install** on the repositories you want). It then asks for
 your GitHub login to make you the Hub administrator and signs you in through your browser. Quickstart
@@ -76,14 +77,18 @@ When you run quickstart in a checkout whose GitHub origin belongs to an organiza
 
 The managed native Hub serves setup, sign-in and coordination APIs; the self-hosted engine serves one [read-only local page](local-page.md) on a loopback Hub and no other web interface (for the full web UI, see [AgentSCM Hosted](https://agentscm.ai)).
 
-To join a Hub that already runs, give its URL. The command signs you in through your browser:
+To join a Hub that already runs, pass `--hub-url` to `install.sh`, or use `agentscm hub login` +
+`agentscm client setup` once installed. Either flow signs you in through your browser:
 
 ```sh
-npx agentscm --hub-url https://hub.example.com
+curl -fsSL https://agentscm.ai/install.sh | sh -s -- --hub-url https://hub.example.com
+agentscm hub login --hub https://hub.example.com && agentscm client setup --agent claude
 ```
 
-Either way it finds Claude Code, Codex, Cursor, GitHub Copilot, Gemini CLI, Factory Droid, Qwen
-Code, Junie CLI, Crush, Grok Build's terminal app and Antigravity and sets each one
+With Node.js 18+, `npx agentscm --hub-url https://hub.example.com` runs the same setup. Quickstart
+finds all 18 supported harnesses (11 hooked: Claude Code, Codex, Cursor, GitHub Copilot, Gemini CLI,
+Factory Droid, Qwen Code, Junie CLI, Crush, Grok Build's terminal app, Antigravity; 7 MCP-only:
+Windsurf, Cline, Roo Code, OpenCode, Amp, Orca, T3 Code) and sets each one
 up for all your projects, so a fresh clone works with no further setup. Nothing is written to
 your repositories. It asks no question while it sets up the agents.
 
@@ -94,7 +99,7 @@ When it finishes:
 3. In Codex, run `/hooks` once and trust the AgentSCM hooks. Gemini CLI and Cursor may also ask you
    to trust the folder or enable the MCP server.
 
-Undo it all with `npx agentscm uninstall`.
+Undo it all with `agentscm uninstall`.
 
 These options are shown in `agentscm quickstart --help`:
 
@@ -106,7 +111,7 @@ These options are shown in `agentscm quickstart --help`:
 | `--hub-runtime native\|docker` | Choose the local Hub runtime (`native` on Apple Silicon macOS, or `docker`). |
 | `--github-login LOGIN` | Your GitHub login, to make you the local Hub's administrator. |
 | `--yes` | Take the recommended answers; never ask. |
-| `--only AGENT` | Set up only this agent: `claude`, `codex`, `cursor`, `copilot`, `gemini`, `droid`, `qwen`, `junie`, `crush`, `grok` or `antigravity` (repeatable). |
+| `--only AGENT` | Set up only this agent (`claude`, `codex`, `cursor`, `copilot`, `gemini`, `droid`, `qwen`, `junie`, `crush`, `grok`, `antigravity`, `windsurf`, `cline`, `roo`, `opencode`, `amp`, `orca`, or `t3code`, repeatable). |
 | `--no-modify-path` | Do not add `~/.agentscm/bin` to your shell startup file (macOS/Linux). |
 | `--dry-run` | Print what it would do and write nothing. |
 | `--json` | Print one JSON result on stdout and progress on stderr (not on Windows). |
@@ -130,7 +135,7 @@ Before downgrading to a release without this adapter, remove only the startup-ho
 Deploying a Hub on a server is self-managed. Ask your coding
 agent to follow [self-hosted team Hub setup](hosted.md) with you, or use [AgentSCM Hosted](https://agentscm.ai) for a managed Hub with a web UI. Then everyone joins with `--hub-url`.
 
-Flags shown by `npx agentscm quickstart --help` (`npx agentscm --help` prints the program's own
+Flags shown by `agentscm quickstart --help` (`agentscm --help` prints the program's own
 command list instead; `install.sh --help` shows these flags):
 
 | Flag | What it does |
@@ -141,7 +146,7 @@ command list instead; `install.sh --help` shows these flags):
 | `--hub-runtime native\|docker` | Local Hub runtime (`native` on Apple Silicon macOS, or `docker`). |
 | `--github-login LOGIN` | Your GitHub login, to make you the local Hub's administrator. |
 | `--yes` | Answer every question with the recommended choice (needed without a terminal). |
-| `--only AGENT` | Set up this coding agent (`claude`, `codex`, `cursor`, `copilot`, `gemini`, `droid`, `qwen`, `junie`, `crush`, `grok` or `antigravity`); repeat for more. Default: every detected agent on supported Unix hosts. |
+| `--only AGENT` | Set up this coding agent (any of the 18 hooked or MCP-only names above); repeat for more. Default: every detected agent. |
 | `--no-modify-path` | Do not add `~/.agentscm/bin` to your shell startup file (macOS/Linux). |
 | `--dry-run` | Print what would be written and stop without writing. |
 | `--json` | Print one JSON object on stdout when done (`agents.installed`, `agents.skipped`, `agents.needs_user`, `hub`, `hub_up`, `signed_in`); the progress text goes to stderr. Not on Windows. |
@@ -151,7 +156,7 @@ These flags still work but are hidden from help: `--hosted`, `--agent` (the same
 ### If you are an agent installing AgentSCM for someone
 
 Follow the [prompt above](#let-your-coding-agent-set-it-up) to run a Hub on their computer. To
-join a Hub, run `npx agentscm@<version> --yes --json --hub-url URL` in their terminal.
+join a Hub, run `agentscm quickstart --yes --json --hub-url URL` (or `curl -fsSL https://agentscm.ai/install.sh | sh -s -- --yes --json --hub-url URL`; with Node.js 18+, `npx agentscm@<version> --yes --json --hub-url URL`) in their terminal.
 When it needs a sign-in it prints a link; show the link to the person and wait for them to finish.
 Then tell them to fully quit and reopen their agents, and, for Codex, to run `/hooks` and trust the
 AgentSCM hooks. Do not set up a Hub or sign in for them without being asked.
@@ -168,33 +173,29 @@ These docs follow the `main` branch, so a command described here may not be in a
 yet. Use the documentation at the matching release tag, or
 [build from source](../CONTRIBUTING.md#set-up) to try unreleased features.
 
-Stable releases installed in `~/.agentscm/bin` (`%USERPROFILE%\.agentscm\bin` on Windows) check GitHub Releases automatically for a newer plain stable SemVer release, verify `SHA256SUMS.sig` with Ed25519 against the compiled-in release public key plus the binary SHA-256 checksum, and update `~/.agentscm/bin`: every 6 hours while the macOS resident runs, or every 24 hours via a detached background check triggered by CLI and `client mcp` activity when no macOS resident is active. Executables outside `~/.agentscm/bin` (such as Homebrew, Docker or source builds) and development or commit builds (`+dev`, `+<commit>`) skip self-updates. Run `agentscm update` to check and update immediately. Disable automatic checks for one environment with `AGENTSCM_NO_AUTO_UPDATE=1`, or persist the preference with `agentscm client service auto-update off` (`on` re-enables it).
+Stable releases installed in `~/.agentscm/bin` (`%USERPROFILE%\.agentscm\bin` on Windows) check GitHub Releases automatically for a newer plain stable SemVer release, verify `SHA256SUMS.sig` with Ed25519 against the compiled-in release public key plus the binary SHA-256 checksum, and update `~/.agentscm/bin`: every 6 hours while the Unix resident runs, or every 24 hours via a detached background check triggered by CLI and `client mcp` activity when no resident is active. Executables outside `~/.agentscm/bin` (such as Docker or source builds) and development or commit builds (`+dev`, `+<commit>`) skip self-updates. Run `agentscm update` to check and update immediately. Disable automatic checks for one environment with `AGENTSCM_NO_AUTO_UPDATE=1`, or persist the preference with `agentscm client service auto-update off` (`on` re-enables it).
 
-Replacing the AgentSCM executable alone leaves installed plugins and agent configuration in place. On macOS and Linux, automatic updates and `agentscm update` refresh installed user-scope agent integrations once per version (recording `refreshed_version` and any `manual_attention` items such as Codex `/hooks` trust changes or CLI errors). A full quickstart also refreshes the integrations it sets up. For checkout-scoped setups or any `manual_attention` item, refresh one agent on macOS or Linux with `agentscm client setup --agent AGENT` in a connected checkout, using one of these names:
-
-- Claude Code (`claude`), Codex (`codex`), Cursor (`cursor`)
-- GitHub Copilot (`copilot`), Gemini CLI (`gemini`), Factory Droid (`droid`)
-- Qwen Code (`qwen`), Junie CLI (`junie`), Crush (`crush`), Grok Build's terminal app (`grok`), Antigravity (`antigravity`)
+Replacing the AgentSCM executable alone leaves installed plugins and agent configuration in place. On macOS and Linux, automatic updates and `agentscm update` refresh installed user-scope agent integrations once per version (recording `refreshed_version` and any `manual_attention` items such as Codex `/hooks` trust changes or CLI errors). A full quickstart also refreshes the integrations it sets up. For checkout-scoped setups or any `manual_attention` item, refresh one agent with `agentscm client setup --agent AGENT` in a connected checkout, using one of the 18 agent names above (or `mcp`).
 
 Fully quit and reopen the agent after setup and follow any host trust prompts. After an update, `agentscm client mcp` started from `~/.agentscm/bin` reloads its server from the new binary between calls, so open sessions need no restart; only proxies from releases before that reload surface a once-per-session restart notice and need the agent reopened once. On macOS and Linux, the Claude Code startup hook warns when automatic refresh recorded an error or has not yet refreshed an older user-scope AgentSCM plugin.
 
 The installed `agentscm client mcp` proxy hosts a local hook relay with its own HTTPS pool, and
-when no relay answers, a hook from `~/.agentscm/bin` starts an on-demand daemon that hosts one; no
+when no relay answers, a hook from `~/.agentscm/bin` (`%USERPROFILE%\.agentscm\bin` on Windows) starts an on-demand daemon that hosts one over a Unix socket or Windows named pipe; no
 setup step is needed. See [hook transport](hub.md#agent-sessions-mcp-and-hook-endpoints) for matching rules and limits.
 
-On macOS, verified installer setup also manages a deterministic resident using the same native
-executable and launchd. It retries native reports, observes qualified exits and refreshes declared
+On macOS (LaunchAgent) and Linux (`systemd --user`), verified installer setup also manages a deterministic
+resident using the same native executable. It retries native reports (Unix journal only), observes qualified exits and refreshes declared
 dependencies, without running a model or starting agents. Native hook waiters
 remain responsible for delivery. `agentscm client service stop` persists a stopped choice;
 `start` enables it explicitly, and `status` reports installed/running version differences and recovery.
-An npx version change alone does not replace an already running resident: rerun setup/quickstart
+Installing a new version outside auto-update does not replace an already running resident: rerun setup/quickstart
 for the handoff. Source/manual setup does not newly enable startup; use `client service start`
-explicitly on macOS or `client run` in a Unix foreground session. Linux managed startup is not
-implemented and Windows keeps next-call behavior. See [computer controls](connect-this-computer.md).
+explicitly on macOS or Linux, or `client run` in a Unix foreground session. Managed login startup is
+Unix-only; Windows keeps next-call behavior and on-demand named-pipe `hook_relay`. See [computer controls](connect-this-computer.md).
 
-The full quickstart agent setup runs on macOS and Linux. The Windows CLI is an early port and does
-not configure agent integrations. A managed Hub runs natively only on Apple Silicon macOS; other
-hosts need Docker or a Hub that already runs. See the [platform details](#platforms).
+`agentscm quickstart` and `agentscm client setup` configure coding agents on macOS, Linux, and
+Windows. A managed Hub runs natively only on Apple Silicon macOS; other hosts need Docker or an
+existing Hub. See the [platform details](#platforms).
 
 A Hub configured with `AGENTSCM_MIN_CLIENT_VERSION` refuses authenticated MCP and hook requests
 from older `agentscm` builds with HTTP 426 `client_upgrade_required` and directs the session to
@@ -205,9 +206,17 @@ the updated binary is loaded.
 
 ## Ways to get the program
 
-The first two download the release binary, check it, keep it in `~/.agentscm/bin` (`%USERPROFILE%\.agentscm\bin` on Windows) and start the setup (`agentscm quickstart`). `install.sh` passes the same flags: `curl -fsSL .../install.sh | sh -s -- --hub-url URL`.
+`install.sh` (macOS and Linux) and `npx agentscm` (Node.js 18+ convenience alias, including Windows PowerShell) download the release binary, check it, keep it in `~/.agentscm/bin` (`%USERPROFILE%\.agentscm\bin` on Windows) and start the setup (`agentscm quickstart`). `install.sh` passes the same flags: `curl -fsSL https://agentscm.ai/install.sh | sh -s -- --hub-url URL`.
 
 The download and verification steps do not send product telemetry. After verification, the installers invoke the binary to record one installation indicator only when telemetry was already configured and permitted for this user. Pass `--no-telemetry`, set `AGENTSCM_TELEMETRY=off`, or set `DO_NOT_TRACK=1` before installing to suppress it. The [telemetry controls](telemetry.md) say how to turn it on. No event can be sent until an HTTPS endpoint and data-handling profile are configured.
+
+## Shell script
+
+```sh
+curl -fsSL https://agentscm.ai/install.sh | sh
+```
+
+`install.sh` is POSIX shell only (macOS and Linux; no Node.js required). The hosted `https://agentscm.ai/install.sh` entry point is for installing the latest plain stable SemVer release via `curl`; set `AGENTSCM_VERSION=<version>` to install a specific release or when using `wget`. Run from a clone, `engine/install.sh` needs `AGENTSCM_VERSION=<version>`. The `install.sh` attached to a GitHub release stays pinned to that release and rejects another `AGENTSCM_VERSION`. When piped, it reads prompts from `/dev/tty`. For a historical version, use its own release script or matching source tag; the current source trusts only its configured publishing namespace. On Windows, use `npx agentscm` in PowerShell or download the release binary manually.
 
 ## npx
 
@@ -216,21 +225,13 @@ npx agentscm            # setup guide; flags go to `agentscm quickstart`
 npx agentscm uninstall  # any other subcommand is passed through as given
 ```
 
-Needs Node 18 or later. The package has no dependencies and no install scripts. On Windows, run the same command in PowerShell:
+Secondary Node.js convenience alias (needs Node 18 or later; no package dependencies or install scripts). Useful on systems that already use Node, for one-off commands, or in Windows PowerShell:
 
 ```powershell
 npx agentscm
 ```
 
 See [Windows](#windows) for what the Windows build supports.
-
-## Shell script
-
-```sh
-curl -fsSL https://github.com/agentscm/agentscm/releases/download/v<version>/install.sh | sh
-```
-
-`install.sh` is POSIX shell only (Linux and macOS); on Windows use `npx agentscm`. The `install.sh` attached to each release is pinned to that release. Run from a clone, it needs `AGENTSCM_VERSION=<version>`. When piped, it reads prompts from `/dev/tty`. New release scripts reject an `AGENTSCM_VERSION` override that selects another version; use the `install.sh` attached to the requested release so it checks that release's signing identity. Previously published scripts are unchanged. For a historical version, use its own release script or matching source tag; the current source trusts only its configured publishing namespace.
 
 ## Docker
 
@@ -283,7 +284,7 @@ Earlier versions on macOS had a menu bar app and could leave two things behind: 
 entry (`~/Library/LaunchAgents/com.counterbranch.agentscm.tray.plist`) and a launcher app
 (`~/Applications/AgentSCM.app`). Setup no longer writes the launcher app. `agentscm uninstall`
 removes both. So does `agentscm tray`, which opens nothing now and exists only for this cleanup on
-macOS, and the next setup run (`npx agentscm`) removes the launcher app.
+macOS, and the next setup run (`agentscm quickstart`) removes the launcher app.
 
 For an optional Slack app in your own workspace, follow [Slack setup](slack.md). The same preparation commands support an installation agent, the official Slack CLI and manual app settings. A prepared private bundle can be supplied to `quickstart --hub local --slack-config-file ABSOLUTE_PATH`; installing the AgentSCM binary alone does not connect Slack.
 
@@ -316,7 +317,7 @@ does not stop to ask before each call.
 | Grok Build (terminal) | `$GROK_HOME/hooks/agentscm.json` (`~/.grok`) | `$GROK_HOME/config.toml`, in a marked block | `$GROK_HOME/skills/coordinate-edits/` |
 | Antigravity | the `agentscm` hook set in `~/.gemini/config/hooks.json` | `~/.gemini/config/mcp_config.json` | `~/.gemini/config/skills/coordinate-edits/` |
 
-Factory Droid, Qwen Code, Junie CLI, Crush, Grok Build's terminal app `grok` and Antigravity are set up for all your projects only:
+Factory Droid, Qwen Code, Junie CLI, Crush, Grok Build's terminal app `grok`, Antigravity, and the 7 MCP-only harnesses (`windsurf`, `cline`, `roo`, `opencode`, `amp`, `orca`, `t3code`, which get user-scope MCP and skills without hooks) are set up for all your projects only:
 `client setup --checkout-only` refuses them. Droid stops reading the hooks in
 `~/.factory/settings.json` once `~/.factory/hooks.json` exists, so setup refuses to create that
 file while `settings.json` has hooks; move them into `hooks.json` first. Junie CLI runs hooks
@@ -343,7 +344,7 @@ hooks.
 Setup wires only the agents it finds, or is told to set up, when it runs. A coding agent you
 install afterwards has no AgentSCM hooks until you set it up. Two things find it:
 
-- Running `npx agentscm` (or `agentscm quickstart`) again sets up every agent it finds, the new
+- Running `agentscm quickstart` (or `npx agentscm`) again sets up every agent it finds, the new
   one included.
 - `agentscm client check` and `agentscm client setup`, run in a connected checkout, end with one
   line for each installed agent that has no setup:
@@ -375,8 +376,8 @@ VS Code.
 connected checkout uses that agent. The `--checkout-only` flag, which writes the entries into a
 checkout instead, is for special cases; see [member onboarding](team-member-onboarding.md).
 
-Other agents (Windsurf, Cline, Amp, opencode, Kiro, Aider) have no native AgentSCM
-setup; [other agents](agents.md#other-agents) says what each supports and how to wire it by hand.
+Agents without native setup (for example Kiro and Aider) use `--agent mcp` or manual recipes;
+[other agents](agents.md#other-agents) says what each supports.
 
 ## Platforms
 
@@ -386,20 +387,22 @@ The CLI platform and the managed hub runtime are separate. Quickstart defaults t
 
 ## Windows
 
-The Windows binary (`x86_64-pc-windows-msvc`) is statically linked to the C runtime, so it needs no Visual C++ redistributable. Install it with `npx agentscm` in PowerShell, or download it by hand as described below.
+The Windows binary (`x86_64-pc-windows-msvc`) is statically linked to the C runtime, so it needs no Visual C++ redistributable. Install it with `npx agentscm` in PowerShell, or download it by hand as described below (`install.sh` is POSIX shell only).
 
-It supports the setup guide (`agentscm quickstart`, `agentscm update` and `agentscm uninstall`, without setting up coding agents, since `agentscm client setup` is Linux and macOS only), the command hook that Cursor and Copilot call (`agentscm hook`), `agentscm init-repo`, and the hub client and the hub (`agentscm hub serve`, `hub login`, `hub token`). Stable releases installed in `%USERPROFILE%\.agentscm\bin` verify Ed25519-signed updates automatically (every 24 hours, unless `AGENTSCM_NO_AUTO_UPDATE=1` or `agentscm client service auto-update off` is set) and on `agentscm update`. If `agentscm.exe` is locked in use and cannot be replaced or renamed aside during an update, AgentSCM prints a warning, keeps the running `agentscm.exe` copy in place, and retains the verified `agentscm-<version>.exe` in `%USERPROFILE%\.agentscm\bin` (`status: "updated_locked"`). The native workspace and ledger, `agentscm collisions`, the Git snapshot, export and reconcile bridge, command checks (which need Docker), the team service and the recovery commands are Linux and macOS only.
+`agentscm quickstart`, `agentscm client setup` / `connect` / `check` / `doctor` / `status` / `mcp` / `remove`, `agentscm hook`, `agentscm init-repo`, `agentscm update`, `agentscm uninstall`, and `agentscm hub serve|login|token` all run on Windows. `agentscm client setup` and `quickstart` wire all 18 supported CLI/MCP harnesses (`CLIENTS` and `MCP_CLIENTS`, plus `--agent mcp`) and save checkout connections. The `client mcp` proxy and on-demand daemon (`agentscm client run --on-demand`) host the same-user `hook_relay` over Windows named pipes. Stable releases installed in `%USERPROFILE%\.agentscm\bin` verify Ed25519-signed updates automatically (every 24 hours, unless `AGENTSCM_NO_AUTO_UPDATE=1` or `agentscm client service auto-update off` is set) and on `agentscm update` (`status: "updated_locked"` if `agentscm.exe` is locked in use).
 
-This is an early port. It is built and tested in CI on Windows, but few people have run it by hand. `agentscm uninstall` cannot delete the `agentscm.exe` that is running it; it says so and leaves that file for you to delete.
+Unix-only today: managed LaunchAgent/systemd login startup services (`agentscm client service start|stop`) and automatic update-time integration refresh, the native Unix journal, shell `PATH` edits and `quickstart --json`, native local Hubs (Apple Silicon macOS only), and native workspace/ledger, `agentscm collisions`, `change-capture`, `continuity`, and `feedback` commands.
+
+Windows builds are cross-checked and tested in CI, though few people have exercised them interactively yet. `agentscm uninstall` cannot delete the running `agentscm.exe` itself; it says so and leaves that file for you to delete.
 
 ## Downloaded in a browser
 
-If you download a binary from the release page instead of using `npx agentscm` or `install.sh`, check it first (see below). The binaries are not yet code-signed or notarized, so the operating system warns about them.
+If you download a binary from the release page instead of using `install.sh` or `npx agentscm`, check it first (see below). The binaries are not yet code-signed or notarized, so the operating system warns about them.
 
 - macOS: Gatekeeper blocks a quarantined, unsigned binary. After checking the checksum and attestation, remove the quarantine mark: `xattr -d com.apple.quarantine agentscm`.
 - Windows: SmartScreen may show "Windows protected your PC". Choose "More info", then "Run anyway", only after you have checked the checksum and attestation.
 
-`npx agentscm` and `install.sh` verify the checksum, and the provenance when `gh` is installed and signed in, before running anything. A file written by Node or `curl` does not get the mark a browser adds (quarantine on macOS, mark-of-the-web on Windows), so a browser-less install normally does not hit these prompts. Antivirus software can still scan or block a new unsigned executable.
+`install.sh` and `npx agentscm` verify the checksum, and the provenance when `gh` is installed and signed in, before running anything. A file written by `curl` or Node does not get the mark a browser adds (quarantine on macOS, mark-of-the-web on Windows), so a browser-less install normally does not hit these prompts. Antivirus software can still scan or block a new unsigned executable.
 
 ## Verify by hand
 

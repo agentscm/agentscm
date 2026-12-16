@@ -26,8 +26,8 @@ reason, for example
 Ask a repository owner for that role and run setup again. When no repository connected to the Hub
 gives you enough of a role, sign-in itself is refused (`not_allowed`) with the same fix.
 
-This candidate setup runs on macOS and Linux with local coding-agent clients. It does not configure
-Windows, hosted cloud agents or general browser and desktop chats.
+This setup runs on macOS, Linux, and Windows with local coding-agent clients (11 hooked harnesses
+and 7 MCP-only harnesses). It does not configure hosted cloud agents or general browser and desktop chats.
 
 ## Four ways to participate
 
@@ -35,7 +35,7 @@ Windows, hosted cloud agents or general browser and desktop chats.
 |---|---|---|---|
 | **PR reviewer** | Reviewers inspecting pull requests | Nothing | Read Hub coordination and workflow commit statuses directly on GitHub (org-managed local-validation summaries live in [AgentSCM Hosted](hosted-vs-community.md)). |
 | **Zero-binary remote MCP** | Teammates or cloud clients without a local binary | Nothing | Connect directly to `POST /mcp` on the Hub (see [below](#zero-binary-remote-mcp)). Advice only; no local edit hooks. |
-| **Guided local hooks** | Developers authoring locally with supported agents | `npx agentscm --hub-url ...` | Installs the local helper, native hooks/plugins, and local MCP proxy ([Join with one command](#join-with-one-command)). |
+| **Guided local hooks** | Developers authoring locally with supported agents | `install.sh` / `agentscm client setup` | Installs the local helper, native hooks/plugins, and local MCP proxy ([Join with one command](#join-with-one-command)). |
 | **Signed PR checks (Hosted)** | Teams running org-trusted signed PR checks | [AgentSCM Hosted](hosted-vs-community.md) | Org-managed signed PR check attestation, reconciliation and device enrollment live in Hosted; Community Edition provides Rust [local CI plan contracts](advanced/local-ci-plans.md) without a top-level CLI runner. |
 
 ## Zero-binary remote MCP
@@ -50,11 +50,10 @@ directly to the Hub's remote endpoint at `https://<hub>/mcp` (`POST /mcp`):
 - **Repository routing:** Pass `?repo=owner/name` on the `POST /mcp` URL or set the
   `X-AgentSCM-Repo: owner/name` header (add `?tools=core` or `?tools=all` if needed).
 - **Zero-binary HTTP hooks:** For hosts that support HTTP hooks without a local binary, generate the
-  hook configuration from any machine with Node/CLI via
-  `npx agentscm cloud hook-snippet --hub https://<hub> --repo owner/name` (or
-  `agentscm cloud init --print-http-hook`).
-- **Switching to guided local hooks later:** Before running `npx agentscm` or
-  `agentscm client setup` on a host where you previously added a remote `agentscm` MCP entry,
+  hook configuration via `agentscm cloud hook-snippet --hub https://<hub> --repo owner/name` (or
+  `npx agentscm cloud hook-snippet ...`, or `agentscm cloud init --print-http-hook`).
+- **Switching to guided local hooks later:** Before running `install.sh`, `agentscm client setup`,
+  or `npx agentscm` on a host where you previously added a remote `agentscm` MCP entry,
   remove that remote entry first (for example `claude mcp remove agentscm`, or remove `agentscm`
   from `~/.claude.json`, `.mcp.json`, `.codex/config.toml`, `.cursor/mcp.json`, or
   `.vscode/mcp.json`). `client setup` refuses preflight with the exact file path if a remote
@@ -63,16 +62,17 @@ directly to the Hub's remote endpoint at `https://<hub>/mcp` (`POST /mcp`):
 
 ## Join with one command
 
-From the repository clone, run:
+From the repository clone (no Node.js required on macOS/Linux), run `install.sh`, or `hub login` + `client setup` once installed (including Windows); `npx agentscm --hub-url ...` remains available for Node 18+:
 
 ```sh
-npx agentscm --hub-url 'https://hub.example.com'
+curl -fsSL https://agentscm.ai/install.sh | sh -s -- --hub-url 'https://hub.example.com'
+agentscm hub login --hub 'https://hub.example.com' && agentscm client setup --agent claude
 ```
 
-This installs AgentSCM, signs you in to the Hub and connects Claude Code (when the `claude` CLI is
-on `PATH`) in this clone. To choose agents, pass `--agent` once for each, such as
-`--agent claude --agent codex`; the names are `claude`, `codex`, `cursor`, `copilot`,
-`gemini`, `droid`, `qwen`, `junie`, `crush`, `grok` and `antigravity`. It asks before installing the Claude Code plugin, which is installed for your whole user
+This installs AgentSCM, signs you in to the Hub and connects every detected supported coding agent
+(11 hooked: `claude`, `codex`, `cursor`, `copilot`, `gemini`, `droid`, `qwen`, `junie`, `crush`,
+`grok`, `antigravity`; 7 MCP-only: `windsurf`, `cline`, `roo`, `opencode`, `amp`, `orca`,
+`t3code`; pass `--agent` to limit selection). It asks before installing the Claude Code plugin, which is installed for your whole user
 account. For a self-hosted forge (GitLab self-managed, GitHub Enterprise)
 add `--provider github` or `--provider gitlab`: it is inferred only for github.com and gitlab.com.
 
@@ -176,18 +176,19 @@ Rules for the whole task:
    `agentscm_setup_status`, setup already ran: go to step 6.
 
 1. Check the prerequisites and tell me the result of each:
-   - This computer runs macOS or Linux.
+   - This computer runs macOS, Linux, or Windows.
    - `git remote get-url origin` prints the repository this Hub coordinates.
    - `git worktree list` prints this clone first. If another path is first, you are in a linked
      worktree: add `--root` with that first path to the commands in steps 2 and 4.
    - `agentscm --version` prints a version. If the command is not found, try
-     `~/.agentscm/bin/agentscm --version` and use that path in every later step. If neither
-     exists, stop and ask me to run `npx agentscm --hub-url HUB_URL` myself (it needs Node 18 or
-     later), then continue from step 4.
+     `~/.agentscm/bin/agentscm --version` (or `%USERPROFILE%\.agentscm\bin\agentscm.exe --version` on Windows)
+     and use that path in every later step. If neither exists, stop and ask me to install AgentSCM
+     (`curl -fsSL https://agentscm.ai/install.sh | sh -s -- --hub-url HUB_URL`, or `npx agentscm --hub-url HUB_URL` on Windows), then continue from step 4.
    - You are one of these agents; use the name in brackets as AGENT below: Claude Code (claude),
      Codex (codex), Cursor (cursor), GitHub Copilot (copilot), Gemini CLI (gemini), Factory Droid
-     (droid), Qwen Code (qwen), Junie CLI (junie), Crush (crush), Grok Build's terminal app (grok), Antigravity (antigravity). If you are none of them, stop
-     and tell me: this setup installs no hooks for you.
+     (droid), Qwen Code (qwen), Junie CLI (junie), Crush (crush), Grok Build's terminal app (grok), Antigravity (antigravity),
+     Windsurf (windsurf), Cline (cline), Roo Code (roo), OpenCode (opencode), Amp (amp), Orca (orca), T3 Code (t3code). If you are none of them, stop
+     and tell me: this setup wires no native config for you.
 
 2. Run `agentscm client setup --agent AGENT --hub HUB_URL`.
 
@@ -220,8 +221,8 @@ Rules for the whole task:
 What the prompt relies on, checked against the help output of `agentscm client setup`,
 `agentscm client status` and `agentscm client check`:
 
-- `client setup` takes `--agent` (any of the 11 wired agents: `claude`, `codex`, `cursor`,
-  `copilot`, `gemini`, `droid`, `qwen`, `junie`, `crush`, `grok`, `antigravity`), `--hub` and
+- `client setup` takes `--agent` (any of the 18 wired agents: the 11 hooked agents plus `windsurf`,
+  `cline`, `roo`, `opencode`, `amp`, `orca`, `t3code`, or `mcp`), `--hub` and
   `--root`. It is safe to run again: it reuses a current connection for the same clone and Hub.
 - Run without a terminal, as an agent runs it, `client setup` reports shared instruction files
   that are missing or outdated and changes none of them.
@@ -237,9 +238,9 @@ What the prompt relies on, checked against the help output of `agentscm client s
   even when this computer is signed in to several.
 - The edit in step 6 must use the agent's own file-edit tool: a shell write runs no edit hook.
   Cursor's hook reports the edit just after it is made.
-- A client with no hooks (anything outside the eleven wired agents above) cannot pass step 6.
-  Connect it with the [recipe](agents.md#recipes-for-other-agents) instead; it gets advice over
-  MCP only.
+- A client with no native hooks (the 7 MCP-only harnesses or `--agent mcp`) cannot pass step 6's
+  edit-hook check. Connect other clients with the [recipe](agents.md#recipes-for-other-agents)
+  instead; they get advice over MCP only.
 
 ## Stay signed in
 

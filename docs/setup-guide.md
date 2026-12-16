@@ -6,11 +6,12 @@ title: "Guided setup: `agentscm quickstart`"
 
 > The CLI and the files it writes may change between releases.
 
-`agentscm quickstart` (and `npx agentscm`, which runs it) sets up this computer, once, for all your projects and every coding agent on it. It does not need a Git repository and never writes to one. It asks no question while it sets up agents. `agentscm uninstall` undoes the recorded setup. Hub traffic goes only to the Hub you use. Product usage telemetry is a separate staged capability and is effectively inactive until an HTTPS endpoint and data-handling profile are configured. The full flow is Unix only (macOS and Linux); on [Windows](install.md#windows) it runs without agent setup.
+`agentscm quickstart` (run by `install.sh`, directly on `PATH`, or via `npx agentscm`) sets up this computer, once, for all your projects and every coding agent on it. It does not need a Git repository and never writes to one. It asks no question while it sets up agents. `agentscm uninstall` undoes the recorded setup. Hub traffic goes only to the Hub you use. Product usage telemetry is a separate staged capability and is effectively inactive until an HTTPS endpoint and data-handling profile are configured. Agent detection and wiring run on macOS, Linux, and [Windows](install.md#windows) (on Windows, `--json` and shell `PATH` edits are omitted and managed login startup remains Unix-only).
 
 ```sh
-npx agentscm                                   # run a Hub on this computer
-npx agentscm --hub-url https://hub.example.com # join a Hub that already runs
+curl -fsSL https://agentscm.ai/install.sh | sh                                    # install and run/join a Hub (macOS/Linux)
+curl -fsSL https://agentscm.ai/install.sh | sh -s -- --hub-url https://hub.example.com
+agentscm quickstart --hub-url https://hub.example.com                             # once on PATH (or `npx agentscm` with Node 18+)
 ```
 
 ## Usage telemetry choice
@@ -21,7 +22,7 @@ Your choice is stored in the per-user telemetry configuration. `agentscm telemet
 
 ## What it does
 
-1. **Looks around** and prints what it found: the coding agents on this computer (Claude Code, Codex, Cursor, GitHub Copilot, Gemini CLI, Factory Droid, Qwen Code, Junie CLI, Crush, Grok Build's terminal app, Antigravity), and whether a Hub is already configured and answering. Nothing is changed.
+1. **Looks around** and prints what it found: the coding agents on this computer (11 hooked: Claude Code, Codex, Cursor, GitHub Copilot, Gemini CLI, Factory Droid, Qwen Code, Junie CLI, Crush, Grok Build's terminal app, Antigravity; 7 MCP-only: Windsurf, Cline, Roo Code, OpenCode, Amp, Orca, T3 Code), and whether a Hub is already configured and answering. Nothing is changed.
 2. **Gets a Hub.**
    - **Run one here (no flag).** The community edition is the whole platform, so your computer runs its own Hub. On Apple Silicon macOS with `launchctl` it runs as a per-user LaunchAgent (plist in `~/Library/LaunchAgents`, data in `~/.agentscm/hub-native/<project>`), starts at login and restarts after a crash. Other hosts use Docker (`--hub-runtime docker`, a running Docker Engine with Compose) or join a Hub. It binds to `127.0.0.1:7332`. On first run it opens a one-time page so you create a GitHub App for your Hub: click **Create**, then **Install** and choose your repositories. It then asks for your GitHub login (offered from `gh` or `git config github.user`), makes that account the Hub's administrator and restarts the Hub with sign-in enabled. GitHub repositories only today.
    - **Join one (`--hub-url URL`).** Connects this computer to a Hub that already runs. Deploying a Hub for a team is your job: see [self-hosted team Hub setup](hosted.md) and ask your coding agent to work through it with you.
@@ -73,7 +74,7 @@ The flags `--local`, `--hub`, `--hub-url`, `--hub-runtime`, `--github-login`, `-
 | `--hub-port PORT`, `--hub-project NAME` | Isolated local instance; defaults to port 7332 and a home-specific name. Resume reuses the record. |
 | `--hub-url URL` | The hub for `--hub existing`; still accepted. |
 | `--agent-token-file PATH` | Use this agent token instead of signing in; it is checked against the hub and used where it is. Needed for agent setup without a terminal. |
-| `--agent claude\|codex\|cursor\|copilot\|gemini\|droid\|qwen\|junie\|crush\|grok\|antigravity` | Set up this coding agent (repeatable; alias of `--only`). Default: every detected agent on supported Unix hosts. |
+| `--agent claude\|codex\|cursor\|copilot\|gemini\|droid\|qwen\|junie\|crush\|grok\|antigravity\|windsurf\|cline\|roo\|opencode\|amp\|orca\|t3code` | Set up this coding agent (repeatable; alias of `--only`). Default: every detected agent. |
 | `--no-agents` | Do not set up any coding agent. |
 | `--slack-config-file ABSOLUTE_PATH` | Install a prepared private Slack bundle into a managed local Hub. See [Slack setup](slack.md). Requires `--hub local`; `--yes` alone never enables it. |
 | `--provider github\|gitlab` | Forge to sign in with (inferred from `github.com` or `gitlab.com`; select explicitly for a self-managed forge, including nested GitLab groups). |
