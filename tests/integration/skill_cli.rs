@@ -860,6 +860,51 @@ fn a_recorded_review_releases_only_the_reviewer_session_from_the_authors_step() 
     assert_eq!(fx.stop_as("someone", false)["decision"], "block");
 }
 
+/// A run whose review gate holds an `independent_review` recorded by session `reviewer` (as the
+/// MCP tool does, with no local marker) and whose author `fix` gate is current or done.
+fn reviewed_run(fix_done: bool) -> String {
+    let review = json!({"id": "style_review", "state": "done", "by": "reviewer",
+        "enforce": ["stop"], "min_assurance": "self_reported", "assurance": "self_reported",
+        "evidence": [{"id": "e1", "session": "reviewer", "agent": "claude", "recorded_at": 1,
+            "gate": "style_review", "kind": "independent_review", "head_sha": "@HEAD@",
+            "assurance": "self_reported", "summary": "reviewed",
+            "detail": {"findings": [{"id": "f1", "blocking": true, "summary": "fix me"}]}}]});
+    let fix = json!({"id": "fix", "state": if fix_done { "done" } else { "current" },
+        "by": "author", "enforce": ["stop"], "min_assurance": "self_reported",
+        "assurance": null, "evidence": []});
+    json!({"run_id": "r2", "repo": "acme/widgets", "branch": "feat/x", "pull_request": 41,
+        "head_sha": "@HEAD@", "state": "open",
+        "skill": {"name": "style-review", "workflow_version": 1, "sha256": "0".repeat(64)},
+        "params": {}, "current_gate": if fix_done { "ci" } else { "fix" },
+        "next_action": "Resolve the findings.", "blocks_finish": !fix_done,
+        "gates": [review, fix], "stale_evidence": [], "updated_at": 1})
+    .to_string()
+}
+
+#[test]
+fn a_review_recorded_through_mcp_releases_the_reviewer_but_not_the_author() {
+    let put = (
+        "PUT",
+        400,
+        r#"{"error":"invalid_request","message":"x"}"#.to_string(),
+    );
+    let (hub, _, head) =
+        serve_with_head(vec![("by-branch", 200, reviewed_run(false)), put.clone()]);
+    let fx = fixture(&hub);
+    *head.lock().unwrap() = fx.feature_branch();
+    pin_repository_skill(&fx);
+    // No `agentscm skill evidence` call here, so there is no local reviewer marker.
+    assert_eq!(fx.stop_as("reviewer", false), json!({}));
+    assert_eq!(fx.stop_as("author", false)["decision"], "block");
+    assert_eq!(fx.stop_as("someone", false)["decision"], "block");
+    // Once the author's fix gate is done, nothing blocks the author either.
+    let (hub, _, head) = serve_with_head(vec![("by-branch", 200, reviewed_run(true)), put]);
+    let fx = fixture(&hub);
+    *head.lock().unwrap() = fx.feature_branch();
+    pin_repository_skill(&fx);
+    assert_eq!(fx.stop_as("author", false), json!({}));
+}
+
 #[test]
 fn stop_with_no_lock_makes_no_hub_request_and_says_nothing() {
     let (hub, seen) = serve(vec![("by-branch", 200, style_review_run("fix", "author"))]);

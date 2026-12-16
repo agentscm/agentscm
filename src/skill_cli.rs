@@ -1160,8 +1160,10 @@ fn stop_skills(root: &Path, lock: &SkillLock) -> Vec<String> {
 
 /// A session that recorded an independent review is not the author, so the author's gates must
 /// not hold it. The marker is keyed by that session's native ID, which the Stop hook also
-/// receives, so the author's session in the same checkout is still held. A reviewer that did not
-/// pass `--session` (or records through MCP) is held until the continuation cap.
+/// receives, so the author's session in the same checkout is still held. A review recorded
+/// through MCP leaves no marker and is recognised from the run's evidence instead
+/// (`recorded_review`); the marker additionally lets a CLI reviewer skip the stale-base check,
+/// which runs before the run is fetched.
 fn reviewer_marker(root: &Path, branch: &str, session: &str) -> Option<PathBuf> {
     use sha2::{Digest, Sha256};
     let mut h = Sha256::new();
@@ -1188,6 +1190,20 @@ fn mark_reviewer(root: &Path, branch: &str, session: &str) {
     {
         let _ = std::fs::write(path, b"");
     }
+}
+
+/// Whether `session` recorded an `independent_review` on this run, however it recorded it.
+fn recorded_review(view: &RunView, session: &str) -> bool {
+    !session.is_empty()
+        && view
+            .gates
+            .iter()
+            .flat_map(|g| &g.evidence)
+            .chain(&view.stale_evidence)
+            .any(|e| {
+                e.session == session
+                    && e.evidence.kind == supported::EvidenceKind::IndependentReview
+            })
 }
 
 enum Verdict {
@@ -1263,6 +1279,7 @@ async fn decide(
     default: &str,
     skills: &[String],
     reviewer: bool,
+    session: &str,
 ) -> std::result::Result<Verdict, String> {
     let hub = Hub::for_dir(root).map_err(|e| e.to_string())?;
     let (code, body) = hub
@@ -1282,7 +1299,12 @@ async fn decide(
                 return Ok(Verdict::Allow);
             }
             let local_head = git(root, &["rev-parse", "HEAD"]);
-            verdict_for_run(&view, local_head.as_deref(), reviewer)
+            // ponytail: the marker covers a CLI reviewer before the fetch; the evidence covers MCP.
+            verdict_for_run(
+                &view,
+                local_head.as_deref(),
+                reviewer || recorded_review(&view, session),
+            )
         }
         // No run: a lock the Hub has not adopted yet cannot have one, and must not block.
         404 if !hub_adopts_any(&hub, skills).await? => {
@@ -1507,7 +1529,7 @@ pub async fn stop(data_dir: &Path, agent: StopAgent, mut stdin: impl Read) -> Va
     }
     let decided = tokio::time::timeout(
         STOP_BUDGET,
-        decide(&root, &branch, &default, &skills, reviewer),
+        decide(&root, &branch, &default, &skills, reviewer, session_key),
     )
     .await
     .unwrap_or_else(|_| Err("the Hub did not answer in time".into()));
