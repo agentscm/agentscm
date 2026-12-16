@@ -1485,8 +1485,7 @@ pub async fn stop(data_dir: &Path, agent: StopAgent, mut stdin: impl Read) -> Va
                     "--verify",
                     "HEAD^{commit}",
                 ],
-            )
-            .or_else(|| local_head.clone());
+            );
             let prior = stale_head.as_deref().map_or(0, |h| read_refusals(&p, h));
             let req = StaleBaseCheckRequest {
                 git: git_bin,

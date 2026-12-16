@@ -121,6 +121,20 @@ fn now_unix() -> u64 {
         .map_or(0, |d| d.as_secs())
 }
 
+fn is_private_regular(meta: &fs::Metadata) -> bool {
+    if !meta.is_file() {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        if meta.permissions().mode() & 0o077 != 0 {
+            return false;
+        }
+    }
+    true
+}
+
 /// Appends one zero-token savings event to `<config_dir>/savings.jsonl` (strict fail-open).
 pub fn record_event(config_dir: &Path, session: &str, kind: SavingsKind) {
     if !valid_session(session) {
@@ -129,7 +143,7 @@ pub fn record_event(config_dir: &Path, session: &str, kind: SavingsKind) {
     let _ = fs::create_dir_all(config_dir);
     let path = ledger_path(config_dir);
     if let Ok(meta) = fs::symlink_metadata(&path) {
-        if meta.file_type().is_symlink() || !meta.is_file() {
+        if meta.file_type().is_symlink() || !is_private_regular(&meta) {
             return;
         }
         if meta.len() >= MAX_LEDGER_BYTES {
@@ -151,9 +165,12 @@ pub fn record_event(config_dir: &Path, session: &str, kind: SavingsKind) {
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt as _;
-        opts.mode(0o600);
+        opts.mode(0o600)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC);
     }
-    if let Ok(mut f) = opts.open(&path) {
+    if let Ok(mut f) = opts.open(&path)
+        && f.metadata().is_ok_and(|m| is_private_regular(&m))
+    {
         let _ = f.write_all(line.as_bytes());
     }
 }
@@ -165,15 +182,26 @@ pub fn summarize_session(config_dir: &Path, session: &str) -> SessionSavingsSumm
         return out;
     }
     let path = ledger_path(config_dir);
-    let Ok(meta) = fs::symlink_metadata(&path) else {
+    let mut opts = OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        opts.custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC);
+    }
+    let Ok(mut f) = opts.open(&path) else {
         return out;
     };
-    if meta.file_type().is_symlink() || !meta.is_file() || meta.len() > MAX_LEDGER_BYTES * 2 {
+    let Ok(meta) = f.metadata() else {
+        return out;
+    };
+    if !is_private_regular(&meta) || meta.len() > MAX_LEDGER_BYTES * 2 {
         return out;
     }
-    let Ok(text) = fs::read_to_string(&path) else {
+    let mut text = String::new();
+    if std::io::Read::read_to_string(&mut f, &mut text).is_err() {
         return out;
-    };
+    }
     for line in text.lines() {
         let Ok(ev) = serde_json::from_str::<SavingsEvent>(line) else {
             continue;
