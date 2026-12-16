@@ -426,20 +426,11 @@ pub(crate) fn directory(config: &Path) -> PathBuf {
     config.join("agentscm").join("agent-hosts")
 }
 
-// Native lifecycle records exist on Unix. Keep legacy routing available on other platforms.
 fn records_locked<T>(
     config: &Path,
     run: impl FnOnce() -> std::io::Result<T>,
 ) -> std::io::Result<T> {
-    #[cfg(unix)]
-    {
-        crate::client_journal::locked(config, run)
-    }
-    #[cfg(not(unix))]
-    {
-        let _ = config;
-        run()
-    }
+    crate::client_journal::locked(config, run)
 }
 
 /// The file-name part for `session`: a hash, so any session text makes a safe name.
@@ -509,17 +500,32 @@ pub(crate) fn nonce() -> std::io::Result<String> {
     Ok(random.iter().map(|byte| format!("{byte:02x}")).collect())
 }
 
+fn ensure_private_directory(directory: &Path) -> std::io::Result<()> {
+    #[cfg(unix)]
+    {
+        let mut builder = std::fs::DirBuilder::new();
+        builder.recursive(true);
+        std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
+        builder.create(directory)?;
+    }
+    #[cfg(windows)]
+    agentscm::hook_relay::windows::create_private_dir_all(directory)?;
+    private_directory(directory)
+}
+
+fn create_private_temp(directory: &Path) -> std::io::Result<tempfile::NamedTempFile> {
+    let file = tempfile::NamedTempFile::new_in(directory)?;
+    #[cfg(windows)]
+    agentscm::hook_relay::windows::protect_private_file(file.as_file())?;
+    Ok(file)
+}
+
 /// Records that `host` has `session` open.
 pub(crate) fn record_under(directory: &Path, host: &Process, session: &str) -> std::io::Result<()> {
     use std::io::Write;
-    let mut builder = std::fs::DirBuilder::new();
-    builder.recursive(true);
-    #[cfg(unix)]
-    std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
-    builder.create(directory)?;
-    private_directory(directory)?;
+    ensure_private_directory(directory)?;
     // Written whole and renamed, so the MCP server never reads half a record.
-    let mut file = tempfile::NamedTempFile::new_in(directory)?;
+    let mut file = create_private_temp(directory)?;
     // A fresh start may reuse both the native session ID and the same host process.
     let association = nonce()?;
     let record = json!({"started": host.started, "session": session, "association": association,
@@ -606,10 +612,7 @@ pub(crate) fn record(config: &Path, session: &str, deadline: std::time::Instant)
     let directory = directory(config);
     if let Some(host) = host(&chain(&table, std::process::id())) {
         let run = || record_under(&directory, host, session);
-        #[cfg(unix)]
         let _ = crate::client_journal::locked_until(config, deadline, run);
-        #[cfg(not(unix))]
-        let _ = (deadline, run());
     }
 }
 
@@ -668,21 +671,17 @@ fn private_file(path: &Path) -> std::io::Result<std::fs::File> {
         path.parent()
             .ok_or_else(|| std::io::Error::other("session directory missing"))?,
     )?;
-    let mut options = std::fs::OpenOptions::new();
-    options.read(true);
     #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC);
-    }
-    let file = options.open(path)?;
-    let metadata = file.metadata()?;
-    if !metadata.is_file() || metadata.len() > RECORD_BYTES {
-        return Err(std::io::Error::other("invalid session record"));
-    }
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::MetadataExt;
+    let file = {
+        use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+        let file = std::fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC)
+            .open(path)?;
+        let metadata = file.metadata()?;
+        if !metadata.is_file() || metadata.len() > RECORD_BYTES {
+            return Err(std::io::Error::other("invalid session record"));
+        }
         // SAFETY: geteuid has no arguments or preconditions.
         if metadata.uid() != unsafe { libc::geteuid() }
             || metadata.mode() & 0o777 != 0o600
@@ -690,7 +689,17 @@ fn private_file(path: &Path) -> std::io::Result<std::fs::File> {
         {
             return Err(std::io::Error::other("session record is not private"));
         }
-    }
+        file
+    };
+    #[cfg(windows)]
+    let file = {
+        let file = agentscm::hook_relay::windows::open_private_file(path, false)?;
+        let metadata = file.metadata()?;
+        if !metadata.is_file() || metadata.len() > RECORD_BYTES {
+            return Err(std::io::Error::other("invalid session record"));
+        }
+        file
+    };
     Ok(file)
 }
 
@@ -706,6 +715,10 @@ fn private_directory(path: &Path) -> std::io::Result<()> {
         if metadata.uid() != unsafe { libc::geteuid() } || metadata.mode() & 0o777 != 0o700 {
             return Err(std::io::Error::other("session directory is not private"));
         }
+    }
+    #[cfg(windows)]
+    if !agentscm::hook_relay::windows::verify_private_path(path, true) {
+        return Err(std::io::Error::other("session directory is not private"));
     }
     Ok(())
 }
@@ -913,20 +926,15 @@ fn record_event_for(
 
 fn write_record(destination: &Path, value: &Value) -> std::io::Result<()> {
     use std::io::Write;
+    let parent = destination
+        .parent()
+        .ok_or_else(|| std::io::Error::other("session directory missing"))?;
     let bytes = serde_json::to_vec(value)?;
-    private_directory(
-        destination
-            .parent()
-            .ok_or_else(|| std::io::Error::other("session directory missing"))?,
-    )?;
+    private_directory(parent)?;
     if bytes.len() as u64 > RECORD_BYTES {
         return Err(std::io::Error::other("session record too large"));
     }
-    let mut file = tempfile::NamedTempFile::new_in(
-        destination
-            .parent()
-            .ok_or_else(|| std::io::Error::other("session directory missing"))?,
-    )?;
+    let mut file = create_private_temp(parent)?;
     file.write_all(&bytes)?;
     file.as_file().sync_all()?;
     file.persist(destination).map_err(|error| error.error)?;
@@ -1337,13 +1345,8 @@ fn record_route_under_lock(
         return Ok(());
     }
     let directory = routes(config);
-    let mut builder = std::fs::DirBuilder::new();
-    builder.recursive(true);
-    #[cfg(unix)]
-    std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
-    builder.create(&directory)?;
-    private_directory(&directory)?;
-    let mut file = tempfile::NamedTempFile::new_in(&directory)?;
+    ensure_private_directory(&directory)?;
+    let mut file = create_private_temp(&directory)?;
     let record = json!({"session": session, "hub": hub, "repo": repo, "root": root});
     file.write_all(record.to_string().as_bytes())?;
     let destination = directory.join(route_tag(session, hub, repo));
@@ -1511,11 +1514,7 @@ pub(crate) fn record_capture(
     {
         return Ok(());
     }
-    let mut builder = std::fs::DirBuilder::new();
-    builder.recursive(true);
-    #[cfg(unix)]
-    std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
-    builder.create(&directory)?;
+    ensure_private_directory(&directory)?;
     // Never evict another live association to admit a new one.
     if !path.exists() && std::fs::read_dir(&directory)?.take(MAX_RECORDS).count() >= MAX_RECORDS {
         return Err(std::io::Error::other("capture association limit reached"));
@@ -1524,7 +1523,7 @@ pub(crate) fn record_capture(
     if bytes.len() > RECORD_BYTES as usize {
         return Err(std::io::Error::other("capture association is too large"));
     }
-    let mut file = tempfile::NamedTempFile::new_in(&directory)?;
+    let mut file = create_private_temp(&directory)?;
     file.write_all(&bytes)?;
     file.persist(path)?;
     Ok(())
@@ -2972,6 +2971,10 @@ mod tests {
 #[cfg(test)]
 #[path = "client_session_stale_test.rs"]
 mod stale_tests;
+
+#[cfg(test)]
+#[path = "client_session_test.rs"]
+mod cross_os_tests;
 
 #[cfg(all(test, unix))]
 #[path = "client_session_host_cache_test.rs"]

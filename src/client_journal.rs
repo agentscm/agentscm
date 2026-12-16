@@ -1,5 +1,5 @@
 //! One private journal for native lifecycle operations and enqueue evidence, never heartbeats.
-use std::fs::{File, OpenOptions, TryLockError};
+use std::fs::{File, TryLockError};
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
@@ -61,10 +61,11 @@ fn invalid() -> io::Error {
     io::Error::other("native operation journal is unavailable or changed")
 }
 
-fn directory(config: &Path) -> PathBuf {
+pub(crate) fn directory(config: &Path) -> PathBuf {
     config.join("agentscm").join("native-journal")
 }
 
+#[cfg(unix)]
 fn private(metadata: &std::fs::Metadata, directory: bool) -> bool {
     if if directory {
         !metadata.is_dir()
@@ -73,56 +74,71 @@ fn private(metadata: &std::fs::Metadata, directory: bool) -> bool {
     } {
         return false;
     }
+    use std::os::unix::fs::MetadataExt;
+    // SAFETY: geteuid has no arguments or preconditions.
+    metadata.uid() == unsafe { libc::geteuid() }
+        && metadata.mode() & 0o777 == if directory { 0o700 } else { 0o600 }
+        && (directory || metadata.nlink() == 1)
+}
+
+fn private_path(path: &Path, metadata: &std::fs::Metadata, directory: bool) -> bool {
     #[cfg(unix)]
     {
-        use std::os::unix::fs::MetadataExt;
-        // SAFETY: geteuid has no arguments or preconditions.
-        metadata.uid() == unsafe { libc::geteuid() }
-            && metadata.mode() & 0o777 == if directory { 0o700 } else { 0o600 }
-            && (directory || metadata.nlink() == 1)
+        let _ = path;
+        private(metadata, directory)
     }
-    #[cfg(not(unix))]
+    #[cfg(windows)]
     {
-        false
+        if if directory {
+            !metadata.is_dir()
+        } else {
+            !metadata.is_file()
+        } {
+            return false;
+        }
+        agentscm::hook_relay::windows::verify_private_path(path, directory)
     }
 }
 
 // The shared config parent may be searchable; only its native journal must be private.
-fn shared_directory(metadata: &std::fs::Metadata) -> bool {
+fn shared_directory_at(path: &Path, metadata: &std::fs::Metadata) -> bool {
     if !metadata.is_dir() {
         return false;
     }
     #[cfg(unix)]
     {
+        let _ = path;
         use std::os::unix::fs::MetadataExt;
         // SAFETY: geteuid has no arguments or preconditions.
         metadata.uid() == unsafe { libc::geteuid() } && metadata.mode() & 0o022 == 0
     }
-    #[cfg(not(unix))]
+    #[cfg(windows)]
     {
-        false
+        agentscm::hook_relay::windows::verify_shared_dir_path(path)
     }
 }
 
 fn open(path: &Path, create: bool) -> io::Result<File> {
-    let mut options = OpenOptions::new();
-    options
-        .read(true)
-        .write(create)
-        .create(create)
-        .truncate(false);
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt;
-        options
+        let file = std::fs::OpenOptions::new()
+            .read(true)
+            .write(create)
+            .create(create)
+            .truncate(false)
             .mode(0o600)
-            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC);
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC)
+            .open(path)?;
+        if !private(&file.metadata()?, false) {
+            return Err(invalid());
+        }
+        Ok(file)
     }
-    let file = options.open(path)?;
-    if !private(&file.metadata()?, false) {
-        return Err(invalid());
+    #[cfg(windows)]
+    {
+        agentscm::hook_relay::windows::open_private_file(path, create)
     }
-    Ok(file)
 }
 
 fn prepare_directory(config: &Path) -> io::Result<PathBuf> {
@@ -132,16 +148,28 @@ fn prepare_directory(config: &Path) -> io::Result<PathBuf> {
         directory.parent().ok_or_else(invalid)?,
         directory.as_path(),
     ] {
-        let builder = &mut std::fs::DirBuilder::new();
         #[cfg(unix)]
         {
             use std::os::unix::fs::DirBuilderExt;
+            let mut builder = std::fs::DirBuilder::new();
             builder.mode(0o700);
+            match builder.create(path) {
+                Ok(()) => {}
+                Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
+                Err(error) => return Err(error),
+            }
         }
-        match builder.create(path) {
-            Ok(()) => {}
-            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
-            Err(error) => return Err(error),
+        #[cfg(windows)]
+        {
+            if path == config {
+                match std::fs::DirBuilder::new().create(path) {
+                    Ok(()) => {}
+                    Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
+                    Err(error) => return Err(error),
+                }
+            } else {
+                agentscm::hook_relay::windows::create_private_dir(path)?;
+            }
         }
         let metadata = std::fs::symlink_metadata(path)?;
         if path == config {
@@ -151,9 +179,9 @@ fn prepare_directory(config: &Path) -> io::Result<PathBuf> {
             continue;
         }
         let valid = if path == directory.as_path() {
-            private(&metadata, true)
+            private_path(path, &metadata, true)
         } else {
-            shared_directory(&metadata)
+            shared_directory_at(path, &metadata)
         };
         if !valid {
             return Err(invalid());
@@ -243,7 +271,7 @@ fn read(path: &Path) -> io::Result<Record> {
 fn write(config: &Path, record: &Record) -> io::Result<()> {
     let destination = path(config, &record.id)?;
     match std::fs::symlink_metadata(&destination) {
-        Ok(metadata) if !private(&metadata, false) => return Err(invalid()),
+        Ok(metadata) if !private_path(&destination, &metadata, false) => return Err(invalid()),
         Err(error) if error.kind() != io::ErrorKind::NotFound => return Err(error),
         _ => {}
     }
@@ -255,9 +283,12 @@ fn write(config: &Path, record: &Record) -> io::Result<()> {
         return Err(invalid());
     }
     let mut file = tempfile::NamedTempFile::new_in(directory(config))?;
+    #[cfg(windows)]
+    agentscm::hook_relay::windows::protect_private_file(file.as_file())?;
     file.write_all(&bytes)?;
     file.as_file().sync_all()?;
     file.persist(&destination).map_err(|error| error.error)?;
+    #[cfg(unix)]
     File::open(directory(config))?.sync_all()?;
     Ok(())
 }
@@ -364,10 +395,9 @@ pub(crate) fn inspect(config: &Path) -> io::Result<Scan> {
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(Scan::default()),
         Err(error) => return Err(error),
     };
-    if !private(&metadata, true)
-        || !shared_directory(&std::fs::symlink_metadata(
-            directory.parent().ok_or_else(invalid)?,
-        )?)
+    let parent = directory.parent().ok_or_else(invalid)?;
+    if !private_path(&directory, &metadata, true)
+        || !shared_directory_at(parent, &std::fs::symlink_metadata(parent)?)
     {
         return Err(invalid());
     }
@@ -658,3 +688,7 @@ mod tests {
         assert_eq!(std::fs::read(outside).unwrap(), b"untouched");
     }
 }
+
+#[cfg(test)]
+#[path = "client_journal_test.rs"]
+mod cross_os_tests;

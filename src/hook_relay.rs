@@ -23,6 +23,14 @@ mod transport;
 #[path = "hook_relay/windows.rs"]
 mod transport;
 
+#[cfg(windows)]
+pub mod windows {
+    pub use super::transport::{
+        create_private_dir, create_private_dir_all, open_private_file, protect_private_file,
+        verify_private_path, verify_shared_dir_path,
+    };
+}
+
 pub const STDIN_BYTES: usize = 4 << 20;
 pub const REPLY_BYTES: usize = 1 << 20;
 const HEAD_BYTES: usize = 64 << 10;
