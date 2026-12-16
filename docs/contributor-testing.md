@@ -29,7 +29,7 @@ tools/windows-check.sh
 
 It checks compilation only; Windows test behaviour is still CI's job. It builds into `target/x86_64-pc-windows-gnu`, which takes several GB; delete it with the rest of `target` when space is tight.
 
-`.agents/bound-target.sh` runs `cargo clean` in the main and current checkout when its `target` exceeds `AGENTSCM_TARGET_LIMIT_GB` GiB (default 30). `/implement` runs it; manual workflows can run it directly, or with `-n` to only report what it would clean.
+`.agents/bound-target.sh` finds `engine/Cargo.toml` in the main and current checkouts, falling back to root `Cargo.toml`. It runs `cargo clean` when a target exceeds `AGENTSCM_TARGET_LIMIT_GB` (15 GiB per cache by default). It also bounds shared local-validation target caches under `~/.cache/agentscm` (15 GiB each and 45 GiB combined by default) and skips caches held by active builds. `/implement` runs the script. To inspect sizes or preview evictions, run it with `--report` or `-n`, respectively.
 
 `[profile.test]` in `Cargo.toml` sets `incremental = false`, so test builds (nextest, doctests and local validation) do not write `target/debug/incremental`. A gate run builds each revision once, and before this setting incremental state was about 60% of the gate's `target` size. `cargo clippy` and interactive `cargo build`/`cargo check` use the dev profile and still keep incremental state.
 
