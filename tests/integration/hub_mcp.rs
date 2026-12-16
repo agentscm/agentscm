@@ -6418,3 +6418,81 @@ async fn a_start_whose_announce_fails_after_the_claim_still_succeeds() {
     let text = again["content"][0]["text"].as_str().unwrap();
     assert!(!text.contains("could not be announced"), "{text}");
 }
+
+/// Inserts a catchup row whose state cannot be parsed: every operational read then fails, while
+/// the claim itself, which never parses it, still commits.
+const CORRUPT_CATCHUP: &str = "INSERT OR REPLACE INTO hub_catchup_sources(provider,host,repository,repository_key,repository_id,source,state,checked_at,unread_pages,deferred)
+    SELECT provider,host,CASE WHEN repository_id IS NULL THEN repository ELSE '@repo-id:'||repository_id END,ifnull(repository_id,-1),repository_id,'forge_pull','corrupt',0,0,0 FROM hub_work_items LIMIT 1";
+
+/// A start whose claim commits but whose reservation read then fails still answers success, says
+/// it is not ready, and a retry once the store recovers reads the reservation again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_start_whose_reservation_read_fails_after_the_claim_still_succeeds() {
+    let hub = Hub::start().await;
+    let secret = hub.secret(9102, "reservation");
+    let db = rusqlite::Connection::open(hub._dir.path().join("hub.sqlite")).unwrap();
+    let arguments = json!({"request_key": "reservation", "task": "Reservation read fails",
+        "session": "s1", "paths": ["src/a.rs"]});
+    let started = hub
+        .tool_result(&secret, "agentscm_start", arguments.clone())
+        .await;
+    assert_eq!(started["isError"], false, "{started}");
+    let id = started["structuredContent"]["work"]["item"]["id"].clone();
+    db.execute_batch(CORRUPT_CATCHUP).unwrap();
+    let again = hub
+        .tool_result(&secret, "agentscm_start", arguments.clone())
+        .await;
+    assert_eq!(again["isError"], false, "{again}");
+    assert_eq!(again["structuredContent"]["work"]["item"]["id"], id);
+    assert_eq!(again["structuredContent"]["ready_for_work"], false);
+    // Unknown is not confirmed: clients bind their capture to a Work only on a confirmed claim.
+    assert_eq!(again["structuredContent"]["claim_acquired"], false);
+    let text = again["content"][0]["text"].as_str().unwrap();
+    assert!(
+        text.contains("holds its reservation could not be read"),
+        "{text}"
+    );
+    db.execute_batch("DELETE FROM hub_catchup_sources WHERE state = 'corrupt'")
+        .unwrap();
+    let healed = hub.tool_result(&secret, "agentscm_start", arguments).await;
+    assert_eq!(healed["isError"], false, "{healed}");
+    assert_eq!(healed["structuredContent"]["work"]["item"]["id"], id);
+    assert_eq!(healed["structuredContent"]["claim_acquired"], true);
+    let text = healed["content"][0]["text"].as_str().unwrap();
+    assert!(!text.contains("reservation could not be read"), "{text}");
+}
+
+/// A start whose claim commits but whose overlap status read then fails still answers success and
+/// says the overlapping Work's status is unknown.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_start_whose_overlap_read_fails_after_the_claim_still_succeeds() {
+    let hub = Hub::start().await;
+    let first = hub.secret(9103, "first");
+    let second = hub.secret(9104, "second");
+    let db = rusqlite::Connection::open(hub._dir.path().join("hub.sqlite")).unwrap();
+    let held = hub
+        .tool_result(
+            &first,
+            "agentscm_start",
+            json!({"request_key": "held", "task": "Holds the path",
+                "session": "s1", "paths": ["src/shared.rs"]}),
+        )
+        .await;
+    assert_eq!(held["isError"], false, "{held}");
+    db.execute_batch(CORRUPT_CATCHUP).unwrap();
+    let rival = hub
+        .tool_result(
+            &second,
+            "agentscm_start",
+            json!({"request_key": "rival", "task": "Same path",
+                "session": "s2", "paths": ["src/shared.rs"], "detail": "full"}),
+        )
+        .await;
+    assert_eq!(rival["isError"], false, "{rival}");
+    assert_eq!(rival["structuredContent"]["claim_acquired"], true);
+    let text = rival["content"][0]["text"].as_str().unwrap();
+    assert!(
+        text.contains("status of the overlapping Work could not be read"),
+        "{text}"
+    );
+}

@@ -6161,43 +6161,51 @@ async fn start(
             super::work_intent::enrich_error(&*store, &token, &mut error, unix_now());
             error
         })
-        .and_then(|mut work| {
+        .map(|mut work| {
             let now = unix_now();
+            // The claim is committed: a failed read leaves the status unknown, never an error.
+            let mut overlap_unread = false;
+            let mut operational = |overlaps: &[_]| {
+                super::work_http::operational_for_overlaps(&*store, &token, overlaps, now)
+                    .unwrap_or_else(|error| {
+                        crate::hub::error_envelope::log_internal(&error);
+                        overlap_unread = true;
+                        Vec::new()
+                    })
+            };
             if let Some(conflict) = &mut work.conflict {
-                conflict.operational = super::work_http::operational_for_overlaps(
-                    &*store,
-                    &token,
-                    &conflict.overlaps,
-                    now,
-                )?;
+                conflict.operational = operational(&conflict.overlaps);
             }
             if let Some(preflight) = &mut work.preflight {
-                preflight.operational = super::work_http::operational_for_overlaps(
-                    &*store,
-                    &token,
-                    &preflight.scope_overlaps,
-                    now,
-                )?;
+                preflight.operational = operational(&preflight.scope_overlaps);
             }
             work.holder_intents = Some(super::work_intent::for_start(&*store, &token, &work, now));
             // Unfinished Work that holds no reservation (released) is not claimed by a start
             // that merely names it again as its lead; resuming needs a takeover.
-            let unreserved = work.conflict.is_none()
+            // A failed read is `None`: the claim may still be held, so it is not reported as not taken.
+            let unreserved = if work.conflict.is_none()
                 && work.coordination_request.is_none()
                 && !work.created
                 && !work.took_over
                 && !matches!(work.item.state, WorkState::Finished)
-                && store
+            {
+                store
                     .work_operational(
                         &WorkLifecycleReader::Token(&token),
                         &OperationalSelect::One(&work.item.id),
                         now,
-                    )?
-                    .work
-                    .first()
-                    .is_some_and(|view| {
-                        view.reservation.status != super::work_lifecycle::ReservationStatus::Held
-                    });
+                    )
+                    .map(|operational| {
+                        operational.work.first().is_some_and(|view| {
+                            view.reservation.status
+                                != super::work_lifecycle::ReservationStatus::Held
+                        })
+                    })
+                    .map_err(|error| crate::hub::error_envelope::log_internal(&error))
+                    .ok()
+            } else {
+                Some(false)
+            };
             // Whether each target's lead session is live, read before the reply is redacted: a
             // Work that reports nothing may still be answered by a session that is calling.
             let lead_live = match &work.coordination_request {
@@ -6223,12 +6231,14 @@ async fn start(
                 }
                 None => BTreeMap::new(),
             };
-            Ok((work, unreserved, lead_live))
+            (work, unreserved, lead_live, overlap_unread)
         })
-        .map(|(work, unreserved, lead_live)| (work, unreserved, lead_live, resolved, paths))
+        .map(|(work, unreserved, lead_live, unread)| {
+            (work, unreserved, lead_live, unread, resolved, paths)
+        })
     })
     .await?;
-    let (mut work, unreserved, lead_live, resolved, paths) = work;
+    let (mut work, unreserved, lead_live, overlap_unread, resolved, paths) = work;
     let landing = overlap_order(state, principal, &work.item, &work.overlaps).await;
     work.context = Some(context);
     // The reply's text reads ids and counts only, so it can be built from the redacted copy.
@@ -6236,7 +6246,19 @@ async fn start(
     work.show(viewer);
     briefing.show(viewer);
     catchup.show(viewer);
-    if unreserved
+    // What could not be read after the claim, said in whichever reply follows.
+    let mut parts = Vec::new();
+    if overlap_unread {
+        parts.push(unknown(
+            "the status of the overlapping Work could not be read",
+        ));
+    }
+    if unreserved.is_none() {
+        parts.push(unknown(
+            "whether this Work holds its reservation could not be read; call agentscm_start again with this work_id before editing",
+        ));
+    }
+    if unreserved == Some(true)
         || work.conflict.is_some()
         || work.coordination_request.is_some()
         || matches!(
@@ -6293,11 +6315,11 @@ async fn start(
             })
             .unwrap_or_default();
         let mut result = start_result(
-            String::new(),
+            parts.join("\n"),
             briefing,
             work,
             catchup,
-            unreserved,
+            unreserved == Some(true),
             &lead_live,
             detail,
         );
@@ -6347,7 +6369,6 @@ async fn start(
         .as_ref()
         .and_then(|advice| advice.touched.intent.as_ref())
         .map(|intent| intent.id.as_str());
-    let mut parts = Vec::new();
     if !work.overlaps.is_empty() {
         parts.push(super::advice::work_scope_overlaps(
             "start",
@@ -6443,11 +6464,16 @@ async fn start(
         &lead_live,
         detail,
     );
-    if advice.is_none()
+    if (advice.is_none() || unreserved.is_none())
         && let Some(object) = result["structuredContent"].as_object_mut()
     {
-        // Held, but the session's paths are not announced yet, so an edit hook may not link to it.
+        // Held as far as is known, but the session's paths are not announced (an edit hook may not
+        // link to it) or the reservation could not be read.
         object.insert("ready_for_work".into(), json!(false));
+        if unreserved.is_none() {
+            // Not confirmed, so a client that binds its capture to a claimed Work does not.
+            object.insert("claim_acquired".into(), json!(false));
+        }
     }
     if let Some(warning) = unlinked
         && let Some(object) = result["structuredContent"].as_object_mut()
