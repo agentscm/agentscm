@@ -579,6 +579,12 @@ fn cpu_contract_probe_checks_symbols_forbidden_patterns_and_delimiters_under_bud
     assert_eq!(bad.forbidden_hits.len(), 1);
     assert_eq!(bad.syntax_errors.len(), 1);
     assert!(bad.syntax_errors[0].contains("unclosed `{`"));
+
+    // Deterministic budget expiry fails open without emitting missing_symbols.
+    let timed_out = run_cpu_contract_probe(&broken_files, &contract, Duration::ZERO);
+    assert!(timed_out.passed);
+    assert!(timed_out.timed_out);
+    assert!(timed_out.missing_symbols.is_empty());
 }
 
 #[test]
@@ -613,4 +619,405 @@ fn cpu_mutation_spot_check_is_opt_in_bounded_and_integrates_with_600_token_manif
     assert!(short.contains("CPU probe:"));
     assert!(short.contains("missing=[verify_token]"));
     assert!(short.contains("spot_mutants="));
+    assert!(combined.contains("CPU probe:"));
+}
+
+fn post_edit(file: &str) -> serde_json::Value {
+    json!({
+        "hook_event_name": "PostToolUse",
+        "session_id": "sess-probe",
+        "tool_name": "Edit",
+        "tool_input": { "file_path": file }
+    })
+}
+
+fn post_test_fail(output: &str) -> serde_json::Value {
+    json!({
+        "hook_event_name": "PostToolUse",
+        "session_id": "sess-probe",
+        "tool_name": "Bash",
+        "tool_input": { "command": "cargo test --locked" },
+        "tool_response": { "exit_code": 1, "stderr": output }
+    })
+}
+
+#[test]
+fn observe_hook_attaches_cpu_probe_syntax_error_on_two_cycle_and_repeat_failures() {
+    // (1) 3 consecutive identical failures on an edited file with unbalanced delimiters.
+    let repo = init_temp_git_repo();
+    let config = TempDir::new().expect("config");
+    let edit = post_edit("lib.rs");
+    let fail = post_test_fail("error: unexpected closing delimiter in lib.rs:1");
+    assert!(
+        observe_hook(
+            config.path(),
+            "claude",
+            "s-repeat",
+            repo.path(),
+            &edit,
+            &["lib.rs".into()]
+        )
+        .is_none()
+    );
+
+    for body in [
+        "pub fn add(a: i32) { missing_1 (\n",
+        "pub fn add(a: i32) { missing_2 (\n",
+    ] {
+        fs::write(repo.path().join("lib.rs"), body).unwrap();
+        assert!(
+            observe_hook(config.path(), "claude", "s-repeat", repo.path(), &fail, &[]).is_none()
+        );
+    }
+    fs::write(
+        repo.path().join("lib.rs"),
+        "pub fn add(a: i32) { missing_val (\n",
+    )
+    .unwrap();
+    let manifest = observe_hook(config.path(), "claude", "s-repeat", repo.path(), &fail, &[])
+        .expect("3rd consecutive failure must emit manifest with CPU probe");
+    assert!(manifest.contains("CPU probe:"));
+    assert!(
+        manifest.contains("syntax=[lib.rs:1: unclosed `(`]"),
+        "{manifest}"
+    );
+    assert!(manifest.len() <= MAX_MANIFEST_CHARS);
+    assert!(estimate_tokens(&manifest) <= MAX_MANIFEST_TOKENS);
+
+    let probed = run_and_attach_cpu_probe(repo.path(), &["lib.rs".into()], "", "Failure manifest:");
+    assert!(probed.contains("CPU probe: syntax=[lib.rs:1: unclosed `(`]"));
+
+    // (2) 2-cycle oscillation (A -> B -> A) also runs and attaches the CPU probe.
+    let repo2 = init_temp_git_repo();
+    let config2 = TempDir::new().expect("config2");
+    assert!(
+        observe_hook(
+            config2.path(),
+            "claude",
+            "s-cycle",
+            repo2.path(),
+            &edit,
+            &["lib.rs".into()]
+        )
+        .is_none()
+    );
+    let state_a = "pub fn add(a: i32) { missing_val (\n";
+    let state_b = "pub fn add(a: i32) -> i32 { other_val }\n";
+    let fail_a = post_test_fail("error: unclosed delimiter in lib.rs:1");
+    let fail_b = post_test_fail("error[E0425]: cannot find value `other_val`");
+
+    fs::write(repo2.path().join("lib.rs"), state_a).unwrap();
+    assert!(
+        observe_hook(
+            config2.path(),
+            "claude",
+            "s-cycle",
+            repo2.path(),
+            &fail_a,
+            &[]
+        )
+        .is_none()
+    );
+    fs::write(repo2.path().join("lib.rs"), state_b).unwrap();
+    assert!(
+        observe_hook(
+            config2.path(),
+            "claude",
+            "s-cycle",
+            repo2.path(),
+            &fail_b,
+            &[]
+        )
+        .is_none()
+    );
+    fs::write(repo2.path().join("lib.rs"), state_a).unwrap();
+    let cycle_manifest = observe_hook(
+        config2.path(),
+        "claude",
+        "s-cycle",
+        repo2.path(),
+        &fail_a,
+        &[],
+    )
+    .expect("2-cycle must emit manifest with CPU probe");
+    assert!(cycle_manifest.contains("2-cycle state oscillation"));
+    assert!(
+        cycle_manifest.contains("CPU probe: syntax=[lib.rs:1: unclosed `(`]"),
+        "{cycle_manifest}"
+    );
+    assert!(cycle_manifest.len() <= MAX_MANIFEST_CHARS);
+    assert!(estimate_tokens(&cycle_manifest) <= MAX_MANIFEST_TOKENS);
+}
+
+#[test]
+fn observe_hook_probes_unified_diff_only_edits_and_skips_outside_and_oversized_files() {
+    // (1) File edited only via shell/unified_diff while `tracked` holds a different clean file.
+    let repo = init_temp_git_repo();
+    fs::write(
+        repo.path().join("extra.rs"),
+        "pub fn extra() -> i32 { 1 }\n",
+    )
+    .unwrap();
+    let add_ok = Command::new("git")
+        .args(["add", "extra.rs"])
+        .current_dir(repo.path())
+        .status()
+        .expect("git add");
+    assert!(add_ok.success());
+    let commit_ok = Command::new("git")
+        .args(["commit", "-q", "-m", "add extra"])
+        .env("GIT_AUTHOR_NAME", "Test")
+        .env("GIT_AUTHOR_EMAIL", "test@example.com")
+        .env("GIT_COMMITTER_NAME", "Test")
+        .env("GIT_COMMITTER_EMAIL", "test@example.com")
+        .current_dir(repo.path())
+        .status()
+        .expect("git commit");
+    assert!(commit_ok.success());
+
+    // Outside-worktree file with broken syntax must never be read by the probe.
+    let outside = TempDir::new().expect("outside");
+    let outside_file = outside.path().join("escape.rs");
+    fs::write(&outside_file, "pub fn escape( {\n").unwrap();
+
+    let config = TempDir::new().expect("config");
+    let tracked = vec![
+        "lib.rs".to_owned(),
+        outside_file.to_string_lossy().into_owned(),
+    ];
+    assert!(
+        observe_hook(
+            config.path(),
+            "claude",
+            "s-diff",
+            repo.path(),
+            &post_edit("lib.rs"),
+            &tracked
+        )
+        .is_none()
+    );
+
+    // Edit `extra.rs` directly without an Edit hook so only `unified_diff` sees it.
+    fs::write(repo.path().join("extra.rs"), "pub fn extra( {\n").unwrap();
+    let fail = post_test_fail("error[E0308]: mismatched types in extra.rs:1");
+    for i in 1..=3 {
+        fs::write(
+            repo.path().join("lib.rs"),
+            format!("pub fn add(a: i32, b: i32) -> i32 {{ a + b + {i} }}\n"),
+        )
+        .unwrap();
+        let res = observe_hook(config.path(), "claude", "s-diff", repo.path(), &fail, &[]);
+        if i < 3 {
+            assert!(res.is_none());
+        } else {
+            let manifest = res.expect("3rd failure must fire manifest");
+            assert!(
+                manifest.contains("CPU probe: syntax=[extra.rs:1: unclosed `{`]"),
+                "{manifest}"
+            );
+            assert!(
+                !manifest.contains("escape.rs"),
+                "outside-worktree file must never be probed: {manifest}"
+            );
+            assert!(manifest.len() <= MAX_MANIFEST_CHARS);
+            assert!(estimate_tokens(&manifest) <= MAX_MANIFEST_TOKENS);
+        }
+    }
+
+    // (2) >64 KiB file is skipped cleanly without panicking or emitting false positives.
+    let repo_big = init_temp_git_repo();
+    let config_big = TempDir::new().expect("config_big");
+    assert!(
+        observe_hook(
+            config_big.path(),
+            "claude",
+            "s-big",
+            repo_big.path(),
+            &post_edit("lib.rs"),
+            &["lib.rs".into(), "small.rs".into()]
+        )
+        .is_none()
+    );
+    let pad = "// filler\n".repeat(7_000);
+    for i in 1..=3 {
+        fs::write(
+            repo_big.path().join("lib.rs"),
+            format!("{pad}pub fn big_{i}( {{\n"),
+        )
+        .unwrap();
+        fs::write(
+            repo_big.path().join("small.rs"),
+            format!("pub fn small() -> i32 {{ {i} }}\n"),
+        )
+        .unwrap();
+        let res = observe_hook(
+            config_big.path(),
+            "claude",
+            "s-big",
+            repo_big.path(),
+            &fail,
+            &[],
+        );
+        if i < 3 {
+            assert!(res.is_none());
+        } else {
+            let manifest = res.expect("3rd failure must fire manifest");
+            assert!(
+                !manifest.contains("CPU probe:"),
+                ">64 KiB file must be skipped cleanly: {manifest}"
+            );
+        }
+    }
+
+    // (3) Partial file coverage sets `complete = false` and clears `missing_symbols`.
+    let canon_big = fs::canonicalize(repo_big.path()).unwrap();
+    let (collected, complete) = collect_probe_files(
+        repo_big.path(),
+        &canon_big,
+        &["lib.rs".into(), "missing.rs".into()],
+        "",
+        Instant::now() + CPU_PROBE_BUDGET,
+    );
+    assert!(collected.is_empty());
+    assert!(!complete);
+
+    // (4) Secrets in probe reports are redacted before reaching the manifest.
+    let secret = "ghp_1234567890abcdefghijklmnopqrstuvwxyzABCD";
+    let secret_probe = CpuProbeReport {
+        passed: false,
+        missing_symbols: vec![],
+        forbidden_hits: vec![format!("lib.rs:1: forbidden `{secret}`")],
+        syntax_errors: vec![],
+        elapsed_ms: 1,
+        timed_out: false,
+    };
+    let redacted = attach_probe_to_manifest("Failure manifest:", &secret_probe, &[]);
+    assert!(!redacted.contains(secret));
+}
+
+#[test]
+fn observe_hook_clean_balanced_and_non_c_files_emit_no_cpu_probe_noise() {
+    let repo = init_temp_git_repo();
+    let config = TempDir::new().expect("config");
+    fs::write(repo.path().join("README.md"), "1) item\n:)\n").unwrap();
+    fs::write(repo.path().join("script.py"), "'foo (bar'\n# (comment\n").unwrap();
+    let tracked = vec!["lib.rs".into(), "README.md".into(), "script.py".into()];
+    assert!(
+        observe_hook(
+            config.path(),
+            "claude",
+            "s-clean",
+            repo.path(),
+            &post_edit("lib.rs"),
+            &tracked
+        )
+        .is_none()
+    );
+
+    let fail = post_test_fail("error[E0308]: mismatched types in lib.rs:1");
+    for i in 1..=3 {
+        fs::write(
+            repo.path().join("lib.rs"),
+            format!("pub fn add(a: i32, b: i32) -> i32 {{ a + b + {i} }}\n"),
+        )
+        .unwrap();
+        let res = observe_hook(config.path(), "claude", "s-clean", repo.path(), &fail, &[]);
+        if i < 3 {
+            assert!(res.is_none());
+        } else {
+            let manifest = res.expect("3rd failure must fire manifest");
+            assert!(manifest.contains("one-time advisory halt"));
+            assert!(
+                !manifest.contains("CPU probe:"),
+                "clean/non-C files must emit no CPU probe noise: {manifest}"
+            );
+            assert!(manifest.len() <= MAX_MANIFEST_CHARS);
+            assert!(estimate_tokens(&manifest) <= MAX_MANIFEST_TOKENS);
+        }
+    }
+}
+
+#[test]
+fn delimiter_probe_handles_raw_strings_escapes_comments_and_skips_non_c_extensions() {
+    let contract = PromptContract {
+        required_symbols: vec![],
+        forbidden_patterns: vec![],
+        check_balanced_delimiters: true,
+    };
+    let valid_files = vec![
+        (
+            "README.md".to_owned(),
+            "1) item\n:)\n[unclosed\n".to_owned(),
+        ),
+        ("NOTES.MD".to_owned(), "2) another (unclosed\n".to_owned()),
+        (
+            "run.sh".to_owned(),
+            "case \"$1\" in\n  a) echo hi ;;\nesac\n".to_owned(),
+        ),
+        (
+            "init.zsh".to_owned(),
+            "case x in foo) bar ;; esac\n".to_owned(),
+        ),
+        (
+            "app.py".to_owned(),
+            "# (comment\ns = 'foo (bar'\n".to_owned(),
+        ),
+        ("Makefile".to_owned(), "all:\n\techo (unclosed\n".to_owned()),
+        ("config.yml".to_owned(), "note: ':)'\n".to_owned()),
+        ("query.sql".to_owned(), "SELECT '('\n".to_owned()),
+        (
+            "view.tsx".to_owned(),
+            "export const X = () => <p>1) :)</p>;\n".to_owned(),
+        ),
+        (
+            "src/ok.rs".to_owned(),
+            r####"
+// line comment ( [ {
+/* block comment ( */
+/* multi-line
+   /* nested Rust comment ( */
+   still in comment )
+*/
+pub fn raw<'a, 'b>(s: &'a str) -> &'b str {
+    let _a = r"unbalanced (";
+    let _b = r#"unbalanced ( in "raw" "#;
+    let _c = r##"nested "# ("##;
+    let _d = br#"bytes ("#;
+    let _e = cr#"cstr ("#;
+    let r#type = (1 + 2);
+    let _chars = ['\"', '(', '\\', '\'', '\n', '\x7f', '\u{1F600}', '🦀'];
+    let _byte_ch = [b'(', b'\''];
+    let _ml = "multi \
+    ( line";
+    let _ = r#type;
+    s
+}
+"####
+                .to_owned(),
+        ),
+        (
+            "main.go".to_owned(),
+            "package main\n/* /* ( */\nfunc f() string { return `raw (` }\n".to_owned(),
+        ),
+        (
+            "UPPER.RS".to_owned(),
+            "fn ok() { let _ = '\"'; let _ = r#\"(\"#; }\n".to_owned(),
+        ),
+    ];
+    let ok = run_cpu_contract_probe(&valid_files, &contract, CPU_PROBE_BUDGET);
+    assert!(ok.passed, "expected zero false positives: {ok:?}");
+    assert!(ok.syntax_errors.is_empty(), "{ok:?}");
+
+    let broken = vec![
+        (
+            "src/real_err.rs".to_owned(),
+            "fn f() {\n    let _ = r#\"(\"#;\n    let _ = '\"';\n    let x = (\n}\n".to_owned(),
+        ),
+        ("src/bad.RS".to_owned(), "fn g() { ) }\n".to_owned()),
+    ];
+    let bad = run_cpu_contract_probe(&broken, &contract, CPU_PROBE_BUDGET);
+    assert!(!bad.passed);
+    assert_eq!(bad.syntax_errors.len(), 2);
+    assert!(bad.syntax_errors[0].contains("unexpected closing `}`"));
+    assert!(bad.syntax_errors[1].contains("unexpected closing `)`"));
 }

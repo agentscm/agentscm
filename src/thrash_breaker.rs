@@ -869,7 +869,7 @@ pub fn observe_hook(
             .as_deref()
             .and_then(|h| h.trim().strip_prefix("ref: "))
             .map(|r| r.strip_prefix("refs/heads/").unwrap_or(r));
-        return Some(build_failure_manifest(&FailureManifestInput {
+        let manifest = build_failure_manifest(&FailureManifestInput {
             trigger: &trigger,
             worktree,
             branch,
@@ -879,7 +879,13 @@ pub fn observe_hook(
             diff_evidence,
             failing_output: failure_text,
             auth_edges: &[],
-        }));
+        });
+        return Some(run_and_attach_cpu_probe(
+            worktree,
+            &detector.tracked_paths,
+            &unified_diff,
+            &manifest,
+        ));
     }
     if is_post
         && agentscm::hub::hook::is_shell_tool(payload["tool_name"].as_str().unwrap_or(""))
@@ -918,6 +924,71 @@ fn default_true() -> bool {
     true
 }
 
+fn read_contained_regular_file(wt: &Path, root: &Path, rel: &str) -> Option<(PathBuf, Vec<u8>)> {
+    let p = wt.join(rel);
+    fs::symlink_metadata(&p)
+        .ok()
+        .filter(|m| !m.file_type().is_symlink() && m.is_file())?;
+    let c = fs::canonicalize(&p).ok().filter(|c| c.starts_with(root))?;
+    read_regular_bounded(&c, MAX_HASHED_FILE_BYTES).map(|b| (c, b))
+}
+
+fn collect_probe_files(
+    worktree: &Path,
+    canon_root: &Path,
+    tracked: &[String],
+    unified_diff: &str,
+    deadline: Instant,
+) -> (Vec<(String, String)>, bool) {
+    let mut cands: BTreeSet<String> = tracked.iter().cloned().collect();
+    for h in parse_diff_summary(unified_diff).0 {
+        cands.insert(h.path);
+    }
+    let mut complete = !cands.is_empty() && cands.len() <= MAX_TRACKED_PATHS;
+    let (mut seen, mut out) = (BTreeSet::new(), Vec::new());
+    for rel in cands.into_iter().take(MAX_TRACKED_PATHS) {
+        if Instant::now() >= deadline {
+            complete = false;
+            break;
+        }
+        let Some((canon, content)) = read_contained_regular_file(worktree, canon_root, &rel)
+            .and_then(|(c, b)| String::from_utf8(b).ok().map(|s| (c, s)))
+        else {
+            complete = false;
+            continue;
+        };
+        if seen.insert(canon.clone()) {
+            let d = canon.strip_prefix(canon_root).unwrap_or(&canon);
+            out.push((d.to_string_lossy().replace('\\', "/"), content));
+        }
+    }
+    out.sort_by(|a, b| a.0.cmp(&b.0));
+    (out, complete)
+}
+
+fn run_and_attach_cpu_probe(wt: &Path, tracked: &[String], diff: &str, manifest: &str) -> String {
+    let deadline = Instant::now() + CPU_PROBE_BUDGET;
+    let Ok(root) = fs::canonicalize(wt) else {
+        return manifest.to_owned();
+    };
+    let (files, complete) = collect_probe_files(wt, &root, tracked, diff, deadline);
+    let rem = deadline.saturating_duration_since(Instant::now());
+    if files.is_empty() || rem.is_zero() {
+        return manifest.to_owned();
+    }
+    let contract = PromptContract {
+        check_balanced_delimiters: true,
+        ..Default::default()
+    };
+    let mut probe = run_cpu_contract_probe(&files, &contract, rem);
+    if !complete {
+        probe.missing_symbols.clear();
+        probe.passed =
+            probe.timed_out || (probe.forbidden_hits.is_empty() && probe.syntax_errors.is_empty());
+    }
+    attach_probe_to_manifest(manifest, &probe, &[])
+}
+
 /// Output of the `<120ms` deterministic CPU symbol/syntax probe (#1155 M4).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CpuProbeReport {
@@ -949,41 +1020,80 @@ fn contains_identifier(haystack: &str, ident: &str) -> bool {
     false
 }
 
+fn skip_char_literal(line: &str, i: usize) -> usize {
+    let b = line.as_bytes();
+    if b.get(i + 1) == Some(&b'\\') {
+        return (i + 3..b.len().min(i + 16))
+            .find(|&k| b[k] == b'\'')
+            .map_or(i + 1, |k| k + 1);
+    }
+    let ok = i == 0 || !b[i - 1].is_ascii_digit();
+    match line[i + 1..].chars().next().filter(|&c| ok && c != '\'') {
+        Some(c) if b.get(i + 1 + c.len_utf8()) == Some(&b'\'') => i + 2 + c.len_utf8(),
+        _ => i + 1,
+    }
+}
+
+fn raw_end(r: &[u8], h: usize) -> bool {
+    r[0] == b'"' && r.get(1..=h).is_some_and(|s| s.iter().all(|&c| c == b'#'))
+}
+
+fn raw_str(b: &[u8], i: usize) -> Option<(usize, usize)> {
+    let id = |x: u8| x.is_ascii_alphanumeric() || x == b'_' || x >= 0x80;
+    let ok =
+        i == 0 || !id(b[i - 1]) || (matches!(b[i - 1], b'b' | b'c') && (i == 1 || !id(b[i - 2])));
+    let h = (b[i] == b'r' && ok).then(|| b[i + 1..].iter().take_while(|&&c| c == b'#').count())?;
+    (b.get(i + 1 + h) == Some(&b'"')).then_some((i + 2 + h, h))
+}
+
 fn check_delimiters(path: &str, src: &str) -> Option<String> {
-    let mut stack: Vec<(char, usize)> = Vec::new();
-    let mut in_double = false;
-    let mut in_single = false;
-    let mut escaped = false;
+    #[derive(Clone, Copy)]
+    enum Span {
+        Str(bool),
+        Tick,
+        Raw(usize),
+        Blk(usize),
+    }
+    use Span::*;
+    let ext = Path::new(path).extension()?.to_str()?.to_ascii_lowercase();
+    if !matches!(
+        ext.as_str(),
+        "rs" | "c" | "cc" | "cpp" | "h" | "hpp" | "go" | "java" | "kt" | "swift" | "cs" | "json"
+    ) {
+        return None;
+    }
+    let (is_rs, is_go) = (ext == "rs", ext == "go");
+    let (mut stack, mut span) = (Vec::<(char, usize)>::new(), None);
     for (idx, line) in src.lines().enumerate() {
-        let line_no = idx + 1;
-        let mut chars = line.chars().peekable();
-        while let Some(ch) = chars.next() {
-            if escaped {
-                escaped = false;
+        let (line_no, b, mut i) = (idx + 1, line.as_bytes(), 0usize);
+        if matches!(span, Some(Str(true))) {
+            span = Some(Str(false));
+        }
+        while i < b.len() {
+            let r = &b[i..];
+            let (next, ni) = match span {
+                Some(Blk(d)) if is_rs && r.starts_with(b"/*") => (Some(Blk(d + 1)), i + 2),
+                Some(Blk(d)) if r.starts_with(b"*/") => ((d > 1).then_some(Blk(d - 1)), i + 2),
+                Some(Raw(h)) if raw_end(r, h) => (None, i + 1 + h),
+                Some(Tick) if b[i] == b'`' => (None, i + 1),
+                Some(Str(true)) => (Some(Str(false)), i + 1),
+                Some(Str(false)) if b[i] == b'\\' => (Some(Str(true)), i + 1),
+                Some(Str(false)) if b[i] == b'"' => (None, i + 1),
+                Some(s) => (Some(s), i + 1),
+                None if r.starts_with(b"//") => (None, b.len()),
+                None if r.starts_with(b"/*") => (Some(Blk(1)), i + 2),
+                None if is_go && b[i] == b'`' => (Some(Tick), i + 1),
+                None if is_rs && let Some((ni, h)) = raw_str(b, i) => (Some(Raw(h)), ni),
+                None if b[i] == b'"' => (Some(Str(false)), i + 1),
+                None if b[i] == b'\'' => (None, skip_char_literal(line, i)),
+                None => (None, 0),
+            };
+            if ni > 0 {
+                (span, i) = (next, ni);
                 continue;
             }
-            if !in_double && !in_single && ch == '/' && chars.peek() == Some(&'/') {
-                break;
-            }
-            if (in_double || in_single) && ch == '\\' {
-                escaped = true;
-                continue;
-            }
-            if !in_single && ch == '"' {
-                in_double = !in_double;
-                continue;
-            }
-            if !in_double && ch == '\'' {
-                // Skip Rust lifetime tokens like `'a` or `'static`.
-                let next_is_char_end = chars.clone().nth(1) == Some('\'');
-                if in_single || next_is_char_end {
-                    in_single = !in_single;
-                }
-                continue;
-            }
-            if in_double || in_single {
-                continue;
-            }
+            let ch = b[i] as char;
+            i += 1;
             match ch {
                 '(' | '{' | '[' => stack.push((ch, line_no)),
                 ')' | '}' | ']' => {
@@ -1159,25 +1269,28 @@ pub fn attach_probe_to_manifest(
     if !mutants.is_empty() {
         section.push_str(&format!(" spot_mutants={}", mutants.len()));
     }
-    let mut combined = String::with_capacity(manifest.len() + section.len());
-    combined.push_str(manifest);
-    combined.push_str(&section);
+    let manifest = redact_str(&strip_ansi(manifest));
+    let section = redact_str(&strip_ansi(&section));
+    let combined = format!("{manifest}{section}");
     if combined.len() <= MAX_MANIFEST_CHARS && estimate_tokens(&combined) <= MAX_MANIFEST_TOKENS {
         return combined;
     }
-    let mut end = combined.len().min(MAX_MANIFEST_CHARS.saturating_sub(3));
+    let suffix = truncate_chars(&section, 240);
+    let mut end = manifest
+        .len()
+        .min(MAX_MANIFEST_CHARS.saturating_sub(suffix.len() + 3));
     loop {
-        while end > 0 && !combined.is_char_boundary(end) {
+        while end > 0 && !manifest.is_char_boundary(end) {
             end -= 1;
         }
-        let candidate = format!("{}...", &combined[..end]);
+        let candidate = format!("{}...{suffix}", &manifest[..end]);
         if candidate.len() <= MAX_MANIFEST_CHARS
             && estimate_tokens(&candidate) <= MAX_MANIFEST_TOKENS
         {
             return candidate;
         }
         if end == 0 {
-            return String::new();
+            return suffix;
         }
         end = end.saturating_sub(16);
     }
