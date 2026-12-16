@@ -292,30 +292,8 @@ pub(super) fn end(
     {
         return Err(contract::changed());
     }
-    let mut paused_work = Vec::new();
-    for item in items {
-        let mut paused = item.clone();
-        if item.state == WorkState::Active {
-            // Preserve later recorded activity without promoting replay time to liveness.
-            paused = work_checkpoint_in(
-                tx,
-                token,
-                &WorkCheckpoint::auto_pause(&item, "observed-exit"),
-                request
-                    .observed_at
-                    .max(item.updated_at)
-                    .max(item.last_checkin_at),
-            )?
-            .item;
-            paused_work.push(item.id.clone());
-        }
-        if work_holds_reservation(tx, &paused.id)? {
-            set_work_reservation(tx, &paused.id, None, None)?;
-            let cause = work_transition::ReleaseCause::session_end(&who.owner.id);
-            let cleanup = release_work_holds(tx, &paused, &cause, request.observed_at)?;
-            record_work_payload_delta(tx, &who, cleanup, request.observed_at)?;
-        }
-    }
+    // The end may be only the gap between two turns of one session: led Work and its hold stay
+    // as they are. Only the agent's own `agentscm_done` or a person, policy or remedy releases.
     let ended = end_session_in(tx, token, &domain_session, request.observed_at)?;
     let result = LifecycleEndResult {
         lifecycle: LifecycleView {
@@ -324,7 +302,7 @@ pub(super) fn end(
             ..view
         },
         ended,
-        paused_work,
+        paused_work: Vec::new(),
     };
     tx.execute("UPDATE hub_session_incarnations SET state='terminal',end_operation=$4,end_request=$5,end_result=$6,observed_at=$7 WHERE token=$1 AND session=$2 AND incarnation=$3",&[&token,&request.session,&request.incarnation,&request.operation_id,&encoded,&contract::encode(&result)?,&request.observed_at])?;
     notices::withdraw_for_terminal(

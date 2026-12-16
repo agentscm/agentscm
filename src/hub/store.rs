@@ -1326,7 +1326,7 @@ pub trait Store: Send + Sync + std::any::Any {
         named: bool,
         now: i64,
     ) -> Result<WorkStartResult> {
-        self.work_start_named_with_transport(token, start, named, None, now)
+        self.work_start_named_with_transport(token, start, named, None, None, now)
     }
     fn work_start_named_with_transport(
         &self,
@@ -1334,6 +1334,7 @@ pub trait Store: Send + Sync + std::any::Any {
         start: &WorkStart,
         named: bool,
         incarnation: Option<&str>,
+        waiting: Option<&super::session_waiting::WaitingLeads>,
         now: i64,
     ) -> Result<WorkStartResult>;
     /// Atomic compatibility start: reuse this session's unfinished lead work, or create one.

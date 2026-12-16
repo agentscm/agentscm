@@ -1103,7 +1103,7 @@ fn ledger_history_and_terminal_contract(database: &str) {
         "pending overflow is explicit, never a truncated empty result"
     );
     assert!(store.notice_owner_pending(&reader, now).is_err());
-    // Ending the session pauses its active Work and releases its reservation.
+    // Ending the session leaves its active Work as it is.
     let end = LifecycleEnd {
         session: "dependent".into(),
         incarnation: incarnation.clone(),
@@ -1122,7 +1122,7 @@ fn ledger_history_and_terminal_contract(database: &str) {
             .unwrap()
             .unwrap()
             .state,
-        WorkState::Paused
+        WorkState::Active
     );
     assert_eq!(
         store
@@ -1159,7 +1159,10 @@ fn ledger_history_and_terminal_contract(database: &str) {
             .iter()
             .any(|receipt| receipt.source.id == work)
     };
-    assert!(!raised(&dependent.id, now + 3));
+    assert!(
+        raised(&dependent.id, now + 3),
+        "an ended session still holds its Work's files, so its owner is told"
+    );
     let item = store
         .work_get(&token, &dependent.id, now + 3)
         .unwrap()
@@ -1193,6 +1196,29 @@ fn ledger_history_and_terminal_contract(database: &str) {
     );
     let unkept = start(&*store, &token, "unkept");
     let unkept_incarnation = register(&*store, &token, "unkept");
+    store
+        .work_transition(
+            &WorkTransitionActor::Person {
+                user: &owner,
+                repository: REPO,
+                repository_id: REPO_ID,
+                is_admin: false,
+            },
+            &WorkTransitionRequest {
+                work_id: unkept.id.clone(),
+                operation_id: "drop-hold".into(),
+                generation: unkept.generation,
+                expected_updated_seq: unkept.updated_seq,
+                session: None,
+                transition: WorkTransitionKind::Release,
+                reason: "holds nothing".into(),
+                superseded_by: None,
+                participants: Vec::new(),
+                paths: Vec::new(),
+            },
+            unix_now(),
+        )
+        .unwrap();
     let ended_at = unix_now();
     store
         .lifecycle_end(

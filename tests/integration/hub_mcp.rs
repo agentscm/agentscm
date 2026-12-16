@@ -2331,6 +2331,68 @@ async fn work_transition_releases_replays_and_fences_the_old_session() {
     );
 }
 
+/// #1233: a lead that edits nothing for longer than the check-in staleness, but keeps calling,
+/// cannot be taken over and still reports progress.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_idle_but_calling_lead_cannot_be_taken_over() {
+    let hub = Hub::start().await;
+    let alice = hub.secret(1, "alice-agent");
+    let bob = hub.secret(2, "bob-agent");
+    let started = hub
+        .tool_result(
+            &alice,
+            "agentscm_start",
+            json!({"task": "long review", "session": "alice", "request_key": "long-review",
+                "paths": ["src/review.rs"]}),
+        )
+        .await;
+    assert_eq!(started["isError"], false, "{started}");
+    let item = started["structuredContent"]["work"]["item"].clone();
+    let work_id = item["id"].as_str().unwrap();
+    let db = rusqlite::Connection::open(hub._dir.path().join("hub.sqlite")).unwrap();
+    db.execute(
+        "UPDATE hub_work_items SET snapshot = json_set(snapshot, '$.last_checkin_at', ?1) WHERE id = ?2",
+        rusqlite::params![unix_now() - 3600, work_id],
+    )
+    .unwrap();
+
+    db.execute(
+        "UPDATE hub_sessions SET updated_at = ?1",
+        [unix_now() - 3600],
+    )
+    .unwrap();
+    // A call that edits nothing and checks in nothing is what keeps the claim.
+    let called = hub
+        .tool_result(&alice, "agentscm_status", json!({"session": "alice"}))
+        .await;
+    assert_eq!(called["isError"], false, "{called}");
+
+    let refused = hub
+        .tool_result(
+            &bob,
+            "agentscm_start",
+            json!({"task": "long review", "session": "bob", "work_id": work_id,
+                "takeover_generation": item["generation"]}),
+        )
+        .await;
+    assert_eq!(refused["isError"], true, "{refused}");
+    assert_eq!(
+        refused["structuredContent"]["work"]["conflict"]["kind"], "claim_held",
+        "{refused}"
+    );
+
+    let progress = hub
+        .tool_result(
+            &alice,
+            "agentscm_work_checkpoint",
+            json!({"work_id": work_id, "operation_id": "progress-1", "session": "alice",
+                "generation": item["generation"], "expected_updated_seq": item["updated_seq"],
+                "kind": "progress", "summary": "still reviewing"}),
+        )
+        .await;
+    assert_eq!(progress["isError"], false, "{progress}");
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn done_pauses_retained_work_without_dropping_the_retained_reservation() {
     let hub = Hub::start().await;

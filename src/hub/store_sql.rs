@@ -24,6 +24,18 @@ pub const WORK_OP_SELECT: &str = "SELECT o.request,v.snapshot,o.event_seq \
      FROM hub_work_checkpoint_ops o \
      JOIN hub_work_versions v ON v.work=o.work AND v.event_seq=o.event_seq \
      WHERE o.work=$1 AND o.operation_id=$2";
+/// The latest event of Work `$1` that cleared or made its hold: a takeover, a release or reopen,
+/// or the auto-pause of the lead's own end, whose request matches `$2`. A lead's own checkpoint
+/// that only names its operation like an auto-pause is not one.
+pub const WORK_LAST_HOLD_CHANGE: &str = "SELECT e.kind, \
+       CASE WHEN e.kind='work_checkpoint' THEN o.request ELSE e.data END,o.operation_id,e.at \
+     FROM hub_events e \
+     LEFT JOIN hub_work_checkpoint_ops o ON o.work=e.subject AND o.event_seq=e.seq \
+     WHERE e.subject=$1 AND (e.kind='work_takeover' \
+       OR (e.kind='work_transition' AND (e.data LIKE '%\"transition\":\"release\"%' \
+                                         OR e.data LIKE '%\"transition\":\"reopen\"%')) \
+       OR (e.kind='work_checkpoint' AND o.operation_id LIKE '%-done-%' AND o.request LIKE $2)) \
+     ORDER BY e.seq DESC LIMIT 1";
 pub const WORK_OP_INSERT: &str = "INSERT INTO hub_work_checkpoint_ops \
      (work,operation_id,request,event_seq) VALUES ($1,$2,$3,$4)";
 pub const WORK_MERGE_PROMPT_INSERT: &str = "INSERT INTO hub_work_merge_prompts \

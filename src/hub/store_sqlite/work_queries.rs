@@ -173,6 +173,11 @@ fn operational_rows(
         .map(|(snapshot, ..)| json_value::<WorkItem>(snapshot))
         .collect::<Result<Vec<_>>>()?;
     project_claims(tx, &mut items, now)?;
+    for item in &mut items {
+        // ponytail: one lookup per quiet Work of a page bounded to MAX_OPERATIONAL_WORK; lead
+        // waits live in the Hub process, so only start admission folds them.
+        fold_liveness(tx, item, None, now)?;
+    }
     let mut rows = Vec::new();
     for (item, (_, outcome, basis, hidden)) in items.into_iter().zip(found) {
         let lifecycle = WorkLifecycleState::try_from_operational_columns(
@@ -2034,4 +2039,49 @@ impl SqliteStore {
             |row| row.get::<_, bool>(0),
         )?)
     }
+}
+
+/// Folds what says the lead is there into its claim: a session that called within
+/// `SESSION_TTL_SECONDS`, or a wait it reported. Start admission and operational reads use this,
+/// so hook and MCP traffic keep a claim fresh without any write.
+pub(super) fn fold_liveness(
+    tx: &Transaction<'_>,
+    item: &mut WorkItem,
+    waiting: Option<&crate::hub::session_waiting::WaitingLeads>,
+    now: i64,
+) -> Result<()> {
+    if item.claim_status != ClaimStatus::Stale || !lead_token_valid(tx, &item.lead_token, now)? {
+        return Ok(());
+    }
+    let called = tx
+        .query_row(
+            "SELECT 1 FROM hub_sessions WHERE token = ?1 AND session = ?2 AND updated_at >= ?3",
+            params![
+                item.lead_token,
+                item.lead_session,
+                now - SESSION_TTL_SECONDS
+            ],
+            |_| Ok(()),
+        )
+        .optional()?
+        .is_some();
+    let waits =
+        waiting.is_some_and(|w| w.contains(&item.owner, &item.lead_token, &item.lead_session));
+    item.claim_status = crate::hub::work::effective_claim_status(item.claim_status, called, waits);
+    Ok(())
+}
+
+/// The Work's latest event that cleared or made its hold.
+pub(super) fn last_hold_change(tx: &Transaction<'_>, id: &str) -> Result<Option<LastHold>> {
+    let row: Option<(String, String, Option<String>, i64)> = tx
+        .query_row(
+            &store_sql::sqlite(store_sql::WORK_LAST_HOLD_CHANGE),
+            params![id, format!("%\"summary\":\"{AUTO_PAUSE_SUMMARY}\"%")],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+        )
+        .optional()?;
+    let Some((kind, data, operation, at)) = row else {
+        return Ok(None);
+    };
+    LastHold::of(&kind, &data, operation.as_deref(), at)
 }

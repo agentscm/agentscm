@@ -5,7 +5,7 @@ use crate::hub_pg;
 use std::sync::Arc;
 
 use agentscm::hub::HubError;
-use agentscm::hub::session::SessionCall;
+use agentscm::hub::session::{SESSION_TTL_SECONDS, SessionCall};
 use agentscm::hub::store::{self, ForgeIdentity, Store, mint_bound_agent_token, unix_now};
 use agentscm::hub::work::{
     CLAIM_STALE_SECONDS, WorkConflictKind, WorkRole, WorkStart, WorkStartResult,
@@ -345,8 +345,8 @@ fn a_renewed_token_keeps_its_lead_from_sibling_sessions(db: &Db) {
             Some(WorkConflictKind::ClaimHeld)
         );
     }
-    // Once the claim is stale, another session can explicitly take it over.
-    let after = now + CLAIM_STALE_SECONDS + 1;
+    // Once the lead has stopped calling, another session can explicitly take it over.
+    let after = now + 20 + SESSION_TTL_SECONDS + 1;
     let taken = store
         .work_start(
             &rotated.token,

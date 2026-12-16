@@ -1340,30 +1340,25 @@ impl PgStore {
             };
             // Work is locked before intents, as every Work write does, so a Work transition of the
             // same session cannot deadlock with the end.
+            // A hook's end may be only the gap between two turns of one session, so it leaves
+            // Work and its hold as they are. The agent's own `agentscm_done` pauses and releases.
             let paused = match &work {
-                Some(item) if item.state == WorkState::Active => {
-                    // A hook's end may be only the gap between two turns of one session: leave
-                    // active Work as it is so a client that ends its session every turn writes no
-                    // Work event per turn. Explicit non-hook ends auto-pause and release scope.
-                    let between_turns = via.starts_with("hook:")
-                        && work_reservation_basis(&mut tx, &item.id)?.is_some();
-                    if !between_turns {
-                        let paused = work_checkpoint_in(
-                            &mut tx,
-                            token,
-                            &WorkCheckpoint::auto_pause(item, via),
-                            now,
-                        )?
-                        .item;
-                        if let Some(who) = &who {
-                            set_work_reservation(&mut tx, &item.id, None, None)?;
-                            // The same cleanup as a release, sized without a quota check.
-                            let cause = work_transition::ReleaseCause::session_end(&who.owner.id);
-                            let cleanup = release_work_holds(&mut tx, &paused, &cause, now)?;
-                            record_work_payload_delta(&mut tx, who, cleanup, now)?;
-                        }
+                Some(item) if item.state == WorkState::Active && !via.starts_with("hook:") => {
+                    let paused = work_checkpoint_in(
+                        &mut tx,
+                        token,
+                        &WorkCheckpoint::auto_pause(item, via),
+                        now,
+                    )?
+                    .item;
+                    if let Some(who) = &who {
+                        set_work_reservation(&mut tx, &item.id, None, None)?;
+                        // The same cleanup as a release, sized without a quota check.
+                        let cause = work_transition::ReleaseCause::session_end(&who.owner.id);
+                        let cleanup = release_work_holds(&mut tx, &paused, &cause, now)?;
+                        record_work_payload_delta(&mut tx, who, cleanup, now)?;
                     }
-                    !between_turns
+                    true
                 }
                 _ => false,
             };

@@ -1180,9 +1180,18 @@ impl Store for SqliteStore {
         start: &WorkStart,
         named: bool,
         incarnation: Option<&str>,
+        waiting: Option<&crate::hub::session_waiting::WaitingLeads>,
         now: i64,
     ) -> Result<WorkStartResult> {
-        SqliteStore::work_start_named_with_transport(self, token, start, named, incarnation, now)
+        SqliteStore::work_start_named_with_transport(
+            self,
+            token,
+            start,
+            named,
+            incarnation,
+            waiting,
+            now,
+        )
     }
 
     fn work_preflight(

@@ -236,7 +236,7 @@ pub(super) fn end(
     now: i64,
 ) -> Result<LifecycleEndResult> {
     request.validate(now)?;
-    let who = writer(tx, token, now)?;
+    writer(tx, token, now)?;
     let encoded = contract::encode(request)?;
     let prior:Option<(Option<String>,Option<String>,Option<String>)>=tx.query_row("SELECT end_operation,end_request,end_result FROM hub_session_incarnations WHERE token=?1 AND session=?2 AND incarnation=?3",params![token,request.session,request.incarnation],|row|Ok((row.get(0)?,row.get(1)?,row.get(2)?))).optional()?;
     if let Some((Some(operation), Some(original), Some(result))) = prior {
@@ -278,30 +278,8 @@ pub(super) fn end(
     {
         return Err(contract::changed());
     }
-    let mut paused_work = Vec::new();
-    for item in items {
-        let mut paused = item.clone();
-        if item.state == WorkState::Active {
-            // Preserve later recorded activity without promoting replay time to liveness.
-            paused = work_checkpoint_in(
-                tx,
-                token,
-                &WorkCheckpoint::auto_pause(&item, "observed-exit"),
-                request
-                    .observed_at
-                    .max(item.updated_at)
-                    .max(item.last_checkin_at),
-            )?
-            .item;
-            paused_work.push(item.id.clone());
-        }
-        if work_holds_reservation(tx, &paused.id)? {
-            set_work_reservation(tx, &paused.id, None, None)?;
-            let cause = work_transition::ReleaseCause::session_end(&who.owner.id);
-            let cleanup = release_work_holds(tx, &paused, &cause, request.observed_at)?;
-            record_work_payload_delta(tx, &who, cleanup, request.observed_at)?;
-        }
-    }
+    // The end may be only the gap between two turns of one session: led Work and its hold stay
+    // as they are. Only the agent's own `agentscm_done` or a person, policy or remedy releases.
     let ended = end_session_in(tx, token, &domain_session, request.observed_at)?;
     let result = LifecycleEndResult {
         lifecycle: LifecycleView {
@@ -310,7 +288,7 @@ pub(super) fn end(
             ..view
         },
         ended,
-        paused_work,
+        paused_work: Vec::new(),
     };
     tx.execute("UPDATE hub_session_incarnations SET state='terminal',end_operation=?4,end_request=?5,end_result=?6,observed_at=?7 WHERE token=?1 AND session=?2 AND incarnation=?3",params![token,request.session,request.incarnation,request.operation_id,encoded,contract::encode(&result)?,request.observed_at])?;
     notices::withdraw_for_terminal(
@@ -320,7 +298,6 @@ pub(super) fn end(
         &request.incarnation,
         request.observed_at,
     )?;
-    let _ = who;
     Ok(result)
 }
 

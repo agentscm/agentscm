@@ -237,19 +237,14 @@ fn person(line: &str) -> Result<Person> {
     Ok(Person {
         name: name.into(),
         email: email.into(),
-        date: rfc3339(seconds),
+        date: crate::civil::rfc3339(seconds),
     })
-}
-
-/// `YYYY-MM-DDTHH:MM:SSZ` of unix seconds.
-fn rfc3339(secs: i64) -> String {
-    let (year, month, day, hour, minute, second) = crate::civil::utc_civil(secs);
-    format!("{year:04}-{month:02}-{day:02}T{hour:02}:{minute:02}:{second:02}Z")
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{person, rfc3339};
+    use super::person;
+    use crate::civil::rfc3339;
 
     #[test]
     fn dates_and_identities_round_trip() {

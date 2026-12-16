@@ -133,9 +133,10 @@ journal coverage. Installing a package version changes the installed binary; onl
 setup/quickstart run, `agentscm update`, or automatic resident release update on macOS hands the
 resident over to that version.
 
-An observed exit that the Hub cannot qualify is parked locally without ending the Hub session or
-changing its Work. Pending reports remain eligible for recovery; the session's holds still end on the
-Hub as [Who holds a file](intents.md) describes.
+An observed exit or session end ends the Hub session and leaves the Work it leads, and that Work's
+holds, as they are ([session end](design/work-lifecycle.md)). An observed exit that the Hub cannot
+qualify is parked locally without ending the Hub session. Pending reports remain eligible for
+recovery; a session's file intents still end on the Hub as [Who holds a file](intents.md) describes.
 Status separates pending and retained journal records and reports `journal_full` when the
 512-record limit is reached. Uncertain attempts are kept; new journal admissions and Codex queue
 dispatch stop at that limit. Claude and Copilot can still deliver hook context, but a full journal

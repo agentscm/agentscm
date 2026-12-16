@@ -871,12 +871,20 @@ async fn start(
     };
     let store = state.store.clone();
     let viewer = principal.owner.id.clone();
+    let waiting = state.onboarding.waiting().waiting_leads(unix_now());
     match blocking(&state, move || {
         let now = unix_now();
         let context =
             store.work_overview(&principal.token_id, &WorkOverviewQuery::default(), now)?;
         let mut result = store
-            .work_start(&principal.token_id, &request, now)
+            .work_start_named_with_transport(
+                &principal.token_id,
+                &request,
+                true,
+                None,
+                Some(&waiting),
+                now,
+            )
             .map_err(|mut error| {
                 if intent {
                     work_intent::enrich_error(&*store, &principal.token_id, &mut error, now);

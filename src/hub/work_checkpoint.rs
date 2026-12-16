@@ -117,10 +117,15 @@ pub(super) fn check_state_and_lead(
 
 /// Enforces that an unheld Work item only accepts resume-safe checkpoint kinds and returns the
 /// required `expected_updated_seq` fence.
-pub(super) fn require_expected_seq(checkpoint: &WorkCheckpoint, held: bool) -> Result<i64> {
+pub(super) fn require_expected_seq(
+    checkpoint: &WorkCheckpoint,
+    held: bool,
+    last: Option<&work_transition::LastHold>,
+    state: WorkState,
+) -> Result<i64> {
     if !held {
         // Reporting work on Work that holds nothing would flip it to active with nothing held.
-        work_transition::needs_resume(checkpoint.kind)?;
+        work_transition::needs_resume(checkpoint.kind, last, state)?;
     }
     checkpoint.expected_updated_seq.ok_or_else(|| {
         HubError::Input(

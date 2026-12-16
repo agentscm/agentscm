@@ -18,10 +18,12 @@ use agentscm::hub::store::{
     self, ForgeIdentity, Store, mint_bound_agent_token, new_connection_id, unix_now,
 };
 use agentscm::hub::work::{
-    CheckpointKind, WorkCheckpoint, WorkItem, WorkRole, WorkStart, WorkState,
+    CheckpointKind, ClaimStatus, WorkCheckpoint, WorkConflictKind, WorkItem, WorkRole, WorkStart,
+    WorkState,
 };
 use agentscm::hub::work_transition::{
-    WorkTransitionActor, WorkTransitionKind, WorkTransitionRequest,
+    OperationalSelect, WorkLifecycleReader, WorkTransitionActor, WorkTransitionKind,
+    WorkTransitionRequest,
 };
 use hub_pg::PgSchema;
 use postgres::NoTls;
@@ -586,6 +588,143 @@ fn a_token_that_can_no_longer_act_on_work_still_ends_its_session(db: &Db) {
 
 /// A hook's end may be only the gap between two turns of one session. Active Work stays active
 /// and nothing is written for it; the cases above cover the pause `done` still writes.
+/// A lead that only calls, checking in nothing, is still there: no one else may take its Work
+/// until its session stops calling.
+fn a_calling_lead_keeps_its_claim_without_checkpoints(db: &Db) {
+    let store = db.open();
+    let alice = agent(&*store, 1);
+    let bob = agent(&*store, 2);
+    let now = unix_now();
+    let item = leading(&*store, &alice, "s-a", "src", now);
+    let takeover = WorkStart {
+        work_id: Some(item.id.clone()),
+        request_key: None,
+        scope: vec![],
+        takeover_generation: Some(item.generation),
+        ..start("src", "s-b", "src/**")
+    };
+
+    // Past the check-in staleness of 15 minutes, within the session's 20.
+    let refused = store.work_start(&bob.token, &takeover, now + 1000).unwrap();
+    assert_eq!(refused.conflict.unwrap().kind, WorkConflictKind::ClaimHeld);
+    let read = store
+        .work_operational(
+            &WorkLifecycleReader::Token(&alice.token),
+            &OperationalSelect::One(&item.id),
+            now + 1000,
+        )
+        .unwrap();
+    assert_eq!(read.work[0].freshness, ClaimStatus::Active);
+
+    // The session has been silent too long.
+    let taken = store.work_start(&bob.token, &takeover, now + 2000).unwrap();
+    assert!(taken.took_over, "{:?}", taken.conflict);
+}
+
+/// `agentscm_done` releases, and the same session takes its Work back by naming it. A release by
+/// transition is not the session's own end, so it needs a takeover.
+fn only_the_leads_own_end_is_regained_without_a_takeover(db: &Db) {
+    let store = db.open();
+    let alice = agent(&*store, 1);
+    let now = unix_now();
+    let item = leading(&*store, &alice, "s-a", "src", now);
+    let again = WorkStart {
+        work_id: Some(item.id.clone()),
+        request_key: None,
+        ..start("src", "s-a", "src/**")
+    };
+    store
+        .end_session_pausing(&alice.token, Some("s-a"), "mcp", now + 10)
+        .unwrap();
+    assert_eq!(db.basis(&item.id), "");
+    let ended = work(&*store, &alice, &item.id, now + 10);
+    let refused = refusal(&*store, &alice, &ended, "after-done", now + 15);
+    assert!(refused.contains("by the lead session's own end (via mcp); resume it from that session with a start naming its work_id"), "{refused}");
+
+    // A handover after that end is no longer paused, so only a takeover brings it back.
+    let other = leading(&*store, &alice, "s-b", "other", now);
+    store
+        .end_session_pausing(&alice.token, Some("s-b"), "mcp", now + 10)
+        .unwrap();
+    let other = work(&*store, &alice, &other.id, now + 10);
+    let handed = store
+        .work_checkpoint(
+            &alice.token,
+            &checkpoint(&other, CheckpointKind::Handover, "hand-on"),
+            now + 11,
+        )
+        .unwrap()
+        .item;
+    let refused = refusal(&*store, &alice, &handed, "after-handover", now + 12);
+    assert!(
+        refused.contains("(via mcp); resume it with a takeover start"),
+        "{refused}"
+    );
+
+    let back = store.work_start(&alice.token, &again, now + 20).unwrap();
+    assert!(back.took_over && back.conflict.is_none());
+    assert_eq!(back.item.state, WorkState::Active);
+    assert_eq!(db.basis(&item.id), "admitted");
+
+    let released = store
+        .work_transition(
+            &WorkTransitionActor::Agent {
+                token: &alice.token,
+            },
+            &WorkTransitionRequest {
+                work_id: item.id.clone(),
+                operation_id: "release-1".into(),
+                generation: back.item.generation,
+                expected_updated_seq: back.item.updated_seq,
+                session: Some("s-a".into()),
+                transition: WorkTransitionKind::Release,
+                reason: "synthetic".into(),
+                superseded_by: None,
+                participants: vec![],
+                paths: vec![],
+            },
+            now + 30,
+        )
+        .unwrap();
+    let not_back = store.work_start(&alice.token, &again, now + 40).unwrap();
+    assert!(!not_back.took_over);
+    assert_eq!(not_back.item.generation, released.item.generation);
+    assert_eq!(db.basis(&item.id), "");
+    // A pause the lead reports after the release, under an id that reads like an auto-pause, is
+    // neither the session's own end nor what the refusal names.
+    let mut report = checkpoint(&released.item, CheckpointKind::Pause, "phase-done-1");
+    report.summary = "paused by the lead".into();
+    let reported = store
+        .work_checkpoint(&alice.token, &report, now + 45)
+        .unwrap()
+        .item;
+    let still = store.work_start(&alice.token, &again, now + 46).unwrap();
+    assert!(!still.took_over);
+    assert_eq!(db.basis(&item.id), "");
+    let refused = refusal(&*store, &alice, &reported, "late", now + 50);
+    assert!(
+        refused.contains("holds no reservation, cleared at 20"),
+        "{refused}"
+    );
+    assert!(refused.contains("by a release by "), "{refused}");
+    assert!(
+        refused.contains("(lead, via agent): synthetic; resume it with a takeover start"),
+        "{refused}"
+    );
+}
+
+/// The text of a refused progress report.
+fn refusal(store: &dyn Store, who: &Agent, item: &WorkItem, operation: &str, now: i64) -> String {
+    store
+        .work_checkpoint(
+            &who.token,
+            &checkpoint(item, CheckpointKind::Progress, operation),
+            now,
+        )
+        .unwrap_err()
+        .to_string()
+}
+
 fn a_hooks_end_leaves_work_with_a_live_hold_as_it_is(db: &Db) {
     let store = db.open();
     let alice = agent(&*store, 1);
@@ -794,43 +933,69 @@ fn transport_touch(
     )
 }
 
-fn observed_exit_pauses_once_and_replay_does_not_renew(db: &Db) {
+/// Neither an observed exit nor a protocol-1 session end releases the lead's hold, and the same
+/// native session registers again and reports on.
+fn a_lifecycle_end_keeps_the_hold_and_replay_does_not_renew(db: &Db) {
     let store = db.open();
     let alice = agent(&*store, 1);
     let now = unix_now();
-    let item = leading(&*store, &alice, "s-a", "src", now);
-    let view = store
+    let mut item = leading(&*store, &alice, "s-a", "src", now);
+    let mut view = store
         .lifecycle_register(
             &alice.token,
             &registration("s-a", "one", None, now + 1),
             now + 1,
         )
         .unwrap();
-    let request = exit_request(&view, &item, now + 10);
-    let result = store
-        .lifecycle_end(&alice.token, &request, now + 10)
-        .unwrap();
-    assert!(result.ended);
-    assert_eq!(result.paused_work, std::slice::from_ref(&item.id));
-    assert_eq!(result.lifecycle.state, LifecycleState::Terminal);
-    assert_eq!(result.lifecycle.observed_at, now + 10);
-    assert_eq!(
-        work(&*store, &alice, &item.id, now + 11).state,
-        WorkState::Paused
-    );
-    assert!(live(&*store, now + 11).is_empty());
-    assert_eq!(db.sessions(), "0");
-    let before = events(&*store);
-    assert!(db.basis(&item.id).is_empty());
-    assert_eq!(
-        store
-            .lifecycle_end(&alice.token, &request, now + 100)
-            .unwrap(),
-        result
-    );
-    assert_eq!(events(&*store), before);
-    assert!(db.basis(&item.id).is_empty());
-    assert!(!before.iter().any(|kind| kind == "work_completed"));
+    for (n, reason) in [EndReason::ObservedExit, EndReason::ExplicitEnd]
+        .into_iter()
+        .enumerate()
+    {
+        let at = now + 10 + 200 * n as i64;
+        transport_touch(&*store, &alice.token, Some(&view.incarnation), at - 1).unwrap();
+        let mut request = exit_request(&view, &item, at);
+        request.reason = reason;
+        let seen = events(&*store);
+        let result = store.lifecycle_end(&alice.token, &request, at).unwrap();
+        assert!(result.ended && result.paused_work.is_empty(), "{reason:?}");
+        assert_eq!(result.lifecycle.state, LifecycleState::Terminal);
+        assert_eq!(result.lifecycle.observed_at, at);
+        assert_eq!(work(&*store, &alice, &item.id, at), item, "{reason:?}");
+        assert_eq!(db.basis(&item.id), "admitted", "{reason:?}");
+        assert_eq!(db.sessions(), "0");
+        let after = events(&*store);
+        assert!(!after[seen.len()..].iter().any(|k| k.starts_with("work_")));
+        assert_eq!(
+            store
+                .lifecycle_end(&alice.token, &request, at + 90)
+                .unwrap(),
+            result
+        );
+        assert_eq!(events(&*store), after);
+
+        view = store
+            .lifecycle_register(
+                &alice.token,
+                &registration(
+                    "s-a",
+                    &format!("again-{n}"),
+                    Some(view.incarnation.clone()),
+                    at + 100,
+                ),
+                at + 100,
+            )
+            .unwrap();
+        item = store
+            .work_checkpoint_with_transport(
+                &alice.token,
+                &checkpoint(&item, CheckpointKind::Progress, &format!("back-{n}")),
+                Some(&view.incarnation),
+                at + 101,
+            )
+            .unwrap()
+            .item;
+        assert_eq!(item.state, WorkState::Active);
+    }
 }
 
 fn observed_exit_preserves_blocked_report_and_retained_authority(db: &Db) {
@@ -863,7 +1028,7 @@ fn observed_exit_preserves_blocked_report_and_retained_authority(db: &Db) {
     assert!(result.paused_work.is_empty());
     assert_eq!(work(&*store, &alice, &item.id, now + 11), blocked);
     assert!(live(&*store, now + 11).is_empty());
-    assert!(db.basis(&item.id).is_empty());
+    assert!(!db.basis(&item.id).is_empty());
 }
 
 fn legacy_calls_make_mixed_sticky_and_terminal_cannot_be_resurrected(db: &Db) {
@@ -1185,10 +1350,8 @@ fn native_incarnation_fences_canonical_default_alias_and_ends_its_work(db: &Db) 
             .unwrap()
             .ended
     );
-    assert_eq!(
-        work(&*store, &alice, &item.id, now + 10).state,
-        WorkState::Paused
-    );
+    assert_eq!(work(&*store, &alice, &item.id, now + 10), updated);
+    assert!(!db.basis(&item.id).is_empty());
     assert!(live(&*store, now + 10).is_empty());
     let next = store
         .lifecycle_register(
@@ -1294,6 +1457,7 @@ fn observed_exit_fences_changed_work_and_foreign_tokens(db: &Db) {
                 &start("stale-start", "s-a", "elsewhere/**"),
                 true,
                 Some(&view.incarnation),
+                None,
                 now + 12
             )
             .is_err()
@@ -1754,9 +1918,13 @@ fn native_end_includes_more_than_five_old_paused_work_items(db: &Db) {
         reason: EndReason::ExplicitEnd,
         work: fences,
     };
+    let held: Vec<_> = paused.iter().map(|item| db.basis(&item.id)).collect();
     let result = store.lifecycle_end(&alice.token, &end, now + 5).unwrap();
-    assert_eq!(result.paused_work, vec![active.id]);
-    for item in paused {
+    assert!(result.paused_work.is_empty());
+    assert_eq!(work(&*store, &alice, &active.id, now + 6), active);
+    for (item, basis) in paused.into_iter().zip(held) {
+        assert!(!basis.is_empty());
+        assert_eq!(db.basis(&item.id), basis);
         assert_eq!(
             work(&*store, &alice, &item.id, now + 6),
             item,
@@ -1793,8 +1961,10 @@ conformance!(
     an_unnamed_end_resolves_the_session_like_end_session,
     a_token_that_can_no_longer_act_on_work_still_ends_its_session,
     a_hooks_end_leaves_work_with_a_live_hold_as_it_is,
+    a_calling_lead_keeps_its_claim_without_checkpoints,
+    only_the_leads_own_end_is_regained_without_a_takeover,
     a_pause_or_blocker_keeps_its_hold_through_a_session_end,
-    observed_exit_pauses_once_and_replay_does_not_renew,
+    a_lifecycle_end_keeps_the_hold_and_replay_does_not_renew,
     observed_exit_preserves_blocked_report_and_retained_authority,
     legacy_calls_make_mixed_sticky_and_terminal_cannot_be_resurrected,
     registration_and_qualification_replay_do_not_touch_activity,

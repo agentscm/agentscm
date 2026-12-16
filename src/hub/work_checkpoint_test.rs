@@ -200,7 +200,7 @@ fn state_lead_sequence_and_prior_version_checks_preserve_refusal_classes() {
     let mut no_seq = sample_checkpoint();
     no_seq.expected_updated_seq = None;
     assert!(matches!(
-        require_expected_seq(&no_seq, true),
+        require_expected_seq(&no_seq, true, None, WorkState::Active),
         Err(HubError::Input(_))
     ));
 

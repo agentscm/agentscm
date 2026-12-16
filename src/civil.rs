@@ -23,6 +23,12 @@ pub fn utc_civil(epoch: i64) -> (i64, i64, i64, i64, i64, i64) {
     )
 }
 
+/// `YYYY-MM-DDTHH:MM:SSZ` of Unix seconds.
+pub fn rfc3339(epoch: i64) -> String {
+    let (year, month, day, hour, minute, second) = utc_civil(epoch);
+    format!("{year:04}-{month:02}-{day:02}T{hour:02}:{minute:02}:{second:02}Z")
+}
+
 #[cfg(test)]
 mod tests {
     use super::utc_civil;

@@ -9,8 +9,8 @@ use serde_json::json;
 use super::intent::text;
 use super::store::{Event, User};
 use super::work::{
-    CheckpointReceipt, ClaimStatus, WorkItem, WorkParticipant, WorkRole, WorkStartConflict,
-    WorkWho, validate_id,
+    AUTO_PAUSE_SUMMARY, CheckpointReceipt, ClaimStatus, WorkItem, WorkParticipant, WorkRole,
+    WorkStartConflict, WorkState, WorkWho, validate_id,
 };
 pub use super::work_lifecycle::{
     ActorVia, OperationalOverviewV1, OutcomeProvenance, ReservationBasis, TerminalOutcome,
@@ -654,6 +654,79 @@ pub(super) fn event(
     Ok(event)
 }
 
+/// The Work's latest event that cleared or made its hold: what it did, when, and by what.
+#[derive(Debug, PartialEq, Eq)]
+pub(super) struct LastHold {
+    pub(super) change: HoldChange,
+    pub(super) at: i64,
+    /// Who or what did it, as a refusal words it.
+    pub(super) cause: String,
+}
+
+/// What an event of a Work did to its hold, read back from the retained events.
+#[derive(Debug, PartialEq, Eq)]
+pub(super) enum HoldChange {
+    /// The pause of the lead session's own end or plain `agentscm_done`.
+    OwnEnd,
+    /// A person, policy, remedy or lead released it by transition.
+    Released,
+    /// A takeover or reopen took it again.
+    Taken,
+}
+
+impl LastHold {
+    /// `data` is the event's data, or for a checkpoint its stored request, and `operation` that
+    /// request's operation id. `None` for an event that left the hold as it was.
+    pub(super) fn of(
+        kind: &str,
+        data: &str,
+        operation: Option<&str>,
+        at: i64,
+    ) -> Result<Option<Self>> {
+        let hold = |change, cause| Some(Self { change, at, cause });
+        Ok(match kind {
+            // `WorkCheckpoint::auto_pause` names its operation `{via}-done-…` and says
+            // `AUTO_PAUSE_SUMMARY`; a caller's operation id alone proves nothing.
+            "work_checkpoint" => {
+                let request = super::work::decode_json::<serde_json::Value>(data)?;
+                operation
+                    .and_then(|operation| operation.split_once("-done-"))
+                    .filter(|_| {
+                        request["kind"] == "pause" && request["summary"] == AUTO_PAUSE_SUMMARY
+                    })
+                    .and_then(|(via, _)| {
+                        hold(
+                            HoldChange::OwnEnd,
+                            format!("the lead session's own end (via {via})"),
+                        )
+                    })
+            }
+            "work_takeover" => hold(HoldChange::Taken, "a takeover".into()),
+            "work_transition" => {
+                let data = super::work::decode_json::<serde_json::Value>(data)?;
+                let actor = &data["actor"];
+                match data["transition"].as_str() {
+                    Some("release") => {
+                        let via = actor["via"].as_str().unwrap_or("unknown");
+                        let kind = actor["kind"].as_str().unwrap_or("unknown");
+                        let by = if via == "policy" {
+                            "repository policy".into()
+                        } else {
+                            let login = actor["login"].as_str().unwrap_or("an unnamed actor");
+                            format!("{login} ({kind}, via {via})")
+                        };
+                        let reason = data["reason"].as_str().unwrap_or_default();
+                        hold(HoldChange::Released, format!("a release by {by}: {reason}"))
+                    }
+                    Some("reopen") => hold(HoldChange::Taken, "a reopen".into()),
+                    _ => None,
+                }
+            }
+            _ => None,
+        })
+    }
+}
+
 /// Why Work stopped holding its scope: what the audit event of an affected request records.
 pub(super) struct ReleaseCause {
     transition: &'static str,
@@ -728,15 +801,33 @@ pub(super) fn basis_after_pause(prior: Option<ReservationBasis>) -> Option<Reser
     }
 }
 
-/// The refusal for a checkpoint that reports work on Work that holds nothing.
-pub(super) fn needs_resume(kind: super::work::CheckpointKind) -> Result<()> {
+/// The refusal for a checkpoint that reports work on Work that holds nothing. It names when the
+/// hold was cleared and by what, when the Work's events still say.
+pub(super) fn needs_resume(
+    kind: super::work::CheckpointKind,
+    last: Option<&LastHold>,
+    state: WorkState,
+) -> Result<()> {
     use super::work::CheckpointKind::{Blocker, Decision, Progress};
-    if matches!(kind, Progress | Decision | Blocker) {
-        return Err(invalid(
-            "this work holds no reservation; resume it with a takeover start before reporting progress, a decision or a blocker",
-        ));
+    if !matches!(kind, Progress | Decision | Blocker) {
+        return Ok(());
     }
-    Ok(())
+    let mut cleared = String::new();
+    let mut resume = "resume it with a takeover start";
+    if let Some(hold) = last.filter(|hold| hold.change != HoldChange::Taken) {
+        cleared = format!(
+            ", cleared at {} by {}",
+            crate::civil::rfc3339(hold.at),
+            hold.cause
+        );
+        // A start regains only paused Work; a later handover needs a takeover.
+        if hold.change == HoldChange::OwnEnd && state == WorkState::Paused {
+            resume = "resume it from that session with a start naming its work_id";
+        }
+    }
+    Err(invalid(&format!(
+        "this work holds no reservation{cleared}; {resume} before reporting progress, a decision or a blocker"
+    )))
 }
 
 impl WorkTransitionKind {

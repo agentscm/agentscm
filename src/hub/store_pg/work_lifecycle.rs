@@ -48,6 +48,7 @@ fn start_in(
     who: &WorkWho,
     start: &WorkStart,
     named: bool,
+    waiting: Option<&crate::hub::session_waiting::WaitingLeads>,
     now: i64,
 ) -> Result<WorkStartResult> {
     if who.read_only {
@@ -55,6 +56,8 @@ fn start_in(
     }
     let scope = start.validate(who)?;
     if let Some(mut item) = resolve_work(tx, who, start, now)? {
+        // Liveness, not checkpoints, keeps a claim fresh for admission.
+        work_queries::fold_liveness(tx, &mut item, waiting, now)?;
         if start
             .issue_choice
             .as_ref()
@@ -199,7 +202,16 @@ fn start_in(
                 .is_some_and(|fence| fence.checked_add(1) == Some(item.generation))
             && matches!(item.state, WorkState::Active | WorkState::Blocked)
             && work_holds_reservation(tx, &item.id)?;
-        if same_lead && (start.takeover_generation.is_none() || replayed_takeover) {
+        // A lead whose own session ended its hold takes it back by naming the Work: a person,
+        // policy or remedy release still needs the generation-checked takeover.
+        let regain = same_lead
+            && start.work_id.is_some()
+            && start.takeover_generation.is_none()
+            && item.state == WorkState::Paused
+            && !work_holds_reservation(tx, &item.id)?
+            && work_queries::last_hold_change(tx, &item.id)?
+                .is_some_and(|hold| hold.change == HoldChange::OwnEnd);
+        if same_lead && !regain && (start.takeover_generation.is_none() || replayed_takeover) {
             // A replay names the Work, not its paths: check the checkout its takeover bound.
             if !scope.is_empty() || (replayed_takeover && !item.scope.is_empty()) {
                 item.check_writing_checkout(start.checkout_id.as_deref())?;
@@ -262,7 +274,8 @@ fn start_in(
             && start.session != DEFAULT_SESSION
             && matches!(item.state, WorkState::Active | WorkState::Blocked);
         let open = adopting_default || item.claim_status == ClaimStatus::Stale;
-        let fenced = start.takeover_generation == Some(item.generation)
+        let fenced = regain
+            || start.takeover_generation == Some(item.generation)
             || (adopting_default && start.takeover_generation.is_none());
         if !fenced {
             let kind = if start.takeover_generation.is_some() {
@@ -302,7 +315,8 @@ fn start_in(
             || (item.owner == who.owner.id && lead_is_owner))
             && item.state == WorkState::Paused
             && start.takeover_generation == Some(item.generation))
-            || released_by_owner;
+            || released_by_owner
+            || regain;
         if !resuming_own_paused && !open && item.state != WorkState::Handover {
             return Ok(WorkStartResult {
                 holder_intents: None,
@@ -1027,7 +1041,17 @@ pub(super) fn work_checkpoint_in(
     let carry = crate::hub::work_checkpoint::check_state_and_lead(&item, &who, token, checkpoint)?;
     let prior_basis = work_reservation_basis(tx, &item.id)?;
     let held = prior_basis.is_some();
-    let expected = crate::hub::work_checkpoint::require_expected_seq(checkpoint, held)?;
+    let cleared = if held {
+        None
+    } else {
+        work_queries::last_hold_change(tx, &item.id)?
+    };
+    let expected = crate::hub::work_checkpoint::require_expected_seq(
+        checkpoint,
+        held,
+        cleared.as_ref(),
+        item.state,
+    )?;
     if expected != item.updated_seq {
         // See SQLite parity: receipt absence is definitive only when
         // neither removed events nor a retained baseline can hide it.
@@ -1192,6 +1216,7 @@ impl PgStore {
         start: &WorkStart,
         named: bool,
         incarnation: Option<&str>,
+        waiting: Option<&crate::hub::session_waiting::WaitingLeads>,
         now: i64,
     ) -> Result<WorkStartResult> {
         self.run(false, |client| {
@@ -1247,7 +1272,7 @@ impl PgStore {
                 }
                 return Err(error);
             }
-            let mut result = start_in(&mut tx, &who, start, named, now)?;
+            let mut result = start_in(&mut tx, &who, start, named, waiting, now)?;
             if let Some(seen) = &seen
                 && let Some(conflict) = &result.conflict
                 && !result.took_over
@@ -1356,7 +1381,7 @@ impl PgStore {
             created.request_key = Some(new_id("req")?);
             let preflight = preflight::evaluate(&mut tx, &who, &created, &planned_scope, now)?;
             require_clear_preflight(&who, start, &preflight)?;
-            let mut result = start_in(&mut tx, &who, &created, true, now)?;
+            let mut result = start_in(&mut tx, &who, &created, true, None, now)?;
             result.preflight = Some(preflight);
             tx.commit()?;
             Ok(result)

@@ -231,7 +231,19 @@ token of the owner may do it in any state, and the claim need not be stale; the 
 runs. While no reservation is held, progress, decision and blocker checkpoints are refused with a
 request to resume first, so a re-reading lead cannot flip the state to active with nothing held.
 
-The `agentscm_done` and hook session end release any session intent in one transaction, on both
+One case needs no generation: the lead token and session that name paused Work by `work_id`, when
+the latest thing that cleared its hold was that session's own end (the auto-pause, or plain
+`agentscm_done`), are admitted again through the same check, and the start acquires the claim. A
+release by a person, policy, remedy or transition, or a takeover or reopen after that end, leaves the
+takeover rules above.
+
+A claim is current while the lead's token is valid and any of these holds: a check-in within
+`CLAIM_STALE_SECONDS`, a call from the lead's session within `SESSION_TTL_SECONDS` (hook and MCP
+traffic), or a reported wait for its person. Start admission and the operational `freshness` read
+this, with no extra write per call; operational reads do not see waits, which live in the Hub
+process.
+
+`agentscm_done` and every session end release any session intent in one transaction, on both
 stores. Explicit `agentscm_done` also pauses the active Work the session leads and releases its
 reservation in that transaction: a session that stopped holds nothing, open asks to it lapse,
 coordination requests aimed at it read released, and later starts' advisory notes no longer name it.
@@ -240,11 +252,14 @@ nothing is written: the intent stays held and the end can be repeated. Blocked W
 and paused, handed-over and finished Work are not found, so a repeat of an end that committed
 changes nothing. A session with no Work still releases its intent.
 
-A hook's session end leaves active Work as it is. Some clients end the session after every turn and
-start it again under the same session id, so the end may be only the gap between two turns. The Hub
-then releases any session intent and ends the session, writing no Work event: such a client costs no
-Work event per turn, and nothing automatic reaches other agents' catch-up. The Work stays active. A
-session that returns leads it as a session that never ended does. The end also removes the session
+No automatic session end releases or changes the Work the session leads: neither a hook's session
+end nor the protocol-1 lifecycle end (the `SessionEnd` hook's explicit end and an observed process
+exit). Some clients end the session after every turn and start it again under the same session id,
+so the end may be only the gap between two turns. The Hub releases any session intent and ends the
+session, writing no Work event: such a client costs no Work event per turn, and nothing automatic
+reaches other agents' catch-up. Active, blocked and paused Work keep their reservations. A session
+that returns leads its Work as a session that never ended does; a protocol-1 client registers a new
+incarnation first. Only `agentscm_done` and person, policy or remedy transitions release. The end also removes the session
 from the live sessions shared status reads (section 10), so between two turns the Work reads quiet
 once its lead's last report is older than `CLAIM_STALE_SECONDS`, until the session calls again. A
 session that returns later for another task is told to end that Work first, as any session that
@@ -466,6 +481,6 @@ and the Hub's in-memory record of why it stopped (`session_waiting.rs`).
   keeps the reassessment, because the stored observation may be stale. A closed or unreadable
   pull request and Work with no pull request read as before.
 - **Who is asked.** A row asks a person for Work its agent reported blocked, including a handover carrying an unresolved `item.blocker`, and for reassessment of such a blocker. The handover shows the specific reported blocker. A routine handover names the lead agent and sets `needs_you: false`, regardless of merge observation. The agent decides whether to complete the Work or resume it; shared status neither infers a blocker from `next_action` prose nor completes or releases the Work. A quiet or paused row asks nobody, held or not, because holds are advisory and never block edits. A directed request to a quiet lead says its lead is not running only when its session is not live. The projection's `actionable` field still names the owner for a held pause or handover; shared status does not turn that into something the owner must do.
-- **Not changed.** The store's `claim_status`, the operational projection's `freshness`, takeover
-  rules and which scope overlaps are listed still follow the lead's reports. Holds are advisory and
+- **Not changed.** The store's `claim_status` and which scope overlaps are listed still follow the
+  lead's reports; start admission and operational `freshness` also fold the lead session's liveness. Holds are advisory and
   never block other Work.

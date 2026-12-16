@@ -3192,6 +3192,7 @@ impl Call {
                                 &fresh,
                                 true,
                                 fence.as_deref(),
+                                None,
                                 unix_now(),
                             )
                         })

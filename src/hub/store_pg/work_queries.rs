@@ -174,6 +174,11 @@ fn operational_rows(
         .map(|row| json_value::<WorkItem>(&row.get::<_, String>(0)))
         .collect::<Result<Vec<_>>>()?;
     project_claims(tx, &mut items, now)?;
+    for item in &mut items {
+        // ponytail: one lookup per quiet Work of a page bounded to MAX_OPERATIONAL_WORK; lead
+        // waits live in the Hub process, so only start admission folds them.
+        fold_liveness(tx, item, None, now)?;
+    }
     let mut rows = Vec::new();
     for (item, row) in items.into_iter().zip(&found) {
         let lifecycle = WorkLifecycleState::try_from_operational_columns(
@@ -1949,4 +1954,50 @@ impl PgStore {
                 .get::<_, bool>(0))
         })
     }
+}
+
+/// Folds what says the lead is there into its claim: a session that called within
+/// `SESSION_TTL_SECONDS`, or a wait it reported. Start admission and operational reads use this,
+/// so hook and MCP traffic keep a claim fresh without any write.
+pub(super) fn fold_liveness(
+    tx: &mut postgres::Transaction<'_>,
+    item: &mut WorkItem,
+    waiting: Option<&crate::hub::session_waiting::WaitingLeads>,
+    now: i64,
+) -> Result<()> {
+    if item.claim_status != ClaimStatus::Stale || !lead_token_valid(tx, &item.lead_token, now)? {
+        return Ok(());
+    }
+    let called = tx
+        .query_opt(
+            "SELECT 1 FROM hub_sessions WHERE token = $1 AND session = $2 AND updated_at >= $3",
+            &[
+                &item.lead_token,
+                &item.lead_session,
+                &(now - SESSION_TTL_SECONDS),
+            ],
+        )?
+        .is_some();
+    let waits =
+        waiting.is_some_and(|w| w.contains(&item.owner, &item.lead_token, &item.lead_session));
+    item.claim_status = crate::hub::work::effective_claim_status(item.claim_status, called, waits);
+    Ok(())
+}
+
+/// The Work's latest event that cleared or made its hold.
+pub(super) fn last_hold_change(
+    tx: &mut postgres::Transaction<'_>,
+    id: &str,
+) -> Result<Option<LastHold>> {
+    let pattern = format!("%\"summary\":\"{AUTO_PAUSE_SUMMARY}\"%");
+    let Some(row) = tx.query_opt(store_sql::WORK_LAST_HOLD_CHANGE, &[&id, &pattern])? else {
+        return Ok(None);
+    };
+    let operation: Option<String> = row.get(2);
+    LastHold::of(
+        &row.get::<_, String>(0),
+        &row.get::<_, String>(1),
+        operation.as_deref(),
+        row.get(3),
+    )
 }

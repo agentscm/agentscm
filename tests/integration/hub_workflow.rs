@@ -2132,8 +2132,8 @@ fn assert_managed_touch_transitions_are_atomic(database: &str) {
         .item;
     drop(setup);
 
-    // Takeover needs the old lead's claim to be stale.
-    let takeover_at = now + 3 + agentscm::hub::work::CLAIM_STALE_SECONDS + 1;
+    // Takeover needs the old lead's claim to be stale: no check-in and no call since.
+    let takeover_at = now + 3 + agentscm::hub::session::SESSION_TTL_SECONDS + 1;
 
     let barrier = Arc::new(Barrier::new(3));
     let old_store = store::open(database).unwrap();
@@ -2151,7 +2151,8 @@ fn assert_managed_touch_transitions_are_atomic(database: &str) {
                 deny: true,
                 report: true,
             },
-            takeover_at,
+            // The old lead's call predates the silence, so it never keeps the claim.
+            now + 3,
         )
     });
     let takeover_store = store::open(database).unwrap();

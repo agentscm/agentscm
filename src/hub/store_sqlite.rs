@@ -143,8 +143,8 @@ use super::work_recovery::{
     MAX_RECOVERY_LISTED, ParticipantMark, RecoveryFacts, RecoveryRead, RecoveryRow, RecoveryViewer,
 };
 use super::work_transition::{
-    self, OperationalOverviewV1, OperationalSelect, WorkLifecycleReader, WorkTransitionActor,
-    WorkTransitionRequest, WorkTransitionResult,
+    self, HoldChange, LastHold, OperationalOverviewV1, OperationalSelect, WorkLifecycleReader,
+    WorkTransitionActor, WorkTransitionRequest, WorkTransitionResult,
 };
 use super::{HubError, Result, store_sql};
 use crate::local_ci::DeviceAuthorization;

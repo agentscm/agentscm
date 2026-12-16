@@ -6126,6 +6126,7 @@ async fn start(
     let title = task.clone();
     let caller = principal.clone();
     let fence = incarnation.clone();
+    let waiting = state.onboarding.waiting().waiting_leads(unix_now());
     let work = blocking(state, move || {
         let start = WorkStart {
             issue_choice,
@@ -6152,6 +6153,7 @@ async fn start(
                 &start,
                 named,
                 fence.as_deref(),
+                Some(&waiting),
                 unix_now(),
             )
         } else {
@@ -6726,7 +6728,7 @@ fn start_result(
             "Make the agreed scope or participation change before continuing.",
         ],
         None if unreserved => &[
-            "This work holds no reservation, so this start did not claim its scope. If it is your owner's Work, resume it by retrying the work id with takeover_generation set to current_generation; otherwise ask its owner to resume it.",
+            "This work holds no reservation, so this start did not claim its scope. If it is your owner's Work, resume it by retrying the work id with takeover_generation set to current_generation; otherwise ask its owner to resume it. A hold your own session's end or agentscm_done released needs no takeover: name it by work_id from that session.",
             "Use a new stable work identity instead if the work should not be resumed.",
         ],
         None if paused => &[
