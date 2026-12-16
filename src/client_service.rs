@@ -77,20 +77,20 @@ pub enum ServiceCommand {
     },
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct StaleMcpProxy {
     pub(crate) pid: u32,
     pub(crate) session: Option<String>,
     pub(crate) running_version: String,
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub(crate) struct Status {
     pub(crate) managed_startup_supported: bool,
     pub(crate) configured: bool,
     pub(crate) desired_running: Option<bool>,
     pub(crate) running: bool,
-    pub(crate) invoked_version: &'static str,
+    pub(crate) invoked_version: std::borrow::Cow<'static, str>,
     pub(crate) installed_version: Option<String>,
     pub(crate) running_version: Option<String>,
     pub(crate) update_pending: bool,
@@ -116,7 +116,7 @@ pub(crate) struct DaemonRecord {
     pub(crate) owns_journal: bool,
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub(crate) struct DaemonStatus {
     pub(crate) pid: u32,
     pub(crate) version: String,
@@ -1249,15 +1249,25 @@ pub(crate) fn has_receipt() -> Result<bool> {
 /// The marker selects the existing installer flow; it confers no new process or Hub authority.
 pub(crate) fn auto_setup_requested() -> Result<bool> {
     let paths = Paths::new()?;
-    let existing = receipt(&paths)?.is_some();
-    let installer = std::env::var("AGENTSCM_VERIFIED_INSTALL").as_deref() == Ok("1");
+    let current_exe = std::env::current_exe()?;
+    let verified_install = std::env::var("AGENTSCM_VERIFIED_INSTALL").ok();
+    auto_setup_requested_for(&paths, &current_exe, verified_install.as_deref())
+}
+
+fn auto_setup_requested_for(
+    paths: &Paths,
+    current_exe: &Path,
+    verified_install: Option<&str>,
+) -> Result<bool> {
+    let existing = receipt(paths)?.is_some();
+    let installer = verified_install == Some("1");
     if installer {
         let selected = crate::quickstart::binary::bin_dir(&paths.home).join(format!(
             "agentscm-{}{}",
             env!("AGENTSCM_INSTALL_VERSION"),
             std::env::consts::EXE_SUFFIX
         ));
-        if selected.canonicalize().ok() != std::env::current_exe()?.canonicalize().ok() {
+        if selected.canonicalize().ok() != current_exe.canonicalize().ok() {
             return Err(invalid(
                 "installer invocation does not match its selected versioned native executable; no resident handoff was attempted",
             ));
@@ -1629,7 +1639,7 @@ pub(crate) fn status() -> Result<Status> {
         configured: saved.as_ref().is_some_and(|saved| saved.installed),
         desired_running: saved.as_ref().map(|saved| saved.desired_running),
         running: running.is_some(),
-        invoked_version: env!("AGENTSCM_INSTALL_VERSION"),
+        invoked_version: std::borrow::Cow::Borrowed(env!("AGENTSCM_INSTALL_VERSION")),
         update_pending: running.as_ref().is_some_and(|run| {
             installed_version
                 .as_ref()

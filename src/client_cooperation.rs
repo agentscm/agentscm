@@ -970,13 +970,27 @@ pub(crate) async fn run() -> Result<()> {
         return Ok(());
     };
     let config = crate::hub_cli::config_dir()?;
+    let control = crate::client_control::Server::spawn(&config);
     let mut maintenance = Maintenance::new();
+    #[cfg(unix)]
+    let mut terminate =
+        tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()).ok();
     while guard.is_current()? {
         maintenance.step(&config).await;
         if !guard.is_current()? {
             break;
         }
-        tokio::select! {_=tokio::time::sleep(Duration::from_secs(30))=>{},_=tokio::signal::ctrl_c()=>break,}
+        tokio::select! {
+            () = tokio::time::sleep(Duration::from_secs(30)) => {},
+            _ = tokio::signal::ctrl_c() => break,
+            () = terminated(
+                #[cfg(unix)]
+                &mut terminate,
+            ) => break,
+        }
+    }
+    if let Some(control) = control {
+        control.stop().await;
     }
     Ok(())
 }

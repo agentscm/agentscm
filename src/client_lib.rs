@@ -8,6 +8,7 @@ pub mod change_capture_client;
 mod checkout_policy;
 pub mod client_cli;
 pub mod client_config;
+mod client_control;
 mod client_cooperation;
 mod client_daemon;
 #[cfg(unix)]

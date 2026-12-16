@@ -674,3 +674,38 @@ fn systemd_user_unit_renders_and_manages_lifecycle() {
             .any(|cmd| cmd == &vec!["--user", "disable", "--now", &label])
     );
 }
+
+#[test]
+fn auto_setup_requested_requires_receipt_or_verified_install_env() {
+    let (_root, paths, _, _) = handoff_paths_fixture(false, false);
+    std::fs::remove_file(paths.receipt()).unwrap();
+
+    let bin_dir = crate::quickstart::binary::bin_dir(&paths.home);
+    std::fs::create_dir_all(&bin_dir).unwrap();
+    let versioned = bin_dir.join(format!(
+        "agentscm-{}{}",
+        env!("AGENTSCM_INSTALL_VERSION"),
+        std::env::consts::EXE_SUFFIX
+    ));
+    std::fs::write(&versioned, b"synthetic-installed-bin").unwrap();
+    let link = bin_dir.join(crate::quickstart::binary::LINK);
+    std::os::unix::fs::symlink(&versioned, &link).unwrap();
+
+    let external_bin = paths.home.join("target-debug-agentscm");
+    std::fs::write(&external_bin, b"synthetic-dev-bin").unwrap();
+
+    // Without receipt or AGENTSCM_VERIFIED_INSTALL=1, auto_setup_requested stays false
+    // even for binaries in ~/.agentscm/bin (manual/quickstart runs must not auto-start launchd).
+    assert!(!auto_setup_requested_for(&paths, &external_bin, None).unwrap());
+    assert!(!auto_setup_requested_for(&paths, &link, None).unwrap());
+    assert!(!auto_setup_requested_for(&paths, &versioned, None).unwrap());
+
+    // AGENTSCM_VERIFIED_INSTALL=1 enforces exact match against the selected versioned binary.
+    assert!(auto_setup_requested_for(&paths, &versioned, Some("1")).unwrap());
+    assert!(auto_setup_requested_for(&paths, &external_bin, Some("1")).is_err());
+
+    let other_managed = bin_dir.join("agentscm-0.0.1");
+    std::fs::write(&other_managed, b"older-managed-bin").unwrap();
+    assert!(auto_setup_requested_for(&paths, &other_managed, Some("1")).is_err());
+    assert!(!auto_setup_requested_for(&paths, &other_managed, None).unwrap());
+}

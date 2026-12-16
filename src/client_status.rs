@@ -25,14 +25,14 @@ const SNAPSHOT_CHECK_TIMEOUT: Duration = Duration::from_secs(15);
 const CHECK_CONCURRENCY: usize = 4;
 const ONBOARDING_FRESH_SECONDS: i64 = 15 * 60;
 
-#[derive(Debug, Serialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub(crate) struct Snapshot {
     pub(crate) version: u8,
     pub(crate) snapshot_at: i64,
     pub(crate) connections: Vec<ConnectionStatus>,
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub(crate) struct ConnectionStatus {
     pub(crate) root: PathBuf,
     pub(crate) repository: String,
@@ -62,20 +62,20 @@ pub(crate) struct ConnectionStatus {
 
 /// Change capture is Unix-only, so only Unix code builds one.
 #[cfg_attr(not(unix), allow(dead_code))]
-#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct CaptureMismatch {
     pub(crate) repository: String,
     pub(crate) hub: String,
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub(crate) struct BindingStatus {
     pub(crate) state: BindingState,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) generation: Option<String>,
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub(crate) enum BindingState {
     Current,
@@ -83,7 +83,7 @@ pub(crate) enum BindingState {
     Unknown,
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub(crate) struct CredentialStatus {
     pub(crate) kind: CredentialKind,
     pub(crate) state: CredentialState,
@@ -91,14 +91,14 @@ pub(crate) struct CredentialStatus {
     pub(crate) expires_at: Option<i64>,
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub(crate) enum CredentialKind {
     Managed,
     External,
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub(crate) enum CredentialState {
     Available,
@@ -106,7 +106,7 @@ pub(crate) enum CredentialState {
     Unknown,
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(tag = "state", rename_all = "snake_case")]
 pub(crate) enum HubCheck {
     Skipped,
@@ -161,7 +161,7 @@ impl HubCheck {
 /// How far a connection can be trusted, from the strongest evidence available. Order of
 /// precedence: an ended token, a Hub that refused it, a Hub that did not answer, then a valid
 /// answer qualified by the renewal state.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "state", rename_all = "snake_case")]
 pub(crate) enum Health {
     /// A token is saved and nothing has asked the Hub, so coordination is not established.
@@ -199,7 +199,7 @@ impl Health {
 }
 
 /// Whether the Hub has seen an agent's hook and MCP in this checkout.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub(crate) enum Coverage {
     /// An agent's MCP and native hook were both verified.
@@ -264,7 +264,7 @@ pub(crate) fn coverage(hub_check: &HubCheck, rows: &[Participation]) -> Coverage
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct HubBuild {
     pub(crate) version: String,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -307,7 +307,7 @@ fn plain_build_text(text: &str) -> Option<String> {
     .then(|| text.to_owned())
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub(crate) struct Participation {
     pub(crate) agent: String,
     pub(crate) state: String,
@@ -506,15 +506,12 @@ async fn connection_status(connection: Connection, check: bool, now: i64) -> Con
         now,
     );
     let coverage = coverage(&hub_check, &recent_participation);
-    #[cfg(unix)]
     let helper_issues = connection
         .agents
         .iter()
         .filter_map(|name| crate::client_setup::Agent::from_name(name))
         .flat_map(|agent| crate::client_setup::helper_diagnostics(agent, &connection.root))
         .collect();
-    #[cfg(not(unix))]
-    let helper_issues = Vec::new();
     ConnectionStatus {
         root: connection.root,
         repository: connection.repo,

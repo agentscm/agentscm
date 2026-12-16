@@ -192,6 +192,12 @@ const REGISTER: &[Gate] = &[
         reason: "not wired yet: named capture harnesses cover these five clients",
     },
     Gate {
+        file: "src/client_control.rs",
+        item: "collect_sentinel_state",
+        agents: "claude",
+        reason: "not wired yet: reads Claude-specific session/settings markers for Sentinel state reporting",
+    },
+    Gate {
         file: "src/client_cli.rs",
         item: "install_setup",
         agents: "claude codex",
