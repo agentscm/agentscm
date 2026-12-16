@@ -321,26 +321,35 @@ pub fn arm_watchdog(args: &[String]) {
     });
 }
 
+#[derive(Clone, Copy)]
+struct RouteFlags {
+    client_connection: bool,
+    destination_args: bool,
+    no_auto_claim: bool,
+}
+
 /// Never returns: prints the agent's reply and exits 0.
 pub async fn run_unparsed(args: Vec<String>) -> ! {
     crate::client_session::memoize_for_hook();
     arm_watchdog(&args);
     let (agent, flag_url, repo) = parse_args(&args);
-    let client_connection = args.iter().any(|arg| arg == "--client-connection");
-    let destination_args = args.iter().any(|arg| {
-        ["--hub-url", "--repo"].iter().any(|flag| {
-            arg == *flag
-                || arg
-                    .strip_prefix(*flag)
-                    .is_some_and(|rest| rest.starts_with('='))
-        })
-    });
+    let flags = RouteFlags {
+        client_connection: args.iter().any(|arg| arg == "--client-connection"),
+        destination_args: args.iter().any(|arg| {
+            ["--hub-url", "--repo"].iter().any(|flag| {
+                arg == *flag
+                    || arg
+                        .strip_prefix(*flag)
+                        .is_some_and(|rest| rest.starts_with('='))
+            })
+        }),
+        no_auto_claim: args.iter().any(|arg| arg == "--no-auto-claim"),
+    };
     let reply = hook(
         &agent,
         flag_url,
         repo,
-        client_connection,
-        destination_args,
+        flags,
         hold_limit(&args),
         hook_event_hint(&args),
     )
@@ -435,8 +444,7 @@ async fn hook(
     agent: &str,
     flag_url: Option<String>,
     repo: Option<String>,
-    client_connection: bool,
-    destination_args: bool,
+    flags: RouteFlags,
     hold_limit: Option<Duration>,
     event_hint: std::result::Result<Option<String>, ()>,
 ) -> Value {
@@ -472,8 +480,7 @@ async fn hook(
     let reply = answer(
         agent,
         (flag_url, repo),
-        client_connection,
-        destination_args,
+        flags,
         hold_limit,
         event_hint,
         started,
@@ -544,16 +551,20 @@ pub(crate) fn session_start_attention_note(
 async fn answer(
     agent: &str,
     (flag_url, repo): (Option<String>, Option<String>),
-    client_connection: bool,
-    destination_args: bool,
+    flags: RouteFlags,
     hold_limit: Option<Duration>,
     event_hint: std::result::Result<Option<String>, ()>,
     started: Instant,
     (body, mut payload): (Vec<u8>, Value),
     capture_payload: std::sync::Arc<Value>,
 ) -> Value {
+    let RouteFlags {
+        client_connection,
+        destination_args,
+        ..
+    } = flags;
     #[cfg(not(unix))]
-    let _ = capture_payload;
+    let _ = (capture_payload, destination_args);
     let end_cleanup = if matches!(
         payload["hook_event_name"].as_str(),
         Some("SessionEnd" | "sessionEnd")
@@ -698,8 +709,7 @@ async fn answer(
             agent,
             flag_url,
             repo,
-            client_connection,
-            destination_args,
+            flags,
             body.clone(),
             std::sync::Arc::clone(&payload),
             end_contexts,
@@ -1146,13 +1156,13 @@ async fn coordinate(
     agent: &str,
     flag_url: Option<String>,
     repo: Option<String>,
-    client_connection: bool,
-    destination_args: bool,
+    flags: RouteFlags,
     body: Vec<u8>,
     payload: std::sync::Arc<Value>,
     end_contexts: Option<(Vec<crate::client_session::SessionContext>, bool)>,
     started: Instant,
 ) -> Value {
+    let client_connection = flags.client_connection;
     let mut deadline = started + LIMIT;
     // The Hub ends a wait on the session's next tool call, so that call must reach it.
     if waits(agent, &payload)
@@ -1189,8 +1199,7 @@ async fn coordinate(
         agent.to_owned(),
         flag_url,
         repo,
-        client_connection,
-        destination_args,
+        flags,
         std::sync::Arc::clone(&payload),
         HubCallContext {
             original_body: body,
@@ -1314,6 +1323,7 @@ fn within_context_limit(mut reply: Value) -> Value {
         "/additionalContext",
         "/systemMessage",
         "/context",
+        "/text",
     ] {
         if let Some(value) = reply.pointer_mut(field)
             && let Some(text) = value.as_str()
@@ -1484,7 +1494,6 @@ pub(crate) fn silent_hook_mode_for(agent: &str) -> bool {
 }
 
 pub(crate) fn silent_hook_mode_with_env(agent: &str, env_value: Option<&str>) -> bool {
-    let _ = agent;
     if let Some(raw) = env_value.map(str::trim).filter(|v| !v.is_empty()) {
         if raw.eq_ignore_ascii_case("silent")
             || raw == "1"
@@ -1503,7 +1512,7 @@ pub(crate) fn silent_hook_mode_with_env(agent: &str, env_value: Option<&str>) ->
             return false;
         }
     }
-    cfg!(unix)
+    !agent.eq_ignore_ascii_case("generic") && cfg!(unix)
 }
 
 fn is_silent_clean_observation(seen: &Value) -> bool {
@@ -1570,11 +1579,15 @@ async fn call_hub(
     agent: String,
     flag_url: Option<String>,
     repo: Option<String>,
-    client_connection: bool,
-    destination_args: bool,
+    flags: RouteFlags,
     payload: std::sync::Arc<Value>,
     context: HubCallContext,
 ) -> Result<Value, HookFailure> {
+    let RouteFlags {
+        client_connection,
+        destination_args,
+        no_auto_claim,
+    } = flags;
     let HubCallContext {
         original_body,
         local_note,
@@ -1584,7 +1597,7 @@ async fn call_hub(
         report,
         end_contexts,
     } = context;
-    let supported_client = agentscm::clients::find(&agent).is_some();
+    let supported_client = agentscm::clients::find(&agent).is_some() || agent == "generic";
     if client_connection && destination_args {
         return Err("client connection mode cannot use destination flags".into());
     }
@@ -1781,7 +1794,7 @@ async fn call_hub(
                 false,
             )
         };
-    let silent_mode = silent_hook_mode_for(&agent);
+    let silent_mode = !no_auto_claim && silent_hook_mode_for(&agent);
     let branch_root = checkout_dir
         .as_deref()
         .or(root.as_deref())
@@ -1836,13 +1849,16 @@ async fn call_hub(
             fast_stop_attached = true;
         }
     }
-    let outbound_body =
-        if plugin_route || agent == "codex" || generic_route(&agent) || fast_stop_attached {
-            serde_json::to_vec(&outbound).map_err(|_| "payload unreadable")?
-        } else {
-            // Preserve the legacy transport contract, including original JSON bytes.
-            original_body
-        };
+    let outbound_body = if plugin_route
+        || agent == "codex"
+        || (agent != "generic" && generic_route(&agent))
+        || fast_stop_attached
+    {
+        serde_json::to_vec(&outbound).map_err(|_| "payload unreadable")?
+    } else {
+        // Preserve the legacy transport contract, including original JSON bytes.
+        original_body
+    };
     let native_context = match (&client_connection, &end_contexts) {
         (Some(connection), Some((contexts, complete))) => {
             crate::client_cooperation::end_transport_context(connection, contexts, *complete)
@@ -1952,6 +1968,7 @@ async fn call_hub(
             let reply = match table(&agent) {
                 // Generic clients reach the generic endpoint on either route.
                 _ if agent == "gemini" => gemini_reply(reply, &payload),
+                _ if agent == "generic" && plugin_route => generic_reply(reply),
                 Some(table) => table_reply(table, reply, &payload),
                 _ => defanged(reply, &payload),
             };
@@ -2769,9 +2786,36 @@ fn table_edit_paths(table: &CommandHooks, payload: &Value) -> Result<Vec<EditPat
     }])
 }
 
+fn generic_edit_paths(payload: &Value) -> Result<Vec<EditPath>, String> {
+    let Some(value) = payload.get("paths").filter(|value| !value.is_null()) else {
+        return Ok(Vec::new());
+    };
+    let items = value
+        .as_array()
+        .ok_or_else(|| "edit path not understood".to_owned())?;
+    if items.len() > MAX_EDIT_PATHS {
+        return Err("too many edit paths".into());
+    }
+    let mut paths = Vec::with_capacity(items.len());
+    for item in items {
+        let path = item
+            .as_str()
+            .filter(|path| valid_path_text(path))
+            .ok_or_else(|| "edit path not understood".to_owned())?;
+        paths.push(EditPath {
+            header: None,
+            path: path.to_owned(),
+        });
+    }
+    Ok(paths)
+}
+
 fn edit_paths(agent: &str, payload: &Value) -> Result<Vec<EditPath>, String> {
     if let Some(table) = table(agent) {
         return table_edit_paths(table, payload);
+    }
+    if agent == "generic" {
+        return generic_edit_paths(payload);
     }
     let (tool, input) = tool_call(agent, payload);
     let mut paths = Vec::new();
@@ -2961,7 +3005,7 @@ fn address_route<'a>(
     agent: &str,
     payload: &'a Value,
 ) -> Result<(String, std::borrow::Cow<'a, Value>), String> {
-    if generic_route(agent) {
+    if agent != "generic" && generic_route(agent) {
         let mut out = sanitized_client(agent, payload, &edit_paths(agent, payload)?)?;
         // The working directory `flag_root` checked, so relative paths land where it looked.
         if let Some(cwd) = cwd_of(payload).to_str() {
@@ -3262,6 +3306,20 @@ fn with_local_note(mut reply: Value, agent: &str, payload: &Value, note: &str) -
             return reply;
         }
     }
+    if agent == "generic"
+        && let Some(value) = reply.get_mut("text")
+        && let Some(existing) = value.as_str()
+    {
+        *value = if existing.is_empty() {
+            json!(note)
+        } else {
+            json!(format!("{existing}\n\n{note}"))
+        };
+        if reply.get("status").and_then(Value::as_str) == Some("clean") {
+            reply["status"] = json!("fyi");
+        }
+        return reply;
+    }
     with_note(reply, agent, payload, note)
 }
 
@@ -3376,6 +3434,20 @@ fn with_note(reply: Value, agent: &str, payload: &Value, note: &str) -> Value {
             json!(format!("{note}\n\n{existing}"))
         };
         top.insert("additionalContext".into(), text);
+        return Value::Object(top);
+    }
+    if agent == "generic"
+        && let Some(existing) = top.get("text").and_then(Value::as_str)
+    {
+        let text = if existing.is_empty() {
+            json!(note)
+        } else {
+            json!(format!("{note}\n\n{existing}"))
+        };
+        top.insert("text".into(), text);
+        if top.get("status").and_then(Value::as_str) == Some("clean") {
+            top.insert("status".into(), json!("fyi"));
+        }
         return Value::Object(top);
     }
     match context_reply(agent, payload, note) {
@@ -3938,8 +4010,83 @@ fn sanitized_client(agent: &str, payload: &Value, paths: &[EditPath]) -> Result<
             }
             Ok(out)
         }
+        "generic" => {
+            let event = match payload["event"].as_str() {
+                Some(event @ ("start" | "check" | "activity" | "waiting" | "done")) => event,
+                _ => return Err("hook event not recognised".into()),
+            };
+            let name = payload["agent"]
+                .as_str()
+                .filter(|name| {
+                    (1..=32).contains(&name.len())
+                        && name
+                            .bytes()
+                            .all(|b| matches!(b, b'a'..=b'z' | b'0'..=b'9' | b'-'))
+                })
+                .unwrap_or("generic");
+            let mut out = json!({"agent": name, "event": event});
+            if let Some(session) =
+                bounded_string(&payload["session"], 1024).filter(|session| !session.is_empty())
+            {
+                out["session"] = json!(session);
+            }
+            match event {
+                "activity" => {
+                    if let Some(phase @ ("start" | "end")) = payload["phase"].as_str() {
+                        out["phase"] = json!(phase);
+                    }
+                }
+                "waiting" => {
+                    if let Some(reason @ ("permission" | "question" | "idle")) =
+                        payload["reason"].as_str()
+                    {
+                        out["reason"] = json!(reason);
+                        if reason == "idle"
+                            && let Some(nothing) = payload["asked_nothing"].as_bool()
+                        {
+                            out["asked_nothing"] = json!(nothing);
+                        }
+                    }
+                    if out.get("asked_nothing") != Some(&json!(true))
+                        && let Some(asks) = payload["asks"].as_str().and_then(line_end)
+                    {
+                        out["asks"] = json!(asks);
+                    }
+                }
+                _ => {}
+            }
+            if let Some(task) = payload["task"].as_str().and_then(redacted_line) {
+                let end = (0..=500.min(task.len()))
+                    .rev()
+                    .find(|&end| task.is_char_boundary(end))
+                    .unwrap_or(0);
+                let bounded = task[..end].trim_end();
+                if !bounded.is_empty() {
+                    out["task"] = json!(bounded);
+                }
+            }
+            if !paths.is_empty() {
+                out["paths"] = json!(
+                    paths
+                        .iter()
+                        .map(|path| path.path.as_str())
+                        .collect::<Vec<_>>()
+                );
+            }
+            Ok(out)
+        }
         _ => Err("unsupported client agent".into()),
     }
+}
+
+/// The Hub's generic reply allowlisted to `{"status", "text"}`.
+fn generic_reply(reply: Value) -> Value {
+    let status = reply["status"]
+        .as_str()
+        .filter(|status| matches!(*status, "clean" | "fyi" | "stop"))
+        .unwrap_or("unknown");
+    let text = reply["text"].as_str().unwrap_or_default();
+    json!({"status": status, "text": text})
 }
 
 /// The table entry of a command-hook agent set up from [`agentscm::clients`].
@@ -3949,7 +4096,7 @@ fn table(agent: &str) -> Option<&'static CommandHooks> {
 
 /// An agent whose hooks reach the Hub's generic endpoint.
 fn generic_route(agent: &str) -> bool {
-    agentscm::clients::find(agent).is_some_and(|client| client.generic)
+    agent == "generic" || agentscm::clients::find(agent).is_some_and(|client| client.generic)
 }
 
 /// The registered event a table agent's payload names.
@@ -8221,3 +8368,7 @@ mod silent_test;
 #[cfg(test)]
 #[path = "hook_startup_version_test.rs"]
 mod startup_version_test;
+
+#[cfg(test)]
+#[path = "hook_cli_generic_test.rs"]
+mod generic_test;
