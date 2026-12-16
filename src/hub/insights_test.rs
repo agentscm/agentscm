@@ -26,6 +26,7 @@ fn sample_work() -> WorkItem {
         branch: Some("feat/test".into()),
         branches: Vec::new(),
         checkout_id: None,
+        checkouts: Vec::new(),
         worktree: None,
         next_action: None,
         current: None,

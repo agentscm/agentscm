@@ -68,6 +68,27 @@ pub(super) fn replay_checkpoint(
     })
 }
 
+/// Applies a lead's scoped checkpoint to the Work's checkout binding: the first (or a rebind of
+/// scope-less) Work binds `checkout`; a scoped Work registers it as another checkout when
+/// `may_add`. A finish passes `false`: its availability is not checked, so it adds none.
+pub(super) fn bind_checkout(
+    item: &mut WorkItem,
+    checkout: Option<&str>,
+    may_add: bool,
+) -> Result<()> {
+    let Some(checkout) = checkout else {
+        return item.check_writing_checkout(None);
+    };
+    if item.checkout_id.is_none() || item.scope.is_empty() {
+        item.set_checkouts(vec![checkout.to_owned()]);
+        Ok(())
+    } else if may_add {
+        item.add_checkout(checkout)
+    } else {
+        item.check_writing_checkout(Some(checkout))
+    }
+}
+
 /// Checks Work state, generation fence, and lead credential access; returns whether lead carry is
 /// required.
 pub(super) fn check_state_and_lead(

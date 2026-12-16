@@ -2109,6 +2109,7 @@ mod tests {
             branch: None,
             branches: Vec::new(),
             checkout_id: None,
+            checkouts: Vec::new(),
             worktree: None,
             next_action: Some("write the tests".to_owned()),
             current: None,

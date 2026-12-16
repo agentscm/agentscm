@@ -65,6 +65,7 @@ fn sample_item() -> WorkItem {
         branches: vec!["feat/one".into()],
         worktree: None,
         checkout_id: Some(checkout_one()),
+        checkouts: Vec::new(),
         current: None,
         blocker: None,
         next_action: None,
@@ -136,7 +137,8 @@ fn replay_checkpoint_verifies_request_lead_and_checkout_binding() {
     // A scope-bearing replay from a different checkout is refused.
     let mut foreign_checkout = checkpoint.clone();
     foreign_checkout.checkout_id = Some(checkout_other());
-    let err = replay_checkpoint(&op, item, "tok_1", &foreign_checkout, &request).unwrap_err();
+    let err =
+        replay_checkpoint(&op, item.clone(), "tok_1", &foreign_checkout, &request).unwrap_err();
     let msg = err.to_string();
     assert!(
         msg.contains("Target this Work's assigned Git checkout")
@@ -145,6 +147,18 @@ fn replay_checkpoint_verifies_request_lead_and_checkout_binding() {
             && msg.contains("related_work"),
         "unexpected error: {msg}"
     );
+
+    // A Work with a registered second checkout replays from it, but not from an unregistered one.
+    let mut two = item;
+    two.set_checkouts(vec![checkout_one(), checkout_other()]);
+    let op = StoredWorkOp {
+        request: request.clone(),
+        committed_snapshot: encode_json(&two).unwrap(),
+        event_seq: 11,
+    };
+    replay_checkpoint(&op, two.clone(), "tok_1", &foreign_checkout, &request).unwrap();
+    foreign_checkout.checkout_id = Some(format!("checkout_{}", "c".repeat(64)));
+    assert!(replay_checkpoint(&op, two, "tok_1", &foreign_checkout, &request).is_err());
 }
 
 #[test]

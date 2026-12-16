@@ -39,6 +39,7 @@ fn sample_work(id: &str, scope: &[&str], created_at: i64, updated_at: i64) -> Wo
         branches: vec![],
         worktree: None,
         checkout_id: None,
+        checkouts: Vec::new(),
         next_action: None,
         current: None,
         blocker: None,

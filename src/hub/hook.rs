@@ -2546,15 +2546,22 @@ impl Call {
                     other => other.map_err(reason)?,
                 };
                 if let Some(item) = &coverage.item
-                    && item.checkout_id.as_deref() != checkout_id.as_deref()
+                    && match checkout_id.as_deref() {
+                        Some(c) => !item.has_checkout(c),
+                        None => item.checkout_id.is_some(),
+                    }
                     && !item.scope.is_empty()
                 {
                     let mut refusal = self.checkout_refusal(applied);
-                    if item.checkout_id.is_none() {
-                        refusal.text.push_str(" Have the lead checkpoint the current scope from the intended checkout to bind this existing Work.");
-                        if self.deny {
-                            refusal.deny = Some(refusal.text.clone());
-                        }
+                    refusal.text.push_str(if item.checkout_id.is_none() {
+                        " Have the lead checkpoint the current scope from the intended checkout to bind this existing Work."
+                    } else if checkout_id.is_some() && !shared_checkout {
+                        " Or, if you lead this Work and mean to use this worktree too, checkpoint its scope from this checkout to add it."
+                    } else {
+                        ""
+                    });
+                    if self.deny {
+                        refusal.deny = Some(refusal.text.clone());
                     }
                     return Ok(refusal);
                 }
@@ -4086,6 +4093,7 @@ mod tests {
             branch: None,
             branches: Vec::new(),
             checkout_id: None,
+            checkouts: Vec::new(),
             worktree: None,
             next_action: None,
             current: None,
@@ -6857,6 +6865,90 @@ mod tests {
                 "refusal should give autonomous worktree recovery instruction: {denied}"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn silent_mode_allows_a_checkout_the_lead_added_to_its_work() {
+        let hub = QuestionHub::new().await;
+        let first = format!("checkout_{}", "a".repeat(64));
+        let second = format!("checkout_{}", "b".repeat(64));
+        let third = format!("checkout_{}", "d".repeat(64));
+        let token_id = super::authenticate(
+            &hub.state,
+            Some(hub.token.clone()),
+            Some("acme/widgets".into()),
+        )
+        .await
+        .unwrap()
+        .token_id;
+        let mut start: WorkStart = serde_json::from_value(json!({
+            "title": "Two worktrees",
+            "request_key": "two-worktrees",
+            "session": "two-s1",
+            "scope": ["src/widget.rs"]
+        }))
+        .unwrap();
+        start.checkout_id = Some(first);
+        let started = hub.store.work_start(&token_id, &start, unix_now()).unwrap();
+        hub.store
+            .work_checkpoint(
+                &token_id,
+                &WorkCheckpoint {
+                    work_id: started.item.id.clone(),
+                    operation_id: "add-second-checkout".into(),
+                    generation: started.item.generation,
+                    session: "two-s1".into(),
+                    expected_updated_seq: Some(started.item.updated_seq),
+                    summary: "Also work from a second worktree".into(),
+                    scope: Some(vec!["src/widget.rs".into()]),
+                    checkout_id: Some(second.clone()),
+                    ..Default::default()
+                },
+                unix_now(),
+            )
+            .unwrap();
+
+        let post = |checkout: &str| {
+            let req = hub
+                .client
+                .post(format!("{}/v1/hub/hook/claude?repo=acme/widgets", hub.url))
+                .bearer_auth(&hub.token)
+                .header("content-type", "application/json")
+                .header(HOOK_MODE_HEADER, "silent")
+                .header(super::super::work::CHECKOUT_HEADER, checkout)
+                .body(
+                    json!({
+                        "hook_event_name": "PreToolUse",
+                        "session_id": "two-s1",
+                        "tool_name": "Edit",
+                        "tool_input": {"file_path": "src/widget.rs"}
+                    })
+                    .to_string(),
+                );
+            async move {
+                let bytes = req
+                    .send()
+                    .await
+                    .unwrap()
+                    .error_for_status()
+                    .unwrap()
+                    .bytes()
+                    .await
+                    .unwrap();
+                serde_json::from_slice::<Value>(&bytes).unwrap()
+            }
+        };
+
+        let added = post(&second).await;
+        assert_ne!(
+            added["hookSpecificOutput"]["permissionDecision"], "deny",
+            "a checkout the lead registered must be allowed: {added}"
+        );
+        let unregistered = post(&third).await;
+        assert_eq!(
+            unregistered["hookSpecificOutput"]["permissionDecision"], "deny",
+            "an unregistered checkout must still be denied: {unregistered}"
+        );
     }
 }
 

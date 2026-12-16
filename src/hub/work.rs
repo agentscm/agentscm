@@ -22,6 +22,7 @@ pub(super) const WORK_PAYLOAD_ROW_BYTES: i64 = 256;
 const MAX_RELATIONS: usize = 100;
 const MAX_REFS: usize = 100;
 pub const MAX_WORK_BRANCHES: usize = 16;
+const MAX_WORK_CHECKOUTS: usize = 16;
 const MAX_SCOPE: usize = 256;
 const MAX_LABEL_BYTES: usize = 255;
 const MAX_TEXT_BYTES: usize = 500;
@@ -280,6 +281,10 @@ pub struct WorkItem {
     /// Work may have no binding. File reservations remain scoped to the repository.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub checkout_id: Option<String>,
+    /// Every checkout bound to this Work, primary first; empty unless there are 2+ (then
+    /// `checkouts[0] == checkout_id`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub checkouts: Vec<String>,
     pub next_action: Option<String>,
     pub current: Option<Checkpoint>,
     pub blocker: Option<Checkpoint>,
@@ -919,12 +924,14 @@ impl WorkItem {
     /// A writing participant must target this Work's checkout once it has a binding.
     pub(super) fn check_writing_checkout(&self, actual: Option<&str>) -> Result<()> {
         if let Some(assigned) = self.checkout_id.as_deref()
-            && Some(assigned) != actual
+            && !actual.is_some_and(|c| self.has_checkout(c))
         {
             return Err(HubError::invalid_or_changed(format!(
                 "Target this Work's assigned Git checkout ({assigned}) and retry from its verified root. \
                  If that checkout is gone or you are working from another worktree, hand over or supersede \
-                 Work {}, or start separate Work with new_work: true and related_work: [\"{}\"].",
+                 Work {}, or start separate Work with new_work: true and related_work: [\"{}\"]. \
+                 Its lead can add another worktree by checkpointing the Work's scope from it \
+                 (agentscm_work_checkpoint with scope and root).",
                 self.id, self.id
             )));
         }
@@ -933,6 +940,46 @@ impl WorkItem {
                 "This Work has no verified Git checkout yet. Its lead must checkpoint its current scope from the intended checkout before writing. Supply folder scopes as dir/**.".into(),
             ));
         }
+        Ok(())
+    }
+
+    /// `checkouts` when non-empty, else `checkout_id`; primary first.
+    pub fn checkout_list(&self) -> Vec<&str> {
+        if self.checkouts.is_empty() {
+            self.checkout_id.as_deref().into_iter().collect()
+        } else {
+            self.checkouts.iter().map(String::as_str).collect()
+        }
+    }
+
+    pub fn has_checkout(&self, checkout: &str) -> bool {
+        self.checkout_list().contains(&checkout)
+    }
+
+    /// Normalizes per the invariant (0/1 -> checkouts empty; 2+ -> checkout_id = list[0]).
+    pub(super) fn set_checkouts(&mut self, mut list: Vec<String>) {
+        self.checkout_id = list.first().cloned();
+        if list.len() < 2 {
+            list.clear();
+        }
+        self.checkouts = list;
+    }
+
+    /// Registers another checkout after the primary; a no-op when already registered.
+    pub(super) fn add_checkout(&mut self, checkout: &str) -> Result<()> {
+        if self.has_checkout(checkout) {
+            return Ok(());
+        }
+        let mut list: Vec<String> = self
+            .checkout_list()
+            .into_iter()
+            .map(str::to_owned)
+            .collect();
+        if list.len() >= MAX_WORK_CHECKOUTS {
+            return Err(invalid("Work has too many checkouts"));
+        }
+        list.push(checkout.to_owned());
+        self.set_checkouts(list);
         Ok(())
     }
 
@@ -1776,6 +1823,7 @@ mod tests {
                 branch: branch.map(str::to_owned),
                 branches: Vec::new(),
                 checkout_id: None,
+                checkouts: Vec::new(),
                 worktree: None,
                 next_action: None,
                 current: None,
@@ -1821,6 +1869,29 @@ mod tests {
             value.as_object_mut().unwrap().remove("branches");
             let old: WorkItem = serde_json::from_value(value).unwrap();
             assert_eq!(old.branch_list(), ["a"]);
+        }
+
+        #[test]
+        fn checkouts_stay_out_of_single_checkout_snapshots_and_cap_at_the_limit() {
+            let mut work = item(None);
+            work.set_checkouts(strings(&["a"]));
+            let mut value = serde_json::to_value(&work).unwrap();
+            assert_eq!(value["checkout_id"], "a");
+            assert!(value.get("checkouts").is_none());
+            // An old snapshot with no `checkouts` key reads as a one-checkout Work.
+            let old: WorkItem = serde_json::from_value(value.clone()).unwrap();
+            assert_eq!(old.checkout_list(), ["a"]);
+            work.add_checkout("b").unwrap();
+            work.add_checkout("a").unwrap();
+            assert_eq!(work.checkout_list(), ["a", "b"]);
+            assert_eq!(work.checkout_id.as_deref(), Some("a"));
+            value = serde_json::to_value(&work).unwrap();
+            assert_eq!(value["checkouts"], serde_json::json!(["a", "b"]));
+            for i in 2..MAX_WORK_CHECKOUTS {
+                work.add_checkout(&format!("c{i}")).unwrap();
+            }
+            assert!(work.add_checkout("overflow").is_err());
+            assert!(!work.has_checkout("overflow"));
         }
 
         #[test]

@@ -64,6 +64,7 @@ fn sample_item(generation: i64, updated_seq: i64) -> WorkItem {
         branches: Vec::new(),
         worktree: None,
         checkout_id: None,
+        checkouts: Vec::new(),
         next_action: None,
         current: None,
         blocker: None,

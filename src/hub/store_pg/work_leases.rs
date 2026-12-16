@@ -113,13 +113,17 @@ pub(super) fn check_checkout_available(
     checkout: &str,
     exclude: Option<&str>,
 ) -> Result<()> {
+    // ponytail: extra checkouts are read from the snapshot JSON, unindexed; add a column if live Works per repository grow large.
     let occupied: bool = tx
         .query_one(
             "SELECT EXISTS(SELECT 1 FROM hub_work_items
              WHERE provider=$1 AND host=$2 AND repository=$3
                AND repository_id IS NOT DISTINCT FROM $4
                AND reservation_basis IS NOT NULL AND ($5::text IS NULL OR id <> $5)
-               AND scope <> '[]' AND checkout_id = $6)",
+               AND scope <> '[]' AND (checkout_id = $6 OR EXISTS(
+                   SELECT 1 FROM jsonb_array_elements_text(
+                       COALESCE(snapshot::jsonb->'checkouts', '[]'::jsonb)) c(value)
+                   WHERE c.value = $6)))",
             &[
                 &who.owner.identity.provider,
                 &who.owner.identity.host,

@@ -373,3 +373,323 @@ fn owner_can_resume_own_stale_active_work_from_new_checkout() {
         Some(checkout_b().as_str())
     );
 }
+
+fn start_lead(
+    store: &dyn store::Store,
+    token: &str,
+    session: &str,
+    path: &str,
+    checkout: String,
+    now: i64,
+) -> Result<super::WorkStartResult, crate::hub::HubError> {
+    store.work_start(
+        token,
+        &WorkStart {
+            request_key: Some(format!("rk-{session}")),
+            title: format!("Work {session}"),
+            session: session.into(),
+            role: WorkRole::Lead,
+            scope: vec![path.into()],
+            checkout_id: Some(checkout),
+            ..serde_json::from_value(json!({"title": "t", "session": session})).unwrap()
+        },
+        now,
+    )
+}
+
+fn scoped_checkpoint(
+    store: &dyn store::Store,
+    token: &str,
+    item: &super::WorkItem,
+    session: &str,
+    checkout: String,
+    now: i64,
+) -> Result<super::WorkItem, crate::hub::HubError> {
+    store
+        .work_checkpoint(
+            token,
+            &WorkCheckpoint {
+                work_id: item.id.clone(),
+                operation_id: format!("op-{now}"),
+                generation: item.generation,
+                session: session.into(),
+                expected_updated_seq: Some(item.updated_seq),
+                summary: "scoped".into(),
+                scope: Some(item.scope.clone()),
+                checkout_id: Some(checkout),
+                ..Default::default()
+            },
+            now,
+        )
+        .map(|result| result.item)
+}
+
+fn assert_occupied(error: &crate::hub::HubError) {
+    assert_eq!(
+        crate::hub::error_envelope::from_hub_error(error).code,
+        "work_checkout_occupied"
+    );
+}
+
+#[test]
+fn lead_registers_a_second_checkout_and_other_owners_see_it_occupied() {
+    let (_dir, store, tok_a1, _tok_a2, tok_b) = setup_store();
+    let now = unix_now();
+    let started = start_lead(&*store, &tok_a1, "s-wt1", "src/lib.rs", checkout_a(), now).unwrap();
+
+    let added = scoped_checkpoint(
+        &*store,
+        &tok_a1,
+        &started.item,
+        "s-wt1",
+        checkout_b(),
+        now + 1,
+    )
+    .unwrap();
+    assert_eq!(added.checkout_list(), [checkout_a(), checkout_b()]);
+    assert_eq!(added.checkout_id.as_deref(), Some(checkout_a().as_str()));
+    let from_a =
+        scoped_checkpoint(&*store, &tok_a1, &added, "s-wt1", checkout_a(), now + 2).unwrap();
+    let from_b =
+        scoped_checkpoint(&*store, &tok_a1, &from_a, "s-wt1", checkout_b(), now + 3).unwrap();
+    assert_eq!(from_b.checkout_list(), [checkout_a(), checkout_b()]);
+
+    // The second checkout is occupied for another owner until the lead's Work ends.
+    let refused = start_lead(
+        &*store,
+        &tok_b,
+        "s-bob",
+        "src/other.rs",
+        checkout_b(),
+        now + 4,
+    );
+    assert_occupied(&refused.unwrap_err());
+    store
+        .work_checkpoint(
+            &tok_a1,
+            &WorkCheckpoint {
+                work_id: from_b.id.clone(),
+                operation_id: "finish".into(),
+                generation: from_b.generation,
+                session: "s-wt1".into(),
+                expected_updated_seq: Some(from_b.updated_seq),
+                kind: CheckpointKind::Finish,
+                summary: "done".into(),
+                ..Default::default()
+            },
+            now + 5,
+        )
+        .unwrap();
+    start_lead(
+        &*store,
+        &tok_b,
+        "s-bob2",
+        "src/other.rs",
+        checkout_b(),
+        now + 6,
+    )
+    .unwrap();
+}
+
+#[test]
+fn second_checkout_registration_refuses_an_occupied_checkout_and_unregistered_helpers() {
+    let (_dir, store, tok_a1, tok_a2, tok_b) = setup_store();
+    let now = unix_now();
+    let started = start_lead(&*store, &tok_a1, "s-wt1", "src/lib.rs", checkout_a(), now).unwrap();
+    start_lead(&*store, &tok_b, "s-bob", "src/other.rs", checkout_c(), now).unwrap();
+
+    let occupied = scoped_checkpoint(
+        &*store,
+        &tok_a1,
+        &started.item,
+        "s-wt1",
+        checkout_c(),
+        now + 1,
+    );
+    assert_occupied(&occupied.unwrap_err());
+    let unchanged = scoped_checkpoint(
+        &*store,
+        &tok_a1,
+        &started.item,
+        "s-wt1",
+        checkout_a(),
+        now + 2,
+    )
+    .unwrap();
+    assert_eq!(unchanged.checkout_list(), [checkout_a()]);
+
+    // A helper cannot use a checkout the lead did not register.
+    let helper = store.work_start(
+        &tok_a2,
+        &WorkStart {
+            work_id: Some(started.item.id.clone()),
+            title: "Work s-wt1".into(),
+            session: "s-helper".into(),
+            role: WorkRole::Helper,
+            scope: vec!["src/lib.rs".into()],
+            checkout_id: Some(checkout_b()),
+            ..serde_json::from_value(json!({"title": "t", "session": "s-helper"})).unwrap()
+        },
+        now + 3,
+    );
+    assert!(helper.unwrap_err().to_string().contains(&checkout_a()));
+}
+
+#[test]
+fn takeover_from_a_new_checkout_resets_the_registered_list() {
+    let (_dir, store, tok_a1, tok_a2, _tok_b) = setup_store();
+    let now = unix_now();
+    let started = start_lead(&*store, &tok_a1, "s-wt1", "src/lib.rs", checkout_a(), now).unwrap();
+    let added = scoped_checkpoint(
+        &*store,
+        &tok_a1,
+        &started.item,
+        "s-wt1",
+        checkout_b(),
+        now + 1,
+    )
+    .unwrap();
+    let paused = store
+        .work_checkpoint(
+            &tok_a1,
+            &WorkCheckpoint {
+                work_id: added.id.clone(),
+                operation_id: "pause".into(),
+                generation: added.generation,
+                session: "s-wt1".into(),
+                expected_updated_seq: Some(added.updated_seq),
+                kind: CheckpointKind::Pause,
+                summary: "pause".into(),
+                next_action: Some("resume".into()),
+                ..Default::default()
+            },
+            now + 2,
+        )
+        .unwrap();
+    let resumed = store
+        .work_start(
+            &tok_a2,
+            &WorkStart {
+                work_id: Some(added.id.clone()),
+                takeover_generation: Some(paused.item.generation),
+                title: "Work s-wt1".into(),
+                session: "s-wt2".into(),
+                role: WorkRole::Lead,
+                scope: vec!["src/lib.rs".into()],
+                checkout_id: Some(checkout_c()),
+                ..serde_json::from_value(json!({"title": "t", "session": "s-wt2"})).unwrap()
+            },
+            now + 3,
+        )
+        .unwrap();
+    assert!(resumed.took_over, "{:?}", resumed.conflict);
+    assert_eq!(resumed.item.checkout_list(), [checkout_c()]);
+    assert!(resumed.item.checkouts.is_empty());
+}
+
+fn lead_checkpoint(
+    store: &dyn store::Store,
+    token: &str,
+    item: &super::WorkItem,
+    kind: CheckpointKind,
+    scope: Option<Vec<String>>,
+    checkout: Option<String>,
+    now: i64,
+) -> Result<super::WorkItem, crate::hub::HubError> {
+    store
+        .work_checkpoint(
+            token,
+            &WorkCheckpoint {
+                work_id: item.id.clone(),
+                operation_id: format!("op-{kind:?}-{now}"),
+                generation: item.generation,
+                session: "s-wt1".into(),
+                expected_updated_seq: Some(item.updated_seq),
+                kind,
+                summary: "checkpoint".into(),
+                next_action: Some("resume".into()),
+                scope,
+                checkout_id: checkout,
+                ..Default::default()
+            },
+            now,
+        )
+        .map(|result| result.item)
+}
+
+#[test]
+fn resume_is_refused_while_another_work_holds_a_registered_checkout() {
+    let (_dir, store, tok_a1, tok_a2, tok_b) = setup_store();
+    let now = unix_now();
+    let started = start_lead(&*store, &tok_a1, "s-wt1", "src/lib.rs", checkout_a(), now).unwrap();
+    let added = scoped_checkpoint(
+        &*store,
+        &tok_a1,
+        &started.item,
+        "s-wt1",
+        checkout_b(),
+        now + 1,
+    )
+    .unwrap();
+    // Ending the session pauses the Work and releases its checkouts, so another owner takes
+    // the second one.
+    store
+        .end_session_pausing(&tok_a1, Some("s-wt1"), "mcp", now + 2)
+        .unwrap();
+    start_lead(
+        &*store,
+        &tok_b,
+        "s-bob",
+        "src/other.rs",
+        checkout_b(),
+        now + 3,
+    )
+    .unwrap();
+
+    // Resuming from the still-registered primary would keep the taken checkout too.
+    let resumed = store.work_start(
+        &tok_a2,
+        &WorkStart {
+            work_id: Some(added.id.clone()),
+            takeover_generation: Some(added.generation),
+            title: "Work s-wt1".into(),
+            session: "s-wt2".into(),
+            role: WorkRole::Lead,
+            scope: vec!["src/lib.rs".into()],
+            checkout_id: Some(checkout_a()),
+            ..serde_json::from_value(json!({"title": "t", "session": "s-wt2"})).unwrap()
+        },
+        now + 4,
+    );
+    assert_occupied(&resumed.unwrap_err());
+}
+
+#[test]
+fn scoped_finish_from_an_unregistered_checkout_adds_nothing() {
+    let (_dir, store, tok_a1, _tok_a2, tok_b) = setup_store();
+    let now = unix_now();
+    let started = start_lead(&*store, &tok_a1, "s-wt1", "src/lib.rs", checkout_a(), now).unwrap();
+    start_lead(&*store, &tok_b, "s-bob", "src/other.rs", checkout_c(), now).unwrap();
+
+    let refused = lead_checkpoint(
+        &*store,
+        &tok_a1,
+        &started.item,
+        CheckpointKind::Finish,
+        Some(started.item.scope.clone()),
+        Some(checkout_c()),
+        now + 1,
+    )
+    .unwrap_err();
+    assert!(refused.to_string().contains(&checkout_a()), "{refused}");
+    let still = scoped_checkpoint(
+        &*store,
+        &tok_a1,
+        &started.item,
+        "s-wt1",
+        checkout_a(),
+        now + 2,
+    )
+    .unwrap();
+    assert_eq!(still.checkout_list(), [checkout_a()]);
+}

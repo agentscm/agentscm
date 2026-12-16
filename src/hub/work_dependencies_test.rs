@@ -43,6 +43,7 @@ fn sample_item(id: &str, state: WorkState, generation: i64, updated_seq: i64) ->
         branches: Vec::new(),
         worktree: None,
         checkout_id: None,
+        checkouts: Vec::new(),
         next_action: None,
         current: None,
         blocker: None,

@@ -35,6 +35,7 @@ fn plan(root: &std::path::Path) -> TransferPlan {
         branch: Some("task".into()),
         branches: Vec::new(),
         checkout_id: None,
+        checkouts: Vec::new(),
         worktree: None,
         next_action: Some("Return 42".into()),
         current: None,

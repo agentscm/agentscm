@@ -200,6 +200,7 @@ mod tests {
             branch: None,
             branches: Vec::new(),
             checkout_id: None,
+            checkouts: Vec::new(),
             worktree: None,
             next_action: None,
             current: None,

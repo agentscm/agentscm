@@ -342,10 +342,16 @@ fn start_in(
         let checkout = start.checkout_id.as_deref().or(item.checkout_id.as_deref());
         let mut overlaps = Vec::new();
         if !held || start.takeover_generation.is_some() || checkout != item.checkout_id.as_deref() {
-            if !item.scope.is_empty()
-                && let Some(checkout) = checkout
-            {
-                check_checkout_available(tx, who, checkout, Some(&item.id))?;
+            if !item.scope.is_empty() {
+                // A rebind keeps only the new checkout; otherwise the Work keeps every
+                // registered one, and another Work may have claimed one while this was released.
+                let kept = match checkout {
+                    Some(checkout) if !item.has_checkout(checkout) => vec![checkout],
+                    _ => item.checkout_list(),
+                };
+                for checkout in kept {
+                    check_checkout_available(tx, who, checkout, Some(&item.id))?;
+                }
             }
             overlaps = work_scope_overlaps(tx, who, &item.scope, Some(&item.id), now)?;
         }
@@ -373,8 +379,10 @@ fn start_in(
         }
         let previous_item_bytes = stored_work_item_bytes(tx, &item.id)?;
         let previous_checkout_id = item.checkout_id.clone();
-        if start.checkout_id.is_some() {
-            item.checkout_id.clone_from(&start.checkout_id);
+        if let Some(checkout) = start.checkout_id.as_deref()
+            && !item.has_checkout(checkout)
+        {
+            item.set_checkouts(vec![checkout.to_owned()]);
         }
         let previous_lead_token = item.lead_token.clone();
         let previous_lead_session = item.lead_session.clone();
@@ -561,6 +569,7 @@ fn start_in(
         branches: Vec::new(),
         worktree: start.worktree.clone(),
         checkout_id: start.checkout_id.clone(),
+        checkouts: Vec::new(),
         next_action: start.next_action.clone(),
         current: None,
         blocker: None,
@@ -741,10 +750,10 @@ pub(super) fn work_transition_in(
     }
     let mut overlaps = Vec::new();
     if request.transition == work_transition::WorkTransitionKind::Reopen {
-        if !item.scope.is_empty()
-            && let Some(checkout) = item.checkout_id.as_deref()
-        {
-            check_checkout_available(tx, &who, checkout, Some(&item.id))?;
+        if !item.scope.is_empty() {
+            for checkout in item.checkout_list() {
+                check_checkout_available(tx, &who, checkout, Some(&item.id))?;
+            }
         }
         overlaps = work_scope_overlaps(tx, &who, &item.scope, Some(&item.id), now)?;
     }
@@ -1068,21 +1077,18 @@ pub(super) fn work_checkpoint_in(
     let previous_scope = item.scope.clone();
     if let Some(scope) = normalized_scope.clone() {
         if held && !scope.is_empty() {
-            if item.checkout_id.is_some()
-                && (!item.scope.is_empty() || checkpoint.checkout_id.is_none())
-            {
-                item.check_writing_checkout(checkpoint.checkout_id.as_deref())?;
-            }
-            if checkpoint.checkout_id.is_some() {
-                item.checkout_id.clone_from(&checkpoint.checkout_id);
-            }
+            crate::hub::work_checkpoint::bind_checkout(
+                &mut item,
+                checkpoint.checkout_id.as_deref(),
+                checkpoint.kind != crate::hub::work::CheckpointKind::Finish,
+            )?;
         }
         // Work without a reservation claims nothing, so its scope change has nothing to check.
         if held && checkpoint.kind != crate::hub::work::CheckpointKind::Finish {
-            if !scope.is_empty()
-                && let Some(checkout) = item.checkout_id.as_deref()
-            {
-                check_checkout_available(tx, &who, checkout, Some(&item.id))?;
+            if !scope.is_empty() {
+                for checkout in item.checkout_list() {
+                    check_checkout_available(tx, &who, checkout, Some(&item.id))?;
+                }
             }
             overlaps = work_scope_overlaps(tx, &who, &scope, Some(&item.id), now)?;
         }
