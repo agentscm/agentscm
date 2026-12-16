@@ -2603,3 +2603,57 @@ fn postgres_shared_bodies_demote_and_expire_stale_declarations() {
         shared_bodies_demote_and_expire_stale_declarations(&db);
     }
 }
+
+/// A stale, conflicting or repeated capture request is answered while another writer holds the
+/// Work row's lock, so a sender the Hub will refuse never queues behind it. The lock is held
+/// through every assertion, so a refusal that waited for it would time out instead. PostgreSQL
+/// only: the SQLite store serializes every call on its one connection.
+#[test]
+fn postgres_capture_refusals_take_no_row_lock() {
+    let Some(db) = Db::postgres() else { return };
+    let (store, token, work_id, generation) = setup(&db);
+    let accepted = event_batch(&work_id, generation, "events-1", 1);
+    assert_eq!(
+        store
+            .change_ingest(&token, &accepted, 300)
+            .unwrap()
+            .accepted,
+        1
+    );
+    let mut holder = postgres::Client::connect(&db.url, postgres::NoTls).unwrap();
+    let mut tx = holder.transaction().unwrap();
+    tx.query(
+        "SELECT 1 FROM hub_work_items WHERE id = $1 FOR UPDATE",
+        &[&work_id],
+    )
+    .unwrap();
+    let stale = event_batch(&work_id, generation + 1, "events-stale", 4);
+    assert_eq!(
+        store
+            .change_ingest(&token, &stale, 301)
+            .unwrap_err()
+            .to_string(),
+        "invalid: capture work is no longer current"
+    );
+    let conflicting = event_batch(&work_id, generation, "events-1", 3);
+    assert_eq!(
+        store
+            .change_ingest(&token, &conflicting, 302)
+            .unwrap_err()
+            .to_string(),
+        "invalid: operation_id is already used by a different capture request"
+    );
+    let replay = store.change_ingest(&token, &accepted, 303).unwrap();
+    assert!(replay.replayed);
+    assert_eq!(replay.accepted, 1);
+    for refused in [
+        store.change_action_start(&token, &action_start(&work_id, generation + 1), 304),
+        store.change_action_finish(&token, &action_finish(&work_id, generation + 1), 305),
+    ] {
+        assert_eq!(
+            refused.unwrap_err().to_string(),
+            "invalid: action work is no longer current"
+        );
+    }
+    tx.rollback().unwrap();
+}

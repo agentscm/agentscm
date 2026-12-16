@@ -107,21 +107,27 @@ impl PgStore {
             if who.read_only {
                 return Err(HubError::Unauthorized);
             }
-            let item = scoped_work(&mut tx, &who, &batch.work_id, now, true)?
-                .ok_or_else(|| HubError::Invalid("unknown work".into()))?;
-            if let Some(op) = stored_change_op(&mut tx, &batch.work_id, &batch.operation_id)? {
-                let receipt = change_record::replay_ingest_op(&op, token, &request)?;
-                tx.commit()?;
-                return Ok(receipt);
-            }
-            let mcp_terminal_lead =
-                change_record::allows_mcp_terminal_turn_summary(&item, token, batch);
-            if (!item.state.accepts_capture() && !mcp_terminal_lead)
-                || item.generation != batch.generation
-            {
-                return Err(HubError::Invalid(
-                    "capture work is no longer current".into(),
-                ));
+            // Refusals and replays are answered from an unlocked read, so a stale or duplicate
+            // sender never queues on the Work row. An accepted request is checked again under
+            // the lock.
+            let mut mcp_terminal_lead = false;
+            for lock in [false, true] {
+                let item = scoped_work(&mut tx, &who, &batch.work_id, now, lock)?
+                    .ok_or_else(|| HubError::Invalid("unknown work".into()))?;
+                if let Some(op) = stored_change_op(&mut tx, &batch.work_id, &batch.operation_id)? {
+                    let receipt = change_record::replay_ingest_op(&op, token, &request)?;
+                    tx.commit()?;
+                    return Ok(receipt);
+                }
+                mcp_terminal_lead =
+                    change_record::allows_mcp_terminal_turn_summary(&item, token, batch);
+                if (!item.state.accepts_capture() && !mcp_terminal_lead)
+                    || item.generation != batch.generation
+                {
+                    return Err(HubError::Invalid(
+                        "capture work is no longer current".into(),
+                    ));
+                }
             }
             if !mcp_terminal_lead
                 && tx
@@ -619,15 +625,20 @@ impl PgStore {
             if who.read_only {
                 return Err(HubError::Unauthorized);
             }
-            let item = scoped_work(&mut tx, &who, &start.work_id, now, true)?
-                .ok_or_else(|| HubError::Invalid("unknown work".into()))?;
-            if let Some(op) = stored_change_op(&mut tx, &start.work_id, &start.operation_id)? {
-                let receipt =
-                    change_record::replay_action_op(&op, token, "action_start", &request)?;
-                tx.commit()?;
-                return Ok(receipt);
+            // Refusals and replays are answered from an unlocked read, so a stale or duplicate
+            // sender never queues on the Work row. An accepted request is checked again under
+            // the lock.
+            for lock in [false, true] {
+                let item = scoped_work(&mut tx, &who, &start.work_id, now, lock)?
+                    .ok_or_else(|| HubError::Invalid("unknown work".into()))?;
+                if let Some(op) = stored_change_op(&mut tx, &start.work_id, &start.operation_id)? {
+                    let receipt =
+                        change_record::replay_action_op(&op, token, "action_start", &request)?;
+                    tx.commit()?;
+                    return Ok(receipt);
+                }
+                change_record::check_action_start_scope(&who, &item, start)?;
             }
-            change_record::check_action_start_scope(&who, &item, start)?;
             if tx
                 .query_opt(
                     store_sql::WORK_PARTICIPANT_EXISTS,
@@ -721,16 +732,22 @@ impl PgStore {
             if who.read_only {
                 return Err(HubError::Unauthorized);
             }
-            let item = scoped_work(&mut tx, &who, &finish.work_id, now, true)?
-                .ok_or_else(|| HubError::Invalid("unknown work".into()))?;
-            if let Some(op) = stored_change_op(&mut tx, &finish.work_id, &finish.operation_id)? {
-                let receipt =
-                    change_record::replay_action_op(&op, token, "action_finish", &request)?;
-                tx.commit()?;
-                return Ok(receipt);
-            }
-            if !item.state.accepts_capture() || item.generation != finish.generation {
-                return Err(HubError::Invalid("action work is no longer current".into()));
+            // Refusals and replays are answered from an unlocked read, so a stale or duplicate
+            // sender never queues on the Work row. An accepted request is checked again under
+            // the lock.
+            for lock in [false, true] {
+                let item = scoped_work(&mut tx, &who, &finish.work_id, now, lock)?
+                    .ok_or_else(|| HubError::Invalid("unknown work".into()))?;
+                if let Some(op) = stored_change_op(&mut tx, &finish.work_id, &finish.operation_id)?
+                {
+                    let receipt =
+                        change_record::replay_action_op(&op, token, "action_finish", &request)?;
+                    tx.commit()?;
+                    return Ok(receipt);
+                }
+                if !item.state.accepts_capture() || item.generation != finish.generation {
+                    return Err(HubError::Invalid("action work is no longer current".into()));
+                }
             }
             let row = tx
                 .query_opt(
