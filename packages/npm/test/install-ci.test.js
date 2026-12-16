@@ -296,3 +296,27 @@ for (const repository of ['counterbranch/agentscm', 'agentscm/agentscm']) {
     });
   }
 }
+
+test('default mode downloads and checks SHA256SUMS before probing gh auth, and succeeds when gh is signed out or missing', { skip }, (t) => {
+  const fSignedOut = fixture(t, { downloadSums: true, signedOut: true });
+  const r1 = fSignedOut.run(reconcileArgs, { AGENTSCM_REQUIRE_PROVENANCE: '' });
+  assert.equal(r1.status, 0, r1.stderr);
+  assert.deepEqual(r1.events.map((event) => event.kind), ['fetch', 'fetch', 'gh-version', 'gh-auth', 'launch']);
+
+  const fMissingGh = fixture(t, { downloadSums: true, missingGh: true });
+  const r2 = fMissingGh.run(reconcileArgs, { AGENTSCM_REQUIRE_PROVENANCE: '' });
+  assert.equal(r2.status, 0, r2.stderr);
+  assert.deepEqual(r2.events.map((event) => event.kind), ['fetch', 'fetch', 'launch']);
+});
+
+test('default mode still fails closed on checksum mismatch or attestation mismatch', { skip }, (t) => {
+  const fCorrupt = fixture(t, { corruptDownload: true });
+  const r1 = fCorrupt.run(reconcileArgs, { AGENTSCM_REQUIRE_PROVENANCE: '' });
+  assertRejected(fCorrupt, r1, /checksum mismatch/);
+  assert.deepEqual(r1.events.map((event) => event.kind), ['fetch']);
+
+  const fBadAttestation = fixture(t, { provenanceMismatch: true });
+  const r2 = fBadAttestation.run(reconcileArgs, { AGENTSCM_REQUIRE_PROVENANCE: '' });
+  assertRejected(fBadAttestation, r2, /build provenance verification failed/);
+  assert.deepEqual(r2.events.map((event) => event.kind), ['fetch', 'gh-version', 'gh-auth', 'verify']);
+});

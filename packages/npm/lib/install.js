@@ -114,10 +114,20 @@ Use Docker instead:
 See https://github.com/${REPO}/blob/v${version}/docs/install.md`;
 }
 
+const PROVENANCE_AUTH_TIMEOUT_MS = 5_000;
+const REQUIRED_PROVENANCE_AUTH_TIMEOUT_MS = 30_000;
+const PROVENANCE_VERIFY_TIMEOUT_MS = 15_000;
+const REQUIRED_PROVENANCE_VERIFY_TIMEOUT_MS = 60_000;
+
 // Why provenance cannot be checked, or null when gh is installed and signed in.
-function provenanceGap(run = spawnSync) {
+function provenanceGap(
+  run = spawnSync,
+  timeout = process.env.AGENTSCM_REQUIRE_PROVENANCE === '1'
+    ? REQUIRED_PROVENANCE_AUTH_TIMEOUT_MS
+    : PROVENANCE_AUTH_TIMEOUT_MS,
+) {
   if (run('gh', ['--version'], { stdio: 'ignore' }).error) return 'the GitHub CLI (gh) is not installed';
-  if (run('gh', ['auth', 'status', '--hostname', 'github.com'], { stdio: 'ignore', timeout: 30_000 }).status !== 0) {
+  if (run('gh', ['auth', 'status', '--hostname', 'github.com'], { stdio: 'ignore', timeout }).status !== 0) {
     return 'the GitHub CLI (gh) is not signed in to github.com or cannot reach it (see `gh auth status`)';
   }
   return null;
@@ -134,14 +144,16 @@ function showVerifyOutput(result) {
 // Throws if the attestation does not verify. Returns whether provenance was verified.
 // gh output is captured so its success report and upgrade notices do not bury the setup prompt.
 function checkProvenance(file, version, gap = provenanceGap(), run = spawnSync) {
+  const required = process.env.AGENTSCM_REQUIRE_PROVENANCE === '1';
   if (gap) {
-    if (process.env.AGENTSCM_REQUIRE_PROVENANCE === '1') throw new Error(`AGENTSCM_REQUIRE_PROVENANCE=1 but ${gap}`);
+    if (required) throw new Error(`AGENTSCM_REQUIRE_PROVENANCE=1 but ${gap}`);
     return false;
   }
   const result = run('gh', ghVerifyArgs(file, version), {
     encoding: 'utf8',
     stdio: ['ignore', 'pipe', 'pipe'],
     maxBuffer: VERIFY_OUTPUT_MAX,
+    timeout: required ? REQUIRED_PROVENANCE_VERIFY_TIMEOUT_MS : PROVENANCE_VERIFY_TIMEOUT_MS,
     env: { ...process.env, GH_HOST: 'github.com' },
   });
   if (result.error || result.status !== 0) {
@@ -181,8 +193,9 @@ async function main(args) {
   const announce = announces(args, !fs.existsSync(binary), verboseInstall());
   if (announce) console.log(noticeText());
   const signal = AbortSignal.timeout(BUDGET_MS);
-  const gap = provenanceGap(); // checked once: `gh auth status` goes over the network
-  if (gap && process.env.AGENTSCM_REQUIRE_PROVENANCE === '1') throw new Error(`AGENTSCM_REQUIRE_PROVENANCE=1 but ${gap}`);
+  const requireProvenance = process.env.AGENTSCM_REQUIRE_PROVENANCE === '1';
+  let gap = requireProvenance ? provenanceGap() : undefined; // required mode fails closed before download; default probes lazily after SHA-256
+  if (gap && requireProvenance) throw new Error(`AGENTSCM_REQUIRE_PROVENANCE=1 but ${gap}`);
 
   let sums = localSums(path.join(__dirname, '..'));
   if (sums === null) {
@@ -205,6 +218,7 @@ async function main(args) {
   const rand = crypto.randomBytes(6).toString('hex');
   if (fs.existsSync(binary)) {
     if (!matches(binary, expected)) throw new Error(`${binary} does not match the release checksum; delete it and retry`);
+    if (gap === undefined) gap = provenanceGap();
     checkProvenance(binary, version, gap);
     if (verboseInstall()) console.log(`Using the verified ${binary}`);
   } else {
@@ -217,6 +231,7 @@ async function main(args) {
         fs.closeSync(fd);
       }
       if (!matches(tmp, expected)) throw new Error(`checksum mismatch for ${asset}; nothing was installed`);
+      if (gap === undefined) gap = provenanceGap();
       checkProvenance(tmp, version, gap);
       fs.chmodSync(tmp, 0o755);
       fs.renameSync(tmp, binary);

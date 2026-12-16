@@ -9,10 +9,78 @@ REPO="agentscm/agentscm"
 SUMS_MAX=65536
 BINARY_MAX=209715200
 VERIFY_OUTPUT_MAX=1048576
+PROVENANCE_AUTH_TIMEOUT_SECS=5
+REQUIRED_PROVENANCE_AUTH_TIMEOUT_SECS=30
+PROVENANCE_VERIFY_TIMEOUT_SECS=15
+REQUIRED_PROVENANCE_VERIFY_TIMEOUT_SECS=60
 tmp=""
 
 die() { echo "agentscm: $*" >&2; exit 1; }
 verbose() { [ "${AGENTSCM_INSTALL_VERBOSE:-}" = 1 ]; }
+
+is_plain_stable_semver() { # is_plain_stable_semver <version>
+  case "$1" in
+    "" | .* | *. | *..* | *[!0123456789.]*) return 1 ;;
+  esac
+  case "$1" in
+    *.*.*.*) return 1 ;;
+    *.*.*) ;;
+    *) return 1 ;;
+  esac
+  _major="${1%%.*}"
+  _rest="${1#*.}"
+  _minor="${_rest%.*}"
+  _patch="${_rest#*.}"
+  case "$_major" in 0?*) return 1 ;; esac
+  case "$_minor" in 0?*) return 1 ;; esac
+  case "$_patch" in 0?*) return 1 ;; esac
+}
+
+resolve_latest_version() {
+  command -v curl >/dev/null 2>&1 || die "curl is required to resolve the latest release; install curl or set AGENTSCM_VERSION"
+  _latest_url="https://github.com/$REPO/releases/latest"
+  _resolved="$(curl -fsSLI --proto '=https' --proto-redir '=https' --tlsv1.2 \
+    --max-redirs 5 --connect-timeout 15 --max-time 30 \
+    -o /dev/null -w '%{url_effective}' "$_latest_url")" ||
+    die "could not resolve latest release from $_latest_url; set AGENTSCM_VERSION"
+  _prefix="https://github.com/$REPO/releases/tag/v"
+  case "$_resolved" in
+    "$_prefix"*) ;;
+    *) die "latest release redirect did not point to https://github.com/$REPO/releases/tag/v" ;;
+  esac
+  _tag="${_resolved#"$_prefix"}"
+  is_plain_stable_semver "$_tag" || die "latest release tag is not a plain stable SemVer"
+  VERSION="$_tag"
+  if verbose; then echo "Resolved latest stable version: v$VERSION"; fi
+}
+
+run_with_timeout() { # run_with_timeout <seconds> <cmd...>
+  _timeout_s="$1"; shift
+  if command -v timeout >/dev/null 2>&1 && timeout 1 true 2>/dev/null; then
+    timeout "$_timeout_s" "$@"
+    return $?
+  fi
+  "$@" </dev/null &
+  _cmd_pid=$!
+  (
+    trap - EXIT
+    _sleep_pid=""
+    trap '[ -n "$_sleep_pid" ] && kill "$_sleep_pid" 2>/dev/null || true; exit 0' TERM
+    sleep "$_timeout_s" &
+    _sleep_pid=$!
+    wait "$_sleep_pid" 2>/dev/null || true
+    kill -TERM "$_cmd_pid" 2>/dev/null || true
+  ) </dev/null >/dev/null 2>&1 &
+  _timer_pid=$!
+  if wait "$_cmd_pid"; then
+    _rc=0
+  else
+    _rc=$?
+  fi
+  kill -TERM "$_timer_pid" 2>/dev/null || true
+  wait "$_timer_pid" 2>/dev/null || true
+  return "$_rc"
+}
 
 show_verify_output() { # show_verify_output <file>
   bytes="$(wc -c <"$1" | tr -d ' ')"
@@ -44,20 +112,34 @@ sha256() {
 
 # Prints why provenance cannot be checked; prints nothing when gh is installed and signed in.
 provenance_gap() {
+  if [ "${AGENTSCM_REQUIRE_PROVENANCE:-}" = 1 ]; then
+    _auth_timeout="$REQUIRED_PROVENANCE_AUTH_TIMEOUT_SECS"
+  else
+    _auth_timeout="$PROVENANCE_AUTH_TIMEOUT_SECS"
+  fi
   if ! command -v gh >/dev/null 2>&1; then
     echo "the GitHub CLI (gh) is not installed"
-  elif ! gh auth status --hostname github.com >/dev/null 2>&1; then
+  elif ! run_with_timeout "$_auth_timeout" gh auth status --hostname github.com </dev/null >/dev/null 2>&1; then
     echo "the GitHub CLI (gh) is not signed in to github.com or cannot reach it (see \`gh auth status\`)"
   fi
 }
 
 # Without a usable gh the checksum comes from the same release as the binary: that catches corruption, not forgery.
-provenance() { # provenance <file>; uses $gap from main
+provenance() { # provenance <file>; computes $gap lazily when provenance is optional
+  if [ -z "${gap_checked:-}" ]; then
+    gap="$(provenance_gap)"
+    gap_checked=1
+  fi
   if [ -z "$gap" ]; then
-    if GH_HOST=github.com gh attestation verify "$1" --repo "$REPO" \
+    if [ "${AGENTSCM_REQUIRE_PROVENANCE:-}" = 1 ]; then
+      _verify_timeout="$REQUIRED_PROVENANCE_VERIFY_TIMEOUT_SECS"
+    else
+      _verify_timeout="$PROVENANCE_VERIFY_TIMEOUT_SECS"
+    fi
+    if run_with_timeout "$_verify_timeout" env GH_HOST=github.com gh attestation verify "$1" --repo "$REPO" \
       --signer-workflow "$REPO/.github/workflows/release.yml" \
       --source-ref "refs/tags/v$VERSION" --deny-self-hosted-runners \
-      >"$tmp/gh-verify.log" 2>&1; then
+      </dev/null >"$tmp/gh-verify.log" 2>&1; then
       if verbose; then show_verify_output "$tmp/gh-verify.log"; fi
       provenance_verified=1
     else
@@ -84,13 +166,16 @@ telemetry stays off unless it is configured and you run `agentscm telemetry on`
 
 TEXT
 
-  [ -n "$VERSION" ] || die "set AGENTSCM_VERSION (for example AGENTSCM_VERSION=0.1.0-alpha.N; see the GitHub Releases page)"
-  case "$VERSION" in
-    *[!A-Za-z0-9._-]*) die "invalid version" ;;
-  esac
-  # A release script trusts only its own release's signing identity.
-  [ -z "$AGENTSCM_DEFAULT_VERSION" ] || [ "$VERSION" = "$AGENTSCM_DEFAULT_VERSION" ] ||
-    die "this script is pinned to $AGENTSCM_DEFAULT_VERSION; download install.sh from the requested release"
+  if [ -n "$VERSION" ]; then
+    case "$VERSION" in
+      . | .. | *..* | *[!A-Za-z0-9._-]*) die "invalid version" ;;
+    esac
+    # A release script trusts only its own release's signing identity.
+    [ -z "$AGENTSCM_DEFAULT_VERSION" ] || [ "$VERSION" = "$AGENTSCM_DEFAULT_VERSION" ] ||
+      die "this script is pinned to $AGENTSCM_DEFAULT_VERSION; download install.sh from the requested release"
+  else
+    resolve_latest_version
+  fi
 
   case "$(uname -s)/$(uname -m)" in
     Linux/x86_64) target=x86_64-unknown-linux-musl ;;
@@ -105,9 +190,13 @@ See https://github.com/$REPO/blob/v$VERSION/docs/install.md"
       ;;
   esac
 
-  gap="$(provenance_gap)" # checked once: `gh auth status` goes over the network
-  if [ "${AGENTSCM_REQUIRE_PROVENANCE:-}" = 1 ] && [ -n "$gap" ]; then
-    die "AGENTSCM_REQUIRE_PROVENANCE=1 but $gap"
+  if [ "${AGENTSCM_REQUIRE_PROVENANCE:-}" = 1 ]; then
+    gap="$(provenance_gap)" # required mode fails closed before download
+    gap_checked=1
+    [ -z "$gap" ] || die "AGENTSCM_REQUIRE_PROVENANCE=1 but $gap"
+  else
+    gap=""
+    gap_checked=""
   fi
 
   base="https://github.com/$REPO/releases/download/v$VERSION"

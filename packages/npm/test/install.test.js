@@ -192,6 +192,35 @@ test('failed provenance verification exposes captured diagnostics', () => {
   }
 });
 
+test('provenanceGap and checkProvenance use tight timeouts unless AGENTSCM_REQUIRE_PROVENANCE=1', () => {
+  const saved = process.env.AGENTSCM_REQUIRE_PROVENANCE;
+  try {
+    delete process.env.AGENTSCM_REQUIRE_PROVENANCE;
+    assert.equal(provenanceGap((_cmd, args, options) => {
+      if (args[0] === 'auth') assert.equal(options.timeout, 5_000);
+      return { status: 0 };
+    }), null);
+    assert.match(provenanceGap((_cmd, args) => (args[0] === 'auth' ? { status: null, error: new Error('ETIMEDOUT') } : { status: 0 })), /not signed in/);
+    assert.equal(checkProvenance(sample, '1.2.3', null, (_cmd, _args, options) => {
+      assert.equal(options.timeout, 15_000);
+      return { status: 0 };
+    }), true);
+
+    process.env.AGENTSCM_REQUIRE_PROVENANCE = '1';
+    assert.equal(provenanceGap((_cmd, args, options) => {
+      if (args[0] === 'auth') assert.equal(options.timeout, 30_000);
+      return { status: 0 };
+    }), null);
+    assert.equal(checkProvenance(sample, '1.2.3', null, (_cmd, _args, options) => {
+      assert.equal(options.timeout, 60_000);
+      return { status: 0 };
+    }), true);
+  } finally {
+    if (saved === undefined) delete process.env.AGENTSCM_REQUIRE_PROVENANCE;
+    else process.env.AGENTSCM_REQUIRE_PROVENANCE = saved;
+  }
+});
+
 test('--version answers from package.json without notice or download', async () => {
   const lines = [];
   const orig = console.log;
