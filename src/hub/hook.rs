@@ -2317,14 +2317,14 @@ impl Call {
                                 && item.lead_session == session
                                 && item.state == WorkState::Active
                             {
-                                let branch_changed = branch
-                                    .as_deref()
-                                    .is_some_and(|b| item.branch.as_deref() != Some(b));
+                                // A hook only fills a missing branch: its checkout may not be
+                                // the Work's (#1238).
+                                let fills_branch = item.branch.is_none() && branch.is_some();
                                 let already_stopped = item
                                     .current
                                     .as_ref()
                                     .is_some_and(|cp| cp.summary == AUTO_STOP_SUMMARY);
-                                if branch_changed || !already_stopped {
+                                if fills_branch || !already_stopped {
                                     let op_id = auto_operation_id(
                                         "auto-stop",
                                         &item.id,
@@ -2340,7 +2340,7 @@ impl Call {
                                         expected_updated_seq: Some(item.updated_seq),
                                         kind: CheckpointKind::Progress,
                                         summary: AUTO_STOP_SUMMARY.to_owned(),
-                                        branch: branch.filter(|_| branch_changed),
+                                        branch: branch.filter(|_| fills_branch),
                                         checkout_id,
                                         ..Default::default()
                                     };
@@ -3105,10 +3105,7 @@ impl Call {
                 widened.extend(self.paths.iter().cloned());
                 widened.sort();
                 widened.dedup();
-                let branch_changed = self
-                    .branch
-                    .as_deref()
-                    .is_some_and(|b| item.branch.as_deref() != Some(b));
+                let fills_branch = item.branch.is_none() && self.branch.is_some();
                 let detail = widened.join("\0");
                 let op_id = auto_operation_id(
                     "auto-claim",
@@ -3126,7 +3123,7 @@ impl Call {
                     kind: CheckpointKind::Progress,
                     summary: "Auto-claimed edited files".to_owned(),
                     scope: Some(widened),
-                    branch: self.branch.clone().filter(|_| branch_changed),
+                    branch: self.branch.clone().filter(|_| fills_branch),
                     checkout_id: checkout_id.map(str::to_owned),
                     ..Default::default()
                 };

@@ -124,6 +124,9 @@ pub struct StatusWork {
     /// while its head is still the one that was read.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub conflicts_with_main_since: Option<i64>,
+    /// Why a reassessment row is still open, when the Hub's merge facts say.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reassessment_reason: Option<String>,
     pub limits: Vec<String>,
 }
 
@@ -483,14 +486,13 @@ fn project_work_staged(
             "Reassess the reported blocker against current prerequisite evidence.".into(),
         )
     } else if operational.merge.hidden_by_merged_pr {
-        // Only the close is left, and it is the lead's: a hold still held lapses by itself. The
-        // Hub does not complete it: Work may span several pull requests, and an outcome records
-        // who stated it.
+        // Nothing for a person: the Hub completes it, or its lead does. `read` names what is
+        // left from the merge facts.
         not_the_persons = true;
         (
             StatusState::ReassessmentNeeded,
             lead(item),
-            "Its pull request merged: its lead completes it, or resumes it if work remains. A merge alone does not complete Work.".into(),
+            "Its pull request merged. The Hub completes it when every pull request of the Work merged and its issue, if any, was closed by that pull request.".into(),
         )
     } else if item.state == WorkState::Blocked {
         (
@@ -611,6 +613,7 @@ fn project_work_staged(
         }),
         stage,
         conflicts_with_main_since: None,
+        reassessment_reason: None,
         limits: limits.into_iter().collect(),
     }
 }
@@ -849,8 +852,13 @@ fn read_scoped(
         gathered.push((id, item, op.clone(), reconciliation, wait, shown));
     }
     let staged_refs: Vec<_> = staged.iter().map(|(i, o)| (i, *o)).collect();
-    let (mut stages, stage_limits) =
-        crate::hub::work_reconcile::work_stages(store, principal, reader, &staged_refs, now);
+    let (mut stages, stage_limits, unsettled) = crate::hub::work_reconcile::work_stages_detailed(
+        store,
+        principal,
+        reader,
+        &staged_refs,
+        now,
+    );
     let repo = crate::hub::sync::find_repository(
         store,
         &principal.owner.identity.host,
@@ -859,19 +867,58 @@ fn read_scoped(
     );
     limits.extend(stage_limits);
     for (id, item, op, reconciliation, wait, shown) in gathered {
+        let reported_blocker = reconciliation
+            .as_ref()
+            .and_then(|r| r.current.as_ref())
+            .is_some_and(|r| !r.reassessments.is_empty());
+        let stage = stages.remove(&id);
+        let held = op.reservation.basis.is_some();
         let mut row = project_work_staged(
             &shown,
             op,
             reconciliation,
             wait,
             &principal.owner.id,
-            stages.remove(&id),
+            stage.clone(),
         );
         if let Ok(Some(repo)) = &repo {
             row.conflicts_with_main_since = item.branch_list().into_iter().find_map(|branch| {
                 crate::hub::merged_holds::branch_conflict(store, &repo.id, branch)
                     .map(|state| state.since_pull)
             });
+            if row.state == StatusState::ReassessmentNeeded
+                && !reported_blocker
+                && item.state != WorkState::Finished
+                && !row
+                    .limits
+                    .iter()
+                    .any(|limit| limit == "work_changed_during_read")
+            {
+                let provider = &principal.owner.identity.provider;
+                let facts = crate::hub::merged_holds::facts(
+                    store,
+                    &repo.id,
+                    &item,
+                    stage.as_ref(),
+                    unsettled.contains(&id),
+                    provider,
+                    (&repo.full_name, repo.repository_id),
+                    now,
+                );
+                if let Some((reason, next)) = crate::hub::merged_holds::reassessment(
+                    store,
+                    provider,
+                    &item,
+                    stage.as_ref(),
+                    &facts,
+                    (row.freshness, held),
+                ) {
+                    row.reassessment_reason = Some(reason);
+                    if let Some(next) = next {
+                        row.action = next;
+                    }
+                }
+            }
         }
         // Fence the row with the final Work version. This does not claim an atomic snapshot.
         if store
@@ -883,6 +930,7 @@ fn read_scoped(
             row.state = StatusState::ReassessmentNeeded;
             row.recipient = StatusRecipient::none();
             row.action = "Refresh changed Work before acting.".into();
+            row.reassessment_reason = None;
         }
         if !row.limits.iter().any(|limit| {
             limit == "work_changed_during_read" || limit == "reconciliation_work_changed"
@@ -1538,6 +1586,9 @@ pub fn render_text(status: &ActionableStatus) -> String {
             row.operational.reservation.status,
             row.action
         ));
+        if let Some(reason) = &row.reassessment_reason {
+            lines.push(format!("  Why: {reason}"));
+        }
         let stage = row.stage.as_ref().map_or_else(String::new, |s| {
             let words = match (s.stage, s.pull_request) {
                 (WorkStage::PullRequestMerged, Some(n)) => format!("pull request #{n} merged"),

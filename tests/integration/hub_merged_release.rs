@@ -12,18 +12,24 @@ use agentscm::hub::catchup::{
     NewCatchupMerge,
 };
 use agentscm::hub::connection::{ConnectedRepository, NewConnection};
+use agentscm::hub::hook::{BRANCH_HEADER, HOOK_MODE_HEADER};
 use agentscm::hub::login::{Login, LoginConfig};
 use agentscm::hub::merged_holds::{
     CloseReason, IssueClosure, IssueState, OBSERVATION_KIND, QUIET_WEEK_SECONDS, UNSETTLED_SECONDS,
     complete_merged, merged_release_enabled, observation_key, release_settled, repository_facts,
     set_merged_release, settle_refused_release,
 };
+use agentscm::hub::onboarding::Observations;
 use agentscm::hub::planned_issues::IssueIdentity;
+use agentscm::hub::session::{SESSION_TTL_SECONDS, SessionCall};
 use agentscm::hub::store::{
-    self, ForgeIdentity, Store, agent_token_digest, mint_bound_agent_token, new_connection_id,
-    unix_now,
+    self, ForgeIdentity, MAX_AGENT_TOKEN_TTL_SECONDS, Store, agent_token_digest,
+    mint_bound_agent_token, new_connection_id, unix_now,
 };
-use agentscm::hub::work::{WorkCheckpoint, WorkItem, WorkStart, WorkState};
+use agentscm::hub::work::{
+    CHECKOUT_HEADER, ClaimStatus, WorkCheckpoint, WorkItem, WorkStart, WorkState,
+};
+use agentscm::hub::work_http::actionable_status::{self, StatusState, StatusWork};
 use agentscm::hub::work_issues::WorkIssueLinkUpdate;
 use agentscm::hub::work_lifecycle::{OutcomeProvenance, OutcomeValue, ReservationStatus};
 use agentscm::hub::work_links::{WorkPrLinkTarget, WorkPrLinkUpdate};
@@ -159,8 +165,10 @@ fn world_on(db: &Db, provider: &str, host: &str, stored: Option<IssueClosure>) -
             "merger",
         )
         .unwrap();
+    // Long enough for calls made weeks after the Work begins.
+    let ttl = MAX_AGENT_TOKEN_TTL_SECONDS;
     let (_, secret, _) =
-        mint_bound_agent_token(store, &user.id, "agent", REPO, REPO_ID, 3600, false).unwrap();
+        mint_bound_agent_token(store, &user.id, "agent", REPO, REPO_ID, ttl, false).unwrap();
     let secret = secret.expose().to_owned();
     let token = store
         .authenticate(&agent_token_digest(&secret).unwrap(), unix_now())
@@ -748,17 +756,57 @@ fn an_issue_closed_as_completed_completes_its_merged_work(db_with: impl Fn() -> 
     assert_eq!(complete_read(&db, &w, lapsed()), vec![w.work.clone()]);
 }
 
+/// The lead's session calls at `at`, checking nothing in.
+fn lead_calls(db: &Db, w: &World, at: i64) {
+    db.store
+        .session_activity(
+            &w.token,
+            &SessionCall {
+                session: Some(SESSION.into()),
+                via: "hook:claude".into(),
+                task: None,
+                paths: Vec::new(),
+                deny: false,
+                report: true,
+            },
+            at,
+        )
+        .unwrap();
+}
+
+fn freshness(db: &Db, w: &World, at: i64) -> ClaimStatus {
+    let reader = WorkLifecycleReader::Token(&w.token);
+    let read = db
+        .store
+        .work_operational(&reader, &OperationalSelect::One(&w.work), at)
+        .unwrap();
+    read.work[0].freshness
+}
+
 /// A moment after the lead's lease has lapsed.
 fn lapsed() -> i64 {
     unix_now() + agentscm::hub::work::CLAIM_STALE_SECONDS + 300
 }
 
-fn the_hub_completes_merged_work_once_its_lease_lapses(db: &Db) {
+fn the_hub_completes_merged_work_while_its_lead_is_live(db_with: impl Fn() -> Db) {
+    // Work the merge does not settle stays with a lead who only calls, however long quiet.
+    let open = db_with();
+    let w = world(
+        &open,
+        Some(closure(IssueState::Open, CloseReason::Other, None)),
+    );
+    let quiet = unix_now() + UNSETTLED_SECONDS + 300;
+    lead_calls(&open, &w, quiet);
+    assert_eq!(freshness(&open, &w, quiet), ClaimStatus::Active);
+    assert!(complete(&open, &w, quiet).is_empty(), "the issue is open");
+
+    let first = db_with();
+    let db = &first;
     let w = world(db, Some(completed_by(41)));
-    // The lead's lease is live: the lead is still told to finish, and nothing changes.
-    assert!(complete(db, &w, unix_now() + 10).is_empty());
-    assert!(held(db, &w).0, "a live hold is left to its lead");
+    // Past the check-in staleness, so only its calls keep the lead's claim live.
     let at = lapsed();
+    lead_calls(db, &w, at);
+    assert_eq!(freshness(db, &w, at), ClaimStatus::Active);
     assert_eq!(complete(db, &w, at), vec![w.work.clone()]);
     let owner = db.store.user_by_id(&w.owner).unwrap().unwrap();
     let reader = WorkLifecycleReader::Person {
@@ -802,6 +850,11 @@ fn the_hub_completes_merged_work_once_its_lease_lapses(db: &Db) {
     let before = db.store.latest_event_seq().unwrap();
     assert!(complete(db, &w, at + 60).is_empty());
     assert_eq!(db.store.latest_event_seq().unwrap(), before);
+    // Its live lead reopens it, and the next poll leaves it open.
+    reopen(db, &w, at + 60);
+    lead_calls(db, &w, at + 60);
+    assert!(complete(db, &w, at + 90).is_empty());
+    assert!(held(db, &w).0, "the reopened Work stays open");
 }
 
 /// Its lead reopens the finished Work at `at`.
@@ -1119,16 +1172,16 @@ fn postgres_an_old_merge_of_an_added_branch_does_not_count() {
 }
 
 #[test]
-fn sqlite_the_hub_completes_merged_work_once_its_lease_lapses() {
-    the_hub_completes_merged_work_once_its_lease_lapses(&Db::sqlite());
+fn sqlite_the_hub_completes_merged_work_while_its_lead_is_live() {
+    the_hub_completes_merged_work_while_its_lead_is_live(Db::sqlite);
 }
 
 #[test]
-fn postgres_the_hub_completes_merged_work_once_its_lease_lapses() {
-    let Some(db) = Db::postgres() else {
+fn postgres_the_hub_completes_merged_work_while_its_lead_is_live() {
+    if Db::postgres().is_none() {
         return;
-    };
-    the_hub_completes_merged_work_once_its_lease_lapses(&db);
+    }
+    the_hub_completes_merged_work_while_its_lead_is_live(|| Db::postgres().unwrap());
 }
 
 #[test]
@@ -2684,4 +2737,301 @@ fn postgres_the_unreserved_merged_read_pages_by_id() {
         return;
     };
     the_unreserved_merged_read_pages_by_id(&db);
+}
+
+/// Hooks report the branch of whatever checkout they ran in, so they only fill a missing branch;
+/// replacing a recorded one kept its merged pull request from completing the Work.
+fn hooks_never_replace_a_recorded_branch(db: &Db) {
+    let w = world(db, None);
+    let checkout = |c: char| format!("checkout_{}", String::from(c).repeat(64));
+    let start = |session: &str, path: &str, bound: char, branch: Option<&str>| {
+        let mut start = serde_json::from_value::<WorkStart>(json!({
+            "request_key": session, "title": "Hooked Work", "session": session,
+            "scope": [path], "branch": branch
+        }))
+        .unwrap();
+        start.checkout_id = Some(checkout(bound));
+        db.store.work_start(&w.token, &start, unix_now()).unwrap()
+    };
+    let hooked = start("hooked", "src/hooked.rs", 'a', Some("fix/x")).item.id;
+    let stopped = start("stopped", "src/stopped.rs", 'c', None).item.id;
+    let edited = start("edited", "src/edited.rs", 'd', None).item.id;
+
+    let objects = TempDir::new().unwrap();
+    let state = HubState::new(
+        db.store.clone(),
+        Arc::new(LocalBackend::open(objects.path()).unwrap()),
+    );
+    // Only the server runs on the runtime: the PostgreSQL store cannot be called from inside one.
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    let listener = runtime
+        .block_on(tokio::net::TcpListener::bind("127.0.0.1:0"))
+        .unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    runtime.spawn(async move { axum::serve(listener, router(state)).await });
+    let hook = |session: &str, event: &str, from: char, branch: &str, path: &str| {
+        let body = json!({
+            "hook_event_name": event, "session_id": session, "asked_nothing": true,
+            "tool_name": "Edit", "tool_input": {"file_path": path}
+        });
+        let request = reqwest::Client::new()
+            .post(format!("{base}/v1/hub/hook/claude?repo={REPO}"))
+            .bearer_auth(&w.secret)
+            .header("content-type", "application/json")
+            .header(HOOK_MODE_HEADER, "silent")
+            .header(BRANCH_HEADER, branch)
+            .header(CHECKOUT_HEADER, checkout(from))
+            .body(body.to_string());
+        runtime.block_on(async { request.send().await.unwrap().error_for_status().unwrap() });
+    };
+    let item = |id: &str| {
+        db.store
+            .work_get(&w.token, id, unix_now())
+            .unwrap()
+            .unwrap()
+    };
+
+    // Bound to checkout A; the session's root checkout B is on another branch.
+    let bound = item(&hooked);
+    hook("hooked", "Stop", 'b', "other", "");
+    assert_eq!(item(&hooked).branch.as_deref(), Some("fix/x"), "stop");
+    let stop = item(&hooked);
+    assert!(stop.updated_seq > bound.updated_seq, "stop checkpointed");
+    hook("hooked", "PreToolUse", 'a', "other", "src/more.rs");
+    let after = item(&hooked);
+    assert!(after.updated_seq > stop.updated_seq, "edit recorded");
+    assert!(
+        after.scope.contains(&"src/more.rs".to_owned()),
+        "the edit was claimed"
+    );
+    assert_eq!(after.branch.as_deref(), Some("fix/x"), "edit");
+
+    hook("stopped", "Stop", 'c', "fix/stop", "");
+    assert_eq!(item(&stopped).branch.as_deref(), Some("fix/stop"));
+    hook("edited", "PreToolUse", 'd', "fix/edit", "src/new.rs");
+    assert_eq!(item(&edited).branch.as_deref(), Some("fix/edit"));
+
+    db.store
+        .record_catchup_merge(&scope(), &merge_row(42, "fix/x", true), unix_now() + 6)
+        .unwrap();
+    // Past the hook session's life, which keeps a claim fresh, and then the claim's.
+    let at = lapsed() + SESSION_TTL_SECONDS;
+    assert!(complete(db, &w, at).contains(&hooked));
+    let done = db.store.work_get(&w.token, &hooked, at).unwrap().unwrap();
+    assert_eq!(done.state, WorkState::Finished);
+    assert_eq!(done.branch.as_deref(), Some("fix/x"));
+    let owner = db.store.user_by_id(&w.owner).unwrap().unwrap();
+    let reader = WorkLifecycleReader::Person {
+        owner: &owner,
+        repository: REPO,
+        repository_id: REPO_ID,
+    };
+    let overview = db
+        .store
+        .work_operational(&reader, &OperationalSelect::One(&hooked), at)
+        .unwrap();
+    assert_eq!(
+        overview.work[0].outcome.provenance,
+        OutcomeProvenance::HubObservedMerge
+    );
+    let last = db
+        .store
+        .events_after(0, 1000)
+        .unwrap()
+        .into_iter()
+        .filter(|e| e.kind == "work_transition" && e.subject == hooked)
+        .map(|e| serde_json::from_str::<Value>(&e.data).unwrap())
+        .next_back()
+        .unwrap();
+    assert!(last["reason"].as_str().unwrap().contains("#42"), "{last}");
+}
+
+/// The Work's row in the shared status read at `at`.
+fn status_row(db: &Db, w: &World, at: i64) -> StatusWork {
+    let principal = db
+        .store
+        .authenticate(&agent_token_digest(&w.secret).unwrap(), at)
+        .unwrap()
+        .unwrap();
+    actionable_status::read(&*db.store, &Observations::default(), &principal, at)
+        .unwrap()
+        .work
+        .into_iter()
+        .find(|row| row.work_id == w.work)
+        .unwrap()
+}
+
+/// The reason and action of the Work's reassessment row.
+#[track_caller]
+fn reassessed(db: &Db, w: &World, at: i64) -> (String, String) {
+    let row = status_row(db, w, at);
+    assert_eq!(row.state, StatusState::ReassessmentNeeded, "{}", row.action);
+    let reason = row
+        .reassessment_reason
+        .unwrap_or_else(|| panic!("no reason: {}", row.action));
+    (reason, row.action)
+}
+
+fn a_reassessment_row_says_why_the_hub_did_not_complete(db_with: impl Fn() -> Db) {
+    // Read per use: a slow store must not leave the time behind the Work it reads.
+    let live = || unix_now() + 10;
+
+    // An unmerged second branch is named, and the merged one is not.
+    let db = db_with();
+    let w = world(&db, Some(completed_by(41)));
+    set_branches(&db, &w, &["feature/m", "feature/n"]);
+    let (reason, _) = reassessed(&db, &w, lapsed());
+    assert!(reason.contains("feature/n"), "{reason}");
+    assert!(!reason.contains("feature/m"), "{reason}");
+
+    // "Part of": the open issue is named, with whether the lead is still live, and the action
+    // names the only way the Hub still ends it.
+    let db = db_with();
+    let w = world(
+        &db,
+        Some(closure(IssueState::Open, CloseReason::Other, None)),
+    );
+    let (reason, action) = reassessed(&db, &w, live());
+    assert!(reason.contains("Issue #7 is still open"), "{reason}");
+    assert!(reason.contains("lead is still live"), "{reason}");
+    assert!(action.contains("two quiet weeks"), "{action}");
+    let (reason, _) = reassessed(&db, &w, lapsed());
+    assert!(!reason.contains("lead is still live"), "{reason}");
+
+    for (stored, expected) in [
+        (
+            Some(completed_by(42)),
+            "Issue #7 was closed by pull request #42, not #41",
+        ),
+        (
+            Some(closure(
+                IssueState::Closed,
+                CloseReason::NotPlanned,
+                Some(41),
+            )),
+            "Issue #7 was closed but not as completed",
+        ),
+        (None, "has not read whether issue #7 is closed"),
+        (
+            Some(completed_by(41)),
+            "Pull request #41 merged; the Hub has not completed it",
+        ),
+    ] {
+        let db = db_with();
+        let w = world(&db, stored);
+        let (reason, _) = reassessed(&db, &w, live());
+        assert!(reason.contains(expected), "{expected}: {reason}");
+    }
+
+    // A close the Hub has not read is read on the next sync: no two-week wait is claimed.
+    let db = db_with();
+    let w = world(&db, None);
+    let (_, action) = reassessed(&db, &w, live());
+    assert!(action.contains("on its next sync"), "{action}");
+    assert!(!action.contains("two quiet weeks"), "{action}");
+
+    // The right number in another or an unknown repository is not this Work's close.
+    for closer_repository_id in [Some(REPO_ID + 1), None] {
+        let db = db_with();
+        let stored = IssueClosure {
+            closer_repository_id,
+            ..completed_by(41)
+        };
+        let w = world(&db, Some(stored));
+        let (reason, _) = reassessed(&db, &w, live());
+        assert!(reason.contains("different or unconfirmed"), "{reason}");
+    }
+
+    // The status text the CLI, MCP and Slack show carries the reason.
+    let db = db_with();
+    let open = closure(IssueState::Open, CloseReason::Other, None);
+    let w = world(&db, Some(open));
+    let at = live();
+    let principal = db
+        .store
+        .authenticate(&agent_token_digest(&w.secret).unwrap(), at)
+        .unwrap()
+        .unwrap();
+    let status =
+        actionable_status::read(&*db.store, &Observations::default(), &principal, at).unwrap();
+    let text = actionable_status::render_text(&status);
+    assert!(text.contains("Issue #7 is still open"), "{text}");
+
+    // A close by hand completes by the issue's close, not by the merge.
+    let db = db_with();
+    let w = world(
+        &db,
+        Some(closed_by_hand(CloseReason::Completed, unix_now() + 60)),
+    );
+    let (_, action) = reassessed(&db, &w, live());
+    assert!(action.contains("on the issue's close"), "{action}");
+
+    // Completed once and reopened: the Hub says it will not do it again.
+    let db = db_with();
+    let w = world(&db, Some(completed_by(41)));
+    assert_eq!(complete(&db, &w, live()), vec![w.work.clone()]);
+    reopen(&db, &w, live());
+    let (reason, action) = reassessed(&db, &w, lapsed());
+    assert!(reason.contains("completed it once"), "{reason}");
+    assert!(action.contains("will not complete it again"), "{action}");
+
+    // Released by the policy and resumed.
+    let db = db_with();
+    let w = world(&db, Some(completed_by(41)));
+    set_merged_release(&*db.store, "github.com", REPO_ID, true, &w.owner).unwrap();
+    assert_eq!(release(&db, &w), vec![w.work.clone()]);
+    resume(&db, &w);
+    let (reason, _) = reassessed(&db, &w, lapsed());
+    assert!(
+        reason.contains("resumed after the automatic release"),
+        "{reason}"
+    );
+    // It stays the reason with another branch unmerged: the Hub still will not complete it.
+    set_branches(&db, &w, &["feature/m", "feature/n"]);
+    let (reason, _) = reassessed(&db, &w, lapsed());
+    assert!(
+        reason.contains("resumed after the automatic release"),
+        "{reason}"
+    );
+
+    // A quiet claim on a branch with no pull request; while the lead is there, no reason at all.
+    let db = db_with();
+    let w = world(&db, None);
+    set_branches(&db, &w, &["feature/z"]);
+    let row = status_row(&db, &w, live());
+    assert_eq!(row.state, StatusState::Active);
+    assert!(
+        serde_json::to_value(&row)
+            .unwrap()
+            .get("reassessment_reason")
+            .is_none()
+    );
+    let (reason, _) = reassessed(&db, &w, lapsed());
+    assert!(reason.contains("no pull request"), "{reason}");
+}
+
+#[test]
+fn sqlite_a_reassessment_row_says_why_the_hub_did_not_complete() {
+    a_reassessment_row_says_why_the_hub_did_not_complete(Db::sqlite);
+}
+
+#[test]
+fn postgres_a_reassessment_row_says_why_the_hub_did_not_complete() {
+    if Db::postgres().is_none() {
+        return;
+    }
+    a_reassessment_row_says_why_the_hub_did_not_complete(|| Db::postgres().unwrap());
+}
+
+#[test]
+fn sqlite_hooks_never_replace_a_recorded_branch() {
+    hooks_never_replace_a_recorded_branch(&Db::sqlite());
+}
+
+#[test]
+fn postgres_hooks_never_replace_a_recorded_branch() {
+    let Some(db) = Db::postgres() else {
+        return;
+    };
+    hooks_never_replace_a_recorded_branch(&db);
 }

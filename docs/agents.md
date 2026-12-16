@@ -73,7 +73,7 @@ What the columns mean:
   A session end, or the end of any turn, completes the active or paused
   Work the session leads whose pull requests all merged and whose source issue, if it has one,
   that pull request closed as completed, as the Hub's own
-  [completion of merged Work](standup.md#completion-of-merged-work) does when no live session holds it.
+  [completion of merged Work](standup.md#completion-of-merged-work) does, even for a live lead.
   A Work that carries several pull requests lists their branches in a checkpoint's `branches`,
   and completes only when a pull request from every listed branch merged; checkpoint the list
   without a branch to drop it.

@@ -4,7 +4,7 @@ title: "Work and pull request reconciliation"
 
 # Work and pull request reconciliation
 
-> **Experimental implementation of issue #312.** Provider facts, caller declarations, reported outcomes and scope ownership remain separate. Reconciliation itself never completes Work or releases its reservation because of a merge; only the Hub's sync poll does, through its [completion of merged Work](../standup.md#completion-of-merged-work) (on by default: every pull request of the Work merged, a source issue was closed as completed by it, and no live session holds the Work) and the opt-in [automatic release](../standup.md#automatic-release-of-a-merged-works-hold). Synthetic tests exercise SQLite and PostgreSQL; live forge and deployed harness behavior remain unqualified.
+> **Experimental implementation of issue #312.** Provider facts, caller declarations, reported outcomes and scope ownership remain separate. Reconciliation itself never completes Work or releases its reservation because of a merge; only the Hub's sync poll does, through its [completion of merged Work](../standup.md#completion-of-merged-work) (on by default: every pull request of the Work merged and a source issue, when it has one, was closed as completed by it, even while its lead is live) and the opt-in [automatic release](../standup.md#automatic-release-of-a-merged-works-hold). Synthetic tests exercise SQLite and PostgreSQL; live forge and deployed harness behavior remain unqualified.
 
 Use the durable version-2 declarations and reconciliation surfaces for structured prerequisites. The existing version-1 report remains compatible for older clients. Reading either report never acknowledges a delivery or applies a reconciliation.
 

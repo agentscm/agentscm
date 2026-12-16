@@ -789,18 +789,147 @@ fn completes_on_merge(facts: &MergedFacts) -> Option<u64> {
     }
 }
 
+/// Why a status row's Work is still open: a reason naming the specifics, and what happens next
+/// (`None` keeps the row's own action). Read from the same facts and once-ever markers as
+/// [`complete_merged`]. `freshness` is the row's claim: when `Unknown`, the row's action stands
+/// and nothing says the lead is gone. `held` is a reservation.
+pub(super) fn reassessment(
+    store: &dyn Store,
+    provider: &str,
+    item: &WorkItem,
+    stage: Option<&WorkStageV1>,
+    facts: &MergedFacts,
+    (freshness, held): (super::work::ClaimStatus, bool),
+) -> Option<(String, Option<String>)> {
+    let claimed = |marker: &str| {
+        store
+            .merge_prompt_claimed(&item.id, marker)
+            .unwrap_or(false)
+    };
+    use super::work::ClaimStatus;
+    let live = freshness == ClaimStatus::Active;
+    let say = |reason: String, next: &str| {
+        let next = (freshness != ClaimStatus::Unknown).then(|| next.to_owned());
+        Some((reason, next))
+    };
+    let quiet_two_weeks = "After two quiet weeks with no live session the Hub completes it; its lead can complete it sooner.";
+    let unmerged: Vec<String> = stage
+        .into_iter()
+        .flat_map(|s| &s.branches)
+        .filter(|b| b.merged_pull_request.is_none())
+        .map(|b| ThirdPartyText::new(&b.branch, 120).to_string())
+        .collect();
+    let closed = closed_issue(item, facts);
+    // The two cases `complete_one` never completes, whatever else holds.
+    if facts.merged_pull.is_some() || closed.is_some() {
+        if claimed(HUB_COMPLETE) {
+            return say(
+                "The Hub completed it once and it was reopened.".to_owned(),
+                "The Hub will not complete it again: its lead completes it when the work is done.",
+            );
+        }
+        if held && claimed(POLICY_RELEASE) {
+            return say(
+                "It was resumed after the automatic release of its hold.".to_owned(),
+                "The Hub leaves it to its lead, who completes it when the work is done.",
+            );
+        }
+    }
+    if !unmerged.is_empty() {
+        return say(
+            format!("No merged pull request for branch {}.", unmerged.join(", ")),
+            "The Hub completes it once every listed branch merged; its lead drops an abandoned branch from `branches`.",
+        );
+    }
+    let Some(pull) = facts.merged_pull else {
+        if let Some((issue, _)) = closed {
+            return say(
+                format!(
+                    "Issue #{issue} was closed as completed{}.",
+                    if live {
+                        " while its lead is still live"
+                    } else {
+                        ""
+                    }
+                ),
+                "The Hub completes it on a poll that reads the close and finds no live session.",
+            );
+        }
+        return (freshness == ClaimStatus::Stale && (facts.working || facts.no_pull)).then(|| {
+            (
+                "Its claim is quiet and no pull request of it is open or merged.".to_owned(),
+                None,
+            )
+        });
+    };
+    if !facts.all_merged {
+        return say(
+            "Not every pull request of this Work is known to have merged (a declared or another open one, or an incomplete read).".to_owned(),
+            "The Hub completes it once it knows they all merged.",
+        );
+    }
+    if completes_on_merge(facts).is_some() {
+        return say(
+            format!("Pull request #{pull} merged; the Hub has not completed it yet."),
+            "The Hub completes it on its next sync of the repository.",
+        );
+    }
+    // Only a Work with a source issue declines here.
+    let issue = facts.issue?;
+    let live_note = if live { " Its lead is still live." } else { "" };
+    let Some(closure) = facts.closure else {
+        return if provider == "github" {
+            say(
+                format!("The Hub has not read whether issue #{issue} is closed.{live_note}"),
+                &format!(
+                    "The Hub reads it on its next sync and completes this Work if pull request #{pull} closed the issue as completed."
+                ),
+            )
+        } else {
+            say(
+                format!(
+                    "The Hub reads no issue close on this forge, so issue #{issue} is unconfirmed.{live_note}"
+                ),
+                quiet_two_weeks,
+            )
+        };
+    };
+    if closure.state == IssueState::Open {
+        return say(
+            format!("Issue #{issue} is still open.{live_note}"),
+            quiet_two_weeks,
+        );
+    }
+    let by = match closure.closer_pull {
+        Some(other) if other != pull => format!("by pull request #{other}, not #{pull}"),
+        _ if closure.reason != CloseReason::Completed => "but not as completed".to_owned(),
+        Some(_) => format!(
+            "by a pull request #{pull} whose repository is different or unconfirmed, so not by this Work's"
+        ),
+        None => format!("but not by pull request #{pull}"),
+    };
+    say(
+        format!("Issue #{issue} was closed {by}.{live_note}"),
+        if closed.is_some() {
+            "The Hub completes it on the issue's close, on a poll that reads it and finds no live session."
+        } else {
+            quiet_two_weeks
+        },
+    )
+}
+
 /// Completes each unfinished Work of `repo` whose pull request the Hub observed merge, so Work
 /// whose agent ended its turn before the merge queue merged does not stay open holding files.
 /// It also completes Work that `closed_issue` says its issue's close finished, when that closure
 /// was read in this poll (`fresh`), so an issue reopened since an older read is not trusted.
 /// Returns the ids completed.
 ///
-/// A Work is completed when `completes_on_merge` accepts its facts, it is unfinished, and no
-/// live session holds it: its reservation lapsed or it holds none. A blocked or handed-over Work
-/// whose pull requests all merged is completed too: the change shipped, and otherwise it waits
-/// on a person or a next lead who may never come. While its lead's lease is live the Hub
-/// leaves it to the lead, whom the merged prompt tells to complete it, and completes it after
-/// the lease lapses. The Hub completes a Work at most once ever (the `hub_complete` marker), so a
+/// A Work is completed when `completes_on_merge` accepts its facts and it is unfinished, even
+/// while its lead is live: a live session reads as an active claim, so waiting for it could hold
+/// the Work forever. A blocked or handed-over Work whose pull requests all merged is completed
+/// too: the change shipped, and otherwise it waits on a person or a next lead who may never
+/// come. Every other completion here (long quiet, or the issue's close) leaves Work with an
+/// active claim to its lead. The Hub completes a Work at most once ever (the `hub_complete` marker), so a
 /// lead who reopens it keeps it open, and it leaves alone a Work its lead resumed after the
 /// opted-in policy released it.
 ///
@@ -834,7 +963,8 @@ pub fn complete_merged(
                 _ => continue,
             },
         };
-        if complete_one(store, repo, item, cause, true, None, now) {
+        let quiet_only = completes_on_merge(facts).is_none();
+        if complete_one(store, repo, item, cause, quiet_only, None, now) {
             completed.push(item.id.clone());
         }
     }
@@ -847,7 +977,7 @@ pub fn complete_merged(
 /// Run after `complete_merged`, so Work an issue's close finished is completed first. Returns the
 /// ids abandoned.
 ///
-/// As with `complete_merged`, the Work must be active or paused with no live session, the
+/// The Work must be active or paused with no live session. As with `complete_merged`, the
 /// transition is the policy actor's for the Work's owner, fenced by generation and sequence,
 /// and the Hub abandons a Work at most once ever (the `hub_lapse` marker), so a reopened Work
 /// stays open. The outcome reads `hub_lapsed`. Abandoned Work can be reopened.
@@ -1042,8 +1172,8 @@ fn settle_shipped_for(
 }
 
 /// Completes the Work that `session` of `principal` leads whose pull request merged, as
-/// `complete_merged` does but without waiting for the lease: the session is ending its turn
-/// having asked nothing, or ending, so the live lease is its own. Returns the ids completed.
+/// `complete_merged` does on a merge: the session is ending its turn having asked nothing, or
+/// ending. Returns the ids completed.
 pub fn complete_led_merged(
     store: &dyn Store,
     principal: &Principal,
@@ -1707,6 +1837,10 @@ pub fn annotate_findings(
         }
     }
 }
+
+#[cfg(test)]
+#[path = "merged_holds_reason_test.rs"]
+mod reason_tests;
 
 #[cfg(test)]
 mod tests {
