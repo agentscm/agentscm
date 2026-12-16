@@ -1119,11 +1119,7 @@ async fn browser_start(
     } else {
         params
             .get("cli_challenge")
-            .filter(|c| {
-                c.len() == 43
-                    && c.bytes()
-                        .all(|b| b.is_ascii_alphanumeric() || b"-_".contains(&b))
-            })
+            .filter(|c| valid_cli_challenge(c))
             .ok_or_else(ApiError::invalid)?
             .clone()
     };
@@ -1660,34 +1656,7 @@ async fn sign_in(
         .map_or(SESSION_SECONDS, |seconds| seconds.min(SESSION_SECONDS));
     let (secret, expires_at) = (random_hex()?, now + lifetime);
     if remember {
-        let digest = human_session_digest(&secret)?;
-        let (store, owner, stored_digest) = (state.store.clone(), user.id.clone(), digest.clone());
-        blocking(state, move || {
-            store.upsert_human_session(
-                &owner,
-                &stored_digest,
-                HumanSessionKind::Bearer,
-                None,
-                expires_at,
-                now,
-            )
-        })
-        .await?;
-        let key = digest.as_str().to_owned();
-        let human = Human {
-            digest: Some(digest),
-            user: user.clone(),
-            admin,
-            forge_token: token.to_owned(),
-            expires_at,
-            device: None,
-            browser: None,
-        };
-        state
-            .login
-            .pending()
-            .sessions
-            .insert_session(key, expires_at, human, now);
+        remember_bearer_session(state, &user, admin, token, &secret, expires_at, now).await?;
     }
     Ok(Signed {
         secret,
@@ -1695,6 +1664,46 @@ async fn sign_in(
         user,
         admin,
     })
+}
+
+async fn remember_bearer_session(
+    state: &HubState,
+    user: &User,
+    admin: bool,
+    forge_token: &str,
+    secret: &str,
+    expires_at: i64,
+    now: i64,
+) -> ApiResult<()> {
+    let digest = human_session_digest(secret)?;
+    let (store, owner, stored_digest) = (state.store.clone(), user.id.clone(), digest.clone());
+    blocking(state, move || {
+        store.upsert_human_session(
+            &owner,
+            &stored_digest,
+            HumanSessionKind::Bearer,
+            None,
+            expires_at,
+            now,
+        )
+    })
+    .await?;
+    let key = digest.as_str().to_owned();
+    let human = Human {
+        digest: Some(digest),
+        user: user.clone(),
+        admin,
+        forge_token: forge_token.to_owned(),
+        expires_at,
+        device: None,
+        browser: None,
+    };
+    state
+        .login
+        .pending()
+        .sessions
+        .insert_session(key, expires_at, human, now);
+    Ok(())
 }
 
 /// Stores a signed-in person with their profile name and records the sign-in, unless a Hub
@@ -1752,27 +1761,20 @@ async fn add_browser_session(
     Ok(())
 }
 
-/// Signs a person in on this browser, as a Git host's web sign-in does, for a program that
-/// embeds the Hub and has checked who they are itself. Stores them as the Git host account
-/// `identity` with `login` and the profile `name`, and redirects to `location`, a path on
-/// this Hub. Refuses a person the [`access::Access`] set with `HubState::with_access` does not
-/// admit (everyone, without one), unless they are a Hub admin, and one a Hub admin turned off.
-pub async fn sign_in_browser(
+/// True when `challenge` is a 43-character URL-safe base64 PKCE S256 challenge.
+pub fn valid_cli_challenge(challenge: &str) -> bool {
+    challenge.len() == 43
+        && challenge
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"-_".contains(&b))
+}
+
+async fn admit_external_user(
     state: &HubState,
     identity: ForgeIdentity,
     login: String,
     name: Option<String>,
-    location: &str,
-) -> ApiResult<Response> {
-    let local = location.starts_with('/')
-        && !location.starts_with("//")
-        && location.len() <= 2000
-        && !location
-            .bytes()
-            .any(|b| b == b'\\' || b.is_ascii_whitespace() || b.is_ascii_control());
-    if !local {
-        return Err(ApiError::invalid());
-    }
+) -> ApiResult<(User, bool)> {
     identity.validate()?;
     validate_login(&login)?;
     let admin = state
@@ -1804,9 +1806,75 @@ pub async fn sign_in_browser(
         devices::record_refusal(state, &candidate, "user_disabled", "sign_in").await;
         return Err(ApiError::new(StatusCode::FORBIDDEN, "user_disabled").with_message(DISABLED));
     }
+    Ok((user, admin))
+}
+
+/// Signs a person in on this browser, as a Git host's web sign-in does, for a program that
+/// embeds the Hub and has checked who they are itself. Stores them as the Git host account
+/// `identity` with `login` and the profile `name`, and redirects to `location`, a path on
+/// this Hub. Refuses a person the [`access::Access`] set with `HubState::with_access` does not
+/// admit (everyone, without one), unless they are a Hub admin, and one a Hub admin turned off.
+pub async fn sign_in_browser(
+    state: &HubState,
+    identity: ForgeIdentity,
+    login: String,
+    name: Option<String>,
+    location: &str,
+) -> ApiResult<Response> {
+    let local = location.starts_with('/')
+        && !location.starts_with("//")
+        && location.len() <= 2000
+        && !location
+            .bytes()
+            .any(|b| b == b'\\' || b.is_ascii_whitespace() || b.is_ascii_control());
+    if !local {
+        return Err(ApiError::invalid());
+    }
+    let (user, _admin) = admit_external_user(state, identity, login, name).await?;
     let mut response = found(location, cookie_attributes("", 0))?;
     add_browser_session(state, &user.id, &mut response).await?;
     Ok(response)
+}
+
+/// Signs a person in for a local client loopback wait, as a Git host's browser sign-in does,
+/// for a program that embeds the Hub and has checked who they are itself. Mints a single-use
+/// PKCE handoff code bound to `cli_port` and `cli_challenge` and returns the loopback callback
+/// URL (`http://127.0.0.1:{cli_port}/callback?code=...`) for `POST /v1/hub/login/exchange`.
+/// Refuses a person [`access::Access`] does not admit (unless a Hub admin) or whom a Hub admin
+/// turned off.
+pub async fn sign_in_handoff(
+    state: &HubState,
+    identity: ForgeIdentity,
+    login: String,
+    name: Option<String>,
+    cli_port: u16,
+    cli_challenge: String,
+) -> ApiResult<String> {
+    if cli_port < 1024 || !valid_cli_challenge(&cli_challenge) {
+        return Err(ApiError::invalid());
+    }
+    let (user, admin) = admit_external_user(state, identity, login, name).await?;
+    let now = unix_now();
+    let (secret, expires_at) = (random_hex()?, now + SESSION_SECONDS);
+    remember_bearer_session(state, &user, admin, "", &secret, expires_at, now).await?;
+    let signed = Signed {
+        secret,
+        expires_at,
+        user,
+        admin,
+    };
+    let handoff = random_hex()?;
+    let location = format!("http://127.0.0.1:{cli_port}/callback?code={handoff}");
+    let value = Handoff {
+        challenge: cli_challenge,
+        signed,
+    };
+    state
+        .login
+        .pending()
+        .handoffs
+        .insert(handoff, now + HANDOFF_SECONDS, value, now);
+    Ok(location)
 }
 
 fn not_allowed() -> ApiError {

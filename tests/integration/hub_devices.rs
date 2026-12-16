@@ -1396,19 +1396,23 @@ async fn an_agent_connects_itself_renews_and_stops_when_access_ends() {
     env.fake.lock().unwrap().approve = ALICE;
     let machine = Machine::new(REPO);
     let hub = env.hub.clone();
-    let (ok, _, stderr) = machine.run(&["hub", "login", "--hub", &hub, "--provider", "github"]);
+    let (ok, _, stderr) = machine.run(&[
+        "hub",
+        "login",
+        "--hub",
+        &hub,
+        "--provider",
+        "github",
+        "--no-auto-connect",
+    ]);
     assert!(ok, "{stderr}");
-    // Before auto-connect is on, an agent in the checkout is only told how to connect.
+    // With --no-auto-connect, an agent in the checkout is only told how to connect.
     let reply = machine.session_start("s0");
     assert!(context(&reply).contains("no client connection"), "{reply}");
-    // whoami says what the unchosen setting does and how to choose it.
+    // whoami reflects the explicit opt-out.
     let (ok, whoami, stderr) = machine.run(&["hub", "whoami"]);
     assert!(ok, "{stderr}");
-    assert!(whoami.contains("auto-connect not chosen yet"), "{whoami}");
-    assert!(
-        whoami.contains(&format!("agentscm hub auto-connect on|off --hub {hub}")),
-        "{whoami}"
-    );
+    assert!(whoami.contains("auto-connect off"), "{whoami}");
     let (ok, _, stderr) = machine.run(&["hub", "auto-connect", "on"]);
     assert!(ok, "{stderr}");
 
@@ -1894,20 +1898,22 @@ async fn already_running_mcp_and_later_hooks_connect_after_login() {
     assert!(!status(&mut mcp).to_string().contains("agentscm hub login"));
     assert!(context(&machine.session_start("live")).contains("no client connection"));
 
-    let (ok, _, stderr) = machine.run(&["hub", "login", "--hub", &env.hub, "--provider", "github"]);
+    let (ok, _, stderr) = machine.run(&[
+        "hub",
+        "login",
+        "--hub",
+        &env.hub,
+        "--provider",
+        "github",
+        "--no-auto-connect",
+    ]);
     assert!(ok, "{stderr}");
-    for state in ["unset", "off"] {
-        if state == "off" {
-            let (ok, _, stderr) = machine.run(&["hub", "auto-connect", "off"]);
-            assert!(ok, "{stderr}");
-        }
-        let report = status(&mut mcp).to_string();
-        assert!(
-            report.contains("is signed in") && report.contains("agentscm hub auto-connect on"),
-            "{state}: {report}"
-        );
-        assert!(!report.contains("agentscm hub login"), "{state}: {report}");
-    }
+    let report = status(&mut mcp).to_string();
+    assert!(
+        report.contains("is signed in") && report.contains("agentscm hub auto-connect on"),
+        "off: {report}"
+    );
+    assert!(!report.contains("agentscm hub login"), "off: {report}");
 
     let (ok, _, stderr) = machine.run(&["hub", "auto-connect", "on"]);
     assert!(ok, "{stderr}");

@@ -2373,21 +2373,21 @@ async fn cli_uses_hub_native_device_flow_when_forge_device_flow_is_unavailable()
         .count();
     assert_eq!(leftovers, 0);
 
-    // The sign-in also signed this computer in; without a terminal nobody was asked about
-    // auto-connect.
+    // The sign-in also signed this computer in with auto-connect enabled by default.
     let saved: Value = serde_json::from_str(&std::fs::read_to_string(&file).unwrap()).unwrap();
     let device = &saved["sessions"][0]["device"];
     assert!(
         device["id"].as_str().unwrap().starts_with("dev_"),
         "{saved}"
     );
-    assert!(
-        saved["sessions"][0].get("auto_connect").is_none(),
-        "{saved}"
-    );
+    assert_eq!(saved["sessions"][0]["auto_connect"], json!(true), "{saved}");
     let (ok, stdout, stderr) = cli.run(&["devices", "list"]);
     assert!(ok && stdout.contains("(this computer)"), "{stdout}{stderr}");
     assert!(!stdout.contains(device["secret"].as_str().unwrap()));
+    let (ok, _, stderr) = cli.run(&["auto-connect", "off"]);
+    assert!(ok && stderr.contains("Auto-connect is off"), "{stderr}");
+    let saved: Value = serde_json::from_str(&std::fs::read_to_string(&file).unwrap()).unwrap();
+    assert_eq!(saved["sessions"][0]["auto_connect"], json!(false));
     let (ok, _, stderr) = cli.run(&["auto-connect", "on"]);
     assert!(ok && stderr.contains("Auto-connect is on"), "{stderr}");
     let saved: Value = serde_json::from_str(&std::fs::read_to_string(&file).unwrap()).unwrap();
@@ -2476,4 +2476,141 @@ fn no_redirect() -> reqwest::Client {
         .redirect(reqwest::redirect::Policy::none())
         .build()
         .unwrap()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn external_account_login_routes_empty_providers_to_account_loopback_and_honors_no_auto_connect()
+ {
+    struct AnyMember;
+    impl Access for AnyMember {
+        fn grants(&self, _person: &User) -> agentscm::hub::Result<Option<Vec<RepoGrant>>> {
+            Ok(Some(Vec::new()))
+        }
+    }
+
+    async fn mock_account_start(
+        State(state): State<HubState>,
+        Query(params): Query<HashMap<String, String>>,
+    ) -> Response {
+        let Some(port) = params
+            .get("cli_port")
+            .and_then(|p| p.parse::<u16>().ok())
+            .filter(|p| *p >= 1024)
+        else {
+            return StatusCode::BAD_REQUEST.into_response();
+        };
+        let Some(challenge) = params
+            .get("cli_challenge")
+            .filter(|c| agentscm::hub::login::valid_cli_challenge(c))
+            .cloned()
+        else {
+            return StatusCode::BAD_REQUEST.into_response();
+        };
+        match agentscm::hub::login::sign_in_handoff(
+            &state,
+            agentscm::hub::store::ForgeIdentity {
+                provider: "github".into(),
+                host: "github.com".into(),
+                user_id: 777,
+            },
+            "alice".into(),
+            Some("Alice".into()),
+            port,
+            challenge,
+        )
+        .await
+        {
+            Ok(location) => Redirect::to(&location).into_response(),
+            Err(error) => error.into_response(),
+        }
+    }
+
+    let dir = TempDir::new().unwrap();
+    let sqlite = dir.path().join("hub.sqlite");
+    let store = store::open(&format!("sqlite://{}", sqlite.display())).unwrap();
+    let objects = Arc::new(LocalBackend::open(dir.path().join("objects")).unwrap());
+    let state = HubState::new(store, objects).with_access(Arc::new(AnyMember));
+    let app = agentscm::hub::router_with(
+        state,
+        Router::new().route("/v1/hub/login/account", get(mock_account_start)),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let hub = format!("http://{}", listener.local_addr().unwrap());
+    tokio::spawn(async move {
+        axum::serve(listener, app).await.unwrap();
+    });
+
+    let browser = no_redirect();
+
+    // 1. Default `hub login --hub <hub>` succeeds against `providers: []` + `/v1/hub/login/account`
+    // and defaults `auto_connect` to `true`.
+    let cli = Cli::new();
+    let mut child = cli
+        .command(&["login", "--hub", &hub])
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut stderr = BufReader::new(child.stderr.take().unwrap());
+    let url = loop {
+        let mut line = String::new();
+        assert!(stderr.read_line(&mut line).unwrap() > 0, "cli exited early");
+        if line.starts_with(&format!("{hub}/v1/hub/login/account?cli_port=")) {
+            break line.trim().to_owned();
+        }
+    };
+    let res = browser.get(&url).send().await.unwrap();
+    assert_eq!(res.status(), StatusCode::SEE_OTHER);
+    let callback = res.headers()[header::LOCATION].to_str().unwrap().to_owned();
+    assert!(callback.starts_with("http://127.0.0.1:"), "{callback}");
+    let done = browser.get(&callback).send().await.unwrap();
+    assert_eq!(done.status(), StatusCode::SEE_OTHER);
+    let mut rest = String::new();
+    std::io::Read::read_to_string(&mut stderr, &mut rest).unwrap();
+    assert!(child.wait().unwrap().success(), "{rest}");
+    assert!(rest.contains("as alice (GitHub)."), "{rest}");
+    let saved: Value =
+        serde_json::from_str(&std::fs::read_to_string(cli.session_file()).unwrap()).unwrap();
+    assert_eq!(saved["sessions"][0]["auto_connect"], json!(true), "{saved}");
+    assert!(
+        saved["sessions"][0]["device"]["id"]
+            .as_str()
+            .unwrap()
+            .starts_with("dev_"),
+        "{saved}"
+    );
+
+    // 2. `--no-auto-connect` records `auto_connect: false` cleanly.
+    let cli_opt_out = Cli::new();
+    let mut child = cli_opt_out
+        .command(&["login", "--hub", &hub, "--no-auto-connect"])
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut stderr = BufReader::new(child.stderr.take().unwrap());
+    let url = loop {
+        let mut line = String::new();
+        assert!(stderr.read_line(&mut line).unwrap() > 0, "cli exited early");
+        if line.starts_with(&format!("{hub}/v1/hub/login/account?cli_port=")) {
+            break line.trim().to_owned();
+        }
+    };
+    let res = browser.get(&url).send().await.unwrap();
+    let callback = res.headers()[header::LOCATION].to_str().unwrap().to_owned();
+    let _ = browser.get(&callback).send().await.unwrap();
+    let mut rest = String::new();
+    std::io::Read::read_to_string(&mut stderr, &mut rest).unwrap();
+    assert!(child.wait().unwrap().success(), "{rest}");
+    let saved: Value =
+        serde_json::from_str(&std::fs::read_to_string(cli_opt_out.session_file()).unwrap())
+            .unwrap();
+    assert_eq!(
+        saved["sessions"][0]["auto_connect"],
+        json!(false),
+        "{saved}"
+    );
+
+    // 3. `--device` is cleanly rejected on external browser account Hubs.
+    let (ok, _stdout, stderr) = cli_opt_out.run(&["login", "--hub", &hub, "--device"]);
+    assert!(!ok);
+    assert!(stderr.contains("without `--device`"), "{stderr}");
 }

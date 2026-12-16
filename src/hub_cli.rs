@@ -80,7 +80,7 @@ pub enum HubCommand {
         /// default over SSH or without a display).
         #[arg(long)]
         device: bool,
-        /// Do not let agents connect themselves to this Hub, and do not ask.
+        /// Do not let agents connect themselves to this Hub.
         #[arg(long)]
         no_auto_connect: bool,
     },
@@ -374,17 +374,6 @@ pub fn telemetry_action(command: &HubCommand) -> bool {
 
 #[cfg_attr(not(unix), allow(unused_variables))]
 pub async fn run(command: HubCommand, data_dir: &std::path::Path) -> Result<()> {
-    if !matches!(
-        command,
-        HubCommand::Serve { .. }
-            | HubCommand::LocalToken { .. }
-            | HubCommand::Page { .. }
-            | HubCommand::Slack { .. }
-            | HubCommand::Login { .. }
-            | HubCommand::AutoConnect { .. }
-    ) {
-        ask_auto_connect_unasked();
-    }
     match command {
         HubCommand::Slack { command } => crate::slack_cli::run(command).await,
         HubCommand::Serve {
@@ -419,22 +408,10 @@ pub async fn run(command: HubCommand, data_dir: &std::path::Path) -> Result<()> 
                 Some(hub) => check_base_url(&hub).map_err(map_hub_error)?,
                 None => default_hub()?,
             };
-            let name = match provider {
-                Some(provider) => provider
-                    .to_possible_value()
-                    .map(|v| v.get_name().to_owned())
-                    .unwrap_or_default(),
-                None => only_provider(&hub).await?,
-            };
+            let endpoint = resolve_login_endpoint(&hub, provider).await?;
             let how = if device { SignIn::Device } else { SignIn::Auto };
-            let who = sign_in_with(&hub, &name, None, how).await?;
-            // Say it worked before asking anything, so the wait above visibly ends.
+            let who = sign_in_endpoint(&hub, endpoint, None, how, no_auto_connect).await?;
             eprintln!("{}", signed_in_line(&hub, &who));
-            if no_auto_connect {
-                set_auto_connect(Some(&hub), false)?;
-            } else {
-                ask_auto_connect(&hub);
-            }
             Ok(())
         }
         HubCommand::Logout { hub } => logout(hub.as_deref()).await,
@@ -670,8 +647,63 @@ fn pick_default_hub(env: Option<String>, saved: &[&str]) -> Result<String> {
     }
 }
 
-/// The Hub's only sign-in provider; with several, `--provider` must say which.
-pub(crate) async fn only_provider(hub: &str) -> Result<String> {
+const ACCOUNT_LOGIN_PATH: &str = "/v1/hub/login/account";
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum LoginEndpoint {
+    Provider(String),
+    Browser(String),
+}
+
+fn valid_login_path(path: &str) -> bool {
+    path.starts_with("/v1/hub/login/")
+        && !path.starts_with("//")
+        && !path.contains(['?', '#', '\\'])
+        && !path
+            .bytes()
+            .any(|b| b.is_ascii_whitespace() || b.is_ascii_control())
+        && path.len() <= 200
+}
+
+fn login_providers(reply: &Value) -> Vec<String> {
+    reply["providers"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+        .filter(|name| matches!(*name, "github" | "gitlab"))
+        .map(str::to_owned)
+        .collect()
+}
+
+async fn external_browser_login_path(
+    client: &reqwest::Client,
+    hub: &str,
+    login_reply: &Value,
+) -> Option<String> {
+    if let Some(path) = login_reply["browser_login_path"]
+        .as_str()
+        .filter(|path| valid_login_path(path))
+    {
+        return Some(path.to_owned());
+    }
+    let url = format!("{hub}{ACCOUNT_LOGIN_PATH}");
+    match call(client, Method::GET, &url, None, None).await {
+        Ok((status, _)) if status != 404 && status != 405 && status < 500 => {
+            Some(ACCOUNT_LOGIN_PATH.to_owned())
+        }
+        _ => None,
+    }
+}
+
+async fn resolve_login_endpoint(hub: &str, provider: Option<Provider>) -> Result<LoginEndpoint> {
+    if let Some(provider) = provider {
+        let name = provider
+            .to_possible_value()
+            .map(|v| v.get_name().to_owned())
+            .unwrap_or_default();
+        return Ok(LoginEndpoint::Provider(name));
+    }
     let client = forge_http::client().map_err(map_hub_error)?;
     let (status, reply) = call(
         &client,
@@ -681,22 +713,20 @@ pub(crate) async fn only_provider(hub: &str) -> Result<String> {
         None,
     )
     .await?;
-    let names: Vec<&str> = reply["providers"]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .filter_map(Value::as_str)
-        .filter(|name| matches!(*name, "github" | "gitlab"))
-        .collect();
-    match (status, names.as_slice()) {
-        (200, [only]) => Ok((*only).to_owned()),
-        (200, []) => Err(invalid("this Hub has no sign-in provider configured")),
-        (200, _) => Err(invalid(&format!(
+    if status != 200 {
+        return Err(invalid("pass --provider github or --provider gitlab"));
+    }
+    let names = login_providers(&reply);
+    match names.as_slice() {
+        [only] => Ok(LoginEndpoint::Provider(only.clone())),
+        [] => match external_browser_login_path(&client, hub, &reply).await {
+            Some(path) => Ok(LoginEndpoint::Browser(path)),
+            None => Err(invalid("this Hub has no sign-in provider configured")),
+        },
+        _ => Err(invalid(&format!(
             "this Hub signs in with {}; pass --provider to choose one",
             names.join(" or ")
         ))),
-        // A Hub from before the provider list.
-        _ => Err(invalid("pass --provider github or --provider gitlab")),
     }
 }
 
@@ -704,22 +734,14 @@ pub(crate) async fn only_provider(hub: &str) -> Result<String> {
 /// is pointed at the sign-in page where the platform allows it, but never at a forge page
 /// on another host (the URL is printed either way).
 pub(crate) async fn sign_in(hub: &str, provider: &str, open_host: Option<&str>) -> Result<String> {
-    let who = sign_in_with(hub, provider, open_host, SignIn::Auto).await?;
-    ask_auto_connect(hub);
-    Ok(who)
+    sign_in_with(hub, provider, open_host, SignIn::Auto).await
 }
 
-/// Quickstart's sign-in: with the Hub's only provider unless one is given, and no question
-/// afterwards. Says who signed in; returns `provider:login`.
+/// Quickstart's sign-in: with the Hub's sign-in endpoint unless a provider is given.
+/// Says who signed in; returns `provider:login`.
 pub(crate) async fn sign_in_for_setup(hub: &str, provider: Option<Provider>) -> Result<String> {
-    let name = match provider {
-        Some(provider) => provider
-            .to_possible_value()
-            .map(|v| v.get_name().to_owned())
-            .unwrap_or_default(),
-        None => only_provider(hub).await?,
-    };
-    let who = sign_in_with(hub, &name, None, SignIn::Auto).await?;
+    let endpoint = resolve_login_endpoint(hub, provider).await?;
+    let who = sign_in_endpoint(hub, endpoint, None, SignIn::Auto, false).await?;
     eprintln!("{}", signed_in_line(hub, &who));
     Ok(who)
 }
@@ -743,25 +765,51 @@ pub(crate) fn browser_available() -> bool {
         && (cfg!(any(target_os = "macos", windows)) || set("DISPLAY") || set("WAYLAND_DISPLAY"))
 }
 
-/// True when the Hub has seen `provider`'s forge app refuse device sign-in.
-async fn browser_only(client: &reqwest::Client, hub: &str, provider: &str) -> bool {
+/// Inspects `GET /v1/hub/login` once to see if `provider` is browser-only or if a Hub with
+/// no configured forge providers serves an external browser sign-in path instead.
+async fn classify_provider_login(
+    client: &reqwest::Client,
+    hub: &str,
+    provider: &str,
+) -> (bool, Option<String>) {
     let url = format!("{hub}/v1/hub/login");
-    call(client, Method::GET, &url, None, None)
-        .await
-        .is_ok_and(|(status, reply)| {
-            status == 200
-                && reply["browser_only"]
-                    .as_array()
-                    .is_some_and(|names| names.iter().any(|name| name == provider))
-        })
+    let Ok((200, reply)) = call(client, Method::GET, &url, None, None).await else {
+        return (false, None);
+    };
+    let browser_only = reply["browser_only"]
+        .as_array()
+        .is_some_and(|names| names.iter().any(|name| name == provider));
+    let external = if login_providers(&reply).is_empty() {
+        external_browser_login_path(client, hub, &reply).await
+    } else {
+        None
+    };
+    (browser_only, external)
 }
 
-/// [`sign_in`] without the auto-connect question, choosing the flow with `how`.
+/// [`sign_in`] choosing the flow with `how`.
 pub(crate) async fn sign_in_with(
     hub: &str,
     provider: &str,
     open_host: Option<&str>,
     how: SignIn,
+) -> Result<String> {
+    sign_in_endpoint(
+        hub,
+        LoginEndpoint::Provider(provider.to_owned()),
+        open_host,
+        how,
+        false,
+    )
+    .await
+}
+
+async fn sign_in_endpoint(
+    hub: &str,
+    endpoint: LoginEndpoint,
+    open_host: Option<&str>,
+    how: SignIn,
+    no_auto_connect: bool,
 ) -> Result<String> {
     let client = forge_http::client().map_err(map_hub_error)?;
     // Signing in again on this computer replaces its previous credential, and only that one.
@@ -787,34 +835,75 @@ pub(crate) async fn sign_in_with(
     if let Some(previous) = previous_device {
         device["replaces"] = json!(previous.secret);
     }
-    let browser = match how {
-        SignIn::Device => false,
-        SignIn::Auto => browser_available() || browser_only(&client, hub, provider).await,
+    let fallback_provider = match &endpoint {
+        LoginEndpoint::Provider(name) => name.clone(),
+        LoginEndpoint::Browser(_) => "?".to_owned(),
     };
-    let signed = if browser {
-        loopback_login(&client, hub, provider, browser_available(), &device).await?
-    } else {
-        let start = format!("{hub}/v1/hub/login/{provider}/device");
-        let (status, started) = call(&client, Method::POST, &start, None, None).await?;
-        match status {
-            200 => device_login(&client, hub, &started, open_host, &device).await?,
-            409 => {
-                eprintln!(
-                    "{}",
-                    refusal_message(&started)
-                        .unwrap_or_else(|| "This Hub can't sign in with a code".into())
-                );
-                loopback_login(&client, hub, provider, open_host.is_some(), &device).await?
-            }
-            404 => {
-                return Err(refusal_with_message(
-                    status,
-                    &started,
-                    "this hub does not offer that provider",
-                ));
-            }
-            _ => {
-                return Err(refusal_error(status, &started));
+    let signed = match (endpoint, how) {
+        (LoginEndpoint::Browser(_), SignIn::Device) => {
+            return Err(invalid(
+                "this Hub signs in through a browser account page; run `agentscm hub login` without `--device`",
+            ));
+        }
+        (LoginEndpoint::Browser(path), SignIn::Auto) => {
+            loopback_login(&client, hub, &path, browser_available(), &device).await?
+        }
+        (LoginEndpoint::Provider(provider), how) => {
+            let (is_browser_only, external_path) = match how {
+                SignIn::Device => (false, None),
+                SignIn::Auto => classify_provider_login(&client, hub, &provider).await,
+            };
+            if let Some(path) = external_path {
+                loopback_login(&client, hub, &path, browser_available(), &device).await?
+            } else if matches!(how, SignIn::Auto) && (browser_available() || is_browser_only) {
+                loopback_login(
+                    &client,
+                    hub,
+                    &format!("/v1/hub/login/{provider}"),
+                    browser_available(),
+                    &device,
+                )
+                .await?
+            } else {
+                let start = format!("{hub}/v1/hub/login/{provider}/device");
+                let (status, started) = call(&client, Method::POST, &start, None, None).await?;
+                match status {
+                    200 => device_login(&client, hub, &started, open_host, &device).await?,
+                    409 => {
+                        eprintln!(
+                            "{}",
+                            refusal_message(&started)
+                                .unwrap_or_else(|| "This Hub can't sign in with a code".into())
+                        );
+                        loopback_login(
+                            &client,
+                            hub,
+                            &format!("/v1/hub/login/{provider}"),
+                            open_host.is_some(),
+                            &device,
+                        )
+                        .await?
+                    }
+                    404 => {
+                        if classify_provider_login(&client, hub, &provider)
+                            .await
+                            .1
+                            .is_some()
+                        {
+                            return Err(invalid(
+                                "this Hub signs in through a browser account page; run `agentscm hub login` without `--device`",
+                            ));
+                        }
+                        return Err(refusal_with_message(
+                            status,
+                            &started,
+                            "this hub does not offer that provider",
+                        ));
+                    }
+                    _ => {
+                        return Err(refusal_error(status, &started));
+                    }
+                }
             }
         }
     };
@@ -855,7 +944,14 @@ pub(crate) async fn sign_in_with(
         let retired_device = current
             .and_then(|saved| saved.device)
             .filter(|prior| !same_owner && device.as_ref() != Some(prior));
-        save_session(hub, secret, signed["expires_at"].as_i64(), device, owner)?;
+        save_session(
+            hub,
+            secret,
+            signed["expires_at"].as_i64(),
+            device,
+            owner,
+            no_auto_connect,
+        )?;
         (renew, fenced, switched, retired_device)
     };
     // An account switch does not revoke the former account's credential on the Hub.
@@ -878,7 +974,7 @@ pub(crate) async fn sign_in_with(
     let user = &signed["user"];
     Ok(format!(
         "{}:{}",
-        clean(user["provider"].as_str().unwrap_or(provider)),
+        clean(user["provider"].as_str().unwrap_or(&fallback_provider)),
         clean(user["login"].as_str().unwrap_or("?"))
     ))
 }
@@ -936,38 +1032,8 @@ fn signed_in_line(hub: &str, who: &str) -> String {
     }
 }
 
-/// Asks once per Hub, at a terminal, for every saved Hub that was never asked: sign-ins from
-/// before the question existed are asked at the next interactive command.
-pub fn ask_auto_connect_unasked() {
-    for hub in auto_connect_unasked().unwrap_or_default() {
-        ask_auto_connect(&hub);
-    }
-}
-
-/// Asks once, at a terminal, whether agents connect themselves to `hub`; Yes by default.
-/// Without a terminal the question waits for the next interactive command.
-fn ask_auto_connect(hub: &str) {
-    use std::io::IsTerminal;
-    if !std::io::stdin().is_terminal()
-        || !auto_connect_unasked().is_ok_and(|hubs| hubs.iter().any(|unasked| unasked == hub))
-    {
-        return;
-    }
-    eprintln!("\n{AUTO_CONNECT_HELP}");
-    eprint!("Turn on auto-connect for {}? [Y/n] ", hub_host(hub));
-    let mut answer = String::new();
-    if std::io::stdin().read_line(&mut answer).is_err() {
-        return;
-    }
-    let on = !matches!(answer.trim().to_ascii_lowercase().as_str(), "n" | "no");
-    if set_auto_connect(Some(hub), on).is_ok() {
-        eprintln!(
-            "Auto-connect is {}. Change it any time with `agentscm hub auto-connect {}`.",
-            if on { "on" } else { "off" },
-            if on { "off" } else { "on" }
-        );
-    }
-}
+/// Kept for CLI callers; auto-connect defaults to on at sign-in without prompting.
+pub fn ask_auto_connect_unasked() {}
 
 /// Whether `page` is an https page on exactly `host`.
 pub(crate) fn opens_page(page: &str, host: &str) -> bool {
@@ -1079,12 +1145,26 @@ pub fn refusal_with_message(status: u16, reply: &Value, message: &'static str) -
     Error::Hub(Box::new(envelope))
 }
 
-/// True when `hub` answers `GET /v1/hub/login` with an empty provider list (a local-only Hub).
+/// True when `hub` answers `GET /v1/hub/login` with an empty provider list and no external
+/// browser sign-in endpoint (a local-only Hub).
 pub async fn hub_has_no_signin_provider(client: &reqwest::Client, hub: &str) -> bool {
-    matches!(
-        call(client, Method::GET, &format!("{hub}/v1/hub/login"), None, None).await,
-        Ok((200, reply)) if reply["providers"].as_array().is_some_and(Vec::is_empty)
+    let Ok((200, reply)) = call(
+        client,
+        Method::GET,
+        &format!("{hub}/v1/hub/login"),
+        None,
+        None,
     )
+    .await
+    else {
+        return false;
+    };
+    if !reply["providers"].as_array().is_some_and(Vec::is_empty) {
+        return false;
+    }
+    external_browser_login_path(client, hub, &reply)
+        .await
+        .is_none()
 }
 
 /// Replaces `default_msg` on 401 when the Hub has no sign-in provider.
@@ -1758,7 +1838,7 @@ fn sign_in_failed(reply: &Value) -> Error {
 async fn loopback_login(
     client: &reqwest::Client,
     hub: &str,
-    provider: &str,
+    login_path: &str,
     open: bool,
     computer: &Value,
 ) -> Result<Value> {
@@ -1769,7 +1849,7 @@ async fn loopback_login(
     let listener = TcpListener::bind("127.0.0.1:0")?;
     listener.set_nonblocking(true)?;
     let port = listener.local_addr()?.port();
-    let url = format!("{hub}/v1/hub/login/{provider}?cli_port={port}&cli_challenge={challenge}");
+    let url = format!("{hub}{login_path}?cli_port={port}&cli_challenge={challenge}");
     if open {
         eprintln!(
             "Signing in to {hub} in your browser. If it did not open, open this URL:\n{url}\nWaiting for the browser (up to {} minutes)…",
@@ -2061,7 +2141,7 @@ struct SavedSession {
     /// Opaque Hub account ID, retained even if the computer credential is revoked.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     owner_id: Option<String>,
-    /// Whether agents connect themselves in repositories on this Hub; None until asked.
+    /// Whether agents connect themselves in repositories on this Hub; defaults to on at sign-in.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     auto_connect: Option<bool>,
 }
@@ -2312,13 +2392,35 @@ fn save_session(
     expires_at: Option<i64>,
     device: Option<SavedDevice>,
     owner_id: Option<String>,
+    no_auto_connect: bool,
 ) -> Result<()> {
     let mut new = checked_session(hub, secret, expires_at)?;
     new.device = device;
     new.owner_id = owner_id;
-    save_session_to(&session_files()?, new)
+    new.auto_connect = Some(!no_auto_connect);
+    save_session_preserving_opt_out(&session_files()?, new, no_auto_connect)
 }
 
+fn save_session_preserving_opt_out(
+    files: &SessionFiles,
+    mut new: SavedSession,
+    no_auto_connect: bool,
+) -> Result<()> {
+    mutate_sessions(files, move |store| {
+        if !no_auto_connect
+            && let Some(prior) = store
+                .as_ref()
+                .and_then(|saved| saved.sessions.iter().find(|entry| entry.hub == new.hub))
+                .and_then(|entry| entry.auto_connect)
+        {
+            new.auto_connect = Some(prior);
+        }
+        *store = Some(upsert_saved_session(store.take(), new)?);
+        Ok(())
+    })
+}
+
+#[cfg(test)]
 fn save_session_to(files: &SessionFiles, new: SavedSession) -> Result<()> {
     mutate_sessions(files, move |store| {
         *store = Some(upsert_saved_session(store.take(), new)?);
@@ -2475,19 +2577,6 @@ pub(crate) fn has_computer_sign_in() -> Result<bool> {
         .sessions
         .iter()
         .any(|saved| saved.device.is_some()))
-}
-
-/// Hubs with a computer credential whose owner was never asked about auto-connect.
-pub(crate) fn auto_connect_unasked() -> Result<Vec<String>> {
-    if !session_files_present()? {
-        return Ok(Vec::new());
-    }
-    Ok(load_sessions()?
-        .sessions
-        .into_iter()
-        .filter(|saved| saved.device.is_some() && saved.auto_connect.is_none())
-        .map(|saved| saved.hub)
-        .collect())
 }
 
 /// Records the answer about auto-connect for `hub` (or the default Hub); returns the Hub.
@@ -3535,3 +3624,7 @@ mod tests {
         std::fs::remove_dir_all(dir).unwrap();
     }
 }
+
+#[cfg(test)]
+#[path = "hub_cli_test.rs"]
+mod extra_tests;
