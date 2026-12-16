@@ -1,5 +1,8 @@
 //! Multi-user coordination hub: storage and authenticated HTTP.
 pub mod access;
+mod access_log;
+#[cfg(test)]
+mod access_log_test;
 pub mod advice;
 pub mod agent_messages;
 pub mod agent_rules;
@@ -349,6 +352,7 @@ pub struct HubState {
     pub objects: Arc<dyn ImmutableBackend>,
     /// Bounds concurrent blocking store work for the whole process.
     permits: Arc<Semaphore>,
+    permit_limit: usize,
     store_wait_timeout: std::time::Duration,
     login: Arc<login::Login>,
     sync: Arc<sync::Sync>,
@@ -391,6 +395,7 @@ impl HubState {
             store,
             objects,
             permits: Arc::new(Semaphore::new(concurrency)),
+            permit_limit: concurrency,
             store_wait_timeout,
             login: Arc::new(login::Login::unconfigured()),
             sync: Arc::new(sync::Sync::unconfigured()),
@@ -429,6 +434,7 @@ impl HubState {
             )));
         }
         self.permits = Arc::new(Semaphore::new(limit));
+        self.permit_limit = limit;
         Ok(self)
     }
 
@@ -737,6 +743,7 @@ pub fn router_with(state: HubState, extra: Router<HubState>) -> Router {
     router
         .with_state(state)
         .layer(axum::middleware::map_response(http::envelope_response))
+        .layer(axum::middleware::from_fn(access_log::access_log))
 }
 
 /// Source bundles may take [`workspace_source_http::BODY_TIMEOUT`] to arrive, longer than the

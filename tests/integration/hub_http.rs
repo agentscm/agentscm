@@ -131,6 +131,21 @@ async fn health_reports_storage() {
         ]
     );
     assert!(counters.values().all(Value::is_u64), "{health}");
+    // Request latency and pool saturation: numbers only, at most ten route templates.
+    let requests = &health["requests"];
+    assert!(
+        requests["pool"]
+            .as_object()
+            .unwrap()
+            .values()
+            .all(Value::is_u64),
+        "{health}"
+    );
+    assert!(requests["pool"]["limit"].as_u64().unwrap() >= 1, "{health}");
+    assert!(
+        requests["routes"].as_object().unwrap().len() <= 10,
+        "{health}"
+    );
     assert_eq!(hub.get("/v1/hub/missing", None).0, 404);
 }
 

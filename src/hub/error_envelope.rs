@@ -208,7 +208,11 @@ pub fn diagnostic(envelope: &ErrorEnvelope, detail: &str) {
     } else {
         ""
     };
-    eprintln!("{}{entropy_note}", diagnostic_line(envelope, detail));
+    eprintln!(
+        "{}{}{entropy_note}",
+        diagnostic_line(envelope, detail),
+        super::access_log::error_suffix()
+    );
 }
 
 pub fn log_internal(detail: &impl fmt::Debug) {

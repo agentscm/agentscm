@@ -56,25 +56,33 @@ pub async fn blocking<T: Send + 'static>(
     state: &HubState,
     work: impl FnOnce() -> Result<T> + Send + 'static,
 ) -> Result<T> {
+    let started = std::time::Instant::now();
+    let request = super::access_log::current();
+    fn busy<E>(_: E) -> HubError {
+        super::access_log::count_refused();
+        HubError::Busy
+    }
     let permit = if state.store_wait_timeout.is_zero() {
-        state
-            .permits
-            .clone()
-            .try_acquire_owned()
-            .map_err(|_| HubError::Busy)?
+        state.permits.clone().try_acquire_owned().map_err(busy)?
     } else {
         tokio::time::timeout(
             state.store_wait_timeout,
             state.permits.clone().acquire_owned(),
         )
         .await
-        .map_err(|_| HubError::Busy)?
-        .map_err(|_| HubError::Busy)?
+        .map_err(busy)?
+        .map_err(busy)?
     };
     let store = state.store.clone();
     tokio::task::spawn_blocking(move || {
         let _permit = permit;
+        // Wait covers the permit and the thread hand-off; run covers the closure, which on
+        // PostgreSQL includes waiting for a pooled connection.
+        let (waited, running) = (started.elapsed(), std::time::Instant::now());
         let result = work();
+        if let Some(request) = request {
+            request.add_pool(waited, running.elapsed());
+        }
         // Every Hub path reaches the store through here, so each capacity refusal is recorded
         // once for the operator. The refused write already rolled back.
         if let Err(HubError::WorkCapacity(capacity)) = &result {
@@ -559,6 +567,8 @@ pub(super) fn bearer(parts: &Parts) -> std::result::Result<&str, ApiError> {
 }
 
 async fn health(State(state): State<HubState>) -> Response {
+    // Read before the store call, so a saturated pool still reports.
+    let requests = super::access_log::summary(&state);
     let store = state.store.clone();
     let now = unix_now();
     match blocking(&state, move || {
@@ -578,6 +588,7 @@ async fn health(State(state): State<HubState>) -> Response {
             let mut body = json!({"status": "ok", "storage": state.store.backend(),
                 "coordination": super::session::coordination(),
                 "capacity": capacity,
+                "requests": requests,
                 "version": env!("CARGO_PKG_VERSION"),
                 "commit": (!crate::BUILD_COMMIT.is_empty()).then_some(crate::BUILD_COMMIT)});
             if state.demo {
@@ -587,6 +598,7 @@ async fn health(State(state): State<HubState>) -> Response {
         }
         Err(error) => ApiError::from(error)
             .with_field("status", json!("unavailable"))
+            .with_field("requests", requests)
             .into_response(),
     }
 }

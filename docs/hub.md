@@ -1218,6 +1218,20 @@ events are no longer emitted); their intents write the usual intent events.
 `undeclared`: sessions told once to declare their Work, refused or noted),
 counted by this hub process since it started (p95 over the last 1024 hook
 calls). Session rows untouched for 7 days are pruned.
+It also adds `"requests": {"routes", "pool"}`: `routes` maps the ten slowest route
+templates (by p95 over each route's last 256 requests, long-poll routes left out) to
+`{"p50_ms", "p95_ms", "count"}`, and `pool` is `{"limit", "in_use", "refused_busy"}` for the
+blocking store pool, read before the store ping so a saturated pool still reports.
+
+**Request log.** The Hub prints one `hub access: method=… route=<template> status=… ms=…
+pool_wait_ms=… pool_run_ms=… ref=…` line for every request that fails, times out (`408`), is
+abandoned by the client (`status=aborted`) or takes over a second, and for one in 100 other
+requests; health polls and long-poll routes (notices, permission poll, catchup, inbox) never
+count as slow. `route` is the matched template (`-` when none matched), never the raw path; the
+line holds no query, header or body. `pool_wait_ms` is time spent waiting for a store permit and
+a thread, `pool_run_ms` time inside the store call (on PostgreSQL this includes waiting for a
+pooled connection); the rest of `ms` is handler time. `ref` is the failure's correlation id, so
+it joins the `hub error` line, or `req_<n>` for a success. The thresholds are fixed.
 
 Each overlap notice is also kept in `hub_contested_edits` (outcome `proceeded`; refusal rows,
 with the outcome the Hub later observed, come only from versions before 0.13.0), and each session's hook calls, injected characters and the hook client's own

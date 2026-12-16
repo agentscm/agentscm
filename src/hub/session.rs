@@ -1083,6 +1083,16 @@ pub(super) fn record_hook_ms(ms: u32) {
     times.push_back(ms);
 }
 
+/// The `pct`th percentile of ascending `sorted` (nearest rank); 0 when empty.
+pub(super) fn percentile(sorted: &[u32], pct: usize) -> u32 {
+    sorted
+        .len()
+        .saturating_mul(pct)
+        .div_ceil(100)
+        .checked_sub(1)
+        .map_or(0, |index| sorted[index])
+}
+
 /// Counters of this process since it started, for the health reply.
 pub(super) fn coordination() -> Value {
     let mut times: Vec<u32> = HOOK_MS
@@ -1092,11 +1102,10 @@ pub(super) fn coordination() -> Value {
         .copied()
         .collect();
     times.sort_unstable();
-    let p95 = times.len().saturating_mul(95).div_ceil(100).checked_sub(1);
     let load = |counter: &AtomicU64| counter.load(Ordering::Relaxed);
     json!({"denied": 0, "repeated": 0, "rate_limited": 0, "fail_open": load(&FAIL_OPEN),
         "undeclared": load(&UNDECLARED),
-        "hook_p95_ms": p95.map_or(0, |index| times[index])})
+        "hook_p95_ms": percentile(&times, 95)})
 }
 
 /// Who else is active (live holds in the token's repository, excluding `own_intent`), rendered.
