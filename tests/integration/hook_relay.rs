@@ -4,10 +4,14 @@ use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdout, Command, Stdio};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Receiver};
 use std::time::{Duration, Instant};
 
+use agentscm::backend::LocalBackend;
+use agentscm::hub::session_lifecycle::{EndReason, LifecycleEnd, LifecycleRegister};
+use agentscm::hub::store::{self, ForgeIdentity, Store, mint_agent_token, unix_now};
+use agentscm::hub::{HubState as Hub, router};
 use axum::extract::{ConnectInfo, State};
 use axum::http::{HeaderMap, Uri};
 use axum::{Json, Router, body::Bytes};
@@ -151,6 +155,49 @@ impl Fixture {
             stalled,
             server,
         }
+    }
+
+    /// A real Hub over SQLite: its store, the agent token's id and the router to serve.
+    fn real_hub(&self) -> (Arc<dyn Store>, String, Router) {
+        let database = self.temp.path().join("hub.sqlite");
+        let store = store::open(&format!("sqlite://{}", database.display())).unwrap();
+        let identity = ForgeIdentity {
+            provider: "github".into(),
+            host: "github.com".into(),
+            user_id: 1,
+        };
+        let user = store.upsert_user(&identity, "synthetic-user").unwrap();
+        let (token, secret) =
+            mint_agent_token(&*store, &user.id, "synthetic-agent", "acme/widgets", 3600).unwrap();
+        private_file(&self.token, secret.expose().as_bytes());
+        let objects = LocalBackend::open(self.temp.path().join("objects")).unwrap();
+        let app = router(Hub::new(store.clone(), Arc::new(objects)));
+        (store, token, app)
+    }
+
+    /// Replaces the synthetic Hub with `app` and points the connection at it.
+    async fn serve(&mut self, app: Router) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        self.hub = format!("http://{}", listener.local_addr().unwrap());
+        self.server.abort();
+        self.server = tokio::spawn(async move {
+            axum::serve(
+                listener,
+                app.into_make_service_with_connect_info::<SocketAddr>(),
+            )
+            .await
+            .unwrap();
+        });
+        private_file(
+            &self.config.join("agentscm/connections.json"),
+            &serde_json::to_vec(&json!({
+                "version":1, "connections":[{
+                    "root":self.root, "origin_host":"github.com", "hub":self.hub,
+                    "repo":"acme/widgets", "token_file":self.token
+                }]
+            }))
+            .unwrap(),
+        );
     }
 
     fn command(&self, binary: &Path) -> Command {
@@ -474,29 +521,11 @@ async fn accepted_then_dead_is_not_resent_and_wedged_calls_keep_the_hook_deadlin
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_real_hub_registers_and_ends_a_session_over_the_relay_pool() {
-    use agentscm::backend::LocalBackend;
-    use agentscm::hub::store::{self, ForgeIdentity, mint_agent_token};
-    use agentscm::hub::{HubState, router};
-
     let mut fixture = Fixture::new().await;
-    let store = store::open(&format!(
-        "sqlite://{}",
-        fixture.temp.path().join("hub.sqlite").display()
-    ))
-    .unwrap();
-    let identity = ForgeIdentity {
-        provider: "github".into(),
-        host: "github.com".into(),
-        user_id: 1,
-    };
-    let user = store.upsert_user(&identity, "synthetic-user").unwrap();
-    let (_, secret) =
-        mint_agent_token(&*store, &user.id, "synthetic-agent", "acme/widgets", 3600).unwrap();
-    private_file(&fixture.token, secret.expose().as_bytes());
-    let objects = LocalBackend::open(fixture.temp.path().join("objects")).unwrap();
+    let (_, _, app) = fixture.real_hub();
     let (send, seen) = mpsc::channel();
     fixture.seen = seen;
-    let app = router(HubState::new(store, Arc::new(objects))).layer(axum::middleware::from_fn(
+    let app = app.layer(axum::middleware::from_fn(
         move |request: axum::extract::Request, next: axum::middleware::Next| {
             let _ = send.send(Seen {
                 peer: request
@@ -511,27 +540,7 @@ async fn a_real_hub_registers_and_ends_a_session_over_the_relay_pool() {
             async move { next.run(request).await }
         },
     ));
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    fixture.hub = format!("http://{}", listener.local_addr().unwrap());
-    fixture.server.abort();
-    fixture.server = tokio::spawn(async move {
-        axum::serve(
-            listener,
-            app.into_make_service_with_connect_info::<SocketAddr>(),
-        )
-        .await
-        .unwrap();
-    });
-    private_file(
-        &fixture.config.join("agentscm/connections.json"),
-        &serde_json::to_vec(&json!({
-            "version":1, "connections":[{
-                "root":fixture.root, "origin_host":"github.com", "hub":fixture.hub,
-                "repo":"acme/widgets", "token_file":fixture.token
-            }]
-        }))
-        .unwrap(),
-    );
+    fixture.serve(app).await;
     let _host = fixture.host();
     let mcp = fixture.received().peer;
     // Sends one hook and returns the connection its Hub request came on. Capture also asks,
@@ -614,6 +623,104 @@ async fn a_real_hub_registers_and_ends_a_session_over_the_relay_pool() {
         peer, owner,
         "SessionEnd must reuse the relay's pooled connection"
     );
+}
+
+/// The Hub records an incarnation the client never hears of, as when a registration reply is
+/// lost, so the client's saved incarnation is stale.
+fn unseen_incarnation(store: &dyn Store, token: &str, key: &str) -> String {
+    let now = unix_now();
+    let current = store.lifecycle_get(token, "synthetic-session", now);
+    let request = LifecycleRegister {
+        session: "synthetic-session".into(),
+        start_nonce: key.into(),
+        operation_id: key.into(),
+        observed_at: now,
+        expected_incarnation: current.unwrap().map(|view| view.incarnation),
+        qualified: false,
+    };
+    let view = store.lifecycle_register(token, &request, now).unwrap();
+    view.incarnation
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_resumed_session_with_a_stale_incarnation_gets_its_work_back() {
+    let mut fixture = Fixture::new().await;
+    let (store, token, app) = fixture.real_hub();
+    // While `racing`, the Hub moves on after every state read, so the retry is refused too.
+    let racing = Arc::new(AtomicBool::new(false));
+    let registrations = Arc::new(AtomicUsize::new(0));
+    let layer = axum::middleware::from_fn({
+        let (store, token) = (store.clone(), token.clone());
+        let (racing, registrations) = (racing.clone(), registrations.clone());
+        move |request: axum::extract::Request, next: axum::middleware::Next| {
+            let (store, token) = (store.clone(), token.clone());
+            let path = request.uri().path().to_owned();
+            if path == "/v1/hub/cooperation/register" {
+                registrations.fetch_add(1, Ordering::SeqCst);
+            }
+            let race = racing.load(Ordering::SeqCst) && path == "/v1/hub/cooperation/state";
+            async move {
+                let response = next.run(request).await;
+                if race {
+                    unseen_incarnation(&*store, &token, "raced");
+                }
+                response
+            }
+        }
+    });
+    fixture.serve(app.layer(layer)).await;
+
+    let hook = |event| fixture.hook(event, true, |_| {}).child.wait_with_output();
+    let start = |arguments: &Value| {
+        let mut host = fixture.host();
+        let call = json!({"jsonrpc":"2.0", "id":2, "method":"tools/call",
+            "params":{"name":"agentscm_start", "arguments":arguments}});
+        writeln!(host.child.stdin.as_mut().unwrap(), "{call}").unwrap();
+        let mut reply = String::new();
+        host.output.read_line(&mut reply).unwrap();
+        host.stop();
+        serde_json::from_str::<Value>(&reply).unwrap()["result"].take()
+    };
+
+    assert!(hook("SessionStart").unwrap().status.success());
+    let mut arguments = json!({"task":"tune parser", "session":"synthetic-session",
+        "branch":"fix/parser", "paths":["src/parser.rs"]});
+    let started = start(&arguments);
+    let claimed = &started["structuredContent"]["claim_acquired"];
+    assert_eq!(*claimed, true, "{started}");
+    arguments["work_id"] = started["structuredContent"]["work"]["item"]["id"].clone();
+
+    assert!(hook("SessionEnd").unwrap().status.success());
+    let end = LifecycleEnd {
+        session: "synthetic-session".into(),
+        incarnation: unseen_incarnation(&*store, &token, "lost-reply"),
+        operation_id: "lost-end".into(),
+        observed_at: unix_now(),
+        reason: EndReason::ExplicitEnd,
+        work: store
+            .lifecycle_fences(&token, "synthetic-session", unix_now())
+            .unwrap(),
+    };
+    store.lifecycle_end(&token, &end, unix_now()).unwrap();
+
+    assert!(hook("SessionStart").unwrap().status.success());
+    let resumed = start(&arguments);
+    let claimed = &resumed["structuredContent"]["claim_acquired"];
+    assert_eq!(*claimed, true, "{resumed}");
+
+    // Stale again, and the Hub keeps moving: one retry, then the client gives up.
+    unseen_incarnation(&*store, &token, "stale-again");
+    let refused = start(&arguments);
+    assert_eq!(refused["isError"], true, "{refused}");
+    let code = &refused["structuredContent"]["error"]["code"];
+    assert_eq!(*code, "invalid_session", "{refused}");
+    let text = refused["content"][0]["text"].as_str().unwrap();
+    assert!(text.contains("agentscm_start"), "{refused}");
+
+    racing.store(true, Ordering::SeqCst);
+    registrations.store(0, Ordering::SeqCst);
+    assert!(hook("SessionStart").unwrap().status.success());
+    assert_eq!(registrations.load(Ordering::SeqCst), 2);
 }
 
 /// What an update does: point `~/.agentscm/bin/agentscm` at another version (a symlink on Unix,

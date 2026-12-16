@@ -321,9 +321,15 @@ fn apply_reply(
         return Ok(Report::Pending);
     }
     if status != 200 {
+        // The Hub's HTTP body names the code in `error`; only registration reads that so far.
         let code = reply["code"]
             .as_str()
-            .or_else(|| reply["error"]["code"].as_str());
+            .or_else(|| reply["error"]["code"].as_str())
+            .or_else(|| {
+                reply["error"]
+                    .as_str()
+                    .filter(|_| kind == Kind::Registration)
+            });
         return Ok(
             if code == Some("invalid_or_changed") && kind == Kind::TerminalEnd {
                 Report::RefusedEnd
@@ -496,50 +502,80 @@ pub(crate) async fn prepare(
         return Ok(());
     }
     if fresh_start && context.incarnation.is_none() {
-        let (status, state) = request(
-            connection,
-            "/v1/hub/cooperation/state",
-            Some(&json!({"session":session})),
-        )
-        .await?;
-        response_state(&mut context, status, &state, unix_now());
-        if status == 200 {
-            context.incarnation = state["lifecycle"]["incarnation"]
-                .as_str()
-                .map(str::to_owned);
-        }
-        client_session::save_context(&config, &context)?;
-        if status != 200 {
-            return Err(invalid());
-        }
+        context.incarnation = current_incarnation(connection, &config, &mut context).await?;
     }
     if fresh_start || !context.registered || context.incarnation.is_none() || newly_qualified {
-        let request = LifecycleRegister {
-            session: session.into(),
-            start_nonce: context.start_nonce.clone(),
-            operation_id: format!("{}-{}", context.start_nonce, context.host.is_some()),
-            observed_at: context.observed_at,
-            expected_incarnation: context.incarnation.clone(),
-            qualified: context.host.is_some(),
-        };
-        let record = operation(
-            &config,
-            Record {
-                id: request.operation_id.clone(),
-                kind: Kind::Registration,
-                phase: Phase::Prepared,
-                payload: payload(
-                    &context,
-                    "/v1/hub/cooperation/register",
-                    serde_json::to_value(request)?,
-                ),
-            },
-        )?;
-        let result = report(connection, &mut context, &record).await;
-        client_session::save_context(&config, &context)?;
+        let operation_id = format!("{}-{}", context.start_nonce, context.host.is_some());
+        let (record, result) =
+            register(connection, &config, &mut context, operation_id.clone()).await?;
+        // A lost reply can leave the saved incarnation behind the Hub's: adopt the Hub's, once.
+        if fresh_start && matches!(result, Ok(Report::Stalled("changed"))) {
+            let current = current_incarnation(connection, &config, &mut context).await?;
+            if current != context.incarnation {
+                client_journal::remove_if(&config, &record)?;
+                context.incarnation = current;
+                let retry = format!("{operation_id}-current");
+                let (record, result) = register(connection, &config, &mut context, retry).await?;
+                return settle(&config, &record, result?);
+            }
+        }
         settle(&config, &record, result?)?;
     }
     Ok(())
+}
+
+/// The Hub's latest incarnation for this session, if it has one.
+async fn current_incarnation(
+    connection: &Connection,
+    config: &Path,
+    context: &mut SessionContext,
+) -> Result<Option<String>> {
+    let (status, state) = request(
+        connection,
+        "/v1/hub/cooperation/state",
+        Some(&json!({"session":context.session})),
+    )
+    .await?;
+    response_state(context, status, &state, unix_now());
+    client_session::save_context(config, context)?;
+    if status != 200 {
+        return Err(invalid());
+    }
+    Ok(state["lifecycle"]["incarnation"]
+        .as_str()
+        .map(str::to_owned))
+}
+
+async fn register(
+    connection: &Connection,
+    config: &Path,
+    context: &mut SessionContext,
+    operation_id: String,
+) -> Result<(Record, Result<Report>)> {
+    let request = LifecycleRegister {
+        session: context.session.clone(),
+        start_nonce: context.start_nonce.clone(),
+        operation_id,
+        observed_at: context.observed_at,
+        expected_incarnation: context.incarnation.clone(),
+        qualified: context.host.is_some(),
+    };
+    let record = operation(
+        config,
+        Record {
+            id: request.operation_id.clone(),
+            kind: Kind::Registration,
+            phase: Phase::Prepared,
+            payload: payload(
+                context,
+                "/v1/hub/cooperation/register",
+                serde_json::to_value(request)?,
+            ),
+        },
+    )?;
+    let result = report(connection, context, &record).await;
+    client_session::save_context(config, context)?;
+    Ok((record, result))
 }
 
 fn observe_exit(context: &mut SessionContext, at: i64) -> bool {

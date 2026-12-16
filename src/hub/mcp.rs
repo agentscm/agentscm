@@ -3087,7 +3087,11 @@ async fn call_inner(
             })
             .await
             {
-                return Ok(work_failure(&error));
+                return Ok(if name == "agentscm_start" {
+                    start_failure(&error)
+                } else {
+                    work_failure(&error)
+                });
             }
         }
     }
@@ -4158,7 +4162,7 @@ async fn call_inner(
             Ok(value) => value,
             Err(mut error) => {
                 error.show(Viewer(&principal.owner.id));
-                work_failure(&error)
+                start_failure(&error)
             }
         };
         if let (Some(note), Some(content)) = (unlinked, reply["content"].as_array_mut()) {
@@ -5081,6 +5085,20 @@ fn change_record_result(response: ChangeRecordResponseV1) -> Value {
         "structuredContent": value,
         "isError": false
     })
+}
+
+/// A start refused by the session lifecycle fence is named as a refused transition names it.
+fn start_failure(error: &HubError) -> Value {
+    if !super::session_lifecycle::is_changed(error) {
+        return work_failure(error);
+    }
+    let mut envelope = error_envelope::from_hub_error(error);
+    envelope.message = format!("invalid_session: {}", envelope.message);
+    let mut value = envelope.mcp();
+    for field in ["kind", "code"] {
+        value["structuredContent"]["error"][field] = json!("invalid_session");
+    }
+    value
 }
 
 fn work_failure(error: &HubError) -> Value {
@@ -6231,6 +6249,7 @@ async fn start(
                 preflight.operational = operational(&preflight.scope_overlaps);
             }
             work.holder_intents = Some(super::work_intent::for_start(&*store, &token, &work, now));
+            let differs = metadata_differences(&start, &work);
             // Unfinished Work that holds no reservation (released) is not claimed by a start
             // that merely names it again as its lead; resuming needs a takeover.
             // A failed read is `None`: the claim may still be held, so it is not reported as not taken.
@@ -6282,14 +6301,16 @@ async fn start(
                 }
                 None => BTreeMap::new(),
             };
-            (work, unreserved, lead_live, overlap_unread)
+            (work, unreserved, lead_live, overlap_unread, differs)
         })
-        .map(|(work, unreserved, lead_live, unread)| {
-            (work, unreserved, lead_live, unread, resolved, paths)
+        .map(|(work, unreserved, lead_live, unread, differs)| {
+            (
+                work, unreserved, lead_live, unread, differs, resolved, paths,
+            )
         })
     })
     .await?;
-    let (mut work, unreserved, lead_live, overlap_unread, resolved, paths) = work;
+    let (mut work, unreserved, lead_live, overlap_unread, differs, resolved, paths) = work;
     let landing = overlap_order(state, principal, &work.item, &work.overlaps).await;
     work.context = Some(context);
     // The reply's text reads ids and counts only, so it can be built from the redacted copy.
@@ -6365,6 +6386,7 @@ async fn start(
                     .collect::<Vec<_>>()
             })
             .unwrap_or_default();
+        let refused = (!differs.is_empty()).then(|| work.item.clone());
         let mut result = start_result(
             parts.join("\n"),
             briefing,
@@ -6374,6 +6396,9 @@ async fn start(
             &lead_live,
             detail,
         );
+        if let Some(item) = refused {
+            attach_differences(&mut result, &item, &differs);
+        }
         if let Some(request) = request {
             attach_coordination_steps(
                 &mut result,
@@ -6874,18 +6899,32 @@ fn start_result(
     if work.item.scope.is_empty() {
         text.push_str("\nScope is undeclared and coverage is unknown. Have the lead checkpoint the intended scope before editing.");
     }
+    // Many hosts show the model only this text, so a refusal says why and what to do here.
+    let outcome = if claim_blocked {
+        let why = match &work.conflict {
+            Some(conflict) => format!(
+                "{}, current_generation {}",
+                json!(conflict.kind).as_str().unwrap_or_default(),
+                conflict.current_generation
+            ),
+            None if work.coordination_request.is_some() => "coordination request queued".into(),
+            None if unreserved => "this Work holds no reservation".into(),
+            None => format!(
+                "this Work is {}",
+                json!(work.item.state).as_str().unwrap_or_default()
+            ),
+        };
+        let next = alternatives.first().copied().unwrap_or_default();
+        format!(" was not acquired: {why}. {next}")
+    } else if work.created {
+        " was created and claimed before coordinated paths were announced.".into()
+    } else {
+        " was reused or joined before coordinated paths were announced.".into()
+    };
     text.push('\n');
     text.push_str(&format!(
-        "AgentSCM durable work {} at generation {}{}.",
-        work.item.id,
-        work.item.generation,
-        if claim_blocked {
-            " was not acquired; inspect coordination and bounded alternatives in structuredContent"
-        } else if work.created {
-            " was created and claimed before coordinated paths were announced"
-        } else {
-            " was reused or joined before coordinated paths were announced"
-        }
+        "AgentSCM durable work {} at generation {}{outcome}",
+        work.item.id, work.item.generation
     ));
     if !claim_blocked && !work_ready {
         text.push_str("\nThe claim succeeded, but source readiness remains unknown or requires review. Inspect work.preflight and the exact source before editing; a successful claim does not establish source freshness.");
@@ -6905,6 +6944,55 @@ fn start_result(
         "structuredContent": structured,
         "isError": claim_blocked
     })
+}
+
+/// The fields a `metadata_changed` refusal turned on, compared as the Stores compare them. Kept
+/// here because `WorkStartConflict` cannot grow: older strict clients decode it.
+fn metadata_differences(start: &WorkStart, work: &WorkStartResult) -> Vec<&'static str> {
+    if !work
+        .conflict
+        .as_ref()
+        .is_some_and(|conflict| conflict.kind == WorkConflictKind::MetadataChanged)
+    {
+        return Vec::new();
+    }
+    let item = &work.item;
+    let scope = super::work::normalized_scope(&start.scope);
+    [
+        ("task", item.title != start.title),
+        ("scope", scope.is_ok_and(|scope| item.scope != scope)),
+        ("branch", item.branch != start.branch),
+        ("worktree", item.worktree != start.worktree),
+        ("next_action", item.next_action != start.next_action),
+        ("depends_on", item.depends_on != start.depends_on),
+        ("related_work", item.related_work != start.related_work),
+    ]
+    .into_iter()
+    .filter_map(|(name, differs)| differs.then_some(name))
+    .collect()
+}
+
+fn attach_differences(result: &mut Value, item: &WorkItem, differs: &[&str]) {
+    let mut text = format!(
+        "This start differs from the Work in: {} (`paths` is its scope, `task` its title; an omitted field differs from a recorded one).",
+        differs.join(", ")
+    );
+    if differs.contains(&"scope") {
+        text.push_str(&format!(
+            " A start does not change `scope`. Call agentscm_work_checkpoint with work_id {}, session {}, generation {}, expected_updated_seq {}, a new operation_id, kind \"progress\", a summary, and `scope` set to the full new list.",
+            item.id, item.lead_session, item.generation, item.updated_seq
+        ));
+    }
+    // Hosts such as Claude Code show the model only `structuredContent`.
+    if differs.contains(&"scope")
+        && let Some(alternatives) = result["structuredContent"]["alternatives"].as_array_mut()
+    {
+        alternatives.push(json!(text));
+    }
+    if let Some(content) = result["content"].as_array_mut() {
+        content.push(json!({"type": "text", "text": text}));
+    }
+    result["structuredContent"]["work"]["conflict"]["differs"] = json!(differs);
 }
 
 /// Decision-time advice only. Calls still pass ordinary admission; no reply grants authority.

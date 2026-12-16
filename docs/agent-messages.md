@@ -38,7 +38,7 @@ Refresh never renews session activity, offers a notice, acknowledges a cursor, o
 
 ## Transport evidence and retry
 
-Protocol-1 cooperation is negotiated against the current Hub. Native session/incarnation metadata comes from the local hook/MCP transport, outside model-supplied tool arguments. An existing MCP process pins its initial association and cannot adopt a newer incarnation when the same native session id resumes. Legacy or ambiguous clients remain unqualified for process-exit observation.
+Protocol-1 cooperation is negotiated against the current Hub. Native session/incarnation metadata comes from the local hook/MCP transport, outside model-supplied tool arguments. An existing MCP process pins its initial association and cannot adopt a newer incarnation when the same native session id resumes. A `SessionStart` whose registration is refused because the saved incarnation is stale reads the Hub's current one and registers once more. Legacy or ambiguous clients remain unqualified for process-exit observation.
 
 A permitted managed credential renewal keeps ordinary MCP calls working with the new credential.
 The existing process then permanently omits native incarnation headers for that route; it cannot

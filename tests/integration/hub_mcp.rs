@@ -4328,6 +4328,140 @@ async fn contribution_receipt_links_handoff_source_revision_and_observed_pickup(
     );
 }
 
+// Many hosts show the model only the text, so each refusal has to say why there.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_refused_start_says_why_in_its_text() {
+    let hub = Hub::start().await;
+    let alice = hub.secret(1, "alice-agent");
+    let bob = hub.secret(2, "bob-agent");
+    let original = json!({"task": "tune parser", "session": "alice", "request_key": "parser",
+        "branch": "fix/parser", "paths": ["src/parser.rs"]});
+    let started = hub
+        .tool_result(&alice, "agentscm_start", original.clone())
+        .await;
+    assert_eq!(started["isError"], false, "{started}");
+    let item = started["structuredContent"]["work"]["item"].clone();
+    let work_id = item["id"].as_str().unwrap().to_owned();
+    let generation = item["generation"].as_i64().unwrap();
+    let refused = async |secret: &str, arguments: Value, kind: &str| {
+        let result = hub.tool_result(secret, "agentscm_start", arguments).await;
+        assert_eq!(result["isError"], true, "{result}");
+        let conflict = &result["structuredContent"]["work"]["conflict"];
+        assert_eq!(conflict["kind"], kind, "{result}");
+        let text = start_text(&result);
+        let why = format!(
+            "was not acquired: {kind}, current_generation {}. {}",
+            conflict["current_generation"],
+            result["structuredContent"]["alternatives"][0]
+                .as_str()
+                .unwrap()
+        );
+        assert!(text.contains(&why), "{text}");
+        result
+    };
+
+    let join = |generation: Option<i64>| {
+        let mut arguments = json!({"task": "tune parser", "session": "bob", "work_id": work_id});
+        if let Some(generation) = generation {
+            arguments["takeover_generation"] = json!(generation);
+        }
+        arguments
+    };
+    refused(&bob, join(None), "claim_held").await;
+    refused(&bob, join(Some(generation + 1)), "generation_changed").await;
+    // The same session asking for another goal without naming Work.
+    refused(
+        &alice,
+        json!({"task": "another goal", "session": "alice", "paths": ["src/other.rs"]}),
+        "session_goal_changed",
+    )
+    .await;
+
+    let mut wider = original.clone();
+    wider["branch"] = json!("fix/elsewhere");
+    wider["paths"] = json!(["src/parser.rs", "src/lexer.rs"]);
+    for detail in ["compact", "full"] {
+        wider["detail"] = json!(detail);
+        let result = refused(&alice, wider.clone(), "metadata_changed").await;
+        assert_eq!(
+            result["structuredContent"]["work"]["conflict"]["differs"],
+            json!(["scope", "branch"]),
+            "{result}"
+        );
+        assert!(start_text(&result).contains("scope, branch"), "{result}");
+        assert!(
+            start_text(&result).contains("agentscm_work_checkpoint"),
+            "{result}"
+        );
+    }
+
+    // The checkpoint the refusal describes widens the scope, and the wider start then succeeds.
+    let item = hub
+        .tool_result(&alice, "agentscm_start", original.clone())
+        .await["structuredContent"]["work"]["item"]
+        .clone();
+    let widened = hub
+        .tool_result(
+            &alice,
+            "agentscm_work_checkpoint",
+            json!({"work_id": work_id, "operation_id": "widen-1", "session": "alice",
+                "generation": item["generation"], "expected_updated_seq": item["updated_seq"],
+                "kind": "progress", "summary": "lexer too", "scope": wider["paths"]}),
+        )
+        .await;
+    assert_eq!(widened["isError"], false, "{widened}");
+    wider["branch"] = original["branch"].clone();
+    let resumed = hub.tool_result(&alice, "agentscm_start", wider).await;
+    assert_eq!(resumed["isError"], false, "{resumed}");
+
+    let db = rusqlite::Connection::open(hub._dir.path().join("hub.sqlite")).unwrap();
+    db.execute(
+        "UPDATE hub_work_items SET snapshot = json_set(snapshot, '$.last_checkin_at', ?1) WHERE id = ?2",
+        rusqlite::params![unix_now() - 3600, work_id],
+    )
+    .unwrap();
+    db.execute(
+        "UPDATE hub_sessions SET updated_at = ?1",
+        [unix_now() - 3600],
+    )
+    .unwrap();
+    refused(&bob, join(None), "stale_takeover_required").await;
+}
+
+// Shares its error code with the stale session refusal, which is renamed `invalid_session`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_start_from_the_wrong_checkout_is_not_called_an_invalid_session() {
+    let hub = Hub::start().await;
+    let alice = hub.secret(1, "alice-agent");
+    let mut arguments = json!({"task": "tune parser", "session": "alice", "paths": ["src/a.rs"]});
+    let body = json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call",
+        "params": {"name": "agentscm_start", "arguments": arguments}});
+    let bound = hub
+        .client
+        .post(format!("{}/mcp", hub.base))
+        .bearer_auth(&alice)
+        .header("content-type", "application/json")
+        .header(
+            "x-agentscm-checkout-id",
+            format!("checkout_{}", "a".repeat(64)),
+        )
+        .body(body.to_string())
+        .send()
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    let bound: Value = serde_json::from_str(&bound).unwrap();
+    arguments["work_id"] = bound["result"]["structuredContent"]["work"]["item"]["id"].clone();
+
+    let refused = hub.tool_result(&alice, "agentscm_start", arguments).await;
+    assert_eq!(refused["isError"], true, "{refused}");
+    let code = &refused["structuredContent"]["error"]["code"];
+    assert_eq!(*code, "invalid_or_changed", "{refused}");
+    assert!(start_text(&refused).contains("Git checkout"), "{refused}");
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_same_lead_start_on_released_work_is_not_ready_for_work() {
     use agentscm::hub::catchup::{
@@ -4455,6 +4589,8 @@ async fn a_same_lead_start_on_released_work_is_not_ready_for_work() {
     let step = content["alternatives"][0].as_str().unwrap();
     assert!(step.contains("If it is your owner's Work"), "{step}");
     assert!(step.contains("otherwise ask its owner"), "{step}");
+    let why = format!("was not acquired: this Work holds no reservation. {step}");
+    assert!(start_text(&again).contains(&why), "{again}");
 }
 
 #[tokio::test]

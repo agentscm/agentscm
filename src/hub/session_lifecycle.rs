@@ -1,7 +1,7 @@
 //! Native transport incarnation fences. A receipt never grants Work or process authority.
 use serde::{Deserialize, Serialize};
 
-use super::{HubError, Result};
+use super::{HubError, Result, error_envelope::ErrorCode};
 
 /// Maximum unfinished led Work captured by one atomic terminal operation.
 pub const MAX_LIFECYCLE_WORK: usize = 100;
@@ -80,10 +80,15 @@ pub struct LifecycleEndResult {
     pub paused_work: Vec<String>,
 }
 
+const CHANGED: &str = "session incarnation is invalid or changed; call agentscm_start with your session (and work_id if you lead Work), and if that is refused too, start a new turn so SessionStart registers the session again";
+
 pub(super) fn changed() -> HubError {
-    HubError::invalid_or_changed(
-        "session incarnation is invalid or changed; start_session to recover".into(),
-    )
+    HubError::invalid_or_changed(CHANGED.into())
+}
+
+/// Only the lifecycle fence: other refusals share its code.
+pub(super) fn is_changed(error: &HubError) -> bool {
+    matches!(error, HubError::Rejected(r) if r.code() == ErrorCode::InvalidOrChanged && r.message() == CHANGED)
 }
 
 pub(super) fn encode(value: &impl Serialize) -> Result<String> {
