@@ -15,16 +15,21 @@
     "commands": [
       {"command": "agentscm.connect", "title": "AgentSCM: Connect Workspace"},
       {"command": "agentscm.signIn", "title": "AgentSCM: Sign In to Hub"},
-      {"command": "agentscm.showStatus", "title": "AgentSCM: Show Connection Status"}
+      {"command": "agentscm.showStatus", "title": "AgentSCM: Show Connection Status"},
+      {"command": "agentscm.setupHostMcp", "title": "AgentSCM: Configure Host MCP"}
     ],
     "configuration": {
       "title": "AgentSCM",
       "properties": {
         "agentscm.hubUrl": {"type": "string", "default": "", "scope": "machine", "description": "Default AgentSCM Hub URL (for example https://hub.example.com)."},
         "agentscm.binaryPath": {"type": "string", "default": "", "scope": "machine", "description": "Optional path to the agentscm CLI binary."},
-        "agentscm.autoBootstrap": {"type": "boolean", "default": true, "scope": "machine", "description": "Automatically download the verified agentscm release binary when missing locally."}
+        "agentscm.autoBootstrap": {"type": "boolean", "default": true, "scope": "machine", "description": "Automatically download the verified agentscm release binary when missing locally."},
+        "agentscm.mcp.forceProvider": {"type": "boolean", "default": false, "scope": "machine", "description": "Register the VS Code MCP provider even when ~/.copilot/mcp-config.json already configures agentscm."}
       }
-    }
+    },
+    "mcpServerDefinitionProviders": [
+      {"id": "agentscm.mcp", "label": "AgentSCM"}
+    ]
   },
   "scripts": {
     "compile": "tsc -p .",
