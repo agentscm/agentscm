@@ -816,13 +816,25 @@ pub struct HistoryRequest {
     pub base: Option<String>,
     /// Read the commits that reached the base in this many days, by committer date.
     pub days: u32,
+    /// Also repeat the period's merges with `merge-tree` and add `estimate`.
+    pub estimate: bool,
 }
 
-/// One non-merge commit of `git log -z --name-only --format=%x00%aE%x00%at`: an empty field
-/// starts a commit, then come its author email and author date, then its paths.
+/// Merges repeated with `merge-tree` per `--estimate` run, newest first, so a busy repository
+/// stays quick.
+pub const MAX_REPLAYS: usize = 200;
+/// An author landing more than this many commits a month is counted as automation or agent
+/// throughput: its conflicts are counted but given no person-time.
+pub const HIGH_VOLUME_PER_MONTH: usize = 50;
+
+/// One non-merge commit of `git log -z --name-only --format=%x00%aE%x00%aN%x00%at%x00%s`: an
+/// empty field starts a commit, then come its author email, name, date and subject, then its
+/// paths.
 struct Landed {
     author: String,
+    name: String,
     at: i64,
+    subject: String,
     paths: Vec<String>,
 }
 
@@ -832,15 +844,22 @@ fn parse_history(log: &[u8]) -> Result<Vec<Landed>> {
     while let Some(field) = fields.next() {
         if field.is_empty() {
             // The output ends with one empty field after the last path.
-            let (Some(author), Some(at)) = (fields.next(), fields.next()) else {
-                break;
+            let Some(author) = fields.next() else { break };
+            let (Some(name), Some(at), Some(subject)) =
+                (fields.next(), fields.next(), fields.next())
+            else {
+                return Err(Error::Invalid(
+                    "git log printed a short commit record".into(),
+                ));
             };
             let at = lossy(at)
                 .parse()
                 .map_err(|_| Error::Invalid("git log printed a commit without a date".into()))?;
             commits.push(Landed {
                 author: lossy(author).to_lowercase(),
+                name: lossy(name).to_lowercase(),
                 at,
+                subject: lossy(subject),
                 paths: Vec::new(),
             });
         } else if let Some(commit) = commits.last_mut() {
@@ -860,11 +879,132 @@ fn parse_history(log: &[u8]) -> Result<Vec<Landed>> {
     Ok(commits)
 }
 
+/// A bot or automation account: `[bot]`, or a name or email that ends
+/// in `-bot` or `_bot`. Both arrive lowercased.
+fn is_bot(name: &str, email: &str) -> bool {
+    let local = email.split('@').next().unwrap_or(email);
+    [name, local]
+        .iter()
+        .any(|s| s.contains("[bot]") || s.ends_with("-bot") || s.ends_with("_bot"))
+}
+
+/// Lockfiles and changelogs: nearly every change touches them and
+/// nobody untangles them by hand.
+fn is_noise_path(path: &str) -> bool {
+    let file = path.rsplit('/').next().unwrap_or(path);
+    matches!(
+        file,
+        "Cargo.lock" | "package-lock.json" | "pnpm-lock.yaml" | "yarn.lock"
+    ) || file.to_ascii_uppercase().starts_with("CHANGELOG")
+}
+
+/// Who stands behind one side of a merge's conflict: the authors, other than bots, of that
+/// side's commits to the conflicted files.
+fn side_authors(git: &Git, range: &str, files: &[String]) -> Result<BTreeSet<String>> {
+    let mut args = vec![
+        "log",
+        "-z",
+        "--no-merges",
+        "--format=%aE%x00%aN",
+        "--end-of-options",
+        range,
+        "--",
+    ];
+    args.extend(files.iter().map(String::as_str));
+    let out = git.run(&args, None, OUTPUT)?;
+    let fields: Vec<String> = nul_fields(&out).map(|f| f.trim().to_lowercase()).collect();
+    Ok(fields
+        .chunks(2)
+        .filter(|f| f.len() == 2 && !is_bot(&f[1], &f[0]))
+        .map(|f| f[0].clone())
+        .collect())
+}
+
+/// Repeats the newest merges (at most `MAX_REPLAYS`) that reached the base in the period with
+/// `git merge-tree` on their two parents: the merge someone really made. A merge that conflicted
+/// in anything but lockfiles and changelogs is one untangling, between different authors when the
+/// two sides' commits to the conflicted files have different authors.
+fn merges(git: &Git, since: &str, base: &str, high_volume: &BTreeSet<&str>) -> Result<Tally> {
+    let out = git.run(
+        &[
+            "log",
+            "--merges",
+            "--format=%P",
+            since,
+            "--end-of-options",
+            base,
+        ],
+        None,
+        OUTPUT,
+    )?;
+    let parents: Vec<Vec<String>> = lossy(&out)
+        .lines()
+        .map(|line| line.split_whitespace().map(str::to_owned).collect())
+        .collect();
+    let mut t = Tally {
+        merges: parents.len(),
+        ..Tally::default()
+    };
+    for p in parents.iter().take(MAX_REPLAYS) {
+        let [ours, theirs] = p.as_slice() else {
+            t.unknown += 1;
+            continue;
+        };
+        let args = [
+            "merge-tree",
+            "--write-tree",
+            "--name-only",
+            "-z",
+            "--no-messages",
+            "--end-of-options",
+            ours.as_str(),
+            theirs.as_str(),
+        ];
+        let files: Vec<String> = match git.run_code(&args, None, OUTPUT, true) {
+            Ok((0, _)) => Vec::new(),
+            Ok((1, out)) => nul_fields(&out)
+                .skip(1)
+                .filter(|path| !is_noise_path(path))
+                .collect(),
+            _ => {
+                t.unknown += 1;
+                continue;
+            }
+        };
+        if files.is_empty() {
+            t.clean += 1;
+            continue;
+        }
+        let sides = side_authors(git, &format!("{theirs}..{ours}"), &files)
+            .and_then(|a| side_authors(git, &format!("{ours}..{theirs}"), &files).map(|b| (a, b)));
+        // A lookup that fails (too much output, say) leaves this merge unchecked, not the run.
+        let Ok((mut authors, theirs_side)) = sides else {
+            t.unknown += 1;
+            continue;
+        };
+        // Different people only when no author is on both sides: someone who also touched a
+        // conflicted file elsewhere must not turn one author's own conflict into a priced one.
+        let different = authors.is_disjoint(&theirs_side);
+        let automated = authors.is_empty() || theirs_side.is_empty();
+        authors.extend(theirs_side);
+        // A side with no person found (bots only, or a file renamed there) is not the same author.
+        if !different && !automated {
+            t.same_author += 1;
+        } else if automated || authors.iter().any(|a| high_volume.contains(a.as_str())) {
+            t.high_volume += 1;
+        } else {
+            t.conflicts += 1;
+        }
+    }
+    Ok(t)
+}
+
 /// Counts past overlaps from this repository's own history, by top directory: a change to a file
 /// that a different author also changed within `HISTORY_WINDOW_HOURS` before it. Reads non-merge
-/// commits reachable from the base and committed in the period; runs only `git log` and
-/// `rev-parse`, so it needs no network and no Hub and writes nothing. The count is a lower bound
-/// (see the report's `notes`).
+/// commits reachable from the base and committed in the period, leaving out bot accounts,
+/// lockfiles and changelogs. Runs only `git log` and `rev-parse`, so it needs no network and no
+/// Hub and writes nothing; with `estimate` it also runs `merge-tree`, which adds unreferenced
+/// objects. The count is a lower bound (see the report's `notes`).
 pub fn history(request: &HistoryRequest) -> Result<Value> {
     let git = Git {
         exe: &request.git,
@@ -880,15 +1020,37 @@ pub fn history(request: &HistoryRequest) -> Result<Value> {
         "--no-merges",
         "--no-renames",
         "--name-only",
-        "--format=%x00%aE%x00%at",
+        "--format=%x00%aE%x00%aN%x00%at%x00%s",
         &since,
         "--end-of-options",
         &base,
     ];
-    let commits = parse_history(&git.run(&args, None, OUTPUT)?)?;
+    let mut commits = parse_history(&git.run(&args, None, OUTPUT)?)?;
     let shallow = git.text(&["rev-parse", "--is-shallow-repository"])? == "true";
+    let before = commits.len();
+    commits.retain(|c| !is_bot(&c.name, &c.author));
+    let bot_commits = before - commits.len();
+    let mut noise_paths = 0;
+    for commit in &mut commits {
+        let before = commit.paths.len();
+        commit.paths.retain(|path| !is_noise_path(path));
+        noise_paths += before - commit.paths.len();
+    }
+    let reverts = commits
+        .iter()
+        .filter(|c| c.subject.starts_with("Revert \""))
+        .count();
+    let mut per_author: BTreeMap<&str, usize> = BTreeMap::new();
+    for commit in &commits {
+        *per_author.entry(commit.author.as_str()).or_default() += 1;
+    }
+    let days = request.days.max(1) as usize;
+    let high_volume: BTreeSet<&str> = per_author
+        .iter()
+        .filter(|(_, n)| **n * 30 > HIGH_VOLUME_PER_MONTH * days)
+        .map(|(author, _)| *author)
+        .collect();
 
-    let authors: BTreeSet<&str> = commits.iter().map(|c| c.author.as_str()).collect();
     let mut changes: Vec<(i64, &str, &str)> = commits
         .iter()
         .flat_map(|c| {
@@ -929,17 +1091,22 @@ pub fn history(request: &HistoryRequest) -> Result<Value> {
         "Lower bound: a squash or rebase merge records when a change landed, not how long it was in flight, so work that overlapped before it landed is not counted.".to_owned(),
         "Authors are told apart by email, so several agents that commit as one person count as one author. Merge commits and work that never reached the base are not read.".to_owned(),
     ];
+    if bot_commits + noise_paths > 0 {
+        notes.push(format!(
+            "Left out {bot_commits} bot commits and {noise_paths} lockfile or changelog changes."
+        ));
+    }
     if shallow {
         notes.push("This clone is shallow: history outside it was not read.".to_owned());
     }
-    Ok(json!({
+    let mut report = json!({
         "profile": HISTORY_PROFILE,
         "git_version": version,
         "base": {"name": base_name, "commit": base},
         "days": request.days,
         "window_hours": HISTORY_WINDOW_HOURS,
         "commits": commits.len(),
-        "authors": authors.len(),
+        "authors": per_author.len(),
         "overlaps": listed.iter().map(|entry| entry.1).sum::<usize>(),
         "files": listed.iter().map(|entry| entry.2).sum::<usize>(),
         "directories": listed
@@ -948,10 +1115,51 @@ pub fn history(request: &HistoryRequest) -> Result<Value> {
                 json!({"directory": directory, "overlaps": overlaps, "files": files})
             })
             .collect::<Vec<_>>(),
+        "bot_commits_excluded": bot_commits,
+        "noise_paths_excluded": noise_paths,
+        "reverts": reverts,
+        "high_volume_authors": high_volume.len(),
         "lower_bound": true,
         "shallow": shallow,
         "notes": notes,
-    }))
+    });
+    if request.estimate {
+        report["estimate"] = estimate(&merges(&git, &since, &base, &high_volume)?);
+    }
+    Ok(report)
+}
+
+#[derive(Default)]
+struct Tally {
+    merges: usize,
+    clean: usize,
+    conflicts: usize,
+    high_volume: usize,
+    same_author: usize,
+    unknown: usize,
+}
+
+/// The savings estimate. Only a merge that conflicted between different people is given time,
+/// at the low `COLLIDED_MINUTES` guess; everything else is counted with no time claimed.
+fn estimate(t: &Tally) -> Value {
+    use crate::savings_guesses::{ASSUMED_RATE_USD_PER_HOUR, COLLIDED_MINUTES, modest_minutes};
+    let exact = t.conflicts as u64 * COLLIDED_MINUTES;
+    let minutes = modest_minutes(exact);
+    json!({
+        "merges": t.merges,
+        "merges_checked": t.clean + t.conflicts + t.high_volume + t.same_author + t.unknown,
+        "check_limit": MAX_REPLAYS,
+        "clean": t.clean,
+        "conflicts": t.conflicts,
+        "conflicts_high_volume": t.high_volume,
+        "conflicts_same_author": t.same_author,
+        "unknown": t.unknown,
+        "minutes_each": COLLIDED_MINUTES,
+        "minutes_exact": exact,
+        "minutes": minutes,
+        "rate_usd_per_hour": ASSUMED_RATE_USD_PER_HOUR,
+        "capacity_usd": minutes * ASSUMED_RATE_USD_PER_HOUR / 60,
+    })
 }
 
 /// A deliberately incomplete observation for command hooks. It never fetches. When `HEAD` has
@@ -1953,29 +2161,56 @@ mod tests {
     #[test]
     fn parses_history_log_records_and_rejects_malformed_ones() {
         // Two paths, then a commit with no paths and no email, then one path with a newline.
-        let log = b"\0A@x.invalid\x00100\0\nsrc/a\0b\0\0\x00200\0\0c@x.invalid\x00300\0\n\nodd\0";
+        let log = b"\0A@x.invalid\0Ann\x00100\0Revert \"x\"\0\nsrc/a\0b\0\0\0\x00200\0s\0\0c@x.invalid\0C\x00300\0s\0\n\nodd\0";
         let commits = parse_history(log).unwrap();
-        let seen: Vec<(&str, i64, Vec<&str>)> = commits
+        type Seen<'a> = (&'a str, &'a str, i64, &'a str, Vec<&'a str>);
+        let seen: Vec<Seen> = commits
             .iter()
             .map(|c| {
+                let paths = c.paths.iter().map(String::as_str).collect();
                 (
                     c.author.as_str(),
+                    c.name.as_str(),
                     c.at,
-                    c.paths.iter().map(String::as_str).collect(),
+                    c.subject.as_str(),
+                    paths,
                 )
             })
             .collect();
         assert_eq!(
             seen,
             [
-                ("a@x.invalid", 100, vec!["src/a", "b"]),
-                ("", 200, vec![]),
-                ("c@x.invalid", 300, vec!["\nodd"]),
+                (
+                    "a@x.invalid",
+                    "ann",
+                    100,
+                    "Revert \"x\"",
+                    vec!["src/a", "b"]
+                ),
+                ("", "", 200, "s", vec![]),
+                ("c@x.invalid", "c", 300, "s", vec!["\nodd"]),
             ]
         );
         assert!(parse_history(b"").unwrap().is_empty());
-        assert!(parse_history(b"\0a@x.invalid\0soon\0").is_err());
+        assert!(parse_history(b"\0a@x.invalid\0a\0soon\0s\0").is_err());
+        assert!(parse_history(b"\0a@x.invalid\0a\0").is_err());
         assert!(parse_history(b"path\0").is_err());
+    }
+
+    #[test]
+    fn bots_lockfiles_and_changelogs_are_left_out() {
+        assert!(is_bot(
+            "dependabot[bot]",
+            "49699333+dependabot[bot]@users.noreply.github.com"
+        ));
+        assert!(is_bot("release-bot", "x@example.invalid"));
+        assert!(is_bot("ci", "deploy_bot@example.invalid"));
+        assert!(!is_bot("abbott", "robot.builder@example.invalid"));
+        assert!(is_noise_path("engine/Cargo.lock"));
+        assert!(is_noise_path("CHANGELOG.md"));
+        assert!(is_noise_path("docs/changelog"));
+        assert!(!is_noise_path("src/lock.rs"));
+        assert!(!is_noise_path("yarn.lock.md"));
     }
 
     #[test]

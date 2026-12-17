@@ -51,6 +51,11 @@ pub struct CollisionsArgs {
         conflicts_with_all = ["refs", "worktrees", "include_merged", "merge_order"]
     )]
     history: Option<u32>,
+    /// With --history: also repeat the period's merge commits with git to see which really
+    /// conflicted, and estimate the time coordination could have saved. Every figure is labelled
+    /// Measured, Modeled or Assumed and shows its sum.
+    #[arg(long, requires = "history")]
+    estimate: bool,
     /// Print the full JSON report. This is the default when stdout is not a terminal.
     #[arg(long, conflicts_with = "text")]
     json: bool,
@@ -68,6 +73,7 @@ pub fn run(args: CollisionsArgs) -> Result<()> {
             repository: args.git_dir,
             base: args.base,
             days,
+            estimate: args.estimate,
         }),
         None => git_collisions::collisions(&Request {
             git,
@@ -148,6 +154,78 @@ fn render_history(report: &Value) -> String {
         .map(name)
         .collect();
     let _ = write!(out, "\n{}\n", notes.join(" "));
+    if report["estimate"].is_object() {
+        out.push_str(&render_estimate(report));
+    }
+    out
+}
+
+/// The `--estimate` block: counts first, then each guess with its sum, then what local git
+/// cannot say. No time is claimed without a merge that conflicted between different people.
+fn render_estimate(report: &Value) -> String {
+    let e = &report["estimate"];
+    let n = |key: &str| e[key].as_u64().unwrap_or(0) as usize;
+    let mut out = String::from(
+        "\nEstimate: merges that conflicted in git, and the time coordination could have saved\n(Measured = read from this repository's git; Modeled = a count times a low guess; Assumed = an input we chose, replace it with yours.)\n",
+    );
+    if n("merges") == 0 {
+        out.push_str("  Measured   No merge commit reached the base in this period (squash or rebase merges, or direct pushes), so git cannot show any conflict someone resolved: nothing estimated.\n");
+    } else {
+        let _ = writeln!(
+            out,
+            "  Measured   Repeated {} with git merge-tree on each one's two parents: {} merged cleanly, {} conflicted between different authors, {} conflicted with no person found on one side (bots only, or a renamed file) or an account landing over {} commits a month (counted, no time claimed), {} conflicted with the same author on both sides (counted, no time claimed), {} could not be checked.",
+            if n("merges_checked") < n("merges") {
+                format!(
+                    "the newest {} of {} merges",
+                    n("merges_checked"),
+                    n("merges")
+                )
+            } else {
+                count(n("merges"), "merge", "merges")
+            },
+            n("clean"),
+            n("conflicts"),
+            n("conflicts_high_volume"),
+            agentscm::git_collisions::HIGH_VOLUME_PER_MONTH,
+            n("conflicts_same_author"),
+            n("unknown"),
+        );
+    }
+    if report["authors"].as_u64().unwrap_or(0) <= 1 {
+        out.push_str("  Note       Every commit here has one author email, so overlaps between your own agents or tabs are invisible to this count.\n");
+    }
+    let _ = writeln!(
+        out,
+        "  Measured   {} whose subject starts \"Revert\" (counted, no time claimed: git cannot say whether coordination would have prevented them).",
+        count(
+            report["reverts"].as_u64().unwrap_or(0) as usize,
+            "commit",
+            "commits"
+        ),
+    );
+    if n("conflicts") == 0 {
+        out.push_str("  Modeled    None found. No merge checked here conflicted between different people, so no time saved is estimated. That is a lower bound, not proof that coordination saves nothing here.\n");
+    } else {
+        let rounded = if n("minutes") < n("minutes_exact") {
+            format!(", rounded down to {} min", n("minutes"))
+        } else {
+            String::new()
+        };
+        let _ = writeln!(
+            out,
+            "  Modeled    {} × {} min (low guess at untangling one conflicted merge by hand) = {} min{rounded} of delivery capacity.",
+            count(n("conflicts"), "conflict", "conflicts"),
+            n("minutes_each"),
+            n("minutes_exact"),
+        );
+        let _ = writeln!(
+            out,
+            "  Assumed    At ${}/h that is ${} of engineering time: capacity, not payroll or invoice cash.",
+            n("rate_usd_per_hour"),
+            n("capacity_usd"),
+        );
+    }
+    out.push_str("  Not estimated here  AI API or plan savings: needs your own token usage (agentscm client status shows what this machine recorded). CI cash: needs your paid-runner bill; $0 on free runners. Duplicate pull requests: need your forge, not local git.\n");
     out
 }
 

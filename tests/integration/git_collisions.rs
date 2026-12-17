@@ -1204,6 +1204,247 @@ fn history_of_an_empty_period_reads_no_commits() {
     );
 }
 
+fn estimate(repo: &Path, days: &str) -> (Value, String) {
+    let json = run(repo, &["--history", days, "--estimate"]);
+    assert!(
+        json.status.success(),
+        "{}",
+        String::from_utf8_lossy(&json.stderr)
+    );
+    let value: Value = serde_json::from_slice(&json.stdout).unwrap();
+    let text = run(repo, &["--history", days, "--estimate", "--text"]);
+    assert!(text.status.success());
+    (
+        value["history"].clone(),
+        String::from_utf8(text.stdout).unwrap(),
+    )
+}
+
+const LINES: &str = "1\n2\n3\n4\n5\n6\n7\n8\n";
+
+/// Starts `branch` at `from` and lands each `(author, hours_ago, text)` on `file` there.
+fn branch(repo: &Path, name: &str, from: &str, file: &str, commits: &[(&str, u64, &str)]) {
+    git(repo, &["checkout", "-q", "-b", name, from]);
+    for (author, hours_ago, text) in commits {
+        land(repo, author, *hours_ago, file, text);
+    }
+    git(repo, &["checkout", "-q", "main"]);
+}
+
+/// Merges `name` into main with a merge commit; a conflict is resolved by keeping main's side.
+fn merge(repo: &Path, hours_ago: u64, name: &str) {
+    git_as(
+        repo,
+        "merger",
+        hours_ago,
+        &["merge", "-q", "--no-ff", "-s", "ours", "--no-edit", name],
+    );
+}
+
+fn n(e: &Value, key: &str) -> u64 {
+    e[key].as_u64().unwrap()
+}
+
+fn line2(text: &str) -> String {
+    format!("1\n{text}\n3\n4\n5\n6\n7\n8\n")
+}
+
+#[test]
+fn estimate_prices_each_merge_that_conflicted_between_people_once() {
+    let dir = TempDir::new().unwrap();
+    let repo = history_repo(dir.path());
+    land(&repo, "alice", 300, "src/f", LINES);
+    git(&repo, &["tag", "start"]);
+    land(&repo, "alice", 50, "src/f", &line2("A"));
+    // Bob's branch changes alice's line twice: its merge is one untangling, not two.
+    branch(
+        &repo,
+        "bob",
+        "start",
+        "src/f",
+        &[("bob", 46, &line2("B")), ("bob", 45, &line2("BB"))],
+    );
+    merge(&repo, 44, "bob");
+    // Carol's branch changes a far line: its merge is clean.
+    branch(
+        &repo,
+        "carol",
+        "start",
+        "src/f",
+        &[("carol", 40, "1\n2\n3\n4\n5\n6\n7\nC\n")],
+    );
+    git_as(
+        &repo,
+        "merger",
+        39,
+        &["merge", "-q", "--no-ff", "--no-edit", "carol"],
+    );
+    let (report, text) = estimate(&repo, "30");
+    let e = &report["estimate"];
+    assert_eq!(
+        (n(e, "merges"), n(e, "clean"), n(e, "conflicts")),
+        (2, 1, 1)
+    );
+    assert_eq!((n(e, "minutes"), n(e, "capacity_usd")), (10, 20));
+    assert!(text.contains("Repeated 2 merges with git merge-tree on each one's two parents: 1 merged cleanly, 1 conflicted between different authors"), "{text}");
+    assert!(text.contains("Modeled    1 conflict × 10 min (low guess at untangling one conflicted merge by hand) = 10 min of delivery capacity."), "{text}");
+    assert!(
+        text.contains("At $120/h that is $20 of engineering time: capacity, not payroll"),
+        "{text}"
+    );
+    // Without --estimate nothing is repeated or priced.
+    assert!(history(&repo, "30").get("estimate").is_none());
+}
+
+#[test]
+fn estimate_claims_nothing_for_linear_history_or_a_reverted_branch() {
+    let dir = TempDir::new().unwrap();
+    let repo = history_repo(dir.path());
+    // Strictly one after another: bob fixes alice's new line, then alice adds below it.
+    land(&repo, "alice", 50, "src/f", "foo(1)\n");
+    land(&repo, "bob", 49, "src/f", "foo(2)\n");
+    land(&repo, "alice", 48, "src/f", "foo(2)\nbar\n");
+    let (report, text) = estimate(&repo, "30");
+    assert_eq!(n(&report["estimate"], "merges"), 0);
+    assert!(
+        text.contains("No merge commit reached the base in this period"),
+        "{text}"
+    );
+    assert!(text.contains("Modeled    None found."), "{text}");
+    assert!(!text.contains("$120/h"), "{text}");
+
+    // Alice's branch is merged and then reverted before bob's branch on the same line lands:
+    // bob's merge was clean, so nobody untangled anything.
+    land(&repo, "alice", 40, "src/g", LINES);
+    git(&repo, &["tag", "g"]);
+    branch(&repo, "x", "g", "src/g", &[("alice", 30, &line2("X"))]);
+    git_as(
+        &repo,
+        "merger",
+        29,
+        &["merge", "-q", "--no-ff", "--no-edit", "x"],
+    );
+    git_as(
+        &repo,
+        "carol",
+        28,
+        &["revert", "--no-edit", "-m", "1", "HEAD"],
+    );
+    branch(&repo, "y", "g", "src/g", &[("bob", 27, &line2("Y"))]);
+    git_as(
+        &repo,
+        "merger",
+        26,
+        &["merge", "-q", "--no-ff", "--no-edit", "y"],
+    );
+    let (report, _) = estimate(&repo, "30");
+    let e = &report["estimate"];
+    assert_eq!(
+        (n(e, "merges"), n(e, "clean"), n(e, "conflicts")),
+        (2, 2, 0)
+    );
+}
+
+#[test]
+fn estimate_gives_no_time_to_one_author_on_both_sides() {
+    let dir = TempDir::new().unwrap();
+    let repo = history_repo(dir.path());
+    land(&repo, "alice", 300, "src/f", LINES);
+    git(&repo, &["tag", "start"]);
+    land(&repo, "alice", 50, "src/f", &line2("A"));
+    // Carol touched the same file far from the conflict: still alice's own conflict.
+    land(&repo, "carol", 48, "src/f", "1\nA\n3\n4\n5\n6\n7\nC\n");
+    branch(
+        &repo,
+        "own",
+        "start",
+        "src/f",
+        &[("alice", 45, &line2("A2"))],
+    );
+    merge(&repo, 44, "own");
+    let (report, text) = estimate(&repo, "30");
+    let e = &report["estimate"];
+    assert_eq!((n(e, "conflicts"), n(e, "conflicts_same_author")), (0, 1));
+    assert!(
+        text.contains("1 conflicted with the same author on both sides (counted, no time claimed)"),
+        "{text}"
+    );
+}
+
+#[test]
+fn estimate_gives_no_time_to_a_conflict_with_a_bot_only_side() {
+    let dir = TempDir::new().unwrap();
+    let repo = history_repo(dir.path());
+    land(&repo, "alice", 300, "src/f", LINES);
+    git(&repo, &["tag", "start"]);
+    land(&repo, "alice", 50, "src/f", &line2("A"));
+    // Every commit on the merged side is a bot's: no person is on that side.
+    branch(
+        &repo,
+        "deps",
+        "start",
+        "src/f",
+        &[("renovate[bot]", 45, &line2("R"))],
+    );
+    merge(&repo, 44, "deps");
+    let (report, text) = estimate(&repo, "30");
+    let e = &report["estimate"];
+    assert_eq!(
+        (
+            n(e, "conflicts"),
+            n(e, "conflicts_high_volume"),
+            n(e, "minutes")
+        ),
+        (0, 1, 0)
+    );
+    assert!(text.contains("Modeled    None found."), "{text}");
+}
+
+#[test]
+fn history_leaves_out_bots_and_lockfiles_and_counts_reverts() {
+    let dir = TempDir::new().unwrap();
+    let repo = history_repo(dir.path());
+    land(&repo, "alice", 50, "src/f", "1\n");
+    land(&repo, "dependabot[bot]", 45, "src/f", "2\n");
+    land(&repo, "alice", 40, "Cargo.lock", "1\n");
+    land(&repo, "bob", 35, "Cargo.lock", "2\n");
+    git_as(&repo, "bob", 30, &["revert", "--no-edit", "HEAD"]);
+    let report = history(&repo, "30");
+    assert_eq!(totals(&report), (4, 2, 0, 0));
+    assert_eq!(report["bot_commits_excluded"], 1);
+    assert_eq!(report["noise_paths_excluded"], 3);
+    assert_eq!(report["reverts"], 1);
+    assert!(
+        history_text(&repo, "30")
+            .contains("Left out 1 bot commits and 3 lockfile or changelog changes.")
+    );
+}
+
+#[test]
+fn estimate_keeps_high_volume_conflicts_out_of_the_headline() {
+    let dir = TempDir::new().unwrap();
+    let repo = history_repo(dir.path());
+    // Over a one-day window two commits are 60 a month: alice counts as high volume.
+    land(&repo, "alice", 5, "src/f", LINES);
+    git(&repo, &["tag", "start"]);
+    land(&repo, "alice", 3, "src/f", &line2("A"));
+    branch(&repo, "bob", "start", "src/f", &[("bob", 2, &line2("B"))]);
+    merge(&repo, 1, "bob");
+    let (report, text) = estimate(&repo, "1");
+    let e = &report["estimate"];
+    assert_eq!(report["high_volume_authors"], 1);
+    assert_eq!(
+        (
+            n(e, "conflicts"),
+            n(e, "conflicts_high_volume"),
+            n(e, "minutes")
+        ),
+        (0, 1, 0)
+    );
+    assert!(text.contains("1 conflicted with no person found on one side (bots only, or a renamed file) or an account landing over 50 commits a month (counted, no time claimed)"), "{text}");
+    assert!(text.contains("Modeled    None found."), "{text}");
+}
+
 #[test]
 fn history_rejects_zero_days_branch_scan_flags_and_a_bad_base() {
     let dir = TempDir::new().unwrap();
@@ -1216,6 +1457,7 @@ fn history_rejects_zero_days_branch_scan_flags_and_a_bad_base() {
         &["--history", "7", "--refs", "main"],
         &["--history", "7", "--include-merged"],
         &["--history", "7", "--merge-order"],
+        &["--estimate"],
     ] {
         let out = run(&repo, args);
         assert_eq!(out.status.code(), Some(2), "{args:?}");

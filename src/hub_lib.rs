@@ -44,6 +44,7 @@ pub mod hook_relay;
 pub mod http_listener;
 pub mod hub;
 pub mod known_secrets;
+pub mod savings_guesses;
 #[doc(hidden)]
 pub use agentscm_native::lease;
 pub mod local_ci;

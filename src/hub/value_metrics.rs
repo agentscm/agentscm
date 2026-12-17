@@ -249,7 +249,8 @@ impl RuntimeSavingsCounts {
     }
 }
 
-/// Measured zero-token local runtime savings counts across sessions in the window.
+/// Zero-token local runtime savings counts across sessions in the window, as each session's hook
+/// client recorded and reported them (self-reported, not observed by the Hub).
 /// `availability` is `observed`, `none_observed`, or `not_scoped_to_work`.
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
 pub struct RuntimeSavingsMetrics {
@@ -258,17 +259,30 @@ pub struct RuntimeSavingsMetrics {
     pub sessions_reporting: usize,
     pub sessions_without_report: usize,
     pub counts: Option<RuntimeSavingsCounts>,
+    /// The engine's estimated tokens per event, by count key, so no reader keeps its own copy.
+    #[serde(default)]
+    pub tokens_per_event: BTreeMap<String, u64>,
 }
 
-impl Default for RuntimeSavingsMetrics {
-    fn default() -> Self {
+impl RuntimeSavingsMetrics {
+    fn empty(availability: &str) -> Self {
         Self {
-            availability: "none_observed".into(),
+            availability: availability.into(),
             partial: false,
             sessions_reporting: 0,
             sessions_without_report: 0,
             counts: None,
+            tokens_per_event: crate::savings_guesses::TOKENS_PER_EVENT
+                .iter()
+                .map(|(key, n)| ((*key).to_owned(), *n))
+                .collect(),
         }
+    }
+}
+
+impl Default for RuntimeSavingsMetrics {
+    fn default() -> Self {
+        Self::empty("none_observed")
     }
 }
 
@@ -298,7 +312,7 @@ pub struct ValueMetrics {
     /// Per-week overlap, log-only rehearsal collisions, resolution outcomes, fix cost, and finish checks.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub weekly_collisions: Vec<super::value_metrics_weekly::WeeklyCollisionBucket>,
-    /// Measured zero-token local runtime savings counts reported by hook clients.
+    /// Zero-token local runtime savings counts self-reported by hook clients.
     #[serde(default)]
     pub runtime_savings: RuntimeSavingsMetrics,
 }
@@ -1336,13 +1350,7 @@ pub fn project(
             availability: "not_scoped_to_work".into(),
             ..Default::default()
         };
-        RuntimeSavingsMetrics {
-            availability: "not_scoped_to_work".into(),
-            partial: false,
-            sessions_reporting: 0,
-            sessions_without_report: 0,
-            counts: None,
-        }
+        RuntimeSavingsMetrics::empty("not_scoped_to_work")
     } else {
         // Duplicate starts feed no issue total: stood down is inferred, never resolved.
         duplicate_starts.partial = !duplicate_starts_complete;
@@ -1398,16 +1406,15 @@ pub fn project(
             None
         };
         RuntimeSavingsMetrics {
-            availability: if sessions_reporting > 0 {
-                "observed"
-            } else {
-                "none_observed"
-            }
-            .into(),
             partial,
             sessions_reporting,
             sessions_without_report,
             counts,
+            ..RuntimeSavingsMetrics::empty(if sessions_reporting > 0 {
+                "observed"
+            } else {
+                "none_observed"
+            })
         }
     };
     issues.contested_edits = contested;

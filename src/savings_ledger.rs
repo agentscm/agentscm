@@ -32,13 +32,18 @@ pub enum SavingsKind {
 
 impl SavingsKind {
     /// Conservative per-event estimated token savings (labeled `Estimated`, never `Measured`).
-    pub const fn default_est_tokens(self) -> u64 {
+    pub fn default_est_tokens(self) -> u64 {
+        agentscm::savings_guesses::tokens_per_event(self.count_key())
+    }
+
+    /// The kind's count field in `SessionSavingsSummary` and the Hub's runtime savings counts.
+    pub const fn count_key(self) -> &'static str {
         match self {
-            Self::DiscoverySlice => 1_800,
-            Self::ThrashHalt => 4_500,
-            Self::AstAutoMerge => 12_000,
-            Self::CompactVeto => 8_000,
-            Self::McpCompact => 2_400,
+            Self::DiscoverySlice => "discovery_slices",
+            Self::ThrashHalt => "thrash_halts",
+            Self::AstAutoMerge => "ast_auto_merges",
+            Self::CompactVeto => "compact_vetoes",
+            Self::McpCompact => "mcp_compacts",
         }
     }
 }

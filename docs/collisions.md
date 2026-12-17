@@ -25,6 +25,7 @@ Options:
 - `--worktrees`: also check each worktree's uncommitted changes (staged, unstaged and untracked), found with `git worktree list`. This is the many-agents-on-one-machine case.
 - `--merge-order`: also check each branch tip against the base and suggest the merge order that needs the fewest new heads. See [merge order](#merge-order).
 - `--history <days>`: instead of checking open branches, count past overlaps in history that already landed. See [past overlaps from history](#past-overlaps-from-history).
+- `--estimate` (with `--history`): also repeat the period's merge commits with Git and estimate what coordination could have saved. See [estimate what AgentSCM would save](#estimate-what-agentscm-would-save).
 - `--git <path>`: absolute Git executable. Default: the first `git` on `PATH`, then `/usr/bin/git`. Git 2.43 or newer is required; older Git is reported as an error, not guessed around.
 
 - `--json` / `--text`: choose the output. On a terminal the default is a short text report; when stdout is not a terminal (a pipe, a script, the container) the default is JSON, as before. `--json` always prints the JSON below; `--text` forces the text report.
@@ -176,7 +177,10 @@ unreferenced objects to it.
 `agentscm collisions --history <days>` answers a different question: how often did people or
 agents change the same file at about the same time in work that already landed? It needs no Hub,
 no forge and no network. It runs only `git log` and `git rev-parse` on the repository's own
-history and writes nothing, so it does not run clean filters or merge drivers.
+history and writes nothing, so it does not run clean filters or merge drivers. Bot accounts
+(`[bot]`, or a name or email ending in `-bot` or `_bot`), lockfiles (`Cargo.lock`,
+`package-lock.json`, `pnpm-lock.yaml`, `yarn.lock`) and changelogs are left out, and the notes say
+how many.
 
 ```bash
 agentscm collisions --history 30
@@ -206,7 +210,9 @@ An overlap is a change to a file that a different author also changed in the 72 
 - JSON is `{"ok": true, "history": {...}}` with `profile`
   (`agentscm-git-collisions-history/v1`), `git_version`, `base`, `days`, `window_hours`,
   `commits`, `authors`, `overlaps`, `files`, `directories` (each with `directory`, `overlaps` and
-  `files`, most overlaps first), `lower_bound` (always `true`), `shallow` and `notes`.
+  `files`, most overlaps first), `bot_commits_excluded`, `noise_paths_excluded`, `reverts`
+  (commits whose subject starts `Revert "`), `high_volume_authors`, `lower_bound` (always
+  `true`), `shallow` and `notes`, plus `estimate` with `--estimate`.
 
 The count is a lower bound, never an estimate of all collisions:
 
@@ -218,6 +224,81 @@ The count is a lower bound, never an estimate of all collisions:
 - In a shallow clone only the fetched history is read; `shallow` is `true` and the text says so.
 - Git output is bounded to 16 MiB; a period with more changed paths than that fails with an
   error. Use fewer days.
+
+## Estimate what AgentSCM would save
+
+```bash
+agentscm collisions --history 90 --estimate
+```
+
+`--estimate` answers: when people's work met in Git here, how often did someone have to untangle
+a conflict, and how much time could coordination have saved? It works only from your own Git
+history, needs no account, Hub or network, and claims nothing where it finds no such conflict.
+
+It repeats each merge commit that reached the base in the period (newest first, at most 200) with
+`git merge-tree` on the merge's two parents. That is the merge someone really made, so a conflict
+there is one someone really resolved, counted once per merge however many files or commits it
+spans. Conflicts only in lockfiles or changelogs are left out. The authors behind a conflict are
+the authors, other than bots, of each side's commits to the conflicted files.
+
+Squash merges, rebase merges and direct pushes leave no merge commit, so in such history Git cannot
+show that two changes were made in parallel, and a follow-up edit looks the same as a collision:
+the estimate says so and claims nothing. A conflict someone fixed on their branch before merging
+(by rebasing, say) is not seen either. Merge commits that update a branch from the base count,
+since they also had to be resolved. Unlike the rest of history mode, this runs `git merge-tree`,
+so any merge drivers configured in the repository run too. `merge-tree` adds unreferenced objects to the repository; `git
+gc` removes them.
+
+Every line carries one of these labels:
+
+- **Measured**: counts read from this repository's Git: merges repeated and what Git found, and
+  commits whose subject starts `Revert`. If every
+  commit has one author email, a note says that overlaps between your own agents or tabs are
+  invisible here.
+- **Modeled**: merges that conflicted between different authors × 10 min, a low guess at
+  untangling one by hand, rounded
+  down (to 5 min under an hour, 15 min above), as delivery capacity. With no such conflict the
+  line says *None found* and calls itself a lower bound.
+- **Assumed**: those minutes at $120/h, as engineering time, not payroll or invoice cash.
+- A conflict counts as between different authors only when no author is on both sides. With an
+  author on both sides (often one person's own agents), with no person found on one side (its
+  commits are all by bots, or the file was renamed there), or with an account landing more than 50
+  commits a month (scaled to the period, so 2 or more in one day), it is counted with no time
+  claimed. Such accounts are treated as automation or agent throughput, though one may be a very
+  active person; commits stand in for pull requests in that rate, since local Git does not know
+  which commits were one pull request.
+- Every conflicted merge gets the same 10 min, whether one line or a large release sync. A merge
+  made with `-s ours` or `-X ours` repeats as a conflict nobody untangled by hand.
+- **Not estimated here**: AI API or plan savings (they need your own token usage; `agentscm
+  client status` shows what this machine recorded), CI cash (needs a paid-runner bill; it is $0
+  on free runners) and duplicate pull requests (they need your forge). Reverts get no time, because
+  Git cannot say whether coordination would have prevented them.
+
+JSON adds `estimate` with `merges`, `merges_checked`, `check_limit`, `clean`, `conflicts`,
+`conflicts_high_volume`, `conflicts_same_author`, `unknown`, `minutes_each`, `minutes_exact`,
+`minutes`, `rate_usd_per_hour` and `capacity_usd`.
+
+What it cannot see: conflicts in squash or rebase history, conflicts resolved on a branch before
+its merge, conflicts someone avoided by noticing first, overlaps between agents that commit under
+one email, and semantic breakage that merges cleanly. The merges repeated are the newest, not a
+random sample, and nothing is scaled up to the merges not repeated. The minutes are a guess, not a
+measurement; the published savings targets come from separate scenario-based agent tests, not
+from this command.
+
+### Ask an agent to run it
+
+Paste this into any coding agent, in the repository you want estimated:
+
+```text
+Run `agentscm collisions --history 90 --estimate --text` in this repository and show me its
+output exactly as printed, in a code block. Then, in at most three sentences, say which lines are
+Measured and which are guesses. Do not add numbers the command did not print, do not scale them to
+a year or a team, do not estimate token, API or CI savings, and do not round anything up. If the
+command says None, say plainly that it found nothing to save here. You may be the agent this
+estimate is about: report it as is, whether it favours you or not. If `agentscm` is not installed,
+say so and stop. Only the Modeled line that is not marked "Not estimated" is an estimate of time;
+do not present any other count as a saving.
+```
 
 ## Limits
 

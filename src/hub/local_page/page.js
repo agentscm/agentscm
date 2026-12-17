@@ -3,7 +3,9 @@ const TABS = [['now', 'Now', 'broadcast'], ['savings', 'Savings', 'shield-check'
 // Low starting guesses, rounded down. Duplicate starts and catch-ups are counted, never timed.
 const MINUTES = { headsup: 2, pickup: 5 }
 const RS_KEY = 'agentscm-local-savings'
-const RS_DEF = { discovery_slices: 1800, ast_auto_merges: 12000, thrash_halts: 4500, compact_vetoes: 8000, mcp_compacts: 2400, rate: 3, turn: 15000, plan: 'sub' }
+// Per-event token guesses come from the Hub (runtime_savings.tokens_per_event), so the page keeps no copy; a reader's own value overrides one.
+const RS_TOKEN_KEYS = ['discovery_slices', 'ast_auto_merges', 'thrash_halts', 'compact_vetoes', 'mcp_compacts']
+const RS_DEF = { rate: 3, turn: 15000, plan: 'sub' }
 const RS_META = [
   ['ast_auto_merges', '0-token AST auto-merge', '0-token AST auto-merges', 'var(--lagoon)', 'h-lagoon', 'signpost-split', 'Two agents edited the same file — merged their code automatically with zero AI tokens.'],
   ['discovery_slices', 'Discovery slice', 'Discovery slices', 'var(--brand)', 'h-brand', 'journal-arrow-down', 'Gave the agent the exact code context upfront so it skipped blind repo search turns.'],
@@ -23,11 +25,7 @@ const winSince = () => {
 const winLabel = () => (WINS.find(([k]) => k === winKey)?.[1] ?? '7 Days')
 const clamp = (v, lo, hi, fb) => { const n = Number(v); return Number.isFinite(n) ? Math.min(hi, Math.max(lo, Math.round(n))) : fb }
 const loadRsPrefs = () => { try { const p = JSON.parse(localStorage.getItem(RS_KEY) || '{}'); return {
-  discovery_slices: clamp(p.discovery_slices, 0, 500000, RS_DEF.discovery_slices),
-  ast_auto_merges: clamp(p.ast_auto_merges, 0, 500000, RS_DEF.ast_auto_merges),
-  thrash_halts: clamp(p.thrash_halts, 0, 500000, RS_DEF.thrash_halts),
-  compact_vetoes: clamp(p.compact_vetoes, 0, 500000, RS_DEF.compact_vetoes),
-  mcp_compacts: clamp(p.mcp_compacts, 0, 500000, RS_DEF.mcp_compacts),
+  ...Object.fromEntries(RS_TOKEN_KEYS.map((k) => [k, clamp(p[k], 0, 500000, undefined)])),
   rate: clamp(p.rate, 0, 100, RS_DEF.rate),
   turn: clamp(p.turn, 1000, 200000, RS_DEF.turn),
   plan: p.plan === 'api' ? 'api' : 'sub',
@@ -199,9 +197,10 @@ function render(d) {
   const outcomes = [['Went ahead knowing', told.proceeded, 'var(--ok-fill)'], ['Moved to other work', told.went_elsewhere, 'var(--brand)'], ['Asked for the file', told.asked, 'var(--sky)'], ['Was handed the file', told.handed_off, 'var(--lagoon)'], ['Pushed through', told.pushed_through, 'var(--warn-fill)'], ['Not settled yet', (told.pending ?? 0) + (told.unknown ?? 0), 'var(--rule-strong)']]
   const times = [['Active', time('active_seconds'), 'var(--ok-fill)'], ['Paused', time('paused_seconds'), 'var(--brand)'], ['Blocked', time('blocked_seconds'), 'var(--warn-fill)'], ['Handing over', time('handover_seconds'), 'var(--sky)'], ['Between check-ins', time('unknown_seconds'), 'var(--rule-strong)']]
   const rs = metrics.runtime_savings, rsc = rs?.availability === 'observed' && rs?.counts ? rs.counts : null
+  const tokDef = rs?.tokens_per_event ?? {}, tokOf = (k) => rsPrefs[k] ?? tokDef[k] ?? 0
   const rsPartial = rs?.partial ? ' (partial — records bounded)' : ''
   const rsRows = rsc ? RS_META.map(([k, one, many, color, hueClass, icon, eli5]) => {
-    const count = Number(rsc[k] ?? 0) || 0, each = rsPrefs[k], est = count * each
+    const count = Number(rsc[k] ?? 0) || 0, each = tokOf(k), est = count * each
     return { k, one, many, color, hueClass, icon, eli5, count, each, est }
   }) : []
   const rsEvents = rsRows.reduce((n, r) => n + r.count, 0)
@@ -214,7 +213,7 @@ function render(d) {
   const rsTurns = rsc && rsTokens > 0 ? Math.max(1, Math.round(rsTokens / rsPrefs.turn)) : 0
   const isApi = rsPrefs.plan === 'api'
   const rsFormula = rsRows.filter((r) => r.count > 0).map((r) => `${num(r.count)} × ${fmtTok(r.each)}`).join(' + ')
-  const rsEdited = ['discovery_slices', 'ast_auto_merges', 'thrash_halts', 'compact_vetoes', 'mcp_compacts', 'rate', 'turn'].some((k) => rsPrefs[k] !== RS_DEF[k])
+  const rsEdited = RS_TOKEN_KEYS.some((k) => rsPrefs[k] != null && rsPrefs[k] !== tokDef[k]) || ['rate', 'turn'].some((k) => rsPrefs[k] !== RS_DEF[k])
   const tag = (label, cls) => `<span class="sv-tag ${cls}">${label}</span>`
   const svDonut = (() => {
     if (!rsc || rsTokens <= 0) return ''
@@ -244,13 +243,13 @@ function render(d) {
   const apiReady = rsPrefs.rate > 0
   const leadCard = isApi
     ? `<li class="sv-kpi is-lead h-ok">
-        <div class="sv-kpi-head"><i class="bi bi-shield-check" aria-hidden="true"></i>${tag('API Key Stretch · Est.', 'is-ok')}</div>
+        <div class="sv-kpi-head"><i class="bi bi-shield-check" aria-hidden="true"></i>${tag('API-equivalent · Modeled', 'is-ok')}</div>
         <p class="sv-n">${apiReady && rsStretchPct !== null ? `+${rsStretchPct}%` : (apiReady && rsc && rsTokens > 0 ? esc(fmtUsd(rsUsd)) : '–')}${apiReady && rsStretchX ? `<span class="sv-pct">${rsStretchX}×</span>` : ''}</p>
-        <h3>${apiReady && rsStretchPct !== null ? `API key goes ${rsStretchX}× further` : 'Est. API spend avoided'}</h3>
-        <p>${!apiReady ? 'Set a $/1M rate below to estimate API spend avoided.' : !rsc ? 'Waiting on session runtime reports in this window.' : rsZeroEst ? 'Token estimates are set to 0 — adjust or reset defaults below.' : rsStretchPct !== null ? `${esc(fmtUsd(rsUsd))} avoided at $${rsPrefs.rate}/1M across ${num(rsEvents)} measured speedups.` : `At $${rsPrefs.rate}/1M (~${esc(fmtTok(rsTokens))} tokens avoided). Send token reports for exact % stretch.`}</p>
+        <h3>${apiReady && rsStretchPct !== null ? `API key goes ${rsStretchX}× further` : 'API-equivalent spend avoided (modeled, not invoice)'}</h3>
+        <p>${!apiReady ? 'Set a $/1M rate below to estimate API spend avoided.' : !rsc ? 'Waiting on session runtime reports in this window.' : rsZeroEst ? 'Token estimates are set to 0 — adjust or reset defaults below.' : rsStretchPct !== null ? `${esc(fmtUsd(rsUsd))} avoided at $${rsPrefs.rate}/1M across ${num(rsEvents)} recorded speedups.` : `At $${rsPrefs.rate}/1M (~${esc(fmtTok(rsTokens))} tokens avoided). Send token reports for exact % stretch.`}</p>
       </li>`
     : `<li class="sv-kpi is-lead h-brand">
-        <div class="sv-kpi-head"><i class="bi bi-shield-check" aria-hidden="true"></i>${tag('Quota Capacity · Est.', 'is-est')}</div>
+        <div class="sv-kpi-head"><i class="bi bi-shield-check" aria-hidden="true"></i>${tag('Quota Capacity · Modeled', 'is-est')}</div>
         <p class="sv-n">${rsStretchPct !== null ? `+${rsStretchPct}%` : (rsc && rsTokens > 0 ? `~${num(rsTurns)}<small>turns</small>` : '–')}${rsStretchX ? `<span class="sv-pct">${rsStretchX}×</span>` : ''}</p>
         <h3>${rsStretchPct !== null ? `Subscription goes ${rsStretchX}× further` : 'Extra coding turns before limits'}</h3>
         <p>${rsc ? (rsZeroEst ? 'Token estimates are set to 0 — adjust or reset defaults below.' : rsStretchPct !== null ? `More work from the same flat-rate plan (~${num(rsTurns)} extra turns at ${esc(fmtTok(rsPrefs.turn))}/turn; $0 direct cash).` : `Runway gained at ${esc(fmtTok(rsPrefs.turn))}/turn ($0 direct cash). Send token reports for exact % stretch.`) : 'Waiting on session runtime reports in this window.'}</p>
@@ -271,10 +270,10 @@ function render(d) {
       <ul class="sv-kpis">
         ${leadCard}
         <li class="sv-kpi h-sky">
-          <div class="sv-kpi-head"><i class="bi bi-journal-arrow-down" aria-hidden="true"></i>${tag('Estimated', 'is-est')}</div>
+          <div class="sv-kpi-head"><i class="bi bi-journal-arrow-down" aria-hidden="true"></i>${tag('Modeled', 'is-est')}</div>
           <p class="sv-n">${rsc ? esc(fmtTok(rsTokens)) : '–'}${rsShare !== null ? `<span class="sv-pct">−${rsShare}%</span>` : ''}</p>
           <h3>Tokens saved</h3>
-          <p>${rsc ? `AI tokens not burned across <b>${num(rsEvents)}</b> measured speedups (${plural(Number(rs.sessions_reporting ?? 0) || 0, 'session')}).` : 'Waiting on session runtime reports in this window.'}</p>
+          <p>${rsc ? `AI tokens not burned across <b>${num(rsEvents)}</b> recorded speedups (${plural(Number(rs.sessions_reporting ?? 0) || 0, 'session')}).` : 'Waiting on session runtime reports in this window.'}</p>
         </li>
         <li class="sv-kpi h-lagoon">
           <div class="sv-kpi-head"><i class="bi bi-clock-history" aria-hidden="true"></i>${tag('Delivery Capacity', 'is-cap')}</div>
@@ -283,18 +282,18 @@ function render(d) {
           <p>Minutes saved skipping file clashes and re-explaining tasks (${plural(heads + picks, 'catch', 'catches')}; not payroll).</p>
         </li>
       </ul>
-      <p class="sv-honesty"><b>Measured</b> = local events &amp; reported tokens · <b>Estimated</b> = editable defaults (Free CE) · Flat-rate = quota ($0 cash); time = capacity (≠ payroll).</p>
+      <p class="sv-honesty"><b>Recorded</b> = events your hooks logged &amp; tokens agents reported · <b>Modeled</b> = counts × editable guesses (Free CE) · Flat-rate = quota ($0 cash); time = capacity (≠ payroll).</p>
     </div>`
   const rsSection = rsc ? `<div class="sv-grid">
     <section class="sv-card">
-      <div class="sv-card-head"><h2>How AgentSCM saved you tokens</h2>${tag(`${num(rsEvents)} measured`, 'is-meas')}</div>
+      <div class="sv-card-head"><h2>How AgentSCM saved you tokens</h2>${tag(`${num(rsEvents)} recorded`, 'is-meas')}</div>
       <p class="small sv-card-sub">From ${plural(Number(rs.sessions_reporting ?? 0) || 0, 'session')} (${esc(winLabel())})${rsPartial}.</p>
       <ul class="sv-bars">${rsRows.map((r) => {
         const pct = Math.max(r.est > 0 ? 4 : 0, Math.round((r.est / rsMaxEst) * 100))
         return `<li class="${r.hueClass}"><div class="sv-bar-meta"><span class="sv-bar-ico"><i class="bi bi-${r.icon}" aria-hidden="true"></i></span><b>${esc(r.count === 1 ? r.one : r.many)}</b><span class="sv-pill">${num(r.count)}×</span><span class="sv-bar-val">~${esc(fmtTok(r.est))}</span></div><p class="sv-eli5">${esc(r.eli5)}</p><div class="sv-track" role="img" aria-label="${esc(r.many)}: ${num(r.count)} recorded, ~${esc(fmtTok(r.est))} tokens avoided"><i style="width:${pct}%;background:${r.color}"></i></div></li>`
       }).join('')}</ul>
       <details id="rs-prefs" class="rs-prefs"><summary><i class="bi bi-chevron-right" aria-hidden="true"></i>Adjust token &amp; rate estimates</summary><div class="detail rs-form">
-        ${RS_META.map(([k, , many]) => `<label><span>${esc(many)}</span><input type="number" min="0" max="500000" step="100" data-rs="${k}" value="${rsPrefs[k]}"><small>tokens</small></label>`).join('')}
+        ${RS_META.map(([k, , many]) => `<label><span>${esc(many)}</span><input type="number" min="0" max="500000" step="100" data-rs="${k}" value="${tokOf(k)}"><small>tokens</small></label>`).join('')}
         <label><span>Blended API-equivalent rate</span><input type="number" min="0" max="100" step="1" data-rs="rate" value="${rsPrefs.rate}"><small>$/1M</small></label>
         <label><span>Typical coding turn size</span><input type="number" min="1000" max="200000" step="1000" data-rs="turn" value="${rsPrefs.turn}"><small>tokens</small></label>
         ${rsEdited ? `<button type="button" class="more rs-reset" id="rs-reset">Reset to defaults</button>` : ''}
@@ -311,8 +310,8 @@ function render(d) {
   <details class="sv-audit-fold"><summary><i class="bi bi-chevron-right" aria-hidden="true"></i>See full audit &amp; math breakdown</summary><div class="sv-card sv-card-wide">
     ${rsFormula ? `<p class="small rs-formula">Formula: ${esc(rsFormula)} = ~${esc(fmtTok(rsTokens))} tokens avoided</p>` : ''}
     <div class="scroll"><table class="sv-audit"><thead><tr><th>Bucket</th><th>Label</th><th>Net Value</th><th>Basis &amp; Scope</th></tr></thead><tbody>
-      <tr><td>Runtime mechanisms</td><td>${tag('Measured', 'is-meas')}</td><td><b>${num(rsEvents)} events</b></td><td>${plural(Number(rs.sessions_reporting ?? 0) || 0, 'session')} reporting (${esc(winLabel())})${rsPartial}</td></tr>
-      <tr><td>Avoided tokens (API-equiv. / quota)</td><td>${tag('Estimated', 'is-est')}</td><td><b>~${esc(fmtTok(rsTokens))} tokens</b>${rsPrefs.rate > 0 && rsTokens > 0 ? ` (${esc(fmtUsd(rsUsd))} usage-billed; $0 flat-rate)` : ''}</td><td>Recorded counts × editable defaults</td></tr>
+      <tr><td>Runtime mechanisms</td><td>${tag('Recorded', 'is-meas')}</td><td><b>${num(rsEvents)} events</b></td><td>${plural(Number(rs.sessions_reporting ?? 0) || 0, 'session')} reporting (${esc(winLabel())})${rsPartial}</td></tr>
+      <tr><td>Avoided tokens (API-equiv. / quota)</td><td>${tag('Modeled', 'is-est')}</td><td><b>~${esc(fmtTok(rsTokens))} tokens</b>${rsPrefs.rate > 0 && rsTokens > 0 ? ` (${esc(fmtUsd(rsUsd))} usage-billed; $0 flat-rate)` : ''}</td><td>Recorded counts × editable defaults</td></tr>
       <tr><td>Reclaimed engineering time</td><td>${tag('Delivery Capacity', 'is-cap')}</td><td><b>${mins} min</b></td><td>${plural(heads, 'heads-up')} × ${MINUTES.headsup}m + ${plural(picks, 'pickup')} × ${MINUTES.pickup}m (not payroll cash)</td></tr>
     </tbody></table></div>
   </div></details>` : ''
@@ -460,7 +459,7 @@ document.addEventListener('click', (e) => {
 document.addEventListener('change', (e) => {
   if (e.target.dataset?.rs) {
     const k = e.target.dataset.rs
-    rsPrefs[k] = k === 'rate' ? clamp(e.target.value, 0, 100, RS_DEF.rate) : k === 'turn' ? clamp(e.target.value, 1000, 200000, RS_DEF.turn) : clamp(e.target.value, 0, 500000, RS_DEF[k])
+    rsPrefs[k] = k === 'rate' ? clamp(e.target.value, 0, 100, RS_DEF.rate) : k === 'turn' ? clamp(e.target.value, 1000, 200000, RS_DEF.turn) : clamp(e.target.value, 0, 500000, undefined)
     saveRsPrefs(); render(last); if ($('rs-prefs')) $('rs-prefs').open = true; return
   }
   if (e.target.id === 'f-who') who = e.target.value; else if (e.target.id === 'f-file') file = e.target.value; else return; const id = e.target.id; render(last); $(id)?.focus()
