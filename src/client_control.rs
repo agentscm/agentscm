@@ -146,6 +146,8 @@ pub(crate) struct HarnessHealth {
 pub(crate) struct UnmonitoredRepo {
     pub(crate) root: PathBuf,
     pub(crate) repository: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) branch: Option<String>,
     pub(crate) dirty_paths: Vec<String>,
 }
 
@@ -212,6 +214,7 @@ struct ControlState {
     config_dir: PathBuf,
     popup_notify: Arc<Notify>,
     popup_count: AtomicU64,
+    unmonitored_notify: Arc<Notify>,
     runtime: Mutex<(Option<i64>, Vec<UnmonitoredRepo>)>,
 }
 
@@ -226,8 +229,38 @@ impl ControlState {
             config_dir,
             popup_notify: Arc::new(Notify::new()),
             popup_count: AtomicU64::new(0),
+            unmonitored_notify: Arc::new(Notify::new()),
             runtime: Mutex::new((snooze, Vec::new())),
         }
+    }
+}
+
+/// Cloneable handle for updating unmonitored-activity state from background watchers.
+#[derive(Clone)]
+pub(crate) struct UnmonitoredSink {
+    state: Arc<ControlState>,
+}
+
+impl UnmonitoredSink {
+    /// Replaces the current unmonitored repository list, returning `true` when it changed.
+    pub(crate) fn update(&self, repos: Vec<UnmonitoredRepo>) -> bool {
+        let changed = self
+            .state
+            .runtime
+            .lock()
+            .map(|mut g| {
+                if g.1 == repos {
+                    false
+                } else {
+                    g.1 = repos;
+                    true
+                }
+            })
+            .unwrap_or(false);
+        if changed {
+            self.state.unmonitored_notify.notify_waiters();
+        }
+        changed
     }
 }
 
@@ -691,11 +724,18 @@ impl Server {
     pub(crate) fn popup_count(&self) -> u64 {
         self.state.popup_count.load(Ordering::Relaxed)
     }
+    pub(crate) fn unmonitored_sink(&self) -> UnmonitoredSink {
+        UnmonitoredSink {
+            state: self.state.clone(),
+        }
+    }
+    #[allow(dead_code)] // Used by tests and upcoming Tray shell (#546-S4).
+    pub(crate) fn unmonitored_notify(&self) -> Arc<Notify> {
+        self.state.unmonitored_notify.clone()
+    }
     #[allow(dead_code)]
     pub(crate) fn set_unmonitored_activity(&self, repos: Vec<UnmonitoredRepo>) {
-        if let Ok(mut g) = self.state.runtime.lock() {
-            g.1 = repos;
-        }
+        self.unmonitored_sink().update(repos);
     }
 
     pub(crate) async fn stop(mut self) {

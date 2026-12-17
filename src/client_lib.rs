@@ -22,6 +22,7 @@ mod client_session;
 mod client_setup;
 mod client_status;
 mod client_update;
+mod client_watcher;
 pub mod cloud_cli;
 #[cfg(unix)]
 mod continuity_cli;

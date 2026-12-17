@@ -157,10 +157,20 @@ fn traffic_light_precedence_and_reasons_cover_protected_action_needed_and_unmoni
     unmonitored.unmonitored_activity.push(UnmonitoredRepo {
         root: PathBuf::from("/repo/a"),
         repository: "acme/a".into(),
+        branch: Some("main".into()),
         dirty_paths: vec!["src/lib.rs".into()],
     });
     let red = aggregate_sentinel_state(unmonitored, wired_codex);
     assert_eq!(red.traffic_light, TrafficLight::UnmonitoredActivity);
+
+    // Backwards-compatible deserialization when `branch` is omitted.
+    let legacy: UnmonitoredRepo = serde_json::from_value(serde_json::json!({
+        "root": "/repo/a",
+        "repository": "acme/a",
+        "dirty_paths": ["src/lib.rs"]
+    }))
+    .unwrap();
+    assert_eq!(legacy.branch, None);
 
     // Stale MCP proxy -> ActionNeeded.
     let mut stale = base_inputs();

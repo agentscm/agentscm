@@ -1007,6 +1007,9 @@ pub(crate) async fn run() -> Result<()> {
     };
     let config = crate::hub_cli::config_dir()?;
     let control = crate::client_control::Server::spawn(&config);
+    let watcher = control.as_ref().map(|server| {
+        crate::client_watcher::Watcher::spawn(config.clone(), server.unmonitored_sink())
+    });
     let mut maintenance = Maintenance::new();
     #[cfg(unix)]
     let mut terminate =
@@ -1024,6 +1027,9 @@ pub(crate) async fn run() -> Result<()> {
                 &mut terminate,
             ) => break,
         }
+    }
+    if let Some(watcher) = watcher {
+        watcher.stop().await;
     }
     if let Some(control) = control {
         control.stop().await;
