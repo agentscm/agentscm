@@ -90,10 +90,23 @@ const REGISTER: &[Gate] = &[
     Gate {
         file: "src/agent_stop.rs",
         item: "enum StopAgent",
-        agents: "claude codex",
-        reason: "not wired yet: docs/agents.md lists no Stop adapter for Copilot, whose vendor \
-                 documents a blocking agentStop; Cursor's stop hook cannot block (host limit); \
-                 Gemini CLI and the src/clients.rs table agents are not in that matrix",
+        agents: "claude codex cursor",
+        reason: "not wired yet: Stop adapters exist for Claude Code, Codex CLI and Cursor; \
+                 Copilot, Gemini CLI and the src/clients.rs table agents are not wired yet",
+    },
+    Gate {
+        file: "src/agent_stop.rs",
+        item: "finish",
+        agents: "cursor",
+        reason: "host limit: Cursor's stop hook continues via `followup_message` rather than \
+                 Claude/Codex `decision: block`",
+    },
+    Gate {
+        file: "src/agent_stop.rs",
+        item: "stop_for",
+        agents: "cursor",
+        reason: "host limit: Cursor's stop hook allows stopping with `{}` instead of \
+                 `continue: false` / `stopReason`",
     },
     Gate {
         file: "src/change_capture/claude_code.rs",
@@ -509,8 +522,15 @@ const REGISTER: &[Gate] = &[
     Gate {
         file: "src/skill_cli.rs",
         item: "enum AgentArg",
-        agents: "claude codex",
+        agents: "claude codex cursor",
         reason: "not wired yet: the agents with a Stop adapter (see enum StopAgent)",
+    },
+    Gate {
+        file: "src/skill_cli.rs",
+        item: "stop",
+        agents: "cursor",
+        reason: "host limit: Cursor's stop hook allows stopping with `{}` at the attempt cap \
+                 instead of `continue: false` / `stopReason`",
     },
     Gate {
         file: "src/workspace_client.rs",

@@ -121,7 +121,10 @@ fn cap_marker_requires_nonempty_session_and_separates_agents() {
     assert!(cap_marker(dir.path(), StopAgent::Claude, "feat/x", "").is_none());
     let claude = cap_marker(dir.path(), StopAgent::Claude, "feat/x", "s1").unwrap();
     let codex = cap_marker(dir.path(), StopAgent::Codex, "feat/x", "s1").unwrap();
+    let cursor = cap_marker(dir.path(), StopAgent::Cursor, "feat/x", "s1").unwrap();
     assert_ne!(claude, codex);
+    assert_ne!(claude, cursor);
+    assert_ne!(codex, cursor);
 }
 
 fn run_git_test(dir: &Path, args: &[&str]) {
@@ -261,4 +264,130 @@ async fn stop_blocks_same_symbol_conflict_and_releases_after_max_refusals() {
     let p4 = stop_payload(&work, "sess-block", false);
     let out4 = stop(data_dir.path(), StopAgent::Claude, &p4[..]).await;
     assert_eq!(out4["decision"], json!("block"));
+}
+
+fn cursor_stop_payload(root: &Path, conversation_id: &str, loop_count: u64) -> Vec<u8> {
+    json!({
+        "hook_event_name": "stop",
+        "conversation_id": conversation_id,
+        "workspace_roots": [root],
+        "loop_count": loop_count,
+    })
+    .to_string()
+    .into_bytes()
+}
+
+#[tokio::test]
+async fn cursor_stop_emits_followup_message_on_conflict_and_empty_json_after_ast_merge() {
+    // Same-symbol conflict -> Cursor receives {"followup_message": ...} with no Claude fields.
+    let (_r_c, work_c) = setup_stale_base_repo(
+        "fn value() -> i32 { 1 }\n",
+        "fn value() -> i32 { 2 }\n",
+        "fn value() -> i32 { 3 }\n",
+        true,
+    );
+    let data_c = tempfile::tempdir().unwrap();
+    let p_conflict = cursor_stop_payload(&work_c, "conv-1", 0);
+    let out_conflict = stop(data_c.path(), StopAgent::Cursor, &p_conflict[..]).await;
+    assert!(out_conflict.get("decision").is_none());
+    assert!(out_conflict.get("continue").is_none());
+    let msg = out_conflict["followup_message"].as_str().unwrap_or("");
+    assert!(msg.contains("shared.rs"), "followup_message={msg}");
+    assert!(
+        msg.contains("git fetch origin main && git merge origin/main"),
+        "followup_message={msg}"
+    );
+
+    // Additive non-overlapping conflict -> 0-token AST auto-merge runs and returns {}.
+    let (_r_m, work_m) = setup_stale_base_repo(
+        "use std::fmt;\n\nfn base() -> i32 {\n    0\n}\n",
+        "use std::collections::BTreeSet;\nuse std::fmt;\n\nfn base() -> i32 {\n    0\n}\n\nfn from_feature() -> i32 {\n    1\n}\n",
+        "use std::fmt;\nuse std::path::PathBuf;\n\nfn base() -> i32 {\n    0\n}\n\nfn from_main() -> i32 {\n    2\n}\n",
+        true,
+    );
+    let data_m = tempfile::tempdir().unwrap();
+    let p_merge = cursor_stop_payload(&work_m, "conv-2", 0);
+    let out_merge = stop(data_m.path(), StopAgent::Cursor, &p_merge[..]).await;
+    assert_eq!(out_merge, json!({}));
+    let merged = std::fs::read_to_string(work_m.join("shared.rs")).unwrap();
+    assert!(merged.contains("fn from_feature() -> i32"));
+    assert!(merged.contains("fn from_main() -> i32"));
+}
+
+#[tokio::test]
+async fn cursor_stop_respects_eight_attempt_cap_and_persists_cap_marker() {
+    let (_root, work) = setup_stale_base_repo(
+        "fn value() -> i32 { 1 }\n",
+        "fn value() -> i32 { 2 }\n",
+        "fn value() -> i32 { 3 }\n",
+        true,
+    );
+    let head = git(&work, &["rev-parse", "HEAD"]).unwrap();
+    let data_dir = tempfile::tempdir().unwrap();
+    let marker_dir = tempfile::tempdir().unwrap();
+    TEST_MARKER_DIR
+        .scope(marker_dir.path().to_path_buf(), async {
+            for round in 0..agent_stop::MAX_STOP_ROUNDS {
+                let payload = cursor_stop_payload(&work, "conv-cap", u64::from(round));
+                let Prepared::Run(guard) = agent_stop::prepare(
+                    data_dir.path(),
+                    StopAgent::Cursor,
+                    Some(&work),
+                    "feat/work",
+                    &payload[..],
+                )
+                .unwrap() else {
+                    panic!("expected Run at round {round}");
+                };
+                let res = json!({"failures": [], "next_action": "fix"});
+                let out = guard.finish(&res, "fix", MAX_REASON).unwrap();
+                assert!(
+                    out.get("followup_message").is_some(),
+                    "round {round}: {out}"
+                );
+            }
+            let at_cap =
+                cursor_stop_payload(&work, "conv-cap", u64::from(agent_stop::MAX_STOP_ROUNDS));
+            let out_cap = stop(data_dir.path(), StopAgent::Cursor, &at_cap[..]).await;
+            assert_eq!(out_cap, json!({}));
+            let marker = cap_marker(&work, StopAgent::Cursor, "feat/work", "conv-cap").unwrap();
+            assert!(marker_matches_head(&marker, &head));
+
+            // Next user turn (loop_count: 0) on the same HEAD stays released via cap_marker.
+            let next_turn = cursor_stop_payload(&work, "conv-cap", 0);
+            let out_next = stop(data_dir.path(), StopAgent::Cursor, &next_turn[..]).await;
+            assert_eq!(out_next, json!({}));
+        })
+        .await;
+}
+
+#[test]
+fn cursor_stop_input_decodes_lowercase_stop_and_claude_still_requires_bool() {
+    let cursor = StopInput::read(
+        &br#"{"hook_event_name":"stop","conversation_id":"c-1","workspace_roots":["/tmp/w1"],"loop_count":2}"#[..],
+    )
+    .unwrap();
+    assert_eq!(cursor.session_id.as_deref(), Some("c-1"));
+    assert_eq!(cursor.cwd.as_deref(), Some(Path::new("/tmp/w1")));
+    assert!(cursor.stop_hook_active);
+
+    let cursor_zero = StopInput::read(
+        &br#"{"hook_event_name":"stop","conversation_id":"c-2","cwd":"/tmp/w2","workspace_roots":["/tmp/ignored"],"loop_count":0}"#[..],
+    )
+    .unwrap();
+    assert_eq!(cursor_zero.cwd.as_deref(), Some(Path::new("/tmp/w2")));
+    assert!(!cursor_zero.stop_hook_active);
+
+    assert!(
+        StopInput::read(&br#"{"hook_event_name":"stop","conversation_id":"c-3"}"#[..]).is_err()
+    );
+    assert!(
+        StopInput::read(
+            &br#"{"hook_event_name":"stop","conversation_id":"c-3","loop_count":"1"}"#[..]
+        )
+        .is_err()
+    );
+    assert!(
+        StopInput::read(&br#"{"hook_event_name":"Stop","conversation_id":"c-1"}"#[..]).is_err()
+    );
 }

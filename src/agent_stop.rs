@@ -24,6 +24,7 @@ const STATE_DIR: &str = "agent-stop";
 pub enum StopAgent {
     Claude,
     Codex,
+    Cursor,
 }
 
 impl StopAgent {
@@ -31,6 +32,7 @@ impl StopAgent {
         match self {
             Self::Claude => "claude",
             Self::Codex => "codex",
+            Self::Cursor => "cursor",
         }
     }
 }
@@ -50,19 +52,52 @@ impl StopInput {
             return Err(Error::Limit("Stop hook input exceeds 64 KiB".into()));
         }
         let payload: Value = serde_json::from_slice(&bytes)?;
-        if payload.get("hook_event_name").and_then(Value::as_str) != Some("Stop") {
+        let event = payload.get("hook_event_name").and_then(Value::as_str);
+        let is_cursor = event == Some("stop");
+        if !is_cursor && event != Some("Stop") {
             return Err(Error::Invalid(
                 "Stop workflow hook expects hook_event_name Stop".into(),
             ));
         }
-        let session_id = optional_string(&payload, "session_id", MAX_SESSION_ID_BYTES)?;
-        let cwd = optional_string(&payload, "cwd", MAX_CWD_BYTES)?.map(PathBuf::from);
-        let Some(Value::Bool(stop_hook_active)) = payload.get("stop_hook_active") else {
-            return Err(Error::Invalid(
-                "Stop hook input requires boolean stop_hook_active".into(),
-            ));
+        let mut session_id = optional_string(
+            payload.get("session_id"),
+            "session_id",
+            MAX_SESSION_ID_BYTES,
+        )?;
+        if is_cursor && session_id.as_deref().is_none_or(str::is_empty) {
+            session_id = optional_string(
+                payload.get("conversation_id"),
+                "conversation_id",
+                MAX_SESSION_ID_BYTES,
+            )?;
+        }
+        let mut cwd = optional_string(payload.get("cwd"), "cwd", MAX_CWD_BYTES)?;
+        if is_cursor && cwd.as_deref().is_none_or(str::is_empty) {
+            cwd = optional_string(
+                payload.get("workspace_roots").and_then(|r| r.get(0)),
+                "workspace_roots[0]",
+                MAX_CWD_BYTES,
+            )?
+            .filter(|s| !s.is_empty());
+        }
+        let cwd = cwd.map(PathBuf::from);
+        let stop_hook_active = match payload.get("stop_hook_active") {
+            Some(Value::Bool(active)) => *active,
+            None if is_cursor => {
+                let Some(n) = payload.get("loop_count").and_then(Value::as_u64) else {
+                    return Err(Error::Invalid(
+                        "Stop hook input requires boolean stop_hook_active or integer loop_count"
+                            .into(),
+                    ));
+                };
+                n > 0
+            }
+            _ => {
+                return Err(Error::Invalid(
+                    "Stop hook input requires boolean stop_hook_active".into(),
+                ));
+            }
         };
-        let stop_hook_active = *stop_hook_active;
         Ok(Self {
             session_id,
             cwd,
@@ -71,8 +106,8 @@ impl StopInput {
     }
 }
 
-fn optional_string(payload: &Value, key: &str, maximum: usize) -> Result<Option<String>> {
-    match payload.get(key) {
+fn optional_string(val: Option<&Value>, key: &str, maximum: usize) -> Result<Option<String>> {
+    match val {
         None => Ok(None),
         Some(Value::String(value)) if value.len() <= maximum => Ok(Some(value.clone())),
         Some(Value::String(_)) => Err(Error::Invalid(format!(
@@ -107,6 +142,7 @@ pub enum Prepared {
 }
 
 pub struct Guard {
+    agent: StopAgent,
     path: PathBuf,
     rounds: u32,
     started_at: u64,
@@ -152,6 +188,7 @@ pub fn prepare(
             change
         )
     ));
+    let stop = |reason: &str| stop_for(agent, reason);
     let path = data_dir.join(&relative);
     if !input.stop_hook_active && remove_state(&path).is_err() {
         return Ok(Prepared::Done(stop(&format!(
@@ -201,6 +238,7 @@ pub fn prepare(
         }
     };
     Ok(Prepared::Run(Guard {
+        agent,
         path,
         rounds,
         started_at,
@@ -208,9 +246,24 @@ pub fn prepare(
     }))
 }
 
+pub fn cap_reached(
+    data_dir: &Path,
+    agent: StopAgent,
+    session_id: &str,
+    workspace: Option<&Path>,
+    change: &str,
+) -> bool {
+    let path = data_dir.join(STATE_DIR).join(format!(
+        "{}.json",
+        state_key(agent, session_id, workspace, change)
+    ));
+    matches!(load(&path), Stored::State { rounds, .. } if rounds >= MAX_STOP_ROUNDS)
+}
+
 impl Guard {
     /// Renders the hook output for a normalised check result and updates the counter.
     pub fn finish(self, result: &Value, default_action: &str, max_reason: usize) -> Result<Value> {
+        let stop = |reason: &str| stop_for(self.agent, reason);
         let passed = result.get("receipt").is_some_and(|value| !value.is_null())
             && result
                 .get("workspace_changed_during_run")
@@ -255,7 +308,11 @@ impl Guard {
             )));
         }
         let reason = bounded(&feedback, max_reason);
-        Ok(json!({"decision": "block", "reason": reason}))
+        Ok(if self.agent == StopAgent::Cursor {
+            json!({"followup_message": reason})
+        } else {
+            json!({"decision": "block", "reason": reason})
+        })
     }
 }
 
@@ -274,6 +331,7 @@ pub fn run_stop(
     match prepare(data_dir, agent, workspace, change, input)? {
         Prepared::Done(output) => Ok(output),
         Prepared::Run(guard) => {
+            let stop = |reason: &str| stop_for(agent, reason);
             let budget = guard.remaining_warm_budget();
             let started = std::time::Instant::now();
             let result = check();
@@ -295,8 +353,12 @@ fn pass() -> Value {
     json!({})
 }
 
-fn stop(reason: &str) -> Value {
-    json!({"continue": false, "stopReason": bounded(reason, 2 * 1024)})
+fn stop_for(agent: StopAgent, reason: &str) -> Value {
+    if agent == StopAgent::Cursor {
+        pass()
+    } else {
+        json!({"continue": false, "stopReason": bounded(reason, 2 * 1024)})
+    }
 }
 
 fn state_key(agent: StopAgent, session_id: &str, workspace: Option<&Path>, change: &str) -> String {

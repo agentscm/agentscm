@@ -39,6 +39,7 @@ fn invalid(message: impl Into<String>) -> Error {
 pub enum AgentArg {
     Claude,
     Codex,
+    Cursor,
 }
 
 #[derive(Debug, Subcommand)]
@@ -176,6 +177,7 @@ pub async fn run(data_dir: &Path, command: SkillCommand) -> Result<()> {
             let agent = match agent.ok_or_else(|| invalid("--agent is required"))? {
                 AgentArg::Claude => StopAgent::Claude,
                 AgentArg::Codex => StopAgent::Codex,
+                AgentArg::Cursor => StopAgent::Cursor,
             };
             println!("{}", stop(data_dir, agent, std::io::stdin()).await);
             Ok(())
@@ -974,6 +976,11 @@ fn bound_bytes(text: &str, max_bytes: usize) -> &str {
     &text[..end]
 }
 
+#[cfg(test)]
+tokio::task_local! {
+    static TEST_MARKER_DIR: PathBuf;
+}
+
 fn stop_marker_path(subdir: &str, root: &Path, parts: &[&str]) -> Option<PathBuf> {
     use sha2::{Digest, Sha256};
     let canonical = std::fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
@@ -983,11 +990,16 @@ fn stop_marker_path(subdir: &str, root: &Path, parts: &[&str]) -> Option<PathBuf
         h.update([0]);
         h.update(part.as_bytes());
     }
+    let key = agentscm::store::hex_encode(&h.finalize());
+    #[cfg(test)]
+    if let Ok(dir) = TEST_MARKER_DIR.try_with(|dir| dir.clone()) {
+        return Some(dir.join(subdir).join(key));
+    }
     Some(
         crate::client_config::skill_stop_dir()
             .ok()?
             .join(subdir)
-            .join(agentscm::store::hex_encode(&h.finalize())),
+            .join(key),
     )
 }
 
@@ -1417,6 +1429,17 @@ pub async fn stop(data_dir: &Path, agent: StopAgent, mut stdin: impl Read) -> Va
     }
     let guard = match agent_stop::prepare(data_dir, agent, Some(&root), &branch, &bytes[..]) {
         Ok(Prepared::Done(mut output)) => {
+            if agent == StopAgent::Cursor
+                && input.stop_hook_active
+                && agent_stop::cap_reached(data_dir, agent, session_key, Some(&root), &branch)
+            {
+                if let Some(head) = local_head.as_deref()
+                    && let Some(path) = cap_marker(&root, agent, &branch, session_key)
+                {
+                    let _ = write_head_marker(&path, head, Some("8-attempt cap reached"));
+                }
+                return output;
+            }
             if output.get("continue") == Some(&json!(false))
                 && output
                     .get("stopReason")
@@ -1515,6 +1538,8 @@ pub async fn stop(data_dir: &Path, agent: StopAgent, mut stdin: impl Read) -> Va
                     .unwrap_or_else(allow);
                 if out["decision"] == "block" {
                     out["reason"] = json!(reason);
+                } else if out.get("followup_message").is_some() {
+                    out["followup_message"] = json!(reason);
                 }
                 return out;
             }
@@ -1541,8 +1566,12 @@ pub async fn stop(data_dir: &Path, agent: StopAgent, mut stdin: impl Read) -> Va
     match guard.finish(&result, "Run `agentscm skill status`.", MAX_REASON) {
         Ok(mut out) => {
             // The guard wraps the reason as JSON; the agent should read the plain action.
-            if let (Some(reason), Some("block")) = (reason, out["decision"].as_str()) {
-                out["reason"] = json!(reason);
+            if let Some(reason) = reason {
+                if out["decision"].as_str() == Some("block") {
+                    out["reason"] = json!(reason);
+                } else if out.get("followup_message").is_some() {
+                    out["followup_message"] = json!(reason);
+                }
             }
             out
         }

@@ -290,7 +290,7 @@ fn render(agent: StopAgent, exe: &str, args: &[String]) -> Value {
         StopAgent::Claude => {
             json!({"type":"command","command":exe,"args":args,"timeout":TIMEOUT_SECONDS})
         }
-        StopAgent::Codex => {
+        StopAgent::Codex | StopAgent::Cursor => {
             let words = std::iter::once(exe).chain(args.iter().map(String::as_str));
             let command = words.map(quote).collect::<Vec<_>>().join(" ");
             json!({"type":"command","command":command,"timeout":TIMEOUT_SECONDS})
