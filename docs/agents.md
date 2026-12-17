@@ -355,7 +355,7 @@ What the Hub does with it:
 
 Limits:
 
-- It reports changes seen during the call, not who made them. Another process, agent or editor may have changed the same files, and a commit made during the call counts as a change.
+- It reports changes seen during the call, not who made them. Another process, agent or editor may have changed the same files. A commit made during the call counts as a change, but a branch switch, pull or merge does not: when `HEAD` moves, only the paths of non-merge commits committed after the call began are reported (so a rebase reports the commits it replays), and files left uncommitted still are.
 - The comparison uses size and modification time, so a rewrite that keeps the same size within the filesystem's timestamp resolution can be missed.
 - Only the connected checkout is watched. Other checkouts, worktrees and paths outside it are not.
 - An untracked nested Git repository or linked worktree inside the checkout counts as one entry (reported as its directory); changes inside it, and inside a submodule, are not observed.

@@ -1318,7 +1318,36 @@ mod worktree_observation {
     }
 
     fn between(repo: &Path, before: &WorktreeState, after: &WorktreeState) -> Observed {
-        changed_during(&git_path(), repo, before, after, soon()).unwrap()
+        changed_during(&git_path(), repo, before, after, 0, soon()).unwrap()
+    }
+
+    /// Commits dated before `since` are not this call's writes.
+    fn between_since(
+        repo: &Path,
+        before: &WorktreeState,
+        after: &WorktreeState,
+        since: u64,
+    ) -> Observed {
+        changed_during(&git_path(), repo, before, after, since, soon()).unwrap()
+    }
+
+    fn git_old(repo: &Path, args: &[&str]) {
+        let out = Command::new(git_path())
+            .current_dir(repo)
+            .env("GIT_COMMITTER_DATE", "2020-01-01T00:00:00Z")
+            .env("GIT_AUTHOR_DATE", "2020-01-01T00:00:00Z")
+            .args(NO_MAINTENANCE)
+            .args(["-c", "user.name=t", "-c", "user.email=t@example.invalid"])
+            .args([
+                "-c",
+                "commit.gpgsign=false",
+                "-c",
+                "core.hooksPath=/dev/null",
+            ])
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "git {args:?}");
     }
 
     fn paths(observed: &Observed) -> Vec<&str> {
@@ -1407,6 +1436,124 @@ mod worktree_observation {
     }
 
     #[test]
+    fn a_branch_switch_or_fast_forward_reports_no_commit_paths_but_a_carried_dirty_file_shows() {
+        let dir = TempDir::new().unwrap();
+        let repo = repo_with(dir.path(), &[("a", "1\n"), ("b", "2\n")]);
+        git(&repo, &["checkout", "-q", "-b", "side"]);
+        fs::write(repo.join("brought"), "x\n").unwrap();
+        fs::write(repo.join("a"), "side\n").unwrap();
+        git(&repo, &["add", "."]);
+        git_old(&repo, &["commit", "-qm", "side"]);
+        git(&repo, &["checkout", "-q", "main"]);
+        let since = 1_700_000_000;
+        let before = state(&repo);
+        git(&repo, &["checkout", "-q", "side"]);
+        let after = state(&repo);
+        assert_ne!(before.head, after.head);
+        assert!(
+            between_since(&repo, &before, &after, since)
+                .paths
+                .is_empty()
+        );
+        // The same movement as a fast-forward merge.
+        git(&repo, &["checkout", "-q", "main"]);
+        let before = state(&repo);
+        git(&repo, &["merge", "-q", "--ff-only", "side"]);
+        let after = state(&repo);
+        assert!(
+            between_since(&repo, &before, &after, since)
+                .paths
+                .is_empty()
+        );
+        // An uncommitted file the call leaves behind is still reported.
+        let before = state(&repo);
+        git(&repo, &["checkout", "-q", "--detach", "HEAD~1"]);
+        fs::write(repo.join("scratch"), "s\n").unwrap();
+        let after = state(&repo);
+        assert_eq!(
+            paths(&between_since(&repo, &before, &after, since)),
+            ["scratch"]
+        );
+    }
+
+    #[test]
+    fn a_merge_commit_is_skipped_but_a_commit_made_in_the_call_is_reported() {
+        let dir = TempDir::new().unwrap();
+        let repo = repo_with(dir.path(), &[("a", "1\n")]);
+        git(&repo, &["checkout", "-q", "-b", "side"]);
+        fs::write(repo.join("theirs"), "t\n").unwrap();
+        git(&repo, &["add", "."]);
+        git_old(&repo, &["commit", "-qm", "side"]);
+        git(&repo, &["checkout", "-q", "main"]);
+        fs::write(repo.join("ours"), "o\n").unwrap();
+        git(&repo, &["add", "."]);
+        git_old(&repo, &["commit", "-qm", "main"]);
+        let since = 1_700_000_000;
+        let before = state(&repo);
+        git(&repo, &["merge", "-q", "--no-ff", "-m", "merge", "side"]);
+        let after = state(&repo);
+        assert_ne!(before.head, after.head);
+        assert!(
+            between_since(&repo, &before, &after, since)
+                .paths
+                .is_empty()
+        );
+        // A real commit after the snapshot time is reported, whatever else the call did.
+        let before = state(&repo);
+        fs::write(repo.join("mine"), "m\n").unwrap();
+        git(&repo, &["add", "."]);
+        git(&repo, &["commit", "-qm", "mine"]);
+        let after = state(&repo);
+        assert_eq!(
+            paths(&between_since(&repo, &before, &after, since)),
+            ["mine"]
+        );
+        // And once the snapshot time is after that commit, it no longer is.
+        assert!(
+            between_since(&repo, &before, &after, u64::MAX / 2)
+                .paths
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn repo_local_log_and_diff_settings_do_not_change_what_is_reported() {
+        let dir = TempDir::new().unwrap();
+        let repo = repo_with(dir.path(), &[("a", "1\n")]);
+        fs::create_dir(repo.join("sub")).unwrap();
+        for (key, value) in [
+            ("diff.relative", "true"),
+            ("log.showRoot", "false"),
+            ("log.showSignature", "true"),
+            ("gpg.program", "/nonexistent/gpg"),
+        ] {
+            git(&repo, &["config", key, value]);
+        }
+        let before = state(&repo.join("sub"));
+        fs::write(repo.join("outside"), "o\n").unwrap();
+        fs::write(repo.join("sub/inside"), "i\n").unwrap();
+        git(&repo, &["add", "."]);
+        git(&repo, &["commit", "-qm", "work"]);
+        let after = state(&repo.join("sub"));
+        let observed = between_since(&repo.join("sub"), &before, &after, 1_700_000_000);
+        assert_eq!(paths(&observed), ["outside", "sub/inside"]);
+        // The first commit on an unborn branch, with `log.showRoot=false`.
+        let fresh = dir.path().join("fresh");
+        fs::create_dir(&fresh).unwrap();
+        git(&fresh, &["init", "-q", "-b", "main"]);
+        git(&fresh, &["config", "log.showRoot", "false"]);
+        let before = state(&fresh);
+        fs::write(fresh.join("f"), "f\n").unwrap();
+        git(&fresh, &["add", "."]);
+        git(&fresh, &["commit", "-qm", "first"]);
+        let after = state(&fresh);
+        assert_eq!(
+            paths(&between_since(&fresh, &before, &after, 1_700_000_000)),
+            ["f"]
+        );
+    }
+
+    #[test]
     fn the_first_commit_on_an_unborn_branch_is_reported() {
         let dir = TempDir::new().unwrap();
         let repo = dir.path().join("repo");
@@ -1447,7 +1594,7 @@ mod worktree_observation {
             ),
         );
         assert!(!bad.valid());
-        assert!(changed_during(&git_path(), &repo, &after, &bad, soon()).is_err());
+        assert!(changed_during(&git_path(), &repo, &after, &bad, 0, soon()).is_err());
     }
 
     #[test]
@@ -1489,11 +1636,11 @@ mod worktree_observation {
         let past = Instant::now() - Duration::from_secs(1);
         assert!(worktree_state(&git_path(), &repo, past, None).is_err());
         let snapshot = state(&repo);
-        assert!(changed_during(&git_path(), &repo, &snapshot, &snapshot, past).is_err());
+        assert!(changed_during(&git_path(), &repo, &snapshot, &snapshot, 0, past).is_err());
         // A moved HEAD needs Git, which is not run after the deadline.
         fs::write(repo.join("a"), "2\n").unwrap();
         git(&repo, &["commit", "-qam", "next"]);
-        assert!(changed_during(&git_path(), &repo, &snapshot, &state(&repo), past).is_err());
+        assert!(changed_during(&git_path(), &repo, &snapshot, &state(&repo), 0, past).is_err());
         // Not a repository.
         let plain = dir.path().join("plain");
         fs::create_dir(&plain).unwrap();

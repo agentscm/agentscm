@@ -303,7 +303,7 @@ pub(super) fn post(
     let Ok(after) = git_collisions::worktree_state(git, root, deadline, excludes) else {
         return Outcome::Unknown("git_failed");
     };
-    match git_collisions::changed_during(git, root, &before, &after, deadline) {
+    match git_collisions::changed_during(git, root, &before, &after, stored.created, deadline) {
         Ok(observed) if observed.paths.is_empty() => Outcome::NoChange,
         Ok(observed) => Outcome::Changed {
             paths: observed.paths,

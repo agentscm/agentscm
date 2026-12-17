@@ -1747,33 +1747,41 @@ pub fn worktree_state(
     Ok(state)
 }
 
-/// Paths that differ between two commits, or between a commit and the empty tree.
+/// Paths touched by the non-merge commits that `after` has and `before` lacks, and that were
+/// committed at or after `since` (unix seconds). A checkout, pull or merge brings in commits made
+/// earlier or by others, and a merge commit only combines them; neither is this call's write.
 fn commit_paths(
     git: &Git,
     before: Option<&str>,
     after: Option<&str>,
+    since: u64,
     out: &mut BTreeSet<String>,
 ) -> Result<()> {
-    let tree = |head: Option<&str>| -> Result<String> {
-        match head {
-            Some(head) => Ok(head.to_owned()),
-            None => git.text(&["hash-object", "-t", "tree", "/dev/null"]),
-        }
+    let Some(after) = after else {
+        return Ok(());
     };
-    let (a, b) = (tree(before)?, tree(after)?);
-    let listed = git.run(
-        &[
-            "diff-tree",
-            "-r",
-            "--name-only",
-            "-z",
-            "--no-renames",
-            &a,
-            &b,
-        ],
-        None,
-        WORKTREE_BYTES,
-    )?;
+    // Git reads `u64::MAX` as "no limit".
+    let max_age = format!("--max-age={}", since.min(i64::MAX as u64));
+    let excluded = before.map(|before| format!("^{before}"));
+    let mut args = vec![
+        "log",
+        "--no-merges",
+        "--name-only",
+        "--format=",
+        "-z",
+        "--no-renames",
+        // Repo-local config must not change what `log` prints or which paths it names.
+        "--no-show-signature",
+        "--no-notes",
+        "--no-relative",
+        "--root",
+        &max_age,
+        "--end-of-options",
+        after,
+    ];
+    args.extend(excluded.as_deref());
+    args.push("--");
+    let listed = git.run(&args, None, WORKTREE_BYTES)?;
     for field in listed.split(|b| *b == 0).filter(|f| !f.is_empty()) {
         out.insert(utf8_path(field)?);
     }
@@ -1781,9 +1789,10 @@ fn commit_paths(
 }
 
 /// The paths whose state differed between `before` and `after`: in one but not the other, or with
-/// a different status, size or modification time, plus the paths of commits created in between
-/// (when `HEAD` moved, the difference between the two commits; an unborn side counts as the empty
-/// tree). `.git/` is never reported.
+/// a different status, size or modification time, plus, when `HEAD` moved, the paths of the
+/// non-merge commits committed at or after `since` (unix seconds; the time of the earlier
+/// snapshot). A branch switch, pull or merge therefore reports only what it left uncommitted,
+/// not the commits it brought in. `.git/` is never reported.
 ///
 /// This observes changes during the interval; it does not attribute them to one caller, since
 /// anything else writing the checkout then is included. Size and modification time can miss a
@@ -1795,6 +1804,7 @@ pub fn changed_during(
     repository: &Path,
     before: &WorktreeState,
     after: &WorktreeState,
+    since: u64,
     deadline: Instant,
 ) -> Result<Observed> {
     if !before.valid() || !after.valid() {
@@ -1807,16 +1817,18 @@ pub fn changed_during(
         .filter(|path| before.entries.get(*path) != after.entries.get(*path))
         .cloned()
         .collect();
+    if Instant::now() >= deadline {
+        return Err(Error::Invalid("deadline passed".into()));
+    }
     if before.head != after.head {
         let git = worktree_git(git_path, repository, deadline);
         commit_paths(
             &git,
             before.head.as_deref(),
             after.head.as_deref(),
+            since,
             &mut changed,
         )?;
-    } else if Instant::now() >= deadline {
-        return Err(Error::Invalid("deadline passed".into()));
     }
     // A directory entry is reported by its plain path.
     let changed: BTreeSet<String> = changed

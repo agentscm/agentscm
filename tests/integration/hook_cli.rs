@@ -2018,6 +2018,98 @@ fn a_commit_made_inside_the_call_reports_its_paths() {
     assert_eq!(post["observed"]["paths"], json!(["done.txt"]), "{post}");
 }
 
+/// `git_in` with both commit dates in the past, so a commit counts as made before any shell call.
+#[cfg(unix)]
+fn git_old(root: &std::path::Path, args: &[&str]) {
+    let status = Command::new("git")
+        .current_dir(root)
+        .env("GIT_COMMITTER_DATE", "2020-01-01T00:00:00Z")
+        .env("GIT_AUTHOR_DATE", "2020-01-01T00:00:00Z")
+        .args(["-c", "user.name=t", "-c", "user.email=t@example.test"])
+        .args(args)
+        .status()
+        .unwrap();
+    assert!(status.success(), "git {args:?}");
+}
+
+#[cfg(unix)]
+#[test]
+fn a_checkout_pull_or_merge_reports_no_paths_but_the_calls_own_edits_still_show() {
+    let dir = home();
+    let (hub, seen) = empty_hub();
+    let root = connected_checkout(&dir, &hub);
+    std::fs::write(root.join("base.txt"), "base").unwrap();
+    git_in(&root, &["add", "base.txt"]);
+    git_old(&root, &["commit", "-m", "base", "--quiet"]);
+    git_in(&root, &["branch", "-M", "main"]);
+    // Teammate work, committed before this shell session began.
+    let other = dir.path().join("other");
+    git_in(
+        dir.path(),
+        &[
+            "clone",
+            "--quiet",
+            root.to_str().unwrap(),
+            other.to_str().unwrap(),
+        ],
+    );
+    std::fs::write(other.join("upstream.txt"), "u").unwrap();
+    git_in(&other, &["add", "upstream.txt"]);
+    git_old(&other, &["commit", "-m", "upstream", "--quiet"]);
+    git_in(&root, &["checkout", "--quiet", "-b", "side"]);
+    std::fs::write(root.join("side.txt"), "s").unwrap();
+    git_in(&root, &["add", "side.txt"]);
+    git_old(&root, &["commit", "-m", "side", "--quiet"]);
+    git_in(&root, &["checkout", "--quiet", "main"]);
+    let other_url = other.to_str().unwrap();
+    let path = real_path();
+    let observed = |id: &str, run: &dyn Fn()| {
+        let at = |event| (event, "Bash", id);
+        shell_event(CLAUDE, &dir, &seen, &root, at("PreToolUse"), &path);
+        run();
+        let post = shell_event(CLAUDE, &dir, &seen, &root, at("PostToolUse"), &path).unwrap();
+        post.get("observed").cloned()
+    };
+    assert_eq!(
+        observed("checkout", &|| git_in(
+            &root,
+            &["checkout", "--quiet", "side"]
+        )),
+        None
+    );
+    assert_eq!(
+        observed("back", &|| git_in(&root, &["checkout", "--quiet", "main"])),
+        None
+    );
+    assert_eq!(
+        observed("pull", &|| git_in(
+            &root,
+            &["pull", "--quiet", "--ff-only", other_url, "HEAD"]
+        )),
+        None
+    );
+    assert_eq!(
+        observed("merge", &|| git_in(
+            &root,
+            &["merge", "--quiet", "--no-ff", "-m", "merge", "side"]
+        )),
+        None
+    );
+    // A file the call itself writes is still reported next to a pull.
+    std::fs::write(other.join("more.txt"), "m").unwrap();
+    git_in(&other, &["add", "more.txt"]);
+    git_old(&other, &["commit", "-m", "more", "--quiet"]);
+    let edited = observed("edit", &|| {
+        git_in(
+            &root,
+            &["pull", "--quiet", "--no-rebase", other_url, "HEAD"],
+        );
+        std::fs::write(root.join("mine.txt"), "m").unwrap();
+    })
+    .unwrap();
+    assert_eq!(edited["paths"], json!(["mine.txt"]), "{edited}");
+}
+
 #[cfg(unix)]
 #[test]
 fn a_shell_call_that_changes_nothing_sends_no_observation() {
