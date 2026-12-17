@@ -62,6 +62,105 @@ fn is_ident_char(b: u8) -> bool {
     b.is_ascii_alphanumeric() || b == b'_' || b == b'$'
 }
 
+fn parse_import(
+    lang: MergeLang,
+    lines: &[&str],
+    i: &mut usize,
+    out: &mut BTreeSet<String>,
+) -> Option<()> {
+    let mut parts = Vec::new();
+    let mut done = false;
+    while *i < lines.len() {
+        let t = lines[*i].trim();
+        *i += 1;
+        (!t.contains("//")).then_some(())?;
+        if !t.is_empty() {
+            parts.push(t);
+        }
+        done = match lang {
+            MergeLang::Rust => t.ends_with(';'),
+            MergeLang::TypeScript => t.contains('}') || (parts.len() == 1 && !t.contains('{')),
+            MergeLang::Python => return None,
+        };
+        if done {
+            break;
+        }
+    }
+    done.then_some(())?;
+    let stmt = parts.join(" ");
+    (!stmt.contains('*') && !stmt.contains(" as ")).then_some(())?;
+    let ident = |s: &str| !s.is_empty() && s.bytes().all(is_ident_char);
+    let rpath = |s: &str| !s.is_empty() && s.split("::").all(|x| ident(x) && x != "self");
+    let quoted = |s: &str| matches!(s.as_bytes(), [q @ (b'\'' | b'"'), mid @ .., q2] if q == q2 && !mid.is_empty() && !mid.contains(q));
+    fn braced(s: &str) -> Option<(&str, &str)> {
+        let (pre, rest) = s.split_once('{')?;
+        let list = rest
+            .trim_end()
+            .strip_suffix('}')?
+            .trim()
+            .trim_end_matches(',')
+            .trim();
+        (!pre.contains('}') && !list.contains(['{', '}']) && !list.is_empty())
+            .then_some((pre.trim(), list))
+    }
+    match lang {
+        MergeLang::Rust => {
+            let (vis, body) = stmt
+                .strip_prefix("pub use ")
+                .map(|r| ("pub use ", r))
+                .or_else(|| stmt.strip_prefix("use ").map(|r| ("use ", r)))?;
+            let rest = body.trim().strip_suffix(';')?.trim();
+            if rest.contains('{') {
+                let (prefix, list) = braced(rest)?;
+                prefix.strip_suffix("::").filter(|p| rpath(p))?;
+                for m in list.split(',').map(str::trim) {
+                    rpath(m).then_some(())?;
+                    out.insert(format!("{vis}{prefix}{m};"));
+                }
+            } else {
+                (!rest.contains(['}', ',']) && rpath(rest)).then_some(())?;
+                out.insert(format!("{vis}{rest};"));
+            }
+        }
+        MergeLang::TypeScript => {
+            let body = stmt.strip_prefix("import ")?.trim();
+            let Some((clause_raw, module_raw)) = body.split_once(" from ") else {
+                (!body.contains(['{', '}', ',']) && quoted(body.trim_end_matches(';').trim()))
+                    .then_some(())?;
+                out.insert(format!("import {body}"));
+                return Some(());
+            };
+            let m = module_raw.trim();
+            quoted(m.trim_end_matches(';').trim()).then_some(())?;
+            let (is_type, clause) = clause_raw
+                .trim()
+                .strip_prefix("type ")
+                .map_or((false, clause_raw.trim()), |r| (true, r.trim()));
+            let kw = if is_type { "import type" } else { "import" };
+            if clause.contains('{') {
+                let (before, list) = braced(clause)?;
+                before.is_empty().then_some(())?;
+                for item in list.split(',').map(str::trim) {
+                    let (t, n) = item
+                        .strip_prefix("type ")
+                        .map_or((false, item), |r| (true, r.trim()));
+                    (ident(n) && n != "self").then_some(())?;
+                    out.insert(format!(
+                        "{kw} {{ {}{} }} from {m}",
+                        if t { "type " } else { "" },
+                        n
+                    ));
+                }
+            } else {
+                (!clause.contains(['}', ',']) && ident(clause) && clause != "self").then_some(())?;
+                out.insert(format!("{kw} {clause} from {m}"));
+            }
+        }
+        MergeLang::Python => return None,
+    }
+    Some(())
+}
+
 fn extract_ident_after<'a>(line: &'a str, kw: &str) -> Option<&'a str> {
     let idx = line.find(kw)?;
     let before = &line[..idx];
@@ -96,21 +195,6 @@ fn detect_symbol_key(lang: MergeLang, trimmed: &str) -> Option<String> {
         }
     }
     None
-}
-
-fn is_import_line(lang: MergeLang, trimmed: &str) -> bool {
-    match lang {
-        MergeLang::Rust => {
-            (trimmed.starts_with("use ") || trimmed.starts_with("pub use "))
-                && trimmed.ends_with(';')
-        }
-        MergeLang::TypeScript => {
-            trimmed.starts_with("import ")
-                && trimmed.matches('{').count() == trimmed.matches('}').count()
-                && (!trimmed.contains('{') || trimmed.contains(" from "))
-        }
-        MergeLang::Python => false,
-    }
 }
 
 fn is_py_ident(s: &str) -> bool {
@@ -341,9 +425,13 @@ fn parse_unit(lang: MergeLang, src: &str) -> Result<ParsedUnit, &'static str> {
             i += 1;
             continue;
         }
-        if is_import_line(lang, trimmed) {
-            unit.imports.insert(trimmed.to_owned());
-            i += 1;
+        let is_imp = match lang {
+            MergeLang::Rust => trimmed.starts_with("use ") || trimmed.starts_with("pub use "),
+            MergeLang::TypeScript => trimmed.starts_with("import "),
+            MergeLang::Python => false,
+        };
+        if is_imp {
+            parse_import(lang, &lines, &mut i, &mut unit.imports).ok_or("unsupported_import")?;
             continue;
         }
         // Attach leading doc/attribute lines to the following top-level symbol.
@@ -446,25 +534,68 @@ pub fn commutative_ast_merge(
         }
     }
 
-    if lang == MergeLang::Python {
-        let mut seen = BTreeSet::new();
-        for imp in &merged_imports {
-            let bind = imp
-                .split_once(" import ")
-                .map(|(_, n)| n)
-                .or_else(|| {
-                    imp.strip_prefix("import ")
-                        .and_then(|m| m.split('.').next())
-                })
-                .unwrap_or("");
-            if !seen.insert(bind) {
-                return AstMergeOutcome::Escalate {
-                    reason: "conflicting_import_binding",
-                    conflicting_symbols: vec![bind.to_owned()],
-                };
+    let (mut seen, mut emitted_imports) = (BTreeSet::new(), BTreeSet::new());
+    let mut grouped: BTreeMap<(&str, &str), Vec<&str>> = BTreeMap::new();
+    for imp in &merged_imports {
+        let (bind, group) = match lang {
+            MergeLang::Python => (
+                imp.split_once(" import ")
+                    .map(|(_, n)| n)
+                    .or_else(|| {
+                        imp.strip_prefix("import ")
+                            .and_then(|m| m.split('.').next())
+                    })
+                    .unwrap_or(""),
+                None,
+            ),
+            MergeLang::Rust => {
+                let s = imp.trim_end_matches(';');
+                if let Some(p) = s.rfind("::") {
+                    let (h, m) = (&s[..p + 2], &s[p + 2..]);
+                    (m, Some((h, ";", m)))
+                } else {
+                    let b = s
+                        .strip_prefix("pub use ")
+                        .or_else(|| s.strip_prefix("use "))
+                        .unwrap_or(s);
+                    (b, None)
+                }
+            }
+            MergeLang::TypeScript => {
+                if let Some((h, rest)) = imp.split_once(" { ")
+                    && let Some((m, t)) = rest.split_once(" } from ")
+                {
+                    (m.strip_prefix("type ").unwrap_or(m), Some((h, t, m)))
+                } else {
+                    let b = imp
+                        .split_once(" from ")
+                        .map_or("", |(l, _)| l.rsplit(' ').next().unwrap_or(""));
+                    (b, None)
+                }
+            }
+        };
+        if !bind.is_empty() && !seen.insert(bind) {
+            return AstMergeOutcome::Escalate {
+                reason: "conflicting_import_binding",
+                conflicting_symbols: vec![bind.to_owned()],
+            };
+        }
+        match group {
+            Some((h, t, m)) => grouped.entry((h, t)).or_default().push(m),
+            None => {
+                emitted_imports.insert(imp.clone());
             }
         }
     }
+    for ((h, t), ms) in grouped {
+        let line = match (h.ends_with("::"), ms.len()) {
+            (true, 1) => format!("{h}{}{t}", ms[0]),
+            (true, _) => format!("{h}{{{}}}{t}", ms.join(", ")),
+            _ => format!("{h} {{ {} }} from {t}", ms.join(", ")),
+        };
+        emitted_imports.insert(line);
+    }
+    let merged_imports = emitted_imports;
 
     let mut all_keys = BTreeSet::new();
     for k in base_u

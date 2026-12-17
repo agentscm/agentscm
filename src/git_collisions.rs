@@ -2081,7 +2081,7 @@ pub const MAX_STALE_BASE_REFUSALS: u32 = 2;
 /// Default bounded timeout for `git fetch` during stale-base Stop checks.
 pub const DEFAULT_STALE_BASE_FETCH_TIMEOUT_MS: u64 = 3_000;
 
-/// Inputs for the opt-in stale-base `Stop` hook gate (#883 Slice 1).
+/// Inputs for the stale-base `Stop` hook gate (#883 Slice 1).
 #[derive(Clone, Debug)]
 pub struct StaleBaseCheckRequest {
     /// Absolute path to the `git` executable.
@@ -2094,7 +2094,7 @@ pub struct StaleBaseCheckRequest {
     pub default_branch: String,
     /// Target branch of the current work (must match `default_branch` to enforce).
     pub target_branch: String,
-    /// Whether the repository workflow explicitly enabled the stale-base gate (off by default).
+    /// Whether the stale-base gate is enabled (on by default unless `.agentscm/no-stale-base-gate` opts out).
     pub enabled: bool,
     /// Whether this session is driven interactively by a person (never refuse).
     pub human_driven: bool,
@@ -2145,10 +2145,10 @@ impl StaleBaseRefusalTracker {
     }
 }
 
-/// Returns true only when the repository explicitly opted into the stale-base Stop gate
-/// via `.agentscm/stale-base-gate` (off by default in the public engine).
+/// Returns true unless the repository explicitly opted out of the stale-base Stop gate
+/// via `.agentscm/no-stale-base-gate` (enabled by default).
 pub fn stale_base_gate_enabled(repo_root: &Path) -> bool {
-    repo_root.join(".agentscm/stale-base-gate").is_file()
+    !repo_root.join(".agentscm/no-stale-base-gate").is_file()
 }
 
 fn is_default_target(target: &str, default_branch: &str) -> bool {
@@ -2178,95 +2178,6 @@ fn try_ast_auto_merge(
     paths: &[String],
 ) -> Option<()> {
     use crate::ast_merge::{AstMergeOutcome, MergeLang, commutative_ast_merge};
-    fn safe_imports(s: &str) -> bool {
-        let ident = |n: &str| {
-            !n.is_empty()
-                && n.chars()
-                    .all(|c| c.is_alphanumeric() || c == '_' || c == '$')
-        };
-        let mut seen = BTreeSet::new();
-        s.lines().map(str::trim).all(|l| {
-            let Some((rust, r)) = l
-                .strip_prefix("pub ")
-                .unwrap_or(l)
-                .strip_prefix("use ")
-                .map(|r| (true, r))
-                .or_else(|| l.strip_prefix("import ").map(|r| (false, r)))
-            else {
-                return true;
-            };
-            if r.contains('*')
-                || r.contains(" as ")
-                || r.split(|c: char| !c.is_alphanumeric() && c != '_' && c != '$')
-                    .any(|t| t == "self")
-            {
-                return false;
-            }
-            let (opens, stmt) = (
-                r.matches('{').count(),
-                r.trim().trim_end_matches(';').trim(),
-            );
-            if opens > 1 || opens != r.matches('}').count() {
-                return false;
-            }
-            let clause = if rust {
-                stmt
-            } else if let Some((c, m)) = stmt.split_once(" from ") {
-                if m.trim().is_empty() {
-                    return false;
-                }
-                c.trim()
-                    .strip_prefix("type ")
-                    .map_or(c.trim(), str::trim_start)
-            } else {
-                return opens == 0
-                    && !stmt.contains(',')
-                    && stmt.len() >= 2
-                    && ((stmt.starts_with('\'') && stmt.ends_with('\''))
-                        || (stmt.starts_with('"') && stmt.ends_with('"')));
-            };
-            let Some((o, c)) = (opens == 1)
-                .then(|| clause.find('{').zip(clause.find('}')))
-                .flatten()
-            else {
-                let n = if rust {
-                    clause.rsplit("::").next().unwrap_or("")
-                } else {
-                    clause
-                }
-                .trim();
-                return opens == 0 && !clause.contains(',') && ident(n) && seen.insert(n);
-            };
-            if o >= c || !clause[c + 1..].trim().is_empty() {
-                return false;
-            }
-            let before = clause[..o].trim();
-            let ok = if rust {
-                before.ends_with("::")
-            } else {
-                before.is_empty()
-                    || before
-                        .strip_suffix(',')
-                        .map(str::trim)
-                        .is_some_and(|d| ident(d) && seen.insert(d))
-            };
-            let list = clause[o + 1..c]
-                .trim()
-                .strip_suffix(',')
-                .map_or_else(|| clause[o + 1..c].trim(), str::trim_end);
-            ok && !list.is_empty()
-                && list.split(',').all(|item| {
-                    let s = item.trim();
-                    let n = if rust {
-                        s.rsplit("::").next().unwrap_or("")
-                    } else {
-                        s.strip_prefix("type ").unwrap_or(s)
-                    }
-                    .trim();
-                    ident(n) && seen.insert(n)
-                })
-        })
-    }
     let safe_lang = |p: &str| {
         crate::store::validate_path(p).ok()?;
         (!p.split('/').any(|s| s.eq_ignore_ascii_case(".git"))).then(|| MergeLang::from_path(p))?
@@ -2287,9 +2198,6 @@ fn try_ast_auto_merge(
         let AstMergeOutcome::Merged { content, .. } = out else {
             return None;
         };
-        if lang != MergeLang::Python && !safe_imports(&content) {
-            return None;
-        }
         merged.push((p.as_str(), content));
     }
     run(&["status", "--porcelain", "--untracked-files=no"]).filter(|o| o.is_empty())?;
@@ -2364,7 +2272,7 @@ fn try_ast_auto_merge(
 /// Evaluates whether the current `HEAD` conflicts with the fetched default base branch (#883).
 ///
 /// Reuses `merge_tree()` and `unmerged_paths()` from this module. Honors every non-refusal guard:
-/// disabled by default, human sessions, hosts without `Stop` hooks, non-default target branches,
+/// opt-out disabled, human sessions, hosts without `Stop` hooks, non-default target branches,
 /// active conflict resolution, peer-only conflicts, 2-refusal cap per `HEAD`, and fetch timeouts.
 pub fn stale_base_stop_check(req: &StaleBaseCheckRequest) -> StaleBaseVerdict {
     if !req.enabled {
@@ -2426,6 +2334,13 @@ pub fn stale_base_stop_check(req: &StaleBaseCheckRequest) -> StaleBaseVerdict {
         };
     };
 
+    let base_ref = format!("{}/{}", req.remote, req.default_branch);
+    if resolve(&git, &base_ref).is_err() {
+        return StaleBaseVerdict::Unknown {
+            reason: format!("base_ref_unresolvable: {base_ref}"),
+        };
+    }
+
     // Fetch the remote default branch with a bounded deadline; any failure or timeout fails open.
     let fetch_args = [
         "fetch",
@@ -2441,7 +2356,6 @@ pub fn stale_base_stop_check(req: &StaleBaseCheckRequest) -> StaleBaseVerdict {
         };
     }
 
-    let base_ref = format!("{}/{}", req.remote, req.default_branch);
     let Ok(base_sha) = resolve(&git, &base_ref) else {
         return StaleBaseVerdict::Unknown {
             reason: format!("base_ref_unresolvable: {base_ref}"),

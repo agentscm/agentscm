@@ -93,8 +93,12 @@ fn conflicting_branch_is_refused_then_accepted_after_merging_main() {
     let (_root, work) = setup_conflicting_repos();
     let req = base_req(&work);
 
-    // Off by default until opted in.
+    // Enabled by default unless opted out via .agentscm/no-stale-base-gate.
+    assert!(stale_base_gate_enabled(&work));
+    std::fs::create_dir_all(work.join(".agentscm")).unwrap();
+    std::fs::write(work.join(".agentscm/no-stale-base-gate"), b"disabled\n").unwrap();
     assert!(!stale_base_gate_enabled(&work));
+    std::fs::remove_file(work.join(".agentscm/no-stale-base-gate")).unwrap();
     assert_eq!(
         stale_base_stop_check(&StaleBaseCheckRequest {
             enabled: false,
@@ -348,6 +352,49 @@ fn setup_diverged_file(
     run_git(&other, &["commit", "-am", "main edit"]);
     run_git(&other, &["push", "origin", "main"]);
     (root, work)
+}
+
+#[test]
+fn multiline_ts_and_rust_imports_auto_merge_and_duplicate_bindings_refuse() {
+    let ts_base = "import {\n  join,\n} from 'node:path';\n\nexport function baseFn(): string {\n  return join('a', 'b');\n}\n";
+    let ts_feat = "import {\n  join,\n  resolve,\n} from 'node:path';\n\nexport function baseFn(): string {\n  return join('a', 'b');\n}\n\nexport function fromFeat(): string {\n  return resolve('a');\n}\n";
+    let ts_main = "import {\n  join,\n  posix,\n} from 'node:path';\n\nexport function baseFn(): string {\n  return join('a', 'b');\n}\n\nexport function fromMain(): string {\n  return posix.join('x', 'y');\n}\n";
+    let (_r_ts, work_ts) = setup_diverged_file("shared.ts", ts_base, ts_feat, ts_main);
+    assert_eq!(
+        stale_base_stop_check(&base_req(&work_ts)),
+        StaleBaseVerdict::Clean
+    );
+    let merged_ts = std::fs::read_to_string(work_ts.join("shared.ts")).unwrap();
+    assert!(merged_ts.contains("import { join, posix, resolve } from 'node:path';"));
+    assert!(merged_ts.contains("export function fromFeat()"));
+    assert!(merged_ts.contains("export function fromMain()"));
+    assert!(!merged_ts.contains("<<<<<<<"));
+
+    let rs_base = "use std::fmt::{\n    Display,\n};\n\npub fn base() -> i32 {\n    1\n}\n";
+    let rs_feat = "use std::fmt::{\n    Debug,\n    Display,\n};\n\npub fn base() -> i32 {\n    1\n}\n\npub fn feat_fn() -> i32 {\n    2\n}\n";
+    let rs_main = "use std::fmt::{\n    Display,\n    Formatter,\n};\n\npub fn base() -> i32 {\n    1\n}\n\npub fn main_fn() -> i32 {\n    3\n}\n";
+    let (_r_rs, work_rs) = setup_diverged_file("shared.rs", rs_base, rs_feat, rs_main);
+    assert_eq!(
+        stale_base_stop_check(&base_req(&work_rs)),
+        StaleBaseVerdict::Clean
+    );
+    let merged_rs = std::fs::read_to_string(work_rs.join("shared.rs")).unwrap();
+    assert!(merged_rs.contains("use std::fmt::{Debug, Display, Formatter};"));
+    assert!(merged_rs.contains("pub fn feat_fn()"));
+    assert!(merged_rs.contains("pub fn main_fn()"));
+
+    // Conflicting duplicate binding across different modules must refuse fail-closed.
+    let c_base = "export function keep(): number {\n  return 1;\n}\n";
+    let c_feat =
+        "import {\n  parse,\n} from './a';\n\nexport function keep(): number {\n  return 1;\n}\n";
+    let c_main =
+        "import {\n  parse,\n} from './b';\n\nexport function keep(): number {\n  return 1;\n}\n";
+    let (_r_c, work_c) = setup_diverged_file("conflict.ts", c_base, c_feat, c_main);
+    let verdict = stale_base_stop_check(&base_req(&work_c));
+    assert!(
+        matches!(verdict, StaleBaseVerdict::Refuse { ref conflicted_paths, .. } if conflicted_paths == &vec!["conflict.ts".to_string()]),
+        "duplicate import binding must refuse fail-closed, got {verdict:?}"
+    );
 }
 
 #[test]

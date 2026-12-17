@@ -135,7 +135,177 @@ fn unbalanced_syntax_fails_closed_to_escalate() {
 }
 
 #[test]
-fn rust_lifetimes_char_literals_and_ts_template_literals_merge_and_multiline_imports_escalate() {
+fn multiline_prettier_ts_and_rustfmt_imports_merge_commutatively() {
+    let ts_base = "\
+import {
+  alpha,
+} from './mod';
+import type {
+  BaseCfg,
+} from './types';
+
+export function baseFn(): number {
+  return 1;
+}
+";
+    let ts_ours = "\
+import {
+  alpha,
+  beta,
+} from './mod';
+import type {
+  BaseCfg,
+  OursCfg,
+} from './types';
+
+export function baseFn(): number {
+  return 1;
+}
+
+export function fromOurs(): number {
+  return 2;
+}
+";
+    let ts_theirs = "\
+import {
+  alpha,
+  gamma,
+} from './mod';
+import type {
+  BaseCfg,
+  TheirsCfg,
+} from './types';
+
+export function baseFn(): number {
+  return 1;
+}
+
+export function fromTheirs(): number {
+  return 3;
+}
+";
+    let ab = commutative_ast_merge(MergeLang::TypeScript, ts_base, ts_ours, ts_theirs);
+    let ba = commutative_ast_merge(MergeLang::TypeScript, ts_base, ts_theirs, ts_ours);
+    assert_eq!(ab, ba, "TS multi-line merge must be strictly commutative");
+    let AstMergeOutcome::Merged {
+        content,
+        merged_imports,
+        merged_symbols,
+    } = ab
+    else {
+        panic!("expected Merged, got {ab:?}");
+    };
+    assert_eq!(merged_imports, 2);
+    assert_eq!(merged_symbols, 3);
+    assert!(content.contains("import { alpha, beta, gamma } from './mod';"));
+    assert!(content.contains("import type { BaseCfg, OursCfg, TheirsCfg } from './types';"));
+
+    let rs_base = "\
+use crate::foo::Alpha;
+
+pub fn base() -> i32 {
+    1
+}
+";
+    let rs_ours = "\
+use crate::foo::{
+    Alpha,
+    Beta,
+};
+
+pub fn base() -> i32 {
+    1
+}
+
+pub fn from_ours() -> i32 {
+    2
+}
+";
+    let rs_theirs = "\
+use crate::foo::{
+    Alpha,
+    Gamma,
+};
+
+pub fn base() -> i32 {
+    1
+}
+
+pub fn from_theirs() -> i32 {
+    3
+}
+";
+    let r_ab = commutative_ast_merge(MergeLang::Rust, rs_base, rs_ours, rs_theirs);
+    let r_ba = commutative_ast_merge(MergeLang::Rust, rs_base, rs_theirs, rs_ours);
+    assert_eq!(
+        r_ab, r_ba,
+        "Rust multi-line merge must be strictly commutative"
+    );
+    let AstMergeOutcome::Merged { content, .. } = r_ab else {
+        panic!("expected Merged, got {r_ab:?}");
+    };
+    assert!(content.contains("use crate::foo::{Alpha, Beta, Gamma};"));
+    assert!(content.contains("pub fn from_ours()"));
+    assert!(content.contains("pub fn from_theirs()"));
+}
+
+#[test]
+fn unsupported_and_duplicate_import_bindings_fail_closed() {
+    let ts_base = "export function baseFn() {\n  return 1;\n}\n";
+    for bad in [
+        "import {\n  a as aliasA,\n} from './a';\n\nexport function baseFn() {\n  return 1;\n}\n",
+        "import * as ns from './a';\n\nexport function baseFn() {\n  return 1;\n}\n",
+        "import {\n  a, // inline comment\n} from './a';\n\nexport function baseFn() {\n  return 1;\n}\n",
+    ] {
+        assert!(matches!(
+            commutative_ast_merge(MergeLang::TypeScript, ts_base, bad, ts_base),
+            AstMergeOutcome::Escalate {
+                reason: "unsupported_import",
+                ..
+            }
+        ));
+    }
+
+    let ts_ours =
+        "import {\n  parse,\n} from './a';\n\nexport function baseFn() {\n  return 1;\n}\n";
+    let ts_theirs =
+        "import {\n  parse,\n} from './b';\n\nexport function baseFn() {\n  return 1;\n}\n";
+    assert_eq!(
+        commutative_ast_merge(MergeLang::TypeScript, ts_base, ts_ours, ts_theirs),
+        AstMergeOutcome::Escalate {
+            reason: "conflicting_import_binding",
+            conflicting_symbols: vec!["parse".into()],
+        }
+    );
+
+    let rs_base = "pub fn base() {}\n";
+    for bad in [
+        "use crate::foo::{\n    self,\n    Bar,\n};\n\npub fn base() {}\n",
+        "use crate::foo::*;\n\npub fn base() {}\n",
+        "use crate::foo::{\n    Bar as Baz,\n};\n\npub fn base() {}\n",
+    ] {
+        assert!(matches!(
+            commutative_ast_merge(MergeLang::Rust, rs_base, bad, rs_base),
+            AstMergeOutcome::Escalate {
+                reason: "unsupported_import",
+                ..
+            }
+        ));
+    }
+
+    let rs_ours = "use crate::a::Item;\n\npub fn base() {}\n";
+    let rs_theirs = "use crate::b::Item;\n\npub fn base() {}\n";
+    assert_eq!(
+        commutative_ast_merge(MergeLang::Rust, rs_base, rs_ours, rs_theirs),
+        AstMergeOutcome::Escalate {
+            reason: "conflicting_import_binding",
+            conflicting_symbols: vec!["Item".into()],
+        }
+    );
+}
+
+#[test]
+fn rust_lifetimes_char_literals_ts_template_literals_and_multiline_imports_merge() {
     let base = "pub fn first<'a>(s: &'a str) -> &'a str {\n    s\n}\n";
     let ours = "pub fn first<'a>(s: &'a str) -> &'a str {\n    s\n}\n\npub fn is_brace(c: char) -> bool {\n    c == '{' || c == '\\'' || c == '\\u{7d}'\n}\n";
     let theirs = "pub fn first<'a>(s: &'a str) -> &'a str {\n    s\n}\n\npub fn tail<'a>(s: &'a str) -> &'a str {\n    s\n}\n";
@@ -167,7 +337,11 @@ fn rust_lifetimes_char_literals_and_ts_template_literals_merge_and_multiline_imp
         "import {\n  a\n} from './a';\n\nexport function baseFn() { return 1; }\n";
     assert!(matches!(
         commutative_ast_merge(MergeLang::TypeScript, ts_base, multiline_import, ts_theirs),
-        AstMergeOutcome::Escalate { .. }
+        AstMergeOutcome::Merged {
+            merged_imports: 1,
+            merged_symbols: 2,
+            ..
+        }
     ));
 
     let multiline_str_rs =

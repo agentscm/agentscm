@@ -177,9 +177,9 @@ fn setup_stale_base_repo(
     run_git_test(&other, &["commit", "-am", "main advance"]);
     run_git_test(&other, &["push", "origin", "main"]);
 
-    if enable_gate {
+    if !enable_gate {
         std::fs::create_dir_all(work.join(".agentscm")).unwrap();
-        std::fs::write(work.join(".agentscm/stale-base-gate"), b"enabled\n").unwrap();
+        std::fs::write(work.join(".agentscm/no-stale-base-gate"), b"disabled\n").unwrap();
     }
     (root, work)
 }
@@ -201,7 +201,7 @@ async fn stop_auto_merges_additive_rust_conflict_when_stale_base_gate_enabled() 
     let feature = "use std::collections::BTreeSet;\nuse std::fmt;\n\nfn base() -> i32 {\n    0\n}\n\nfn from_feature() -> i32 {\n    1\n}\n";
     let main_src = "use std::fmt;\nuse std::path::PathBuf;\n\nfn base() -> i32 {\n    0\n}\n\nfn from_main() -> i32 {\n    2\n}\n";
 
-    // Without .agentscm/stale-base-gate, stop returns {} without touching the branch.
+    // With .agentscm/no-stale-base-gate opt-out, stop returns {} without touching the branch.
     let (_r_off, work_off) = setup_stale_base_repo(base, feature, main_src, false);
     let data_off = tempfile::tempdir().unwrap();
     let payload_off = stop_payload(&work_off, "sess-off", false);
@@ -213,7 +213,7 @@ async fn stop_auto_merges_additive_rust_conflict_when_stale_base_gate_enabled() 
             .contains("from_main")
     );
 
-    // With .agentscm/stale-base-gate enabled, stop auto-merges cleanly at 0 LLM tokens.
+    // By default (no opt-out marker), stop auto-merges cleanly at 0 LLM tokens.
     let (_r_on, work_on) = setup_stale_base_repo(base, feature, main_src, true);
     let data_on = tempfile::tempdir().unwrap();
     let payload_on = stop_payload(&work_on, "sess-ast", false);
