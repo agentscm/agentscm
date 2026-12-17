@@ -762,7 +762,10 @@ v0.16.0 was tagged but never published to GitHub Releases or npm: its release qu
 - Reduce hook, MCP and Hub memory use by removing repeated scans and bounding retained buffers.
 - Bound contributor build storage and consolidate integration-test linking.
 - Prepare releases from Cargo versions and Git tags with version-free PR text; keep binary/container qualification and npm approval in the existing publishing workflow.
-- Known limits: the software remains alpha. Platform, service and live runtime coverage depend on the release qualification jobs; a passing local suite alone does not establish them.
+- Known limits: platform, service and live runtime coverage depend on the release qualification jobs; a passing local suite alone does not establish them.
+
+<!-- Early 0.1.0 builds -->
+The sections below are the early 0.1.0 builds published as pre-releases in October 2026, before 0.10.0. Their version names are kept exactly because release signatures and tags use them; the limits they list describe those builds, not current releases.
 
 ## 0.1.0-alpha.9 (2026-10-28)
 
@@ -919,7 +922,7 @@ v0.16.0 was tagged but never published to GitHub Releases or npm: its release qu
 
 ## 0.1.0-alpha.1 (2026-10-17)
 
-First alpha. **Not for production.** No scale, high-availability or security audit yet.
+First early build. At this release: **not for production**, with no scale, high-availability or security audit yet.
 
 ### What is in it
 
@@ -957,6 +960,6 @@ First alpha. **Not for production.** No scale, high-availability or security aud
 - One writable authority per data directory; the hub uses one serialized database connection per process. Nothing is measured at tens or hundreds of agents, and overlap lookup was measured only on a synthetic 1,000 intents.
 - The read-only `serve` API is unauthenticated and meant for loopback; `serve` refuses a non-loopback `--bind` without `--public`, and exposing it needs an authenticating proxy you operate.
 - Claude Code is the reference integration; the Codex, Cursor and Copilot hooks follow their vendors' documented formats. Claude Code cannot use an HTTP hook for `SessionStart`, and Cursor's pre-edit hook cannot carry a warning, so Cursor is warned just after the edit. Windows is not yet supported by `quickstart`.
-- Schemas and storage may change between alpha releases without migration, and the authority database cannot be downgraded.
+- Schemas and storage may change between early builds without migration, and the authority database cannot be downgraded.
 - The Windows binary is not code-signed, and the macOS binaries are not notarized. The Windows binary supports a subset of commands (setup guide without the collision check, `hook`, `init-repo`, hub client and hub, intents; not `collisions`, the native ledger, Git bridge, command checks, team service or recovery commands) and is x86_64 only.
 - No automated model review.
