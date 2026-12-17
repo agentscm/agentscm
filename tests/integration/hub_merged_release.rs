@@ -2884,6 +2884,14 @@ fn a_reassessment_row_says_why_the_hub_did_not_complete(db_with: impl Fn() -> Db
     assert!(reason.contains("feature/n"), "{reason}");
     assert!(!reason.contains("feature/m"), "{reason}");
 
+    // While its lead is live the Work stays active, and still says which branch it waits on.
+    let row = status_row(&db, &w, live());
+    assert_eq!(row.state, StatusState::Active);
+    let reason = row.reassessment_reason.as_deref().expect("reason");
+    assert!(reason.contains("feature/n"), "{reason}");
+    assert!(!reason.contains("feature/m"), "{reason}");
+    assert!(row.action.contains("every listed branch"), "{}", row.action);
+
     // "Part of": the open issue is named, with whether the lead is still live, and the action
     // names the only way the Hub still ends it.
     let db = db_with();
@@ -2993,6 +3001,15 @@ fn a_reassessment_row_says_why_the_hub_did_not_complete(db_with: impl Fn() -> Db
         reason.contains("resumed after the automatic release"),
         "{reason}"
     );
+    // Live, the Work stays active and the Hub still does not promise to complete it.
+    let row = status_row(&db, &w, live());
+    assert_eq!(row.state, StatusState::Active);
+    let reason = row.reassessment_reason.as_deref().expect("reason");
+    assert!(
+        reason.contains("resumed after the automatic release"),
+        "{reason}"
+    );
+    assert!(!row.action.contains("completes it once"), "{}", row.action);
 
     // A quiet claim on a branch with no pull request; while the lead is there, no reason at all.
     let db = db_with();

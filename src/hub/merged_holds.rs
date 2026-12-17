@@ -789,6 +789,22 @@ fn completes_on_merge(facts: &MergedFacts) -> Option<u64> {
     }
 }
 
+/// The branches of a Work with no merged pull request yet, as safe text.
+pub(super) fn unmerged_branches(stage: Option<&WorkStageV1>) -> Vec<String> {
+    stage
+        .into_iter()
+        .flat_map(|s| &s.branches)
+        .filter(|b| b.merged_pull_request.is_none())
+        .map(|b| ThirdPartyText::new(&b.branch, 120).to_string())
+        .collect()
+}
+
+/// Some of the Work's branches merged and others did not.
+pub(super) fn partly_merged(stage: Option<&WorkStageV1>) -> bool {
+    stage.is_some_and(|s| s.branches.iter().any(|b| b.merged_pull_request.is_some()))
+        && !unmerged_branches(stage).is_empty()
+}
+
 /// Why a status row's Work is still open: a reason naming the specifics, and what happens next
 /// (`None` keeps the row's own action). Read from the same facts and once-ever markers as
 /// [`complete_merged`]. `freshness` is the row's claim: when `Unknown`, the row's action stands
@@ -813,12 +829,7 @@ pub(super) fn reassessment(
         Some((reason, next))
     };
     let quiet_two_weeks = "After two quiet weeks with no live session the Hub completes it; its lead can complete it sooner.";
-    let unmerged: Vec<String> = stage
-        .into_iter()
-        .flat_map(|s| &s.branches)
-        .filter(|b| b.merged_pull_request.is_none())
-        .map(|b| ThirdPartyText::new(&b.branch, 120).to_string())
-        .collect();
+    let unmerged = unmerged_branches(stage);
     let closed = closed_issue(item, facts);
     // The two cases `complete_one` never completes, whatever else holds.
     if facts.merged_pull.is_some() || closed.is_some() {

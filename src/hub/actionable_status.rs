@@ -124,7 +124,8 @@ pub struct StatusWork {
     /// while its head is still the one that was read.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub conflicts_with_main_since: Option<i64>,
-    /// Why a reassessment row is still open, when the Hub's merge facts say.
+    /// Why a reassessment row is still open, when the Hub's merge facts say. An active row carries
+    /// one too when some of its branches merged and others did not.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reassessment_reason: Option<String>,
     pub limits: Vec<String>,
@@ -886,7 +887,10 @@ fn read_scoped(
                 crate::hub::merged_holds::branch_conflict(store, &repo.id, branch)
                     .map(|state| state.since_pull)
             });
-            if row.state == StatusState::ReassessmentNeeded
+            // A live, partly merged Work stays active but says what it waits on.
+            if (row.state == StatusState::ReassessmentNeeded
+                || row.state == StatusState::Active
+                    && crate::hub::merged_holds::partly_merged(stage.as_ref()))
                 && !reported_blocker
                 && item.state != WorkState::Finished
                 && !row
