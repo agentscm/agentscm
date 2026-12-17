@@ -1305,8 +1305,13 @@ pub fn inspect(
         .take(MAX_RECOVERY_LISTED)
         .cloned()
         .collect();
-    let conflicts: Vec<RecoveryConflictV1> = facts
+    // The Work being inspected holds its own paths; it is not a conflict with itself.
+    let others: Vec<_> = facts
         .conflicts
+        .iter()
+        .filter(|overlap| read.work_id.as_deref() != Some(overlap.item.id.as_str()))
+        .collect();
+    let conflicts: Vec<RecoveryConflictV1> = others
         .iter()
         .take(MAX_RECOVERY_LISTED)
         .map(|overlap| {
@@ -1328,8 +1333,7 @@ pub fn inspect(
         read_only: facts.viewer.read_only,
         next_after: facts.more.then(|| facts.page.last().cloned()).flatten(),
         complete: !facts.more,
-        conflicts_complete: facts.conflicts_complete
-            && facts.conflicts.len() <= MAX_RECOVERY_LISTED,
+        conflicts_complete: facts.conflicts_complete && others.len() <= MAX_RECOVERY_LISTED,
         conflicts,
         resumable_complete: facts.matches_complete && facts.matches.len() <= MAX_RECOVERY_LISTED,
         resumable,

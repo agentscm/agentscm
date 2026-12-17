@@ -6961,11 +6961,26 @@ fn metadata_differences(start: &WorkStart, work: &WorkStartResult) -> Vec<&'stat
     [
         ("task", item.title != start.title),
         ("scope", scope.is_ok_and(|scope| item.scope != scope)),
-        ("branch", item.branch != start.branch),
-        ("worktree", item.worktree != start.worktree),
-        ("next_action", item.next_action != start.next_action),
-        ("depends_on", item.depends_on != start.depends_on),
-        ("related_work", item.related_work != start.related_work),
+        (
+            "branch",
+            (start.branch.is_some() && item.branch != start.branch),
+        ),
+        (
+            "worktree",
+            (start.worktree.is_some() && item.worktree != start.worktree),
+        ),
+        (
+            "next_action",
+            (start.next_action.is_some() && item.next_action != start.next_action),
+        ),
+        (
+            "depends_on",
+            (!start.depends_on.is_empty() && item.depends_on != start.depends_on),
+        ),
+        (
+            "related_work",
+            (!start.related_work.is_empty() && item.related_work != start.related_work),
+        ),
     ]
     .into_iter()
     .filter_map(|(name, differs)| differs.then_some(name))
@@ -6974,7 +6989,7 @@ fn metadata_differences(start: &WorkStart, work: &WorkStartResult) -> Vec<&'stat
 
 fn attach_differences(result: &mut Value, item: &WorkItem, differs: &[&str]) {
     let mut text = format!(
-        "This start differs from the Work in: {} (`paths` is its scope, `task` its title; an omitted field differs from a recorded one).",
+        "This start differs from the Work in: {} (`paths` is its scope, `task` its title; an omitted `branch`, `worktree`, `next_action`, `depends_on` or `related_work` keeps the recorded value).",
         differs.join(", ")
     );
     if differs.contains(&"scope") {

@@ -1715,6 +1715,17 @@ fn branch_header(headers: &HeaderMap) -> Option<String> {
     Some(raw.to_owned())
 }
 
+/// Whether a hook may record its branch on `item`: only a Work with none, and only from the
+/// checkout the Work is bound to. A hook from another checkout of the repository (the root
+/// checkout on `main`) reports a branch that is not the Work's, so with no checkout on either
+/// side nothing is filled (#1238, #1393).
+fn fills_branch(item: &WorkItem, hook_checkout: Option<&str>, hook_has_branch: bool) -> bool {
+    hook_has_branch
+        && item.branch.is_none()
+        && hook_checkout.is_some()
+        && item.checkout_id.as_deref() == hook_checkout
+}
+
 fn auto_work_title(branch: Option<&str>, paths: &[String]) -> String {
     if let Some(branch) = branch.filter(|b| !b.is_empty() && !matches!(*b, "main" | "master")) {
         let trimmed: String = branch.chars().take(60).collect();
@@ -2408,7 +2419,8 @@ impl Call {
                             {
                                 // A hook only fills a missing branch: its checkout may not be
                                 // the Work's (#1238).
-                                let fills_branch = item.branch.is_none() && branch.is_some();
+                                let fills_branch =
+                                    fills_branch(&item, checkout_id.as_deref(), branch.is_some());
                                 let already_stopped = item
                                     .current
                                     .as_ref()
@@ -3194,7 +3206,7 @@ impl Call {
                 widened.extend(self.paths.iter().cloned());
                 widened.sort();
                 widened.dedup();
-                let fills_branch = item.branch.is_none() && self.branch.is_some();
+                let fills_branch = fills_branch(item, checkout_id, self.branch.is_some());
                 let detail = widened.join("\0");
                 let op_id = auto_operation_id(
                     "auto-claim",

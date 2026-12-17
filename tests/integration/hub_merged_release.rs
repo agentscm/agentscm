@@ -2756,6 +2756,20 @@ fn hooks_never_replace_a_recorded_branch(db: &Db) {
     let hooked = start("hooked", "src/hooked.rs", 'a', Some("fix/x")).item.id;
     let stopped = start("stopped", "src/stopped.rs", 'c', None).item.id;
     let edited = start("edited", "src/edited.rs", 'd', None).item.id;
+    // Branchless Work bound to checkout E, and one with no checkout at all.
+    let foreign = start("foreign", "src/foreign.rs", 'e', None).item.id;
+    let mut unbound = serde_json::from_value::<WorkStart>(json!({
+        "request_key": "unbound", "title": "Unbound Work", "session": "unbound",
+        "scope": ["src/unbound.rs"]
+    }))
+    .unwrap();
+    unbound.checkout_id = None;
+    let unbound = db
+        .store
+        .work_start(&w.token, &unbound, unix_now())
+        .unwrap()
+        .item
+        .id;
 
     let objects = TempDir::new().unwrap();
     let state = HubState::new(
@@ -2810,6 +2824,17 @@ fn hooks_never_replace_a_recorded_branch(db: &Db) {
     assert_eq!(item(&stopped).branch.as_deref(), Some("fix/stop"));
     hook("edited", "PreToolUse", 'd', "fix/edit", "src/new.rs");
     assert_eq!(item(&edited).branch.as_deref(), Some("fix/edit"));
+
+    // A hook from another checkout of the repository never names a branch for a Work bound to
+    // a different checkout, or to none (the root checkout's `main` was recorded this way).
+    hook("foreign", "Stop", 'b', "main", "");
+    assert_eq!(item(&foreign).branch, None, "stop from another checkout");
+    hook("unbound", "Stop", 'b', "main", "");
+    assert_eq!(
+        item(&unbound).branch,
+        None,
+        "stop with no recorded checkout"
+    );
 
     db.store
         .record_catchup_merge(&scope(), &merge_row(42, "fix/x", true), unix_now() + 6)

@@ -1032,6 +1032,9 @@ counter-offer.
   `reserved`). `agentscm_start` and `agentscm_work_checkpoint` admit overlapping scope with an
   advisory note naming each overlapping holder, its task, branch and latest checkpoint, and notify
   each overlapping peer on its next call without queuing a blocking coordination request.
+  A lead `agentscm_start` on its own Work that omits `branch`, `worktree`, `next_action`,
+  `depends_on` or `related_work` keeps the recorded value; naming a different one is a
+  `metadata_changed` refusal. A refused start does not list that Work as a conflict.
 - A request lapses after 30 minutes, or when the holder no longer holds the file. When
   the holder releases the file (a release, `release_paths`, an ended session), the Hub
   marks the pending ask `lapsed` in the same transaction, unless the asked session still

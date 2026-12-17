@@ -946,6 +946,77 @@ fn native_and_automatic_starts_have_explicit_retry_rules(db: &Db) {
     assert_eq!(work_event_count(&*store, "work_started"), 3);
 }
 
+fn a_start_without_a_branch_keeps_the_recorded_branch(db: &Db) {
+    let store = db.open();
+    let alice = agent(&*store, 1);
+    let now = unix_now();
+    // Work to point at: dependencies and relations must name Work that exists.
+    let others = ["one", "two", "three"].map(|name| {
+        let mut other = native_start(name, name, name);
+        other.scope = vec![format!("{name}/**")];
+        store.work_start(&alice.token, &other, now).unwrap().item.id
+    });
+    let mut named = native_start("branch-1", "keep branch", "branch-session");
+    named.branch = Some("feature/x".into());
+    named.worktree = Some("/work/x".into());
+    named.next_action = Some("run the tests".into());
+    named.depends_on = vec![others[0].clone()];
+    named.related_work = vec![others[1].clone()];
+    let first = store.work_start(&alice.token, &named, now).unwrap();
+    assert!(first.created);
+
+    // Named start: omitting the branch resumes the Work and leaves its branch alone.
+    let mut omitted = named.clone();
+    omitted.branch = None;
+    omitted.worktree = None;
+    omitted.next_action = None;
+    omitted.depends_on = Vec::new();
+    omitted.related_work = Vec::new();
+    let resumed = store.work_start(&alice.token, &omitted, now + 1).unwrap();
+    assert!(resumed.conflict.is_none(), "{:?}", resumed.conflict);
+    assert_eq!(resumed.item.id, first.item.id);
+    assert_eq!(resumed.item.branch.as_deref(), Some("feature/x"));
+    assert_eq!(resumed.item.worktree.as_deref(), Some("/work/x"));
+    assert_eq!(resumed.item.next_action.as_deref(), Some("run the tests"));
+    assert_eq!(resumed.item.depends_on, [others[0].clone()]);
+    assert_eq!(resumed.item.related_work, [others[1].clone()]);
+
+    // A supplied value that differs is still a change.
+    for field in 0..3 {
+        let mut changed = omitted.clone();
+        match field {
+            0 => changed.worktree = Some("/work/y".into()),
+            1 => changed.next_action = Some("ship".into()),
+            _ => changed.depends_on = vec![others[2].clone()],
+        }
+        let refused = store.work_start(&alice.token, &changed, now + 1).unwrap();
+        assert_eq!(
+            refused.conflict.unwrap().kind,
+            WorkConflictKind::MetadataChanged
+        );
+    }
+
+    // Naming another branch is still a change.
+    let mut other = named.clone();
+    other.branch = Some("feature/y".into());
+    let refused = store.work_start(&alice.token, &other, now + 2).unwrap();
+    assert_eq!(
+        refused.conflict.unwrap().kind,
+        WorkConflictKind::MetadataChanged
+    );
+
+    // Task-only start: the same rule.
+    let mut auto = automatic_start("auto keep", "auto-branch");
+    auto.scope = vec!["auto-branch/**".into()];
+    auto.branch = Some("feature/auto".into());
+    let auto_first = store.work_start_auto(&alice.token, &auto, now + 3).unwrap();
+    auto.branch = None;
+    let auto_again = store.work_start_auto(&alice.token, &auto, now + 4).unwrap();
+    assert!(auto_again.conflict.is_none(), "{:?}", auto_again.conflict);
+    assert_eq!(auto_again.item.id, auto_first.item.id);
+    assert_eq!(auto_again.item.branch.as_deref(), Some("feature/auto"));
+}
+
 fn the_overview_lists_newest_work_first_and_pages(db: &Db) {
     let store = db.open();
     let alice = agent(&*store, 1);
@@ -2923,6 +2994,7 @@ conformance!(
     scoped_pr_target_and_declared_links_respect_readers_and_scope,
     concurrent_forge_start_has_one_work_and_one_lead,
     native_and_automatic_starts_have_explicit_retry_rules,
+    a_start_without_a_branch_keeps_the_recorded_branch,
     the_overview_lists_newest_work_first_and_pages,
     a_description_is_kept_from_creation_and_read_back,
     authorization_and_claim_projection_keep_old_claims_visible,

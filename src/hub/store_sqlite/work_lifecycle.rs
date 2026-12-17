@@ -225,11 +225,11 @@ fn start_in(
             if !replayed_takeover
                 && (item.title != start.title
                     || item.scope != scope
-                    || item.branch != start.branch
-                    || item.worktree != start.worktree
-                    || item.next_action != start.next_action
-                    || item.depends_on != start.depends_on
-                    || item.related_work != start.related_work)
+                    || (start.branch.is_some() && item.branch != start.branch)
+                    || (start.worktree.is_some() && item.worktree != start.worktree)
+                    || (start.next_action.is_some() && item.next_action != start.next_action)
+                    || (!start.depends_on.is_empty() && item.depends_on != start.depends_on)
+                    || (!start.related_work.is_empty() && item.related_work != start.related_work))
             {
                 return Ok(WorkStartResult {
                     holder_intents: None,
@@ -1310,11 +1310,11 @@ impl SqliteStore {
                 .is_some_and(|choice| *choice != item.initial_issue_choice)
                 || item.title != start.title
                 || item.scope != planned_scope
-                || item.branch != start.branch
-                || item.worktree != start.worktree
-                || item.next_action != start.next_action
-                || item.depends_on != start.depends_on
-                || item.related_work != start.related_work;
+                || (start.branch.is_some() && item.branch != start.branch)
+                || (start.worktree.is_some() && item.worktree != start.worktree)
+                || (start.next_action.is_some() && item.next_action != start.next_action)
+                || (!start.depends_on.is_empty() && item.depends_on != start.depends_on)
+                || (!start.related_work.is_empty() && item.related_work != start.related_work);
             let conflict = changed.then_some(WorkStartConflict {
                 kind: WorkConflictKind::SessionGoalChanged,
                 current_generation: item.generation,

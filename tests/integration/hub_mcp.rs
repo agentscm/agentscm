@@ -4428,6 +4428,60 @@ async fn a_refused_start_says_why_in_its_text() {
     refused(&bob, join(None), "stale_takeover_required").await;
 }
 
+// An agent that resumes its own Work without repeating the branch keeps it, and a refusal never
+// lists that same Work as holding the paths the start asked for.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_start_without_a_branch_keeps_it_and_never_lists_its_own_work_as_a_hold() {
+    let hub = Hub::start().await;
+    let alice = hub.secret(1, "alice-agent");
+    let started = hub
+        .tool_result(
+            &alice,
+            "agentscm_start",
+            json!({"task": "tune parser", "session": "alice",
+            "branch": "feature/x", "paths": ["src/parser.rs"]}),
+        )
+        .await;
+    assert_eq!(started["isError"], false, "{started}");
+    let work_id = started["structuredContent"]["work"]["item"]["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    let resumed = hub
+        .tool_result(
+            &alice,
+            "agentscm_start",
+            json!({"task": "tune parser", "session": "alice",
+            "work_id": work_id, "paths": ["src/parser.rs"]}),
+        )
+        .await;
+    assert_eq!(resumed["isError"], false, "{resumed}");
+    assert_eq!(
+        resumed["structuredContent"]["work"]["item"]["branch"],
+        "feature/x"
+    );
+
+    let refused = hub
+        .tool_result(
+            &alice,
+            "agentscm_start",
+            json!({"task": "something else", "session": "alice",
+            "work_id": work_id, "paths": ["src/parser.rs"]}),
+        )
+        .await;
+    assert_eq!(refused["isError"], true, "{refused}");
+    assert!(
+        !start_text(&refused).contains("holds these paths live"),
+        "{refused}"
+    );
+    assert_eq!(
+        refused["structuredContent"]["recovery"]["conflicts"],
+        json!([]),
+        "{refused}"
+    );
+}
+
 // Shares its error code with the stale session refusal, which is renamed `invalid_session`.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_start_from_the_wrong_checkout_is_not_called_an_invalid_session() {
