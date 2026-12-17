@@ -399,3 +399,86 @@ fn rust_lifetime_signatures_and_grouped_imports_auto_merge_cleanly() {
     assert!(merged.contains("pub fn third<'a>(s: &'a str) -> &'a str"));
     assert!(!merged.contains("<<<<<<<"));
 }
+
+#[test]
+fn python_additive_edits_auto_merge_and_pass_python_unittest() {
+    let base = "\
+from math import (
+    floor,
+)
+
+def base_val(x: float) -> int:
+    return floor(x)
+";
+    let feature = "\
+import json
+from math import (
+    ceil,
+    floor,
+)
+
+def base_val(x: float) -> int:
+    return floor(x)
+
+def from_feature(x: float) -> str:
+    return json.dumps(ceil(x))
+";
+    let main_src = "\
+from math import (
+    floor,
+    isqrt,
+)
+
+def base_val(x: float) -> int:
+    return floor(x)
+
+class FromMain:
+    def root(self, n: int) -> int:
+        return isqrt(n)
+";
+    let (_root, work) = setup_diverged_file("calc.py", base, feature, main_src);
+    assert_eq!(
+        stale_base_stop_check(&base_req(&work)),
+        StaleBaseVerdict::Clean
+    );
+    let merged = std::fs::read_to_string(work.join("calc.py")).unwrap();
+    assert!(!merged.contains("<<<<<<<"));
+    assert!(merged.contains("import json"));
+    assert!(merged.contains("def from_feature("));
+    assert!(merged.contains("class FromMain:"));
+
+    // Verify the merged Python module is syntactically valid and executes cleanly under python3.
+    if let Ok(out) = Command::new("python3")
+        .current_dir(&work)
+        .args([
+            "-c",
+            concat!(
+                "import calc, unittest\n",
+                "class T(unittest.TestCase):\n",
+                "    def test_merged(self):\n",
+                "        self.assertEqual(calc.base_val(2.9), 2)\n",
+                "        self.assertEqual(calc.from_feature(2.1), '3')\n",
+                "        self.assertEqual(calc.FromMain().root(16), 4)\n",
+                "unittest.main(exit=True)\n",
+            ),
+        ])
+        .output()
+    {
+        assert!(
+            out.status.success(),
+            "merged calc.py failed python3 unittest: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+
+    // Conflicting Python duplicate import binding must refuse fail-closed.
+    let c_base = "def keep():\n    return 1\n";
+    let c_feat = "from a import parse\n\ndef keep():\n    return 1\n";
+    let c_main = "from b import parse\n\ndef keep():\n    return 1\n";
+    let (_r_c, work_c) = setup_diverged_file("conflict.py", c_base, c_feat, c_main);
+    let verdict = stale_base_stop_check(&base_req(&work_c));
+    assert!(
+        matches!(verdict, StaleBaseVerdict::Refuse { ref conflicted_paths, .. } if conflicted_paths == &vec!["conflict.py".to_string()]),
+        "duplicate Python import binding must refuse fail-closed, got {verdict:?}"
+    );
+}

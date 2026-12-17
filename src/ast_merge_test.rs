@@ -204,3 +204,121 @@ fn rust_lifetimes_char_literals_and_ts_template_literals_merge_and_multiline_imp
         }
     );
 }
+
+#[test]
+fn python_additive_imports_defs_async_defs_and_classes_merge_commutatively() {
+    assert_eq!(
+        MergeLang::from_path("pkg/service.py"),
+        Some(MergeLang::Python)
+    );
+    let base = "\
+import os
+from math import (
+    floor,
+)
+
+def base_fn(x: int) -> int:
+    \"\"\"Multi-line
+docstring at column 0
+    \"\"\"
+    return floor(x)
+";
+    let ours = "\
+import os
+from math import (
+    ceil,
+    floor,
+)
+
+def base_fn(x: int) -> int:
+    \"\"\"Multi-line
+docstring at column 0
+    \"\"\"
+    return floor(x)
+
+async def fetch_ours(
+    value: int,
+) -> int:
+    return ceil(value)
+";
+    let theirs = "\
+import json
+import os
+from math import (
+    floor,
+    sqrt,
+)
+
+def base_fn(x: int) -> int:
+    \"\"\"Multi-line
+docstring at column 0
+    \"\"\"
+    return floor(x)
+
+class TheirsWorker:
+    def run(self, n: int) -> float:
+        return sqrt(n)
+";
+    let ab = commutative_ast_merge(MergeLang::Python, base, ours, theirs);
+    let ba = commutative_ast_merge(MergeLang::Python, base, theirs, ours);
+    assert_eq!(ab, ba, "Python merge must be strictly commutative");
+    let AstMergeOutcome::Merged {
+        content,
+        merged_imports,
+        merged_symbols,
+    } = ab
+    else {
+        panic!("expected Merged, got {ab:?}");
+    };
+    assert_eq!(merged_imports, 5);
+    assert_eq!(merged_symbols, 3);
+    assert!(content.contains("import json"));
+    assert!(content.contains("from math import ceil"));
+    assert!(content.contains("from math import sqrt"));
+    assert!(content.contains("async def fetch_ours("));
+    assert!(content.contains("class TheirsWorker:"));
+}
+
+#[test]
+fn python_decorators_top_level_statements_unbalanced_syntax_and_duplicate_bindings_escalate() {
+    let base = "def keep():\n    return 1\n";
+    for bad in [
+        "@decorator\ndef keep():\n    return 1\n",
+        "GLOBAL_STATE = []\n\ndef keep():\n    return 1\n",
+        "def keep():\n    return (1 + 2\n",
+        "def keep():\n    \"\"\"unclosed docstring\n    return 1\n",
+        "from pkg import *\n\ndef keep():\n    return 1\n",
+        "import json as j\n\ndef keep():\n    return 1\n",
+        "from __future__ import annotations\nfrom .helper import x\n\ndef keep():\n    return 1\n",
+    ] {
+        assert!(
+            matches!(
+                commutative_ast_merge(MergeLang::Python, base, bad, base),
+                AstMergeOutcome::Escalate { .. }
+            ),
+            "expected Escalate for {bad:?}"
+        );
+    }
+
+    // Duplicate binding across different modules must fail closed.
+    let ours_dup = "from a import parse\n\ndef keep():\n    return 1\n";
+    let theirs_dup = "from b import parse\n\ndef keep():\n    return 1\n";
+    assert_eq!(
+        commutative_ast_merge(MergeLang::Python, base, ours_dup, theirs_dup),
+        AstMergeOutcome::Escalate {
+            reason: "conflicting_import_binding",
+            conflicting_symbols: vec!["parse".into()],
+        }
+    );
+
+    // Same-name def vs class collision in module namespace must fail closed.
+    let ours_sym = "def keep():\n    return 1\n\ndef shared():\n    return 2\n";
+    let theirs_sym = "def keep():\n    return 1\n\nclass shared:\n    pass\n";
+    assert_eq!(
+        commutative_ast_merge(MergeLang::Python, base, ours_sym, theirs_sym),
+        AstMergeOutcome::Escalate {
+            reason: "same_symbol_collision",
+            conflicting_symbols: vec!["py:shared".into()],
+        }
+    );
+}

@@ -1,7 +1,7 @@
 //! Deterministic commutative AST union auto-merge (#883, Slice 2):
 //!
-//! Resolves additive non-overlapping import and top-level symbol collisions in Rust and
-//! TypeScript/JavaScript in sub-millisecond CPU time (0 LLM tokens) before escalating to an
+//! Resolves additive non-overlapping import and top-level symbol collisions in Rust,
+//! TypeScript/JavaScript, and Python in sub-millisecond CPU time (0 LLM tokens) before escalating to an
 //! LLM bounce. True same-AST-node collisions or unsupported syntax fail closed to `Escalate`
 //! so the caller can hand off a bounded failure manifest (`#1155`).
 
@@ -14,6 +14,7 @@ use serde::{Deserialize, Serialize};
 pub enum MergeLang {
     Rust,
     TypeScript,
+    Python,
 }
 
 impl MergeLang {
@@ -26,6 +27,8 @@ impl MergeLang {
             || path.ends_with(".jsx")
         {
             Some(Self::TypeScript)
+        } else if path.ends_with(".py") {
+            Some(Self::Python)
         } else {
             None
         }
@@ -85,6 +88,7 @@ fn detect_symbol_key(lang: MergeLang, trimmed: &str) -> Option<String> {
             "const ",
             "enum ",
         ],
+        MergeLang::Python => return None,
     };
     for kw in keywords {
         if let Some(name) = extract_ident_after(trimmed, kw) {
@@ -105,7 +109,168 @@ fn is_import_line(lang: MergeLang, trimmed: &str) -> bool {
                 && trimmed.matches('{').count() == trimmed.matches('}').count()
                 && (!trimmed.contains('{') || trimmed.contains(" from "))
         }
+        MergeLang::Python => false,
     }
+}
+
+fn is_py_ident(s: &str) -> bool {
+    let mut b = s.bytes();
+    b.next()
+        .is_some_and(|c| c.is_ascii_alphabetic() || c == b'_')
+        && b.all(|c| c.is_ascii_alphanumeric() || c == b'_')
+}
+
+fn scan_py_line(line: &str, depth: &mut i32, triple: &mut Option<u8>) -> Option<Option<bool>> {
+    let (b, mut i, mut colon, mut last) = (line.as_bytes(), 0usize, None, None);
+    while i < b.len() {
+        if let Some(q) = *triple {
+            if b[i..].starts_with(&[q, q, q]) {
+                *triple = None;
+                i += 3;
+            } else {
+                i += if b[i] == b'\\' { 2 } else { 1 };
+            }
+            continue;
+        }
+        match b[i] {
+            b'#' => break,
+            b'\'' | b'"' => {
+                let q = b[i];
+                if b[i..].starts_with(&[q, q, q]) {
+                    *triple = Some(q);
+                    i += 3;
+                } else {
+                    i += 1;
+                    while i < b.len() && b[i] != q {
+                        i += if b[i] == b'\\' { 2 } else { 1 };
+                    }
+                    (i < b.len()).then_some(())?;
+                    i += 1;
+                }
+                last = Some(i);
+            }
+            b'\\' if *depth == 0 && b[i + 1..].iter().all(u8::is_ascii_whitespace) => return None,
+            c => {
+                match c {
+                    b'(' | b'[' | b'{' => *depth += 1,
+                    b')' | b']' | b'}' => {
+                        *depth -= 1;
+                        (*depth >= 0).then_some(())?;
+                    }
+                    b':' if *depth == 0 => colon = Some(i),
+                    _ => {}
+                }
+                i += 1;
+                if !c.is_ascii_whitespace() {
+                    last = Some(i);
+                }
+            }
+        }
+    }
+    Some(colon.map(|p| last.is_some_and(|e| e > p + 1)))
+}
+
+fn parse_py_import(lines: &[&str], i: &mut usize, out: &mut BTreeSet<String>) -> Option<()> {
+    let mut stmt = lines[*i].trim().to_owned();
+    *i += 1;
+    if stmt.starts_with("from ") && stmt.contains('(') {
+        while *i < lines.len() && !stmt.contains(')') {
+            let t = lines[*i].trim();
+            *i += 1;
+            (!t.contains(['#', '\\', '('])).then_some(())?;
+            stmt.push_str(&format!(" {t}"));
+        }
+        stmt.contains(')').then_some(())?;
+    }
+    (!stmt.contains(['#', '*', '\\']) && !stmt.contains(" as ")).then_some(())?;
+    if let Some(rest) = stmt.strip_prefix("import ") {
+        (!rest.contains(['(', ')'])).then_some(())?;
+        for m in rest.split(',').map(str::trim) {
+            (!m.is_empty() && m.split('.').all(is_py_ident)).then_some(())?;
+            out.insert(format!("import {m}"));
+        }
+        return Some(());
+    }
+    let (m, names_raw) = stmt.strip_prefix("from ")?.split_once(" import ")?;
+    let (m, tail) = (m.trim(), m.trim().trim_start_matches('.'));
+    (!m.is_empty() && m != "__future__" && (tail.is_empty() || tail.split('.').all(is_py_ident)))
+        .then_some(())?;
+    let names = match names_raw.trim().strip_prefix('(') {
+        Some(inner) => inner.strip_suffix(')')?.trim().trim_end_matches(',').trim(),
+        None => names_raw.trim(),
+    };
+    (!names.is_empty() && !names.contains(['(', ')'])).then_some(())?;
+    for n in names.split(',').map(str::trim) {
+        is_py_ident(n).then_some(())?;
+        out.insert(format!("from {m} import {n}"));
+    }
+    Some(())
+}
+
+fn parse_python_unit(src: &str) -> Result<ParsedUnit, &'static str> {
+    const SYN: &str = "unbalanced_python_syntax";
+    let (mut unit, lines, mut i) = (ParsedUnit::default(), src.lines().collect::<Vec<_>>(), 0);
+    while i < lines.len() {
+        let trimmed = lines[i].trim();
+        if trimmed.is_empty() {
+            i += 1;
+            continue;
+        }
+        (!lines[i].starts_with([' ', '\t']))
+            .then_some(())
+            .ok_or("unsupported_top_level_item")?;
+        if trimmed.starts_with("import ") || trimmed.starts_with("from ") {
+            parse_py_import(&lines, &mut i, &mut unit.imports).ok_or("unsupported_import")?;
+            continue;
+        }
+        let start = i;
+        while i < lines.len() && lines[i].starts_with('#') {
+            i += 1;
+        }
+        let decl = *lines.get(i).ok_or("trailing_orphan_comment")?;
+        let name = decl
+            .strip_prefix("async def ")
+            .or_else(|| decl.strip_prefix("def "))
+            .or_else(|| decl.strip_prefix("class "))
+            .and_then(|r| {
+                r.split(|c: char| !c.is_ascii_alphanumeric() && c != '_')
+                    .next()
+            })
+            .filter(|n| is_py_ident(n))
+            .ok_or("unsupported_top_level_item")?;
+        let (sym_key, mut depth, mut triple, mut end) = (format!("py:{name}"), 0i32, None, i);
+        let mut hdr = scan_py_line(decl, &mut depth, &mut triple).ok_or(SYN)?;
+        while depth > 0 || triple.is_some() {
+            end += 1;
+            hdr = scan_py_line(lines.get(end).ok_or(SYN)?, &mut depth, &mut triple).ok_or(SYN)?;
+        }
+        let inline = hdr.ok_or(SYN)?;
+        let mut has_body = inline;
+        while !inline && end + 1 < lines.len() {
+            let next = lines[end + 1];
+            if depth > 0 || triple.is_some() || next.starts_with([' ', '\t']) {
+                end += 1;
+                scan_py_line(next, &mut depth, &mut triple).ok_or(SYN)?;
+                has_body = true;
+            } else if next.trim().is_empty() {
+                end += 1;
+            } else {
+                break;
+            }
+        }
+        while end > i && lines[end].trim().is_empty() {
+            end -= 1;
+        }
+        (depth == 0 && triple.is_none()).then_some(()).ok_or(SYN)?;
+        has_body.then_some(()).ok_or("invalid_python_block")?;
+        let block = lines[start..=end].join("\n");
+        if unit.symbols.insert(sym_key.clone(), block).is_some() {
+            return Err("duplicate_symbol_in_file");
+        }
+        unit.symbol_order.push(sym_key);
+        i = end + 1;
+    }
+    Ok(unit)
 }
 
 fn brace_delta(lang: MergeLang, line: &str) -> Option<i32> {
@@ -159,6 +324,9 @@ fn brace_delta(lang: MergeLang, line: &str) -> Option<i32> {
 }
 
 fn parse_unit(lang: MergeLang, src: &str) -> Result<ParsedUnit, &'static str> {
+    if lang == MergeLang::Python {
+        return parse_python_unit(src);
+    }
     if src.contains("/*")
         || (lang == MergeLang::Rust && (src.contains("r\"") || src.contains("r#")))
     {
@@ -275,6 +443,26 @@ pub fn commutative_ast_merge(
         };
         if keep {
             merged_imports.insert(imp.clone());
+        }
+    }
+
+    if lang == MergeLang::Python {
+        let mut seen = BTreeSet::new();
+        for imp in &merged_imports {
+            let bind = imp
+                .split_once(" import ")
+                .map(|(_, n)| n)
+                .or_else(|| {
+                    imp.strip_prefix("import ")
+                        .and_then(|m| m.split('.').next())
+                })
+                .unwrap_or("");
+            if !seen.insert(bind) {
+                return AstMergeOutcome::Escalate {
+                    reason: "conflicting_import_binding",
+                    conflicting_symbols: vec![bind.to_owned()],
+                };
+            }
         }
     }
 

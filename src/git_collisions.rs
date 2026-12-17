@@ -2282,12 +2282,12 @@ fn try_ast_auto_merge(
         |r: &str, p: &str| String::from_utf8(run(&["cat-file", "blob", &format!("{r}:{p}")])?).ok();
     let mut merged = Vec::with_capacity(paths.len());
     for p in paths {
-        let (ours, theirs) = (blob(head, p)?, blob(base, p)?);
-        let out = commutative_ast_merge(safe_lang(p)?, &blob(&mb, p)?, &ours, &theirs);
+        let (lang, ours, theirs) = (safe_lang(p)?, blob(head, p)?, blob(base, p)?);
+        let out = commutative_ast_merge(lang, &blob(&mb, p)?, &ours, &theirs);
         let AstMergeOutcome::Merged { content, .. } = out else {
             return None;
         };
-        if !safe_imports(&content) {
+        if lang != MergeLang::Python && !safe_imports(&content) {
             return None;
         }
         merged.push((p.as_str(), content));
