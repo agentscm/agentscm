@@ -5,108 +5,131 @@
   </picture>
 </h1>
 
-**Catch Git rework and merge conflicts across parallel coding agents.**
+**Stop your coding agents from redoing each other's work — and stop paying for it twice.**
 
-AgentSCM gives developers and coding agents (Claude Code, Codex, Cursor, GitHub Copilot, and MCP
-clients) advisory overlap warnings (pre-edit where hooks support it), branch and worktree collision
-checks, and a shared view of who is working on what—alongside **your existing Git repositories and
-GitHub or GitLab workflow**.
+Run two or more coding agents at once (tabs, worktrees, or a teammate's Codex next to your Claude
+Code) and they quietly edit the same files, retry the same failed fix, and re-run the same cloud
+tests. AgentSCM tells each agent what the others are doing *before* it edits, gives it a short map
+of the code instead of a full re-read, and breaks retry loops early. It sits beside Git, GitHub and
+GitLab: no migration, nothing written to your repository, and if AgentSCM is down your agents
+carry on as normal.
 
-A self-hosted Hub holds coordination and shared records. Your computer can connect local
-source and saved agent conversations to that view. Experimental native workflows add
-revision-bound checks, review and explicit human approval; adopting coordination does
-not require migrating your repository.
-
-> **Community Edition (public beta, `0.x`).** AgentSCM runs alongside your existing Git repositories
-> and forge with no repository migration (default quickstart writes nothing to your repos); hooks
-> fail open if the Hub is unreachable, and Hub database schema migrations run automatically on
-> startup (back up before upgrading; downgrades are not supported). CLI flags and HTTP APIs may
-> evolve between `0.x` releases, and you own scale and security qualification for self-hosted
-> deployments. Git and your forge retain merge authority.
+Works with Claude Code, Codex, Cursor, GitHub Copilot, Gemini CLI, Antigravity, Grok Build,
+Factory Droid, Qwen Code, Junie CLI, Crush, Windsurf, Cline, Roo Code, OpenCode, Amp and more
+([full list](docs/agents.md)).
 
 [Website](https://agentscm.ai) · [Install](docs/install.md) · [Supported agents](docs/agents.md) ·
 [Documentation](docs/README.md) · [Releases](https://github.com/agentscm/agentscm/releases)
 
-[![npm downloads per week](https://img.shields.io/npm/dw/agentscm?label=npm)](https://npm-stat.com/charts.html?package=agentscm) [![npm downloads per month](https://img.shields.io/npm/dm/agentscm?label=npm)](https://npm-stat.com/charts.html?package=agentscm) [![npm downloads in the last 18 months](https://img.shields.io/npm/d18m/agentscm?label=npm%2018mo)](https://npm-stat.com/charts.html?package=agentscm)
+[![npm downloads per week](https://img.shields.io/npm/dw/agentscm?label=npm)](https://npm-stat.com/charts.html?package=agentscm) [![npm downloads per month](https://img.shields.io/npm/dm/agentscm?label=npm)](https://npm-stat.com/charts.html?package=agentscm) [![latest release](https://img.shields.io/github/v/release/agentscm/agentscm?label=release)](https://github.com/agentscm/agentscm/releases/latest)
 
-## Quickstart
+## Who it's for, and what you could keep
 
-### See it in action
+| You are… | What usually goes wrong | Our target with AgentSCM |
+|---|---|---|
+| **A solo builder / vibe coder** on a flat AI plan, with a few agent tabs open | Agents re-read the repo every task and redo failed work, so you hit your 5-hour or weekly cap early | **+15–25% more coding** before your plan's cap (up to +35% with 3–5 tabs in parallel), with the Community Edition. On pay-per-token instead: about 12–25% off. |
+| **A team** where people use different agents on frontier-model API keys | Two people's agents change the same code; one PR stalls, gets rewritten, re-reviewed and re-tested | **~28–30% off the team's AI API bill** (on flat seats: +20–29% more capacity) |
+| **A team or org paying for cloud CI** ($250+ per developer a month on pull-request runners) | The same tests run again after every late conflict or retry | **30–55% less on paid pull-request CI** (Hosted plan, in pilot; $0 change inside GitHub's free Actions minutes) |
 
-```sh
-npx agentscm demo
+Run one agent on one task at a time? You'll save little; AgentSCM pays off when agents run in
+parallel.
+
+<details>
+<summary><b>How we measured</b> (targets from our own tests, not guarantees)</summary>
+
+We measured every figure above in scenario-based agent tests run locally across several frontier
+models, repeated to see the variance and checked against real agent and CI history. Your repository
+will differ and AgentSCM is in early beta, so we call them **targets**, not promises.
+Light work with one agent saves little; CI savings are cash only on paid runners.
+
+Estimate it on your own repository, offline (in releases after 0.18.0): `agentscm collisions --history 90 --estimate`
+repeats your past merge commits with Git, prices only merges that conflicted between different people, and shows
+each figure as Measured, Modeled or Assumed, with its sum. It claims nothing where it finds no such conflict,
+including on squash-merge history. See [how the estimate works](docs/collisions.md#estimate-what-agentscm-would-save).
+
+Your own numbers: `agentscm client status` shows the savings AgentSCM recorded on your computer,
+each labelled as an estimate.
+</details>
+
+## Get started in one minute
+
+**Easiest: let your agent install it.** Paste this into Claude Code, Codex, Cursor or any coding
+agent:
+
+```text wrap
+Install the latest AgentSCM release on this computer by following the "Let your coding agent set it up" steps at https://github.com/agentscm/agentscm/blob/main/docs/install.md#let-your-coding-agent-set-it-up exactly. Stop and show me the output if any step fails, and ask me whenever a browser step needs me.
 ```
 
-With Node.js 18+ this needs no install. Without Node, `curl -fsSL https://agentscm.ai/install.sh | sh -s -- demo`
-installs the binary and runs the same demo.
-
-It starts a temporary local Hub, simulates three agents through its real hook endpoint, prints the
-results in your terminal and opens the Hub's [local page](docs/local-page.md) to show their tasks,
-shared files and decisions. Inside a Git repository it uses your file names; anywhere else, sample
-ones. No account, Docker or forge is required; nothing is written to your repository. The agents
-and decisions are scripted. Its output starts like this:
-
-```text
-1. demo-alex (claude-code) starts "Refactor error handling in a.txt" and edits a.txt and b.txt.
-2. demo-riley (codex) starts "Add tests for c.rs" and edits src/c.rs; no conflict.
-3. demo-sam (claude-code) starts "Update docs for a.txt" and edits a.txt. The hub lets it through with a one-time note.
-4. demo-sam edits the same file again. Already noted: silent, let through.
-5. demo-riley (codex) asks demo-alex's agent to hand over b.txt (experimental), and demo-alex hands it over; demo-riley's edit passes.
-Hook latency: 3.0 ms median (1.8-12.0 ms over 9 calls); hub counted 0 refused, 0 repeated, p95 10 ms
-```
-
-Press Ctrl-C to stop. `--no-open` prints the page's link without opening a browser. The
-[demo guide](docs/scripted-demo.md) covers prerequisites and limits.
-
-### Connect your agents
-
-On macOS or Linux, run once per computer, not once per repository. It needs `curl` and Git; no
-Node.js. On Windows, use `npx agentscm` in PowerShell (Node.js 18+); see
-[Windows support](docs/install.md#windows) for its current limits:
+**Or run it yourself** (macOS or Linux; needs `curl` and Git, no Node.js):
 
 ```sh
 curl -fsSL https://agentscm.ai/install.sh | sh
 ```
 
-This installs a verified release binary into `~/.agentscm/bin`, guides local Hub setup, signs you in and sets up **every detected
-agent**: hooks for Claude Code, Codex, Cursor, GitHub Copilot, Gemini CLI, Factory Droid, Qwen Code,
-Junie CLI, Crush, Grok Build's terminal app and Antigravity, and MCP for Windsurf, Cline, Roo Code,
-OpenCode, Amp, Orca and T3 Code. A managed Hub runs natively
-on Apple Silicon macOS; Linux and Intel macOS need Docker or an existing Hub. Setup writes no
-repository files. The local Hub's first run opens a page to create and install its GitHub App.
+This installs the latest verified release into `~/.agentscm/bin`, starts a Hub on your computer,
+signs you in and connects **every coding agent it finds**. On Windows, run `npx agentscm` in
+PowerShell (Node.js 18+; see [Windows support](docs/install.md#windows)). Joining a team's Hub
+instead? Add `--hub-url https://hub.example.com`.
 
-To join a Hub that already runs:
-
-```sh
-curl -fsSL https://agentscm.ai/install.sh | sh -s -- --hub-url https://hub.example.com
-```
-
-Or let your coding agent do it: copy the prompt from
-[Let your coding agent set it up](docs/install.md#let-your-coding-agent-set-it-up).
-
-Then fully quit and reopen your agents. In a repository, ask one:
+Then fully quit and reopen your agents, open a repository and ask one:
 
 > Get started with AgentSCM.
 
-In Codex, run `/hooks` once and trust the AgentSCM hooks. Other clients may ask you to trust
-the folder or enable MCP. Installation does not mean every integration has been qualified in
-live sessions; see [agent support and qualification](docs/agents.md#support-tiers).
+**Just looking?** `npx agentscm demo` runs three scripted agents against a throwaway local Hub
+and opens the page below. No account, Docker or repository changes.
 
-Check this computer's connection and agent setup:
+**Check your repo right now:** `npx agentscm collisions --worktrees` lists which open
+branches and worktrees touch the same files and which would conflict. Read-only, local, about
+ten seconds.
+
+## See what your agents are doing
+
+The Community Edition serves one read-only page on your computer, **AgentSCM on this computer**
+(`agentscm hub page --repo OWNER/NAME --login you` prints its link; see
+[the local page](docs/local-page.md)). It updates on its own.
+
+**Now: every live task, and who shares which file.** Each row is one task: the agent working on it,
+how long it has been active, its next step, the files it holds and the tokens it reported. The
+orange line ties together agents in the same file (here three agents in `cart.ts`, each told
+before editing). The dark card at the top is the latest catch: Cursor was already changing
+`cart.ts`, Codex reached for it, and AgentSCM told Codex first, with Cursor's task and latest note.
+
+![AgentSCM on this computer, Now tab: one row per task with its agent, state, next step, files and reported tokens; an orange line joins three agents working in cart.ts.](docs/images/local-page-now.png)
+
+**Tamed: what AgentSCM stepped in on, and what that saved, with the sum shown.** The time saved is
+a deliberately low guess with its calculation printed underneath (heads-ups × 2 min + pickups ×
+5 min). Below it: how much of your agents' reported tokens went to repairing work already written,
+failed attempts, reopened tasks, what agents did after a heads-up, and where the time went
+(active, paused, blocked).
+
+![AgentSCM on this computer, Tamed tab: 4 times AgentSCM stepped in and 11 minutes saved at a low guess, the sum shown; rework measured as 5% of reported tokens spent on repair; a bar of building, review, testing and repair tokens.](docs/images/local-page-tamed.png)
+
+**Activity: the record behind every task.** Filter by state, agent or file. Each task shows its
+timeline (started, told that Cursor and Claude Code were in the same file before editing), and
+opens to who worked on it, the files it held and which other tasks touched them, and the branch it
+lands on.
+
+![AgentSCM on this computer, Activity tab: a task timeline with "Told that Cursor is in the same file, before editing it", and a task detail with active time, sessions, held files and the branch.](docs/images/local-page-activity.png)
+
+Want a full web app for a team, with sign-in, Slack and history across computers? See
+[AgentSCM Hosted](https://agentscm.ai).
+
+Check this computer's connection and agent setup at any time:
 
 ```sh
 agentscm client status --check
 agentscm client doctor
 ```
 
-The self-hosted engine ships one read-only page, [AgentSCM on this computer](docs/local-page.md), and no other web interface; the CLI retains setup, sharing controls,
-sign-out, diagnostics and recovery (see [this computer](docs/connect-this-computer.md)). For a
-managed Hub with a web UI, see [AgentSCM Hosted](https://agentscm.ai).
+In Codex, run `/hooks` once and trust the AgentSCM hooks. Other clients may ask you to trust the
+folder or enable MCP. Installation does not mean every integration has been qualified in live
+sessions; see [agent support and qualification](docs/agents.md#support-tiers).
 
-A Hub on your own computer also serves a read-only page at `/local/`. Run `agentscm hub page --repo
-OWNER/NAME --login you` for the link; see [the local page](docs/local-page.md).
-
-![AgentSCM on this computer, the Now tab: one lane per task with its agent, state, latest note and files.](docs/images/local-page-now.png)
+> **Community Edition (public beta, `0.x`).** No repository migration; the default setup writes
+> nothing to your repos, and hooks fail open if the Hub is unreachable. Hub database migrations
+> run automatically on startup (back up before upgrading; downgrades are not supported). CLI flags
+> and HTTP APIs may change between `0.x` releases, and you own scale and security qualification
+> for self-hosted deployments. Git and your forge keep merge authority.
 
 See [install options](docs/install.md) for platform/runtime requirements, `--only`, `--dry-run`,
 containers and uninstall (`agentscm uninstall`). A managed native Hub is qualified on Apple
