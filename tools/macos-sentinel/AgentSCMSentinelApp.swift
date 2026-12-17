@@ -175,12 +175,20 @@ struct AnyHealth: Decodable {
             return
         }
         self.state = "unknown"
-        self.isHealthy = true
-        self.label = "Connected"
+        self.isHealthy = false
+        self.label = "Status unknown"
+    }
+
+    var needsSignIn: Bool {
+        Self.signInStates.contains(state)
     }
 
     private static let healthyStates: Set<String> = [
         "authenticated", "renewal_pending", "configured", "reachable", "ok", "connected", "unchecked", "not_checked",
+    ]
+
+    private static let signInStates: Set<String> = [
+        "no_usable_token", "expired", "revoked", "renewal_failed",
     ]
 
     private static func prettyLabel(_ raw: String) -> String {
@@ -273,6 +281,7 @@ struct WorkspaceHubGroup: Identifiable {
     let repoCount: Int
     let primaryRoot: String?
     let isHealthy: Bool
+    let needsSignIn: Bool
     let healthDetail: String
 
     var id: String { origin }
@@ -538,14 +547,17 @@ final class SentinelViewModel: ObservableObject {
         return grouped.keys.sorted().map { origin in
             let entries = grouped[origin] ?? []
             let host = URL(string: origin)?.host ?? origin
-            let unhealthy = entries.first { $0.health?.isHealthy == false }
+            let unhealthy = entries.first { $0.health?.isHealthy != true }
+            let needsSignIn = entries.contains { $0.health?.needsSignIn == true }
             return WorkspaceHubGroup(
                 origin: origin,
                 displayHost: host,
                 repoCount: entries.count,
                 primaryRoot: entries.first?.root,
                 isHealthy: unhealthy == nil,
-                healthDetail: unhealthy?.health?.label ?? "Connected"
+                needsSignIn: needsSignIn,
+                healthDetail: unhealthy.map { $0.health?.label ?? "Status unknown" }
+                    ?? (entries.first?.health?.label ?? "Connected")
             )
         }
     }
@@ -587,14 +599,25 @@ final class SentinelViewModel: ObservableObject {
         }
 
         for hub in workspaceHubs where !hub.isHealthy {
-            out.append(SentinelAlert(
-                id: "hub-\(hub.origin)",
-                isCritical: true,
-                title: "\(hub.displayHost) needs sign-in",
-                detail: hub.healthDetail,
-                actionLabel: "Sign In",
-                action: { [weak self] in self?.signInToHub(hub.origin, itemID: "hub-\(hub.origin)") }
-            ))
+            if hub.needsSignIn {
+                out.append(SentinelAlert(
+                    id: "hub-\(hub.origin)",
+                    isCritical: true,
+                    title: "\(hub.displayHost) needs sign-in",
+                    detail: hub.healthDetail,
+                    actionLabel: "Sign In",
+                    action: { [weak self] in self?.signInToHub(hub.origin, itemID: "hub-\(hub.origin)") }
+                ))
+            } else {
+                out.append(SentinelAlert(
+                    id: "hub-\(hub.origin)",
+                    isCritical: false,
+                    title: "\(hub.displayHost): \(hub.healthDetail)",
+                    detail: "Refresh to re-check Hub connection status.",
+                    actionLabel: "Refresh",
+                    action: { [weak self] in self?.refresh(checkHub: true) }
+                ))
+            }
         }
 
         for h in st.harnesses {
@@ -1896,10 +1919,12 @@ struct TwilightSentinelPopover: View {
                 } else {
                     ForEach(vm.workspaceHubs) { hub in
                         Button {
-                            if hub.isHealthy {
+                            if hub.needsSignIn {
+                                vm.signInToHub(hub.origin, itemID: "hub-\(hub.origin)")
+                            } else if hub.isHealthy {
                                 vm.openURL(hub.origin)
                             } else {
-                                vm.signInToHub(hub.origin, itemID: "hub-\(hub.origin)")
+                                vm.refresh(checkHub: true)
                             }
                         } label: {
                             HStack(spacing: 12) {
@@ -1936,7 +1961,7 @@ struct TwilightSentinelPopover: View {
                                 }
                                 Spacer()
                                 HStack(spacing: 4) {
-                                    Text(hub.isHealthy ? "Open" : "Sign In")
+                                    Text(hub.needsSignIn ? "Sign In" : (hub.isHealthy ? "Open" : "Refresh"))
                                         .font(.system(size: 11.5, weight: .semibold))
                                     Image(systemName: "arrow.up.right")
                                         .font(.system(size: 10, weight: .bold))
