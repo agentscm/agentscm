@@ -156,9 +156,18 @@ fn warm_in_memory_slice_meets_50ms_median_latency_sla() {
             i % 120
         );
         let start = Instant::now();
-        let slice = idx.slice_for_prompt(&q, SLICE_BUDGET).expect("slice");
-        latencies.push(start.elapsed());
-        assert!(slice.contains(&format!("module_{:03}.rs", i % 120)));
+        let slice = idx.slice_for_prompt(&q, SLICE_BUDGET);
+        let elapsed = start.elapsed();
+        latencies.push(elapsed);
+        match slice {
+            Some(slice) => assert!(slice.contains(&format!("module_{:03}.rs", i % 120))),
+            // ponytail: a slow host (Windows CI, #1388) can pass the 2x budget, and the slice
+            // is dropped by design; count it as a latency sample and let the median gate it.
+            None => assert!(
+                elapsed >= SLICE_BUDGET * 2,
+                "slice for {q:?} was None after only {elapsed:?}: no hits, not a timeout"
+            ),
+        }
     }
     latencies.sort();
     // ponytail: gate on the median. The tail of a few dozen samples is one scheduling hiccup
