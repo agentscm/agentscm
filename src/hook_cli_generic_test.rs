@@ -769,3 +769,100 @@ fn generic_cli_fail_open_always_exits_zero_when_unconfigured_or_hub_unreachable(
     let last_line = stdout.lines().last().unwrap_or("");
     assert_eq!(serde_json::from_str::<Value>(last_line).unwrap(), json!({}));
 }
+
+#[test]
+fn gemini_before_agent_note_uses_additional_context_without_mutating_system_message() {
+    let payload = json!({
+        "hook_event_name": "BeforeAgent",
+        "session_id": "gemini-1",
+        "prompt": "Where is reconcile_invoice_delta defined?"
+    });
+    let from_empty = with_local_note(json!({}), "gemini", &payload, "slice body");
+    assert_eq!(
+        from_empty,
+        json!({
+            "hookSpecificOutput": {
+                "hookEventName": "BeforeAgent",
+                "additionalContext": "slice body"
+            }
+        })
+    );
+
+    // Even if a reply already carries systemMessage, BeforeAgent must leave it untouched.
+    let existing = json!({"systemMessage": "static warning"});
+    let updated = with_local_note(existing, "gemini", &payload, "slice body");
+    assert_eq!(updated["systemMessage"], "static warning");
+    assert_eq!(
+        updated["hookSpecificOutput"],
+        json!({
+            "hookEventName": "BeforeAgent",
+            "additionalContext": "slice body"
+        })
+    );
+}
+
+#[test]
+fn cursor_pre_compact_advisory_respects_ceiling_and_amortization_boundaries() {
+    // Below 85% ceiling -> emits modeled advisory.
+    for payload in [
+        json!({
+            "hook_event_name": "preCompact",
+            "context_usage_percent": 45.0,
+            "context_tokens": 90_000,
+            "context_window_size": 200_000
+        }),
+        json!({
+            "hook_event_name": "preCompact",
+            "context_usage_percent": 84.9,
+            "context_window_size": 200_000
+        }),
+        json!({
+            "hook_event_name": "preCompact",
+            "context_tokens": 80_000,
+            "context_window_size": 200_000
+        }),
+    ] {
+        let advisory = observe_cursor_pre_compact(&payload)
+            .expect("below-ceiling Cursor preCompact must emit advisory");
+        assert!(advisory.contains("defer mid-session compaction"));
+        assert!(advisory.contains("modeled"));
+        let reply = with_cursor_user_message(json!({}), &advisory);
+        assert_eq!(reply["user_message"], advisory);
+        assert!(reply.get("additional_context").is_none());
+        assert!(reply.get("systemMessage").is_none());
+    }
+
+    // At/above 85% ceiling, long amortizing horizon, or missing/invalid telemetry -> None.
+    for payload in [
+        json!({
+            "hook_event_name": "preCompact",
+            "context_usage_percent": 85.0,
+            "context_window_size": 200_000
+        }),
+        json!({
+            "hook_event_name": "preCompact",
+            "context_usage_percent": 92.5,
+            "context_window_size": 200_000
+        }),
+        json!({
+            "hook_event_name": "preCompact",
+            "context_tokens": 170_000,
+            "context_window_size": 200_000
+        }),
+        json!({
+            "hook_event_name": "preCompact",
+            "context_tokens": 100_000,
+            "context_window_size": 200_000,
+            "post_compaction_tokens": 20_000,
+            "remaining_turns": 20
+        }),
+        json!({"hook_event_name": "preCompact", "conversation_id": "bare"}),
+        json!({"hook_event_name": "preCompact", "context_usage_percent": 0.0}),
+        json!({"hook_event_name": "preCompact", "context_usage_percent": -5.0}),
+    ] {
+        assert!(
+            observe_cursor_pre_compact(&payload).is_none(),
+            "expected Cursor preCompact allowed / fail-open for {payload}"
+        );
+    }
+}

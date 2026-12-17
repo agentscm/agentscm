@@ -2590,3 +2590,214 @@ fn user_prompt_submit_emits_discovery_slice_for_claude_client_connection() {
         assert_eq!(cursor_run.json(), json!({}));
     }
 }
+
+#[cfg(unix)]
+#[test]
+fn multi_harness_discovery_slice_and_cursor_pre_compact_binary_smoke() {
+    let h = home();
+    let repo = TempDir::new().unwrap();
+    let src = repo.path().join("src");
+    std::fs::create_dir_all(&src).unwrap();
+    std::fs::write(
+        src.join("ledger.rs"),
+        "pub fn reconcile_settlement_window(total_cents: u64) -> u64 { total_cents }\n",
+    )
+    .unwrap();
+    let path_env = std::env::var("PATH").unwrap_or_default();
+    let xdg = h.path().join(".config");
+    let envs = [
+        ("PATH", path_env.as_str()),
+        ("XDG_CONFIG_HOME", xdg.to_str().unwrap()),
+    ];
+
+    // 1. Gemini CLI BeforeAgent emits hookSpecificOutput.additionalContext with zero systemMessage.
+    let gemini = run_with(
+        &["gemini", "--client-connection"],
+        &envs,
+        &h,
+        json!({
+            "hook_event_name": "BeforeAgent",
+            "session_id": "smoke-gemini-1",
+            "cwd": repo.path(),
+            "prompt": "Where is reconcile_settlement_window implemented?"
+        })
+        .to_string()
+        .as_bytes(),
+    );
+    assert_eq!(gemini.code, Some(0), "{}", gemini.stdout);
+    let gemini_json = gemini.json();
+    assert!(gemini_json.get("systemMessage").is_none(), "{gemini_json}");
+    assert_eq!(
+        gemini_json.pointer("/hookSpecificOutput/hookEventName"),
+        Some(&json!("BeforeAgent")),
+        "{gemini_json}"
+    );
+    let gemini_ctx = gemini_json
+        .pointer("/hookSpecificOutput/additionalContext")
+        .and_then(Value::as_str)
+        .expect("gemini additionalContext");
+    assert!(
+        gemini_ctx.contains("reconcile_settlement_window"),
+        "{gemini_json}"
+    );
+    assert!(agentscm_client::discovery_slice::estimate_tokens(gemini_ctx) <= 400);
+
+    // 2. Codex CLI UserPromptSubmit emits hookSpecificOutput.additionalContext with zero systemMessage.
+    let codex = run_with(
+        &["codex", "--client-connection"],
+        &envs,
+        &h,
+        json!({
+            "hook_event_name": "UserPromptSubmit",
+            "session_id": "smoke-codex-1",
+            "cwd": repo.path(),
+            "prompt": "Inspect reconcile_settlement_window in src/ledger.rs"
+        })
+        .to_string()
+        .as_bytes(),
+    );
+    assert_eq!(codex.code, Some(0), "{}", codex.stdout);
+    let codex_json = codex.json();
+    assert!(codex_json.get("systemMessage").is_none(), "{codex_json}");
+    assert_eq!(
+        codex_json.pointer("/hookSpecificOutput/hookEventName"),
+        Some(&json!("UserPromptSubmit")),
+        "{codex_json}"
+    );
+    let codex_ctx = codex_json
+        .pointer("/hookSpecificOutput/additionalContext")
+        .and_then(Value::as_str)
+        .expect("codex additionalContext");
+    assert!(
+        codex_ctx.contains("reconcile_settlement_window"),
+        "{codex_json}"
+    );
+    assert!(agentscm_client::discovery_slice::estimate_tokens(codex_ctx) <= 400);
+
+    // 3. Cursor beforeSubmitPrompt stashes silently and delivers on postToolUse.
+    let cursor_stash = run_with(
+        &["cursor", "--client-connection"],
+        &envs,
+        &h,
+        json!({
+            "hook_event_name": "beforeSubmitPrompt",
+            "conversation_id": "smoke-cursor-1",
+            "workspace_roots": [repo.path()],
+            "prompt": "Update reconcile_settlement_window in src/ledger.rs"
+        })
+        .to_string()
+        .as_bytes(),
+    );
+    assert_eq!(cursor_stash.code, Some(0));
+    assert_eq!(cursor_stash.json(), json!({}));
+    let cursor_post = run_with(
+        &["cursor", "--client-connection"],
+        &envs,
+        &h,
+        json!({
+            "hook_event_name": "postToolUse",
+            "conversation_id": "smoke-cursor-1",
+            "workspace_roots": [repo.path()],
+            "tool_name": "Read",
+            "tool_input": {"path": "src/ledger.rs"}
+        })
+        .to_string()
+        .as_bytes(),
+    );
+    assert_eq!(cursor_post.code, Some(0));
+    let cursor_post_json = cursor_post.json();
+    assert!(
+        cursor_post_json.get("systemMessage").is_none(),
+        "{cursor_post_json}"
+    );
+    let cursor_ctx = cursor_post_json["additional_context"]
+        .as_str()
+        .expect("cursor additional_context");
+    assert!(
+        cursor_ctx.contains("reconcile_settlement_window"),
+        "{cursor_post_json}"
+    );
+
+    // 4. Cursor preCompact emits observational user_message below 85% and {} at/above 85%.
+    let compact_below = run_with(
+        &["cursor", "--client-connection"],
+        &envs,
+        &h,
+        json!({
+            "hook_event_name": "preCompact",
+            "conversation_id": "smoke-cursor-compact",
+            "workspace_roots": [repo.path()],
+            "context_usage_percent": 52.0,
+            "context_window_size": 200_000
+        })
+        .to_string()
+        .as_bytes(),
+    );
+    assert_eq!(compact_below.code, Some(0));
+    let below_json = compact_below.json();
+    assert!(
+        below_json.get("additional_context").is_none(),
+        "{below_json}"
+    );
+    assert!(below_json.get("systemMessage").is_none(), "{below_json}");
+    let user_msg = below_json["user_message"]
+        .as_str()
+        .expect("cursor preCompact user_message");
+    assert!(
+        user_msg.contains("defer mid-session compaction"),
+        "{user_msg}"
+    );
+
+    let compact_near = run_with(
+        &["cursor", "--client-connection"],
+        &envs,
+        &h,
+        json!({
+            "hook_event_name": "preCompact",
+            "conversation_id": "smoke-cursor-compact",
+            "workspace_roots": [repo.path()],
+            "context_usage_percent": 85.0,
+            "context_window_size": 200_000
+        })
+        .to_string()
+        .as_bytes(),
+    );
+    assert_eq!(compact_near.code, Some(0));
+    assert_eq!(compact_near.json(), json!({}));
+
+    // 5. Copilot command-hook userPromptSubmitted stays silent without fabricating ledger entries.
+    let copilot = run_with(
+        &[
+            "copilot",
+            "--client-connection",
+            "--hook-event",
+            "userPromptSubmitted",
+        ],
+        &envs,
+        &h,
+        json!({
+            "sessionId": "smoke-copilot-1",
+            "cwd": repo.path(),
+            "prompt": "Check reconcile_settlement_window in src/ledger.rs"
+        })
+        .to_string()
+        .as_bytes(),
+    );
+    assert_eq!(copilot.code, Some(0));
+    assert_eq!(copilot.json(), json!({}));
+
+    // Ledger must record discovery slices for Gemini/Codex/Cursor only, and zero compact_veto.
+    let ledger = std::fs::read_to_string(xdg.join("savings.jsonl")).expect("savings ledger");
+    assert_eq!(
+        ledger
+            .lines()
+            .filter(|l| l.contains("\"compact_veto\""))
+            .count(),
+        0,
+        "observational Cursor preCompact advisory must not fabricate compact_veto savings"
+    );
+    assert!(
+        !ledger.contains("smoke-copilot-1"),
+        "silent Copilot userPromptSubmitted must not record discovery_slice savings"
+    );
+}

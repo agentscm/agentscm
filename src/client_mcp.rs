@@ -1999,7 +1999,6 @@ fn local_result_for(
 /// Uses standard prompt-cache ratios (`1.25x` cold cache write, `0.10x` warm cache read). Returns
 /// a concise advisory warning when compacting now costs more cache-equivalent tokens than staying
 /// warm for the remaining turns.
-#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn compaction_veto_advisory(
     cached_prefix_tokens: u64,
     post_compaction_tokens: u64,

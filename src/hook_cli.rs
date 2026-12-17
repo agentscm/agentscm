@@ -751,8 +751,8 @@ async fn answer(
             reply
         }
     } else if !refuses(&reply)
-        && agent != "gemini"
         && agent != "cursor"
+        && agent != "copilot"
         && payload["hook_event_name"]
             .as_str()
             .is_some_and(crate::discovery_slice::is_user_prompt_event)
@@ -775,6 +775,17 @@ async fn answer(
             }
             None => reply,
         }
+    } else {
+        reply
+    };
+    // Cursor `preCompact` is observational-only and supplies real context utilization fields;
+    // emit its documented `user_message` advisory below the ceiling without recording a veto.
+    let reply = if !refuses(&reply)
+        && agent == "cursor"
+        && payload["hook_event_name"] == "preCompact"
+        && let Some(advisory) = observe_cursor_pre_compact(&payload)
+    {
+        with_cursor_user_message(reply, &advisory)
     } else {
         reply
     };
@@ -3343,7 +3354,10 @@ fn with_local_note(mut reply: Value, agent: &str, payload: &Value, note: &str) -
     for (field, supported) in [
         ("/hookSpecificOutput/additionalContext", true),
         ("/additional_context", agent == "cursor"),
-        ("/systemMessage", agent == "gemini"),
+        (
+            "/systemMessage",
+            agent == "gemini" && payload["hook_event_name"] != "BeforeAgent",
+        ),
         ("/additionalContext", agent == "copilot"),
     ] {
         if !supported {
@@ -3375,6 +3389,58 @@ fn with_local_note(mut reply: Value, agent: &str, payload: &Value, note: &str) -
         return reply;
     }
     with_note(reply, agent, payload, note)
+}
+
+/// Context utilization percentage at or above which Cursor `preCompact` is genuinely near the
+/// context ceiling and should proceed without an advisory (#949).
+const COMPACTION_CEILING_PCT: f64 = 85.0;
+const DEFAULT_COMPACTION_WINDOW: u64 = 200_000;
+const DEFAULT_REMAINING_TURNS: u64 = 4;
+
+/// Evaluates Cursor's observational `preCompact` payload (`context_usage_percent`,
+/// `context_tokens`, `context_window_size`) and returns a modeled cache-cost advisory when
+/// utilization is below [`COMPACTION_CEILING_PCT`]. Fails open (`None`) when telemetry is absent
+/// or at/above the ceiling.
+fn observe_cursor_pre_compact(payload: &Value) -> Option<String> {
+    let tokens = payload["context_tokens"].as_u64().filter(|&v| v > 0);
+    let window = payload["context_window_size"].as_u64().filter(|&v| v > 0);
+    let pct = payload["context_usage_percent"]
+        .as_f64()
+        .filter(|v| v.is_finite() && *v >= 0.0)
+        .or_else(|| {
+            let (t, w) = (tokens?, window?);
+            Some((t as f64 / w as f64) * 100.0)
+        })?;
+    if pct <= 0.0 || pct >= COMPACTION_CEILING_PCT {
+        return None;
+    }
+    let win = window.unwrap_or(DEFAULT_COMPACTION_WINDOW);
+    let cached_prefix = tokens.unwrap_or_else(|| ((win as f64) * (pct / 100.0)).round() as u64);
+    if cached_prefix == 0 {
+        return None;
+    }
+    let post_compaction = payload["post_compaction_tokens"]
+        .as_u64()
+        .filter(|&v| v > 0)
+        .unwrap_or_else(|| (cached_prefix.saturating_mul(35) / 100).max(1));
+    let remaining_turns = payload["remaining_turns"]
+        .as_u64()
+        .filter(|&v| v > 0)
+        .unwrap_or(DEFAULT_REMAINING_TURNS);
+    crate::client_mcp::compaction_veto_advisory(cached_prefix, post_compaction, remaining_turns)
+}
+
+fn with_cursor_user_message(mut reply: Value, message: &str) -> Value {
+    if let Some(fields) = reply.as_object_mut() {
+        let combined = match fields.get("user_message").and_then(Value::as_str) {
+            Some(existing) if !existing.is_empty() => format!("{existing}\n\n{message}"),
+            _ => message.to_owned(),
+        };
+        let fitted =
+            agentscm::hub::hook::fit_context(&combined, agentscm::hub::hook::CONTEXT_LIMIT);
+        fields.insert("user_message".into(), json!(fitted));
+    }
+    reply
 }
 
 /// Append a bounded single-line repository constraint digest from `.agentscm/constraints.txt`
@@ -5045,10 +5111,10 @@ fn context_reply_with(agent: &str, payload: &Value, note: Option<&str>) -> Value
         ("cursor", Some("sessionStart" | "postToolUse"), Some(r)) => {
             json!({"additional_context": text(r)})
         }
-        ("gemini", Some("SessionStart"), Some(r)) => json!({
+        ("gemini", Some(name @ ("SessionStart" | "BeforeAgent")), Some(r)) => json!({
             "hookSpecificOutput": {
-                "hookEventName":"SessionStart",
-                "additionalContext":text(r)
+                "hookEventName": name,
+                "additionalContext": text(r)
             }
         }),
         ("gemini", Some("BeforeTool"), Some(r)) => json!({"systemMessage":text(r)}),

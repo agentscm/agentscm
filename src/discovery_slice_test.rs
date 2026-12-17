@@ -853,3 +853,51 @@ fn cursor_transcript_does_not_mark_delivered_when_slice_is_none() {
     assert!(slice.contains("delayed_cursor_target"));
     assert!(delivered.exists());
 }
+
+#[test]
+fn gemini_before_agent_serves_live_worktree_slice_and_tracks_edits() {
+    let worktree = TempDir::new().expect("worktree");
+    let src = worktree.path().join("src");
+    fs::create_dir_all(&src).unwrap();
+    fs::write(
+        src.join("billing.rs"),
+        "pub fn reconcile_invoice_delta(amount: i64) -> i64 { amount }\n",
+    )
+    .unwrap();
+
+    let cache = DiscoveryCache::new();
+    let payload = json!({
+        "hook_event_name": "BeforeAgent",
+        "session_id": "gemini-sess-1",
+        "cwd": worktree.path(),
+        "prompt": "Fix reconcile_invoice_delta rounding in billing.rs"
+    });
+    let slice = observe_prompt_hook(&cache, worktree.path(), &payload)
+        .expect("Gemini BeforeAgent must produce a discovery slice");
+    assert!(slice.contains("src/billing.rs"));
+    assert!(slice.contains("reconcile_invoice_delta"));
+    assert!(estimate_tokens(&slice) <= MAX_SLICE_TOKENS);
+
+    // Live worktree edit must show up on the next warm Gemini BeforeAgent query within <45ms.
+    fs::write(
+        src.join("billing.rs"),
+        "pub fn reconcile_invoice_delta(amount: i64) -> i64 { amount }\n\
+         pub fn apply_tax_credit_cap(cents: u64) -> u64 { cents }\n",
+    )
+    .unwrap();
+    let started = Instant::now();
+    let updated_payload = json!({
+        "hook_event_name": "BeforeAgent",
+        "session_id": "gemini-sess-1",
+        "cwd": worktree.path(),
+        "prompt": "Where is apply_tax_credit_cap defined?"
+    });
+    let updated_slice = observe_prompt_hook(&cache, worktree.path(), &updated_payload)
+        .expect("warm Gemini slice after live edit");
+    assert!(updated_slice.contains("apply_tax_credit_cap"));
+    assert!(
+        started.elapsed() < SLICE_BUDGET,
+        "warm slice exceeded budget: {:?}",
+        started.elapsed()
+    );
+}
