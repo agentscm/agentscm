@@ -30,7 +30,7 @@ use sha2::{Digest, Sha256};
 
 mod presence;
 
-/// Local switch for a machine that does not want its Hub to approve anything. There is no opt-in.
+/// Opt-in switch for remote Hub answers. Off by default; set to `"1"` to enable.
 const OFF_SWITCH: &str = "AGENTSCM_REMOTE_ANSWERS";
 /// Test-only way to shorten (never lengthen) the hook's bound.
 const BOUND_OVERRIDE: &str = "AGENTSCM_TEST_PERMISSION_BOUND_MS";
@@ -145,7 +145,7 @@ fn applies_with(
 ) -> bool {
     matches!(agent, "claude" | "codex")
         && client_connection
-        && switch.is_none_or(|value| value.trim() != "0")
+        && switch.is_some_and(|value| value.trim() == "1")
         && payload["hook_event_name"] == "PermissionRequest"
         && tool_of(payload).is_some()
         && session_of(payload).is_some()
@@ -1173,18 +1173,19 @@ mod tests {
     }
 
     #[test]
-    fn applies_only_to_prompts_on_the_plugin_route_with_the_switch_not_off() {
+    fn applies_only_to_prompts_on_the_plugin_route_with_the_switch_on() {
         let prompt = json!({
             "hook_event_name": "PermissionRequest", "session_id": "s", "tool_name": "Bash",
         });
-        assert!(applies_with("claude", true, &prompt, None));
+        assert!(!applies_with("claude", true, &prompt, None));
         assert!(applies_with("claude", true, &prompt, Some("1")));
         assert!(!applies_with("claude", true, &prompt, Some("0")));
-        assert!(!applies_with("claude", false, &prompt, None));
-        // Codex's approval request is offered too; no other host's is.
-        assert!(applies_with("codex", true, &prompt, None));
+        assert!(!applies_with("claude", false, &prompt, Some("1")));
+        // Codex's approval request is offered too when opted in; no other host's is.
+        assert!(!applies_with("codex", true, &prompt, None));
+        assert!(applies_with("codex", true, &prompt, Some("1")));
         assert!(!applies_with("codex", true, &prompt, Some("0")));
-        assert!(!applies_with("cursor", true, &prompt, None));
+        assert!(!applies_with("cursor", true, &prompt, Some("1")));
         assert!(holds_prompt("codex") && !holds_prompt("claude"));
         // A subagent's prompt is offered only where the host asks its app while the hook waits.
         let mut subagent = prompt.clone();
@@ -1223,16 +1224,16 @@ mod tests {
         assert!(!asker_fits("claude", &subagent, Some("claude-desktop")));
         let mut question = prompt.clone();
         question["tool_name"] = json!("AskUserQuestion");
-        assert!(applies_with("claude", true, &question, None));
+        assert!(applies_with("claude", true, &question, Some("1")));
         let mut other = prompt.clone();
         other["hook_event_name"] = json!("Notification");
-        assert!(!applies_with("claude", true, &other, None));
+        assert!(!applies_with("claude", true, &other, Some("1")));
         let mut nameless = prompt.clone();
         nameless["session_id"] = json!("");
-        assert!(!applies_with("claude", true, &nameless, None));
+        assert!(!applies_with("claude", true, &nameless, Some("1")));
         let mut odd = prompt;
         odd["tool_name"] = json!("Ba sh");
-        assert!(!applies_with("claude", true, &odd, None));
+        assert!(!applies_with("claude", true, &odd, Some("1")));
     }
 
     #[test]

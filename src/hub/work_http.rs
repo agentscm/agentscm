@@ -34,6 +34,9 @@ use super::{HubError, HubState};
 
 #[path = "actionable_status.rs"]
 pub mod actionable_status;
+#[cfg(test)]
+#[path = "actionable_status_test.rs"]
+mod actionable_status_test;
 
 static CATCHUP_WAITERS: Semaphore = Semaphore::const_new(32);
 

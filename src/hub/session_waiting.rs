@@ -1485,6 +1485,7 @@ impl Waiting {
     /// the answer stays unknown until fresh evidence: a question row that is missing or has
     /// unknown coverage is not aged out, so elapsed time cannot establish that the session is not
     /// waiting. A known question is still capped at 24 hours.
+    #[cfg(test)]
     pub(super) fn lead(
         &self,
         owner: &str,

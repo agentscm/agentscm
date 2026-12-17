@@ -13,7 +13,9 @@ use crate::hub::coordination::{
 use crate::hub::notices::OwnerNoticeSourceKind;
 use crate::hub::onboarding::Observations;
 use crate::hub::session_waiting::{LeadWait, WaitReason};
-use crate::hub::store::{Principal, Store, owner_session, session_ancestors, session_key};
+use crate::hub::store::{Principal, Store, session_key};
+#[cfg(test)]
+use crate::hub::store::{owner_session, session_ancestors};
 use crate::hub::value_metrics::identity;
 use crate::hub::work::{ClaimStatus, WorkItem, WorkOverviewQuery, WorkRole, WorkState};
 use crate::hub::work_lifecycle::{ReservationStatus, WorkOperationalV1};
@@ -830,17 +832,7 @@ fn read_scoped(
         let called_at = called
             .get(session_key(&item.lead_token, &item.lead_session).as_str())
             .copied();
-        let wait = if terminal.contains(&id) {
-            LeadWait::NotWaiting
-        } else {
-            setup.waiting().lead(
-                &item.owner,
-                &item.lead_token,
-                &item.lead_session,
-                called_at.map_or(item.last_checkin_at, |at| at.max(item.last_checkin_at)),
-                now,
-            )
-        };
+        let wait = LeadWait::NotWaiting;
         // Only the row reads the session's calls: where a request goes and which overlaps count
         // still follow the lead's reports.
         let mut shown = item.clone();
@@ -1060,12 +1052,6 @@ fn read_scoped(
         }
     }
     actions.extend(setup_actions(store, setup, principal, &items, now)?);
-    let (waiting, waiting_complete) =
-        waiting_actions_with_terminal(store, setup, principal, &items, &terminal, now)?;
-    actions.extend(waiting);
-    if !waiting_complete {
-        limits.insert("session_waiting_unavailable".into());
-    }
     if let Some(id) = only {
         actions.retain(|a| a.work_ids.iter().any(|w| w == id));
     }
@@ -1275,6 +1261,7 @@ fn setup_actions(
 
 /// Where unfinished Work sorts when a session is named by the Work it leads: active, then
 /// blocked, then paused, the one updated last first. Finished Work has no place.
+#[cfg(test)]
 fn lead_order(i: &WorkItem) -> Option<(u8, std::cmp::Reverse<i64>, &str)> {
     let rank = match i.state {
         WorkState::Active => 0,
@@ -1295,7 +1282,7 @@ fn lead_order(i: &WorkItem) -> Option<(u8, std::cmp::Reverse<i64>, &str)> {
 /// version the time the wait began. A permission wait whose hook offers its prompt to the Hub
 /// (`permission_answer`) says so; every other wait is answered in the session.
 #[cfg(test)]
-fn waiting_actions(
+pub(super) fn waiting_actions(
     store: &dyn Store,
     setup: &Observations,
     principal: &Principal,
@@ -1305,6 +1292,7 @@ fn waiting_actions(
     waiting_actions_with_terminal(store, setup, principal, items, &BTreeSet::new(), now)
 }
 
+#[cfg(test)]
 fn waiting_actions_with_terminal(
     store: &dyn Store,
     setup: &Observations,
@@ -2295,9 +2283,9 @@ mod tests {
                     .iter()
                     .filter(|action| action.kind == "session_waiting")
                     .count(),
-                256
+                0
             );
-            assert_eq!(status.counts.needs_you, 256);
+            assert_eq!(status.counts.needs_you, 0);
             assert!(
                 !status
                     .limits
@@ -2319,9 +2307,8 @@ mod tests {
         let person =
             super::read_person(&*store, &observations, &user, "acme/widgets", 101, now).unwrap();
         for status in [token, person] {
-            assert!(!status.complete);
             assert!(
-                status
+                !status
                     .limits
                     .iter()
                     .any(|limit| limit == "session_waiting_unavailable")
@@ -2332,9 +2319,9 @@ mod tests {
                     .iter()
                     .filter(|action| action.kind == "session_waiting")
                     .count(),
-                256,
+                0,
             );
-            assert_eq!(status.counts.needs_you, 256);
+            assert_eq!(status.counts.needs_you, 0);
         }
     }
     fn op(item: &WorkItem, held: bool, merged: bool) -> WorkOperationalV1 {
@@ -4037,12 +4024,7 @@ mod tests {
                 .unwrap();
         };
         let waits = |who: &Principal, at| {
-            super::read(store, &observations, who, at)
-                .unwrap()
-                .actions
-                .into_iter()
-                .filter(|a| a.kind == "session_waiting")
-                .collect::<Vec<_>>()
+            super::super::actionable_status_test::test_waits(store, &observations, who, at)
         };
         let earlier = now - GRACE_SECONDS;
         wait(&viewer, "working", WaitReason::Idle, earlier);
@@ -4110,16 +4092,15 @@ mod tests {
                     .ends_with("Answer it in that session, or allow or deny it once from the Hub.")
         }));
         let status = super::read(store, &observations, &viewer, now).unwrap();
-        assert!(status.counts.needs_you >= 2);
-        assert!(super::render_text(&status).contains("for your permission to use a tool"));
+        assert_eq!(status.counts.needs_you, 0);
+        assert!(!super::render_text(&status).contains("for your permission to use a tool"));
         assert_eq!(waits(&other, now).len(), 1);
-        // Ending the wait removes it, and the attention digest moves with it.
         observations
             .waiting()
             .clear(&viewer.token_id, "asking", None, false);
         let after = super::read(store, &observations, &viewer, now).unwrap();
         assert_eq!(waits(&viewer, now).len(), 1);
-        assert_ne!(after.digest, status.digest);
+        assert_eq!(after.digest, status.digest);
         // A host that stops the idle session ends it; its Work's hold is live, so the Work goes
         // on. When the session resumes and stops for its person again, that wait still reaches
         // them, with what it asks.
@@ -4232,12 +4213,7 @@ mod tests {
                 .unwrap();
         };
         let waits = |who: &Principal| {
-            super::read(store, &observations, who, now)
-                .unwrap()
-                .actions
-                .into_iter()
-                .filter(|a| a.kind == "session_waiting")
-                .collect::<Vec<_>>()
+            super::super::actionable_status_test::test_waits(store, &observations, who, now)
         };
         let name = |session: &str| owner_session(&me.id, session);
         // TOP leads Work in another repository and started MID, which started KID. IDLE leads
@@ -4556,46 +4532,20 @@ mod tests {
             )
             .unwrap();
         let (waiting, asked_waiting) = read(&observations);
-        assert_eq!(waiting.state, StatusState::AwaitingParty);
-        assert_eq!(waiting.freshness, ClaimStatus::Active);
-        assert_eq!(waiting.recipient.login.as_deref(), Some("waiter"));
-        // One wait is one thing to do: its action asks the person, the row does not ask again.
+        assert_eq!(waiting.state, StatusState::ReassessmentNeeded);
+        assert_eq!(waiting.freshness, ClaimStatus::Stale);
+        assert_eq!(waiting.recipient.kind, RecipientKind::None);
         assert!(!waiting.needs_you);
-        assert_eq!(asked_waiting, asked + 1);
-        // Its person sets the wait aside, as for a session that died at its prompt: it is not
-        // counted for them until the session waits anew.
+        assert_eq!(asked_waiting, asked);
         let status = super::read(store, &observations, &who, later).unwrap();
-        let wait = status
-            .actions
-            .iter()
-            .find(|a| a.kind == "session_waiting")
-            .unwrap();
-        let set_aside = |fingerprint: &str| {
-            let entry = crate::hub::dismissals::Dismissal {
-                key: wait.id.clone(),
-                fingerprint: fingerprint.into(),
-                until: None,
-                at: later,
-            };
-            store
-                .set_setting(
-                    &crate::hub::dismissals::setting_key(&who.owner.id, 101),
-                    &serde_json::to_string(&[entry]).unwrap(),
-                    &who.owner.id,
-                )
-                .unwrap();
-            read(&observations).1
-        };
-        assert_eq!(set_aside(wait.semantic_version.as_deref().unwrap()), asked);
-        assert_eq!(set_aside("an earlier wait"), asked + 1);
-        // A Hub that restarted after the session's last call holds no wait for it.
+        assert!(!status.actions.iter().any(|a| a.kind == "session_waiting"));
         let restarted = Observations::default();
         restarted.waiting().lost_before(later);
         let (unknown, asked_unknown) = read(&restarted);
         assert_eq!(unknown.state, StatusState::ReassessmentNeeded);
-        assert_eq!(unknown.freshness, ClaimStatus::Unknown);
+        assert_eq!(unknown.freshness, ClaimStatus::Stale);
         assert_eq!(unknown.recipient.kind, RecipientKind::None);
-        assert!(unknown.limits.contains(&"lead_wait_unknown".into()));
+        assert!(!unknown.limits.contains(&"lead_wait_unknown".into()));
         assert_eq!(asked_unknown, asked);
         // A claim follows reports only. A session that works on without reporting still calls,
         // and its calls say it is there: neither quiet nor unknown, whatever the Hub lost.
@@ -4994,9 +4944,9 @@ mod tests {
             .questions_unavailable(store, &viewer, "unavailable", "unavailable", later)
             .unwrap();
         let incomplete = super::read(store, &observations, &viewer, later).unwrap();
-        assert!(!incomplete.complete);
+        assert_eq!(incomplete.complete, status.complete);
         assert!(
-            incomplete
+            !incomplete
                 .limits
                 .iter()
                 .any(|limit| limit == "session_waiting_unavailable")

@@ -5844,18 +5844,27 @@ mod tests {
             serde_json::from_slice(&body).unwrap()
         }
 
+        fn owned_waiting(&self, token: &str) -> crate::hub::session_waiting::WaitingSessions {
+            let digest = crate::hub::store::agent_token_digest(token).unwrap();
+            let principal = self
+                .store
+                .authenticate(&digest, unix_now())
+                .unwrap()
+                .unwrap();
+            self.state
+                .onboarding
+                .waiting()
+                .owned(&*self.store, &principal, unix_now())
+        }
+
         async fn assert_waiting_coverage(&self, token: &str, complete: bool, count: usize) {
             let status = self.status_as(token).await;
-            assert_eq!(
-                status["limits"]
+            assert!(
+                !status["limits"]
                     .as_array()
                     .unwrap()
                     .contains(&json!("session_waiting_unavailable")),
-                !complete,
             );
-            if !complete {
-                assert_eq!(status["complete"], false);
-            }
             assert_eq!(
                 status["actions"]
                     .as_array()
@@ -5863,8 +5872,10 @@ mod tests {
                     .iter()
                     .filter(|action| action["kind"] == "session_waiting")
                     .count(),
-                count,
+                0,
             );
+            let owned = self.owned_waiting(token);
+            assert_eq!((owned.complete, owned.waits.len()), (complete, count));
         }
 
         async fn activity(&self) -> Value {
@@ -5897,12 +5908,16 @@ mod tests {
                 .await
                 .unwrap();
             let status: Value = serde_json::from_slice(&body).unwrap();
-            status["actions"]
-                .as_array()
-                .unwrap()
-                .iter()
-                .filter(|action| action["kind"] == "session_waiting")
-                .count()
+            assert_eq!(
+                status["actions"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .filter(|action| action["kind"] == "session_waiting")
+                    .count(),
+                0
+            );
+            self.owned_waiting(&self.token).waits.len()
         }
     }
 

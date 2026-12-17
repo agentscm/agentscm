@@ -6001,7 +6001,7 @@ mod tests {
                 .filter(|action| action["kind"] == "session_waiting")
                 .count()
         };
-        assert_eq!(waiting_count(&status().await), 1);
+        assert_eq!(waiting_count(&status().await), 0);
         append(
             json!({"type":"response_item","payload":{"type":"function_call_output","call_id":"call_question","output":"{\"accepted\":true}"}}),
         );
@@ -6027,7 +6027,7 @@ mod tests {
         forward_questions(&connection, SESSION, Some(&read(&mut cursor)))
             .await
             .unwrap();
-        assert_eq!(waiting_count(&status().await), 1);
+        assert_eq!(waiting_count(&status().await), 0);
         let reply = json!([{"questionItemId":first.pending[0].id,"question":"Choose a format","answer":"JSON"}]);
         append(item(
             json!({"type":"UserMessage","id":"reply","content":[{"type":"Text",

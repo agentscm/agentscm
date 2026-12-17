@@ -1284,7 +1284,8 @@ fn a_permission_prompt_takes_only_an_exact_answer_to_its_own_request() {
         (|hash| polled(hash, "ended", None), "{}\n"),
     ];
     for (poll, printed) in cases {
-        let (run, seen) = permission_prompt(permission_hub(200, poll), &[], |_| {});
+        let opt_in = [("AGENTSCM_REMOTE_ANSWERS", "1")];
+        let (run, seen) = permission_prompt(permission_hub(200, poll), &opt_in, |_| {});
         assert_eq!(run.stdout, printed);
         // What the Hub is told of the request: never the tool input, and no recognizable secret.
         let register = seen
@@ -1339,7 +1340,7 @@ fn a_codex_approval_is_held_for_the_hub_only_while_nobody_is_at_the_computer() {
     };
     // Nobody has touched the computer for ten minutes: the Hub is asked, and told that the
     // prompt is not on screen meanwhile. Its answer is printed in Codex's own form.
-    let away: Env = &[(IDLE, "600000")];
+    let away: Env = &[("AGENTSCM_REMOTE_ANSWERS", "1"), (IDLE, "600000")];
     let hub = permission_hub(200, |hash| answered(hash, "allow"));
     let (run, seen) = prompt_of(CODEX, home(), hub, away, |_| {});
     assert_eq!(run.stdout, ALLOW);
@@ -1372,7 +1373,13 @@ fn a_codex_approval_is_held_for_the_hub_only_while_nobody_is_at_the_computer() {
         (older, "600000", lead),
     ] {
         let hub = permission_hub(200, |hash| polled(hash, "ended", None));
-        let (run, seen) = prompt_of(hook, home(), hub, &[(IDLE, idle)], edit);
+        let (run, seen) = prompt_of(
+            hook,
+            home(),
+            hub,
+            &[("AGENTSCM_REMOTE_ANSWERS", "1"), (IDLE, idle)],
+            edit,
+        );
         assert_eq!(run.stdout, "{}\n", "{idle}");
         let registered = offered(&seen, "/v1/hub/permission/register");
         assert_eq!(registered.len(), 1, "{idle}");
@@ -1385,6 +1392,7 @@ fn a_codex_approval_is_held_for_the_hub_only_while_nobody_is_at_the_computer() {
     // Nobody answers: before Codex would stop the hook it takes the prompt back, so the Hub
     // stops offering it, and prints no decision.
     let waiting = [
+        ("AGENTSCM_REMOTE_ANSWERS", "1"),
         (IDLE, "600000"),
         ("AGENTSCM_TEST_PERMISSION_BOUND_MS", "1500"),
     ];
@@ -1417,7 +1425,13 @@ fn a_codex_approval_is_held_for_the_hub_only_while_nobody_is_at_the_computer() {
     };
     let hub = permission_hub(200, |hash| polled(hash, "pending", None));
     let idle_path = idle_file.display().to_string();
-    let (run, seen) = prompt_of(CODEX, home(), hub, &[(IDLE, idle_path.as_str())], |_| {});
+    let (run, seen) = prompt_of(
+        CODEX,
+        home(),
+        hub,
+        &[("AGENTSCM_REMOTE_ANSWERS", "1"), (IDLE, idle_path.as_str())],
+        |_| {},
+    );
     flip.join().unwrap();
     assert_eq!(run.stdout, "{}\n");
     let polls = offered(&seen, "/v1/hub/permission/poll");
@@ -1458,7 +1472,13 @@ fn a_codex_approval_is_held_for_the_hub_only_while_nobody_is_at_the_computer() {
     // Claude Code shows its dialog beside the hook, so its prompt is offered wherever its
     // person is, and is not said to be held.
     let hub = permission_hub(200, |hash| answered(hash, "allow"));
-    let (run, seen) = prompt_of(CLAUDE, home(), hub, &[(IDLE, "1000")], |_| {});
+    let (run, seen) = prompt_of(
+        CLAUDE,
+        home(),
+        hub,
+        &[("AGENTSCM_REMOTE_ANSWERS", "1"), (IDLE, "1000")],
+        |_| {},
+    );
     assert_eq!(run.stdout, ALLOW);
     assert!(
         offered(&seen, "/v1/hub/permission/register")[0]
@@ -1490,7 +1510,8 @@ fn a_permission_prompt_offers_the_hosts_own_choices_and_saves_the_one_picked() {
         reply["choice"] = json!(0);
         reply
     });
-    let (run, seen) = permission_prompt(hub, &[], suggest);
+    let opt_in = [("AGENTSCM_REMOTE_ANSWERS", "1")];
+    let (run, seen) = permission_prompt(hub, &opt_in, suggest);
     // The mode this hook cannot describe is not offered, so the rule is choice 0.
     let printed: Value = serde_json::from_str(&run.stdout).unwrap();
     assert_eq!(
@@ -1524,7 +1545,7 @@ fn a_permission_prompt_offers_the_hosts_own_choices_and_saves_the_one_picked() {
             (200, json!({}))
         }
     });
-    let (run, seen) = permission_prompt(older, &[], suggest);
+    let (run, seen) = permission_prompt(older, &opt_in, suggest);
     assert_eq!(
         run.stdout,
         "{\"hookSpecificOutput\":{\"decision\":{\"behavior\":\"allow\"},\"hookEventName\":\"PermissionRequest\"}}\n"
@@ -1548,38 +1569,64 @@ fn a_permission_prompt_is_left_to_the_session_when_it_cannot_be_answered_from_th
             .filter(|seen| seen.path.starts_with("/v1/hub/permission/"))
             .count()
     };
+    let opt_in = [("AGENTSCM_REMOTE_ANSWERS", "1")];
     // An older Hub: one refused registration, then nothing more.
     let hub = permission_hub(404, |hash| answered(hash, "allow"));
-    let (run, seen) = permission_prompt(hub, &[], |_| {});
+    let (run, seen) = permission_prompt(hub, &opt_in, |_| {});
     assert_eq!((run.stdout.as_str(), offered(&seen)), ("{}\n", 1));
     // Nobody answers: the hook ends at its bound, here cut to a second and a half.
     let hub = permission_hub(200, |hash| polled(hash, "pending", None));
-    let bound = [("AGENTSCM_TEST_PERMISSION_BOUND_MS", "1500")];
+    let bound = [
+        ("AGENTSCM_REMOTE_ANSWERS", "1"),
+        ("AGENTSCM_TEST_PERMISSION_BOUND_MS", "1500"),
+    ];
     let (run, seen) = permission_prompt(hub, &bound, |_| {});
     assert_eq!(run.stdout, "{}\n");
     assert!(offered(&seen) >= 2, "it registered and polled");
     assert!(run.elapsed < Duration::from_secs(10), "{:?}", run.elapsed);
-    // Never offered, even to a Hub that would allow it.
-    let never_offered = |env: Env, edit: fn(&mut Value)| {
+    // Default env (remote answers off by default) and explicit off switch leave prompts to the
+    // session immediately with zero permission route calls, on both Claude and Codex.
+    let never_offered_for = |hook: &[&str], env: Env, edit: fn(&mut Value)| {
         let hub = permission_hub(200, |hash| answered(hash, "allow"));
-        let (run, seen) = permission_prompt(hub, env, edit);
+        let (run, seen) = prompt_of(hook, home(), hub, env, edit);
         assert_eq!((run.stdout.as_str(), offered(&seen)), ("{}\n", 0));
+        assert!(run.elapsed < Duration::from_secs(5), "{:?}", run.elapsed);
+        let agent = hook[0];
         assert!(
             seen.iter()
-                .any(|seen| seen.path.starts_with("/v1/hub/hook/claude"))
+                .any(|seen| seen.path.starts_with(&format!("/v1/hub/hook/{agent}")))
         );
     };
-    never_offered(&[("AGENTSCM_REMOTE_ANSWERS", "0")], |_| {});
+    let never_offered = |env: Env, edit: fn(&mut Value)| never_offered_for(CLAUDE, env, edit);
+    never_offered(&[], |_| {});
     never_offered(&[], |payload| {
+        payload["tool_name"] = json!("AskUserQuestion")
+    });
+    never_offered_for(CODEX, &[], |_| {});
+    never_offered_for(CODEX, &[("AGENTSCM_TEST_IDLE_MS", "600000")], |_| {});
+    never_offered_for(CODEX, &[], |payload| {
+        payload["tool_name"] = json!("AskUserQuestion")
+    });
+    never_offered(&[("AGENTSCM_REMOTE_ANSWERS", "0")], |_| {});
+    never_offered(&opt_in, |payload| {
         payload["tool_name"] = json!("AskUserQuestion")
     });
     // A subagent's prompt: in a terminal the host shows its dialog only after the hook returns,
     // so it is left to the session. Started by an app, the host asks the app while the hook
     // waits, so it is offered like any other.
     let subagent: fn(&mut Value) = |payload| payload["agent_id"] = json!("sub-1");
-    never_offered(&[("CLAUDE_CODE_ENTRYPOINT", "cli")], subagent);
+    never_offered(
+        &[
+            ("AGENTSCM_REMOTE_ANSWERS", "1"),
+            ("CLAUDE_CODE_ENTRYPOINT", "cli"),
+        ],
+        subagent,
+    );
     let hub = permission_hub(200, |hash| answered(hash, "deny"));
-    let app = [("CLAUDE_CODE_ENTRYPOINT", "claude-desktop")];
+    let app = [
+        ("AGENTSCM_REMOTE_ANSWERS", "1"),
+        ("CLAUDE_CODE_ENTRYPOINT", "claude-desktop"),
+    ];
     let (run, seen) = permission_prompt(hub, &app, subagent);
     assert!(
         run.stdout.contains("\"behavior\":\"deny\""),
@@ -1628,7 +1675,7 @@ fn a_permission_prompt_goes_on_under_the_renewed_agent_token() {
                 (200, answered(hash, "allow"))
             }
         });
-        permission_prompt_in(dir, hub, &[], |_| {})
+        permission_prompt_in(dir, hub, &[("AGENTSCM_REMOTE_ANSWERS", "1")], |_| {})
     };
     let (run, seen) = ended(true);
     assert!(
@@ -1672,7 +1719,8 @@ fn a_permission_prompt_is_offered_again_to_a_hub_that_forgot_it() {
             .map(|seen| serde_json::from_slice(&seen.body).unwrap())
             .collect()
     };
-    let (run, seen) = permission_prompt(forgetting(1), &[], |_| {});
+    let opt_in = [("AGENTSCM_REMOTE_ANSWERS", "1")];
+    let (run, seen) = permission_prompt(forgetting(1), &opt_in, |_| {});
     assert!(
         run.stdout.contains("\"behavior\":\"allow\""),
         "{}",
@@ -1684,7 +1732,7 @@ fn a_permission_prompt_is_offered_again_to_a_hub_that_forgot_it() {
         (offered[0].get("again"), &offered[1]["again"]),
         (None, &json!("00ff"))
     );
-    let (run, seen) = permission_prompt(forgetting(2), &[], |_| {});
+    let (run, seen) = permission_prompt(forgetting(2), &opt_in, |_| {});
     assert_eq!(run.stdout, "{}\n");
     assert_eq!(offers(&seen).len(), 2);
 }

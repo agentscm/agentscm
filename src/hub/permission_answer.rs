@@ -1180,6 +1180,7 @@ impl Requests {
     }
 
     /// Whether the person can answer the wait with this item key from the Hub now.
+    #[cfg(test)]
     pub(super) fn answerable(&self, waiting: &Waiting, key: &str, now: i64) -> bool {
         let Ok(mut inner) = self.inner.lock() else {
             return false;
