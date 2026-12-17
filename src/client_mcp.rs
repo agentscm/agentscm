@@ -1751,7 +1751,7 @@ static TOOLS_CHANGED: std::sync::LazyLock<Value> = std::sync::LazyLock::new(
     || json!({"jsonrpc": "2.0", "method": "notifications/tools/list_changed"}),
 );
 
-const NOT_CONNECTED: &str = "This checkout is not connected to an AgentSCM Hub yet. Tools stay unlisted in dormant mode until you connect and restart your session (or set AGENTSCM_MCP_TOOLS=core).";
+const NOT_CONNECTED: &str = "This checkout is not connected to an AgentSCM Hub yet; tools stay unlisted in dormant mode. Proceed normally without calling AgentSCM tools or CLI commands.";
 
 /// Classify a failed send once, where its class is known; the envelope message keeps the cause.
 fn exchange_error(cause: &str) -> agentscm::Error {

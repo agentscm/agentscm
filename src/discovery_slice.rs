@@ -6,12 +6,13 @@
 
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::fs::{self, File};
-use std::io::Read;
+use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant, SystemTime};
 
 use serde_json::Value;
+use sha2::{Digest, Sha256};
 
 pub const MAX_SLICE_TOKENS: usize = 400;
 pub const MAX_SLICE_CHARS: usize = 1_400;
@@ -814,6 +815,168 @@ pub fn is_user_prompt_event(event: &str) -> bool {
     )
 }
 
+fn extract_prompt_field(payload: &Value) -> Option<&str> {
+    ["/prompt", "/user_prompt", "/message", "/text"]
+        .iter()
+        .find_map(|p| payload.pointer(p).and_then(Value::as_str))
+        .map(str::trim)
+        .filter(|p| p.len() >= 8)
+}
+
+fn sha256_hex(bytes: &[u8]) -> String {
+    agentscm::store::hex_encode(&Sha256::digest(bytes))
+}
+
+fn is_symlink(path: &Path) -> bool {
+    fs::symlink_metadata(path).is_ok_and(|m| m.file_type().is_symlink())
+}
+
+fn age_secs(meta: &fs::Metadata) -> Option<u64> {
+    Some(meta.modified().ok()?.elapsed().ok()?.as_secs())
+}
+
+fn open_regular_nofollow(path: &Path) -> Option<(File, fs::Metadata)> {
+    let mut opts = fs::OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::custom_flags(&mut opts, libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    #[cfg(not(unix))]
+    if is_symlink(path) {
+        return None;
+    }
+    let f = opts.open(path).ok()?;
+    f.metadata().ok().filter(|m| m.is_file()).map(|m| (f, m))
+}
+
+fn read_regular_capped(path: &Path, max_bytes: u64, max_age_secs: Option<u64>) -> Option<Vec<u8>> {
+    let (file, meta) = open_regular_nofollow(path)?;
+    if meta.len() > max_bytes
+        || max_age_secs.is_some_and(|l| age_secs(&meta).is_none_or(|a| a >= l))
+    {
+        return None;
+    }
+    let mut buf = Vec::new();
+    file.take(max_bytes + 1).read_to_end(&mut buf).ok()?;
+    (buf.len() as u64 <= max_bytes).then_some(buf)
+}
+
+fn write_cursor_state(dir: &Path, path: &Path, contents: &str) -> Option<()> {
+    let mut builder = fs::DirBuilder::new();
+    builder.recursive(true);
+    #[cfg(unix)]
+    std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
+    builder.create(dir).ok()?;
+    if !fs::symlink_metadata(dir).is_ok_and(|m| m.is_dir()) || is_symlink(path) {
+        return None;
+    }
+    crate::hub_cli::write_private(path, contents).ok()?;
+    for entry in fs::read_dir(dir).into_iter().flatten().flatten().take(256) {
+        if let Ok(m) = fs::symlink_metadata(entry.path())
+            && m.file_type().is_file()
+            && age_secs(&m) > Some(3600)
+        {
+            let _ = fs::remove_file(entry.path());
+        }
+    }
+    Some(())
+}
+
+fn extract_cursor_transcript_prompt(path: &Path) -> Option<String> {
+    let (mut file, meta) = open_regular_nofollow(path)?;
+    let start = meta.len().saturating_sub(32 * 1024);
+    file.seek(SeekFrom::Start(start)).ok()?;
+    let mut buf = Vec::new();
+    file.take(32 * 1024).read_to_end(&mut buf).ok()?;
+    let cow = String::from_utf8_lossy(&buf);
+    let mut tail = &*cow;
+    if start > 0 {
+        tail = cow.split_once('\n')?.1;
+    }
+    let raw = tail.lines().rev().find_map(|line| {
+        let obj = serde_json::from_str::<Value>(line.trim()).ok()?;
+        (obj["role"] == "user").then_some(())?;
+        let s = match obj.pointer("/message/content")? {
+            Value::String(s) => s.clone(),
+            Value::Array(a) => a
+                .iter()
+                .filter(|i| i["type"] == "text")
+                .filter_map(|i| i["text"].as_str())
+                .collect::<Vec<_>>()
+                .join("\n"),
+            _ => return None,
+        };
+        (!s.trim().is_empty()).then_some(s)
+    })?;
+    let q = raw
+        .split_once("<user_query>")
+        .and_then(|(_, r)| r.split_once("</user_query>"))
+        .map_or(raw.trim(), |x| x.0.trim());
+    (q.len() >= 8).then(|| q.to_owned())
+}
+
+/// Fail-open Cursor discovery slice delivery (#1154) with `sessionEnd` cleanup.
+pub fn observe_cursor_hook(
+    cache: &DiscoveryCache,
+    config_dir: &Path,
+    session: &str,
+    worktree: &Path,
+    payload: &Value,
+) -> Option<String> {
+    if session.is_empty() {
+        return None;
+    }
+    let dir = config_dir.join("agentscm").join("cursor-slice");
+    let sid = sha256_hex(session.as_bytes());
+    let pending = dir.join(format!("{sid}.pending"));
+    let delivered = dir.join(format!("{sid}.delivered"));
+    if is_symlink(&pending) || is_symlink(&delivered) {
+        return None;
+    }
+    let ev = payload["hook_event_name"].as_str().unwrap_or("");
+    if ev == "sessionEnd" {
+        let _ = fs::remove_file(&pending);
+        let _ = fs::remove_file(&delivered);
+        return None;
+    }
+    if ev == "beforeSubmitPrompt" {
+        let _ = fs::remove_file(&pending);
+        let prompt = extract_prompt_field(payload)?;
+        let slice = cache.slice_for_prompt(worktree, prompt, SLICE_BUDGET)?;
+        let body =
+            serde_json::json!({"prompt_sha256": sha256_hex(prompt.as_bytes()), "slice": slice})
+                .to_string();
+        if body.len() <= 16 * 1024 {
+            write_cursor_state(&dir, &pending, &body);
+        }
+        return None;
+    }
+    if ev != "sessionStart" && ev != "postToolUse" {
+        return None;
+    }
+    if let Some(bytes) = read_regular_capped(&pending, 16 * 1024, Some(600)) {
+        let _ = fs::remove_file(&pending);
+        if let Ok(v) = serde_json::from_slice::<Value>(&bytes)
+            && let (Some(h), Some(s)) = (v["prompt_sha256"].as_str(), v["slice"].as_str())
+            && !h.is_empty()
+            && !s.is_empty()
+        {
+            write_cursor_state(&dir, &delivered, h)?;
+            return Some(s.to_owned());
+        }
+    }
+    let prompt = extract_cursor_transcript_prompt(Path::new(payload["transcript_path"].as_str()?))?;
+    let hash = sha256_hex(prompt.as_bytes());
+    if read_regular_capped(&delivered, 256, None).is_some_and(|b| b.trim_ascii() == hash.as_bytes())
+    {
+        return None;
+    }
+    let slice = cache
+        .slice_for_prompt(worktree, &prompt, SLICE_BUDGET)
+        .filter(|s| !s.is_empty())?;
+    write_cursor_state(&dir, &delivered, &hash)?;
+    Some(slice)
+}
+
 /// Fail-open hook entry point for user-turn suffix discovery slice injection (`<50ms` p95,
 /// `<=400` tokens). Never fires on system-prefix or non-prompt events.
 pub fn observe_prompt_hook(
@@ -825,11 +988,7 @@ pub fn observe_prompt_hook(
     if !is_user_prompt_event(event) {
         return None;
     }
-    let prompt = ["/prompt", "/user_prompt", "/message", "/text"]
-        .iter()
-        .find_map(|p| payload.pointer(p).and_then(Value::as_str))
-        .map(str::trim)
-        .filter(|p| p.len() >= 8)?;
+    let prompt = extract_prompt_field(payload)?;
     cache.slice_for_prompt(worktree, prompt, SLICE_BUDGET)
 }
 

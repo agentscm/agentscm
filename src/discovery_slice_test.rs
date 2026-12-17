@@ -436,3 +436,420 @@ fn cold_cache_query_prioritization_finds_deep_paths_past_alphabetical_padding() 
         idx.indexed_file_count()
     );
 }
+
+#[test]
+fn cursor_before_submit_defers_slice_to_post_tool_use_with_hashed_private_files() {
+    let worktree = TempDir::new().expect("worktree");
+    let config = TempDir::new().expect("config");
+    let src = worktree.path().join("src");
+    fs::create_dir_all(&src).unwrap();
+    fs::write(
+        src.join("cursor_handler.rs"),
+        "pub fn handle_cursor_session() -> bool { true }\n",
+    )
+    .unwrap();
+
+    let cache = DiscoveryCache::new();
+    let session = "raw-secret-cursor-session-42";
+    let submit = json!({
+        "hook_event_name": "beforeSubmitPrompt",
+        "prompt": "Where is handle_cursor_session implemented?"
+    });
+    assert!(
+        observe_cursor_hook(&cache, config.path(), session, worktree.path(), &submit).is_none(),
+        "beforeSubmitPrompt must return None so hook outputs {{}}"
+    );
+
+    let slice_dir = config.path().join("agentscm").join("cursor-slice");
+    let entries: Vec<String> = fs::read_dir(&slice_dir)
+        .unwrap()
+        .flatten()
+        .map(|e| e.file_name().to_string_lossy().into_owned())
+        .collect();
+    assert_eq!(entries.len(), 1);
+    assert!(entries[0].ends_with(".pending"));
+    assert!(!entries[0].contains(session));
+    assert!(!entries[0].contains("handle_cursor_session"));
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        assert_eq!(
+            fs::metadata(&slice_dir).unwrap().permissions().mode() & 0o777,
+            0o700
+        );
+        assert_eq!(
+            fs::metadata(slice_dir.join(&entries[0]))
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o600
+        );
+    }
+
+    let transcript = worktree.path().join("transcript.jsonl");
+    fs::write(
+        &transcript,
+        r#"{"role":"user","message":{"content":[{"type":"text","text":"<user_query>\nWhere is handle_cursor_session implemented?\n</user_query>"}]}}"#,
+    )
+    .unwrap();
+
+    let post = json!({
+        "hook_event_name": "postToolUse",
+        "transcript_path": transcript
+    });
+    let delivered =
+        observe_cursor_hook(&cache, config.path(), session, worktree.path(), &post).expect("slice");
+    assert!(delivered.contains("handle_cursor_session"));
+    assert!(
+        !slice_dir.join(&entries[0]).exists(),
+        ".pending must be removed"
+    );
+
+    assert!(
+        observe_cursor_hook(&cache, config.path(), session, worktree.path(), &post).is_none(),
+        "subsequent postToolUse for same prompt must not emit twice"
+    );
+}
+
+#[test]
+fn cursor_transcript_fallback_serves_session_start_tails_32kib_and_dedups_until_next_turn() {
+    let worktree = TempDir::new().expect("worktree");
+    let config = TempDir::new().expect("config");
+    let src = worktree.path().join("src");
+    fs::create_dir_all(&src).unwrap();
+    fs::write(
+        src.join("alpha.rs"),
+        "pub fn alpha_cursor_entry() -> u8 { 1 }\n",
+    )
+    .unwrap();
+    fs::write(
+        src.join("beta.rs"),
+        "pub fn beta_cursor_followup() -> u8 { 2 }\n",
+    )
+    .unwrap();
+
+    // Pad transcript beyond 32 KiB so the tail seek path is exercised.
+    let transcript = worktree.path().join("cursor-cli.jsonl");
+    let old_turn = format!(
+        "{{\"role\":\"user\",\"message\":{{\"content\":\"{}\"}}}}\n",
+        "padding ".repeat(5_000)
+    );
+    let turn1 = concat!(
+        r#"{"role":"user","message":{"content":[{"type":"text","text":"context\n<user_query>\nWhere is alpha_cursor_entry defined?\n</user_query>"}]}}"#,
+        "\n",
+        r#"{"role":"assistant","message":{"content":[{"type":"tool_use","name":"Read"}]}}"#,
+        "\n",
+        r#"{"role":"user","message":{"content":[{"type":"tool_result","content":"ok"}]}}"#,
+        "\n",
+    );
+    fs::write(&transcript, format!("{old_turn}{turn1}")).unwrap();
+
+    let cache = DiscoveryCache::new();
+    let session = "cli-agent-session";
+    let start_payload = json!({
+        "hook_event_name": "sessionStart",
+        "transcript_path": transcript
+    });
+    let s1 = observe_cursor_hook(
+        &cache,
+        config.path(),
+        session,
+        worktree.path(),
+        &start_payload,
+    )
+    .expect("sessionStart transcript slice");
+    assert!(s1.contains("alpha_cursor_entry"));
+
+    let post_payload = json!({
+        "hook_event_name": "postToolUse",
+        "transcript_path": transcript
+    });
+    assert!(
+        observe_cursor_hook(
+            &cache,
+            config.path(),
+            session,
+            worktree.path(),
+            &post_payload
+        )
+        .is_none(),
+        "same prompt must not re-emit on postToolUse"
+    );
+
+    // Second user turn (plain string content without <user_query> tags) emits fresh slice.
+    let turn2 =
+        r#"{"role":"user","message":{"content":"Now inspect beta_cursor_followup in beta.rs"}}"#;
+    let mut all = fs::read_to_string(&transcript).unwrap();
+    all.push_str(turn2);
+    all.push('\n');
+    fs::write(&transcript, all).unwrap();
+
+    let s2 = observe_cursor_hook(
+        &cache,
+        config.path(),
+        session,
+        worktree.path(),
+        &post_payload,
+    )
+    .expect("new user turn slice");
+    assert!(s2.contains("beta_cursor_followup"));
+}
+
+#[test]
+fn cursor_hook_rejects_symlinks_expired_pending_and_sweeps_stale_files() {
+    let worktree = TempDir::new().expect("worktree");
+    let config = TempDir::new().expect("config");
+    let src = worktree.path().join("src");
+    fs::create_dir_all(&src).unwrap();
+    fs::write(src.join("gamma.rs"), "pub fn gamma_cursor_fn() {}\n").unwrap();
+
+    let cache = DiscoveryCache::new();
+    let session = "cursor-sec-session";
+    let sid = sha256_hex(session.as_bytes());
+    let slice_dir = config.path().join("agentscm").join("cursor-slice");
+    fs::create_dir_all(&slice_dir).unwrap();
+
+    // Stale >1h unrelated file gets swept on write; expired >10m .pending is ignored.
+    let stale_other = slice_dir.join("stale_other.pending");
+    fs::File::create(&stale_other)
+        .unwrap()
+        .set_modified(SystemTime::now() - Duration::from_secs(3700))
+        .unwrap();
+
+    let expired_pending = slice_dir.join(format!("{sid}.pending"));
+    fs::write(
+        &expired_pending,
+        r#"{"prompt_sha256":"abc","slice":"stale slice"}"#,
+    )
+    .unwrap();
+    fs::OpenOptions::new()
+        .write(true)
+        .open(&expired_pending)
+        .unwrap()
+        .set_modified(SystemTime::now() - Duration::from_secs(660))
+        .unwrap();
+
+    let post_no_transcript = json!({"hook_event_name": "postToolUse"});
+    assert!(
+        observe_cursor_hook(
+            &cache,
+            config.path(),
+            session,
+            worktree.path(),
+            &post_no_transcript
+        )
+        .is_none(),
+        "expired >10m pending slice must not be emitted"
+    );
+
+    // Writing a new pending slice sweeps >1h stale files.
+    let submit = json!({
+        "hook_event_name": "beforeSubmitPrompt",
+        "prompt": "Where is gamma_cursor_fn defined?"
+    });
+    assert!(
+        observe_cursor_hook(&cache, config.path(), session, worktree.path(), &submit).is_none()
+    );
+    assert!(
+        !stale_other.exists(),
+        "stale >1h file must be swept on write"
+    );
+
+    // Oversized (>16 KiB) pending slice is ignored.
+    let oversized = format!(
+        "{{\"prompt_sha256\":\"abc\",\"slice\":\"{}\"}}",
+        "x".repeat(17 * 1024)
+    );
+    fs::write(&expired_pending, oversized).unwrap();
+    assert!(
+        observe_cursor_hook(
+            &cache,
+            config.path(),
+            session,
+            worktree.path(),
+            &post_no_transcript
+        )
+        .is_none()
+    );
+
+    #[cfg(unix)]
+    {
+        let real_transcript = worktree.path().join("real.jsonl");
+        fs::write(
+            &real_transcript,
+            r#"{"role":"user","message":{"content":"Where is gamma_cursor_fn defined?"}}"#,
+        )
+        .unwrap();
+        let sym_transcript = worktree.path().join("sym.jsonl");
+        std::os::unix::fs::symlink(&real_transcript, &sym_transcript).unwrap();
+        let sym_payload = json!({
+            "hook_event_name": "sessionStart",
+            "transcript_path": sym_transcript
+        });
+        assert!(
+            observe_cursor_hook(
+                &cache,
+                config.path(),
+                "sym-session",
+                worktree.path(),
+                &sym_payload
+            )
+            .is_none(),
+            "symlinked transcript_path must be rejected"
+        );
+
+        let sym_pending_sid = sha256_hex(b"sym-pending-session");
+        std::os::unix::fs::symlink(
+            &real_transcript,
+            slice_dir.join(format!("{sym_pending_sid}.pending")),
+        )
+        .unwrap();
+        assert!(
+            observe_cursor_hook(
+                &cache,
+                config.path(),
+                "sym-pending-session",
+                worktree.path(),
+                &post_no_transcript
+            )
+            .is_none(),
+            "symlinked pending file must be rejected"
+        );
+
+        let fifo_path = worktree.path().join("pipe.jsonl");
+        let c_path = std::ffi::CString::new(fifo_path.to_str().unwrap()).unwrap();
+        assert_eq!(unsafe { libc::mkfifo(c_path.as_ptr(), 0o600) }, 0);
+        let fifo_payload = json!({
+            "hook_event_name": "sessionStart",
+            "transcript_path": fifo_path
+        });
+        assert!(
+            observe_cursor_hook(
+                &cache,
+                config.path(),
+                "fifo-session",
+                worktree.path(),
+                &fifo_payload
+            )
+            .is_none(),
+            "named pipe transcript_path must be rejected without blocking"
+        );
+    }
+}
+
+#[test]
+fn cursor_before_submit_clears_stale_pending_and_session_end_cleans_state() {
+    let worktree = TempDir::new().expect("worktree");
+    let config = TempDir::new().expect("config");
+    let src = worktree.path().join("src");
+    fs::create_dir_all(&src).unwrap();
+    fs::write(src.join("stale.rs"), "pub fn stale_turn_target() {}\n").unwrap();
+
+    let cache = DiscoveryCache::new();
+    let session = "cursor-stale-pending-session";
+    let sid = sha256_hex(session.as_bytes());
+    let slice_dir = config.path().join("agentscm").join("cursor-slice");
+
+    // Turn 1 caches a pending slice without any postToolUse consuming it.
+    let turn1 = json!({
+        "hook_event_name": "beforeSubmitPrompt",
+        "prompt": "Where is stale_turn_target defined?"
+    });
+    assert!(observe_cursor_hook(&cache, config.path(), session, worktree.path(), &turn1).is_none());
+    assert!(slice_dir.join(format!("{sid}.pending")).exists());
+
+    // Turn 2 submits a short (<8 char) prompt; must clear Turn 1's stale .pending immediately.
+    let turn2_short = json!({
+        "hook_event_name": "beforeSubmitPrompt",
+        "prompt": "hi"
+    });
+    assert!(
+        observe_cursor_hook(
+            &cache,
+            config.path(),
+            session,
+            worktree.path(),
+            &turn2_short
+        )
+        .is_none()
+    );
+    assert!(
+        !slice_dir.join(format!("{sid}.pending")).exists(),
+        "short prompt must remove prior turn's unconsumed .pending"
+    );
+    let post = json!({"hook_event_name": "postToolUse"});
+    assert!(
+        observe_cursor_hook(&cache, config.path(), session, worktree.path(), &post).is_none(),
+        "Turn 1 stale slice must not leak into Turn 2"
+    );
+
+    // Deliver Turn 3, then verify sessionEnd removes both .pending and .delivered.
+    assert!(observe_cursor_hook(&cache, config.path(), session, worktree.path(), &turn1).is_none());
+    assert!(observe_cursor_hook(&cache, config.path(), session, worktree.path(), &post).is_some());
+    assert!(slice_dir.join(format!("{sid}.delivered")).exists());
+    assert!(observe_cursor_hook(&cache, config.path(), session, worktree.path(), &turn1).is_none());
+    assert!(slice_dir.join(format!("{sid}.pending")).exists());
+
+    let end = json!({"hook_event_name": "sessionEnd"});
+    assert!(observe_cursor_hook(&cache, config.path(), session, worktree.path(), &end).is_none());
+    assert!(!slice_dir.join(format!("{sid}.pending")).exists());
+    assert!(!slice_dir.join(format!("{sid}.delivered")).exists());
+}
+
+#[test]
+fn cursor_transcript_does_not_mark_delivered_when_slice_is_none() {
+    let worktree = TempDir::new().expect("worktree");
+    let config = TempDir::new().expect("config");
+    let src = worktree.path().join("src");
+    fs::create_dir_all(&src).unwrap();
+    fs::write(
+        src.join("other.rs"),
+        "pub fn completely_unrelated_helper() {}\n",
+    )
+    .unwrap();
+
+    let transcript = worktree.path().join("transcript.jsonl");
+    fs::write(
+        &transcript,
+        r#"{"role":"user","message":{"content":"<user_query>\nWhere is delayed_cursor_target defined?\n</user_query>"}}"#,
+    )
+    .unwrap();
+
+    let cache = DiscoveryCache::new();
+    let session = "cursor-delayed-slice";
+    let sid = sha256_hex(session.as_bytes());
+    let delivered = config
+        .path()
+        .join("agentscm")
+        .join("cursor-slice")
+        .join(format!("{sid}.delivered"));
+    let start = json!({
+        "hook_event_name": "sessionStart",
+        "transcript_path": transcript
+    });
+    assert!(
+        observe_cursor_hook(&cache, config.path(), session, worktree.path(), &start).is_none(),
+        "no matching symbol yet -> None"
+    );
+    assert!(
+        !delivered.exists(),
+        ".delivered must not be written when slice_for_prompt returned None"
+    );
+
+    // Once the matching file exists and cache is refreshed, postToolUse must still deliver.
+    fs::write(
+        src.join("delayed.rs"),
+        "pub fn delayed_cursor_target() -> u32 { 7 }\n",
+    )
+    .unwrap();
+    cache.invalidate_path(worktree.path(), "src/delayed.rs");
+    let post = json!({
+        "hook_event_name": "postToolUse",
+        "transcript_path": transcript
+    });
+    let slice =
+        observe_cursor_hook(&cache, config.path(), session, worktree.path(), &post).expect("slice");
+    assert!(slice.contains("delayed_cursor_target"));
+    assert!(delivered.exists());
+}

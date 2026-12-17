@@ -733,7 +733,26 @@ async fn answer(
     // User-turn suffix-only live-worktree discovery slice (#1154): never mutates systemMessage
     // or static system prefixes, preserving 0.1x prompt-cache reads.
     let reply = if !refuses(&reply)
+        && agent == "cursor"
+        && matches!(
+            payload["hook_event_name"].as_str(),
+            Some("beforeSubmitPrompt" | "sessionStart" | "postToolUse" | "sessionEnd")
+        )
+        && let (Ok(config), Some(session)) = (config_dir(), session_of(&payload))
+    {
+        use crate::discovery_slice::{observe_cursor_hook, shared_cache};
+        use crate::savings_ledger::{SavingsKind, record_event};
+        let root = repo_root(&cwd_of(&payload)).unwrap_or_else(|| cwd_of(&payload));
+        if let Some(slice) = observe_cursor_hook(shared_cache(), &config, session, &root, &payload)
+        {
+            record_event(&config, session, SavingsKind::DiscoverySlice);
+            within_context_limit(with_local_note(reply, agent, &payload, &slice))
+        } else {
+            reply
+        }
+    } else if !refuses(&reply)
         && agent != "gemini"
+        && agent != "cursor"
         && payload["hook_event_name"]
             .as_str()
             .is_some_and(crate::discovery_slice::is_user_prompt_event)
