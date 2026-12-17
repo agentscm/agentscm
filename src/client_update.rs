@@ -5,9 +5,9 @@ use std::path::{Path, PathBuf};
 use agentscm::{Error, Result};
 use serde::{Deserialize, Serialize};
 
-#[cfg(unix)]
-use crate::quickstart::manifest::acquire_lease_in_with_timeout_blocking;
-use crate::quickstart::manifest::{Manifest, acquire_lease_in};
+use crate::quickstart::manifest::{
+    Manifest, acquire_lease_in, acquire_lease_in_with_timeout_blocking,
+};
 
 /// Compiled-in 32-byte Ed25519 public key (lowercase hex) corresponding to `RELEASE_SIGNING_KEY`.
 pub(crate) const RELEASE_PUBLIC_KEY_HEX: &str =
@@ -178,15 +178,7 @@ pub(crate) fn clear_managed_versions_locked(config: &Path) -> Result<()> {
 }
 
 fn active_codex_hooks_sha256(config: &Path) -> Option<String> {
-    #[cfg(unix)]
-    {
-        crate::client_plugin::active_codex_hooks_sha256_in(config)
-    }
-    #[cfg(not(unix))]
-    {
-        let _ = config;
-        None
-    }
+    crate::client_plugin::active_codex_hooks_sha256_in(config)
 }
 
 fn apply_clear_agent_attention(state: &mut State, config: &Path, agent: &str) -> bool {
@@ -259,6 +251,112 @@ pub(crate) fn home_dir() -> Option<PathBuf> {
     })
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum InstallChannel {
+    /// Self-managed binary under `~/.agentscm/bin`.
+    Managed,
+    /// Externally managed package-manager or native-installer binary
+    /// (Homebrew, `.pkg`, `.dmg`/`.app`, Linux system package, `.msi`/`winget`).
+    PackageManager,
+    /// Unmanaged binary (source checkout, cache, temp dir, custom path).
+    Unmanaged,
+}
+
+fn normalize_slash_path(path: &Path) -> String {
+    let raw = path.to_string_lossy().replace('\\', "/");
+    raw.strip_prefix("//?/").unwrap_or(&raw).to_owned()
+}
+
+fn is_agentscm_binary_name(norm_slash_path: &str) -> bool {
+    norm_slash_path.rsplit('/').next().is_some_and(|name| {
+        let lower = name.to_ascii_lowercase();
+        lower == "agentscm" || lower == "agentscm.exe"
+    })
+}
+
+fn strip_windows_drive_prefix(lower_path: &str) -> Option<&str> {
+    let bytes = lower_path.as_bytes();
+    (bytes.len() >= 3 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' && bytes[2] == b'/')
+        .then(|| &lower_path[3..])
+}
+
+fn is_package_manager_path_raw(home: &Path, path: &Path) -> bool {
+    if path
+        .components()
+        .any(|part| matches!(part, std::path::Component::ParentDir))
+    {
+        return false;
+    }
+    let norm = normalize_slash_path(path);
+    if norm.split('/').any(|part| part == "..") || !is_agentscm_binary_name(&norm) {
+        return false;
+    }
+    if matches!(
+        norm.as_str(),
+        "/Applications/AgentSCM.app/Contents/MacOS/agentscm"
+            | "/opt/homebrew/bin/agentscm"
+            | "/usr/local/bin/agentscm"
+            | "/home/linuxbrew/.linuxbrew/bin/agentscm"
+            | "/usr/bin/agentscm"
+    ) || norm.starts_with("/opt/homebrew/Cellar/agentscm/")
+        || norm.starts_with("/usr/local/Cellar/agentscm/")
+        || norm.starts_with("/home/linuxbrew/.linuxbrew/Cellar/agentscm/")
+    {
+        return true;
+    }
+    let lower = norm.to_ascii_lowercase();
+    if let Some(rest) = strip_windows_drive_prefix(&lower)
+        && matches!(
+            rest,
+            "program files/agentscm/agentscm.exe" | "program files (x86)/agentscm/agentscm.exe"
+        )
+    {
+        return true;
+    }
+    let canon_home = home.canonicalize().ok();
+    for base in std::iter::once(home).chain(canon_home.as_deref()) {
+        let user_app =
+            normalize_slash_path(&base.join("Applications/AgentSCM.app/Contents/MacOS/agentscm"));
+        if norm == user_app {
+            return true;
+        }
+        let base_lower = normalize_slash_path(base).to_ascii_lowercase();
+        let base_trimmed = base_lower.trim_end_matches('/');
+        if lower == format!("{base_trimmed}/appdata/local/programs/agentscm/agentscm.exe")
+            || lower == format!("{base_trimmed}/appdata/local/microsoft/winget/links/agentscm.exe")
+            || lower.starts_with(&format!(
+                "{base_trimmed}/appdata/local/microsoft/winget/packages/"
+            ))
+        {
+            return true;
+        }
+    }
+    false
+}
+
+pub(crate) fn install_channel_in(home: &Path, exe: &Path) -> InstallChannel {
+    if is_managed_install_exe(home, exe) {
+        return InstallChannel::Managed;
+    }
+    let effective = match exe.canonicalize() {
+        Ok(canon) => canon,
+        Err(_) => {
+            if exe
+                .symlink_metadata()
+                .is_ok_and(|meta| meta.file_type().is_symlink())
+            {
+                return InstallChannel::Unmanaged;
+            }
+            exe.to_path_buf()
+        }
+    };
+    if is_package_manager_path_raw(home, &effective) {
+        InstallChannel::PackageManager
+    } else {
+        InstallChannel::Unmanaged
+    }
+}
+
 pub(crate) fn is_managed_install_exe(home: &Path, exe: &Path) -> bool {
     let (Ok(canon_dir), Ok(canon_exe)) = (
         crate::quickstart::binary::bin_dir(home).canonicalize(),
@@ -312,7 +410,6 @@ fn read_manifest_if_present(config: &Path) -> Result<Option<Manifest>> {
     Ok(Some(manifest))
 }
 
-#[cfg(unix)]
 pub(crate) fn refresh_integrations_with(
     home: &Path,
     config: &Path,
@@ -413,7 +510,30 @@ pub(crate) fn refresh_integrations_with(
     Ok(true)
 }
 
-#[cfg(unix)]
+pub(crate) fn refresh_program_for(home: &Path, current_exe: &Path) -> Option<PathBuf> {
+    match install_channel_in(home, current_exe) {
+        InstallChannel::Managed => link_points_to_exe(home, current_exe).then(|| {
+            crate::quickstart::binary::bin_dir(home).join(crate::quickstart::binary::LINK)
+        }),
+        InstallChannel::PackageManager => {
+            if !current_exe.try_exists().unwrap_or(false) {
+                return None;
+            }
+            let candidates = crate::client_service::system_install_candidates(home);
+            Some(
+                crate::client_service::find_system_executable_for(
+                    home,
+                    current_exe,
+                    std::env::var_os("PATH").as_deref(),
+                    &candidates,
+                )
+                .unwrap_or_else(|| current_exe.to_path_buf()),
+            )
+        }
+        InstallChannel::Unmanaged => None,
+    }
+}
+
 pub(crate) fn refresh_integrations() -> Result<bool> {
     if parse_plain_stable_semver(env!("AGENTSCM_INSTALL_VERSION")).is_none() {
         return Ok(false);
@@ -422,30 +542,19 @@ pub(crate) fn refresh_integrations() -> Result<bool> {
         return Ok(false);
     };
     let config = crate::hub_cli::config_dir()?;
-    let link = crate::quickstart::binary::bin_dir(&home).join(crate::quickstart::binary::LINK);
-    let (Some(canon_link), Some(canon_exe)) = (
-        link.canonicalize().ok(),
-        std::env::current_exe()
-            .ok()
-            .and_then(|path| path.canonicalize().ok()),
-    ) else {
+    let Ok(current_exe) = std::env::current_exe() else {
         return Ok(false);
     };
-    if canon_link != canon_exe {
+    let Some(program) = refresh_program_for(&home, &current_exe) else {
         return Ok(false);
-    }
+    };
     refresh_integrations_with(
         &home,
         &config,
-        &link,
+        &program,
         env!("AGENTSCM_INSTALL_VERSION"),
         crate::client_setup::install_user,
     )
-}
-
-#[cfg(not(unix))]
-pub(crate) fn refresh_integrations() -> Result<bool> {
-    Ok(false)
 }
 
 pub(crate) fn refresh_integrations_settled() -> bool {
@@ -463,7 +572,12 @@ pub(crate) enum BackgroundAction {
 fn link_points_to_exe(home: &Path, current_exe: &Path) -> bool {
     let link = crate::quickstart::binary::bin_dir(home).join(crate::quickstart::binary::LINK);
     match (link.canonicalize(), current_exe.canonicalize()) {
-        (Ok(canon_link), Ok(canon_exe)) => canon_link == canon_exe,
+        (Ok(canon_link), Ok(canon_exe)) if canon_link == canon_exe => true,
+        #[cfg(not(unix))]
+        (Ok(canon_link), Ok(canon_exe)) => {
+            is_managed_install_exe(home, &canon_exe)
+                && crate::quickstart::binary::same_contents(&canon_link, &canon_exe)
+        }
         _ => false,
     }
 }
@@ -526,13 +640,23 @@ pub(crate) fn plan_background_maintenance(
     env_off: bool,
     resident_active: bool,
 ) -> BackgroundAction {
-    if parse_plain_stable_semver(current_version).is_none()
-        || !is_managed_install_exe(home, current_exe)
-        || resident_active
-    {
+    if parse_plain_stable_semver(current_version).is_none() || resident_active {
+        return BackgroundAction::None;
+    }
+    let channel = install_channel_in(home, current_exe);
+    if channel == InstallChannel::Unmanaged {
         return BackgroundAction::None;
     }
     let state = load_state(config).unwrap_or_default();
+    let need_refresh = state.refreshed_version.as_deref() != Some(current_version)
+        && refresh_program_for(home, current_exe).is_some();
+    if channel == InstallChannel::PackageManager {
+        return if need_refresh {
+            BackgroundAction::RefreshOnly
+        } else {
+            BackgroundAction::None
+        };
+    }
     if !env_off
         && state.enabled
         && let Some((_, staged_exe)) = pending_locked_swap_executable(home, &state)
@@ -543,9 +667,6 @@ pub(crate) fn plan_background_maintenance(
         .last_checked_at
         .is_some_and(|last| last <= now && now.saturating_sub(last) < CLI_CHECK_INTERVAL_SECS);
     let need_update = !env_off && state.enabled && interval_elapsed;
-    let need_refresh = cfg!(unix)
-        && state.refreshed_version.as_deref() != Some(current_version)
-        && link_points_to_exe(home, current_exe);
     if need_update {
         BackgroundAction::UpdateAndRefresh
     } else if need_refresh {
@@ -2006,7 +2127,6 @@ pub(crate) async fn run_update(force: bool) -> Result<serde_json::Value> {
             executable,
             sha256,
         } => {
-            #[cfg(unix)]
             let refreshed = {
                 let before_refreshed = load_state(&config).ok().and_then(|s| s.refreshed_version);
                 let exe_for_refresh = executable.clone();
@@ -2031,8 +2151,6 @@ pub(crate) async fn run_update(force: bool) -> Result<serde_json::Value> {
                 .await
                 .unwrap_or(false)
             };
-            #[cfg(not(unix))]
-            let refreshed = false;
 
             let handoff = match crate::client_service::schedule_self_handoff(&executable, &sha256) {
                 Ok(scheduled) => scheduled,
@@ -2054,13 +2172,10 @@ pub(crate) async fn run_update(force: bool) -> Result<serde_json::Value> {
             false,
         )),
         engine::CheckOutcome::UpToDate { version } => {
-            #[cfg(unix)]
             let refreshed = matches!(
                 tokio::task::spawn_blocking(refresh_integrations).await,
                 Ok(Ok(true))
             );
-            #[cfg(not(unix))]
-            let refreshed = false;
 
             #[cfg(any(target_os = "macos", target_os = "linux"))]
             let handoff = if crate::client_service::is_resident_running()
@@ -2154,20 +2269,14 @@ pub(crate) async fn run_cli(args: UpdateArgs) -> Result<()> {
                 && matches!(complete_pending_locked_swap_in(&home, &config), Ok(true))
             {
                 let _ = try_prune_when_settled();
-                #[cfg(unix)]
-                {
-                    let _ = tokio::task::spawn_blocking(refresh_integrations).await;
-                }
+                let _ = tokio::task::spawn_blocking(refresh_integrations).await;
             }
             let _ = run_update(false).await;
         }
         return Ok(());
     }
     if args.background {
-        #[cfg(unix)]
-        {
-            let _ = tokio::task::spawn_blocking(refresh_integrations).await;
-        }
+        let _ = tokio::task::spawn_blocking(refresh_integrations).await;
         let resident_active = cfg!(any(target_os = "macos", target_os = "linux"))
             && crate::client_service::is_resident_running();
         if !env_disabled() && !resident_active {

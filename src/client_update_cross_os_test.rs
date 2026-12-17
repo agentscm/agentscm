@@ -811,66 +811,261 @@ fn plan_background_maintenance_respects_guards_throttling_and_first_run_refresh(
         BackgroundAction::None
     );
 
-    // Unix first-run integration refresh triggers RefreshOnly even when 24h interval has not
+    // First-run integration refresh triggers RefreshOnly even when 24h interval has not
     // elapsed, env_off == true, or state.enabled == false, as long as link points to current_exe.
+    save_state(
+        &config,
+        &State {
+            enabled: true,
+            last_checked_at: Some(now - 30),
+            refreshed_version: Some("0.12.0".into()),
+            ..State::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(
+        plan_background_maintenance(&home, &config, &managed_exe, "0.13.0", now, false, false),
+        BackgroundAction::RefreshOnly
+    );
+    assert_eq!(
+        plan_background_maintenance(&home, &config, &managed_exe, "0.13.0", now, true, false),
+        BackgroundAction::RefreshOnly
+    );
+
+    save_state(
+        &config,
+        &State {
+            enabled: false,
+            last_checked_at: None,
+            refreshed_version: None,
+            ..State::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(
+        plan_background_maintenance(&home, &config, &managed_exe, "0.13.0", now, false, false),
+        BackgroundAction::RefreshOnly
+    );
+
+    // If resident_active is true, even unrefreshed versions return None.
+    assert_eq!(
+        plan_background_maintenance(&home, &config, &managed_exe, "0.13.0", now, false, true),
+        BackgroundAction::None
+    );
+
+    // If ~/.agentscm/bin/agentscm(.exe) points to a newer binary than current_exe, an older
+    // still-running binary does not trigger RefreshOnly for itself.
+    let newer_exe = bin_dir.join(installed_file_name("0.14.0"));
+    std::fs::write(&newer_exe, b"v0.14.0").unwrap();
+    std::fs::remove_file(bin_dir.join(binary::LINK)).unwrap();
     #[cfg(unix)]
-    {
-        save_state(
-            &config,
-            &State {
-                enabled: true,
-                last_checked_at: Some(now - 30),
-                refreshed_version: Some("0.12.0".into()),
-                ..State::default()
-            },
-        )
-        .unwrap();
-        assert_eq!(
-            plan_background_maintenance(&home, &config, &managed_exe, "0.13.0", now, false, false),
-            BackgroundAction::RefreshOnly
-        );
-        assert_eq!(
-            plan_background_maintenance(&home, &config, &managed_exe, "0.13.0", now, true, false),
-            BackgroundAction::RefreshOnly
-        );
+    std::os::unix::fs::symlink(installed_file_name("0.14.0"), bin_dir.join(binary::LINK)).unwrap();
+    #[cfg(not(unix))]
+    std::fs::copy(&newer_exe, bin_dir.join(binary::LINK)).unwrap();
+    assert_eq!(
+        plan_background_maintenance(&home, &config, &managed_exe, "0.13.0", now, true, false),
+        BackgroundAction::None
+    );
+    assert_eq!(
+        plan_background_maintenance(&home, &config, &newer_exe, "0.14.0", now, true, false),
+        BackgroundAction::RefreshOnly
+    );
+}
 
-        save_state(
-            &config,
-            &State {
-                enabled: false,
-                last_checked_at: None,
-                refreshed_version: None,
-                ..State::default()
-            },
-        )
-        .unwrap();
-        assert_eq!(
-            plan_background_maintenance(&home, &config, &managed_exe, "0.13.0", now, false, false),
-            BackgroundAction::RefreshOnly
-        );
+#[test]
+fn install_channel_classifies_managed_package_manager_and_unmanaged_paths() {
+    let temp = tempfile::tempdir().unwrap();
+    let home = temp.path().join("home");
+    let bin_dir = binary::bin_dir(&home);
+    std::fs::create_dir_all(&bin_dir).unwrap();
 
-        // If resident_active is true, even unrefreshed versions return None.
-        assert_eq!(
-            plan_background_maintenance(&home, &config, &managed_exe, "0.13.0", now, false, true),
-            BackgroundAction::None
-        );
+    let managed = bin_dir.join(installed_file_name("0.15.0"));
+    std::fs::write(&managed, b"managed").unwrap();
+    assert_eq!(install_channel_in(&home, &managed), InstallChannel::Managed);
 
-        // If ~/.agentscm/bin/agentscm points to a newer binary than current_exe, an older
-        // still-running binary does not trigger RefreshOnly for itself.
-        let newer_exe = bin_dir.join(installed_file_name("0.14.0"));
-        std::fs::write(&newer_exe, b"v0.14.0").unwrap();
-        std::fs::remove_file(bin_dir.join(binary::LINK)).unwrap();
-        std::os::unix::fs::symlink(installed_file_name("0.14.0"), bin_dir.join(binary::LINK))
-            .unwrap();
+    // User-home macOS .app bundle and Windows per-user installer paths on disk.
+    let user_app = home.join("Applications/AgentSCM.app/Contents/MacOS/agentscm");
+    std::fs::create_dir_all(user_app.parent().unwrap()).unwrap();
+    std::fs::write(&user_app, b"app-bundle").unwrap();
+    assert_eq!(
+        install_channel_in(&home, &user_app),
+        InstallChannel::PackageManager
+    );
+
+    let win_user_msi = home.join("AppData/Local/Programs/AgentSCM/agentscm.exe");
+    std::fs::create_dir_all(win_user_msi.parent().unwrap()).unwrap();
+    std::fs::write(&win_user_msi, b"win-msi").unwrap();
+    assert_eq!(
+        install_channel_in(&home, &win_user_msi),
+        InstallChannel::PackageManager
+    );
+
+    let win_winget_pkg = home.join(
+        "AppData/Local/Microsoft/WinGet/Packages/AgentSCM.AgentSCM_8wekyb3d8bbwe/agentscm.exe",
+    );
+    std::fs::create_dir_all(win_winget_pkg.parent().unwrap()).unwrap();
+    std::fs::write(&win_winget_pkg, b"winget").unwrap();
+    assert_eq!(
+        install_channel_in(&home, &win_winget_pkg),
+        InstallChannel::PackageManager
+    );
+
+    // System package-manager / native-installer paths across macOS, Linux, and Windows.
+    for pkg_path in [
+        "/Applications/AgentSCM.app/Contents/MacOS/agentscm",
+        "/opt/homebrew/bin/agentscm",
+        "/opt/homebrew/Cellar/agentscm/0.15.0/bin/agentscm",
+        "/usr/local/bin/agentscm",
+        "/usr/local/Cellar/agentscm/0.15.0/bin/agentscm",
+        "/home/linuxbrew/.linuxbrew/bin/agentscm",
+        "/home/linuxbrew/.linuxbrew/Cellar/agentscm/0.15.0/bin/agentscm",
+        "/usr/bin/agentscm",
+        r"C:\Program Files\AgentSCM\agentscm.exe",
+        r"C:\Program Files (x86)\AgentSCM\agentscm.exe",
+        r"\\?\C:\Program Files\AgentSCM\agentscm.exe",
+    ] {
         assert_eq!(
-            plan_background_maintenance(&home, &config, &managed_exe, "0.13.0", now, true, false),
-            BackgroundAction::None
-        );
-        assert_eq!(
-            plan_background_maintenance(&home, &config, &newer_exe, "0.14.0", now, true, false),
-            BackgroundAction::RefreshOnly
+            install_channel_in(&home, Path::new(pkg_path)),
+            InstallChannel::PackageManager,
+            "{pkg_path}"
         );
     }
+
+    // Source builds, arbitrary paths, and wrong binary names stay Unmanaged.
+    let source_build = temp.path().join("checkout/target/release/agentscm");
+    std::fs::create_dir_all(source_build.parent().unwrap()).unwrap();
+    std::fs::write(&source_build, b"source").unwrap();
+    assert_eq!(
+        install_channel_in(&home, &source_build),
+        InstallChannel::Unmanaged
+    );
+    assert_eq!(
+        install_channel_in(&home, Path::new("/opt/homebrew/bin/other-tool")),
+        InstallChannel::Unmanaged
+    );
+    // ParentDir (`..`) traversal inside a package-manager prefix is always rejected.
+    for traversal in [
+        "/opt/homebrew/Cellar/agentscm/../../tmp/agentscm",
+        "/usr/local/Cellar/agentscm/../evil/agentscm",
+        r"C:\Program Files\AgentSCM\..\..\Temp\agentscm.exe",
+    ] {
+        assert_eq!(
+            install_channel_in(&home, Path::new(traversal)),
+            InstallChannel::Unmanaged,
+            "{traversal}"
+        );
+    }
+
+    // A symlink inside ~/Applications/AgentSCM.app pointing outside or dangling must not spoof PackageManager.
+    #[cfg(unix)]
+    {
+        std::fs::remove_file(&user_app).unwrap();
+        std::os::unix::fs::symlink(&source_build, &user_app).unwrap();
+        assert_eq!(
+            install_channel_in(&home, &user_app),
+            InstallChannel::Unmanaged
+        );
+        std::fs::remove_file(&user_app).unwrap();
+        std::os::unix::fs::symlink(temp.path().join("does-not-exist"), &user_app).unwrap();
+        assert_eq!(
+            install_channel_in(&home, &user_app),
+            InstallChannel::Unmanaged
+        );
+    }
+}
+
+#[test]
+fn package_manager_installs_plan_refresh_only_and_refresh_without_touching_managed_bin() {
+    let temp = tempfile::tempdir().unwrap();
+    let home = temp.path().join("home");
+    let config = temp.path().join("config");
+    std::fs::create_dir_all(&home).unwrap();
+    std::fs::create_dir_all(&config).unwrap();
+
+    let app_exe = home.join("Applications/AgentSCM.app/Contents/MacOS/agentscm");
+    std::fs::create_dir_all(app_exe.parent().unwrap()).unwrap();
+    std::fs::write(&app_exe, b"app-v0.16.0").unwrap();
+
+    let win_exe = home.join("AppData/Local/Programs/AgentSCM/agentscm.exe");
+    std::fs::create_dir_all(win_exe.parent().unwrap()).unwrap();
+    std::fs::write(&win_exe, b"win-v0.16.0").unwrap();
+
+    let now = 1_800_000_000;
+
+    // Never checked before, no ~/.agentscm/bin -> RefreshOnly (never UpdateAndRefresh!).
+    for exe in [&app_exe, &win_exe] {
+        assert_eq!(
+            plan_background_maintenance(&home, &config, exe, "0.16.0", now, false, false),
+            BackgroundAction::RefreshOnly
+        );
+        // RefreshOnly still triggers even when auto-update is disabled via env or state.
+        assert_eq!(
+            plan_background_maintenance(&home, &config, exe, "0.16.0", now, true, false),
+            BackgroundAction::RefreshOnly
+        );
+        // Active resident or dev version still skips background CLI maintenance.
+        assert_eq!(
+            plan_background_maintenance(&home, &config, exe, "0.16.0", now, false, true),
+            BackgroundAction::None
+        );
+        assert_eq!(
+            plan_background_maintenance(&home, &config, exe, "0.16.0+dev", now, false, false),
+            BackgroundAction::None
+        );
+    }
+
+    // Even if auto-update is disabled in state, RefreshOnly still runs once per upgraded version.
+    save_state(
+        &config,
+        &State {
+            enabled: false,
+            last_checked_at: None,
+            refreshed_version: Some("0.15.0".into()),
+            ..State::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(
+        plan_background_maintenance(&home, &config, &app_exe, "0.16.0", now, false, false),
+        BackgroundAction::RefreshOnly
+    );
+
+    // Refreshing integrations uses the .app program path directly and never creates ~/.agentscm/bin.
+    let program = refresh_program_for(&home, &app_exe).expect("app bundle program");
+    assert_eq!(
+        program.canonicalize().unwrap(),
+        app_exe.canonicalize().unwrap()
+    );
+    std::fs::create_dir_all(config.join("agentscm")).unwrap();
+    std::fs::write(
+        config.join("agentscm/quickstart.json"),
+        r#"{"agents":["claude"]}"#,
+    )
+    .unwrap();
+    let mut refreshed_agents = Vec::new();
+    let ran = refresh_integrations_with(&home, &config, &program, "0.16.0", |agent, prog| {
+        refreshed_agents.push((agent.name().to_owned(), prog.to_path_buf()));
+        Ok(())
+    })
+    .unwrap();
+    assert!(ran);
+    assert!(
+        refreshed_agents
+            .iter()
+            .any(|(agent, prog)| agent == "claude" && prog == &program)
+    );
+    assert!(refreshed_agents.iter().all(|(_, prog)| prog == &program));
+    assert_eq!(
+        load_state(&config).unwrap().refreshed_version.as_deref(),
+        Some("0.16.0")
+    );
+    assert!(!binary::bin_dir(&home).exists());
+
+    // Once refreshed_version == 0.16.0, subsequent maintenance returns None.
+    assert_eq!(
+        plan_background_maintenance(&home, &config, &app_exe, "0.16.0", now, false, false),
+        BackgroundAction::None
+    );
 }
 
 #[derive(clap::Parser)]

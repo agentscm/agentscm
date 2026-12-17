@@ -107,7 +107,6 @@ pub(crate) async fn acquire_lease_in_with_timeout(
     }
 }
 
-#[cfg(unix)]
 pub(crate) fn acquire_lease_in_with_timeout_blocking(
     config: &Path,
     timeout: std::time::Duration,

@@ -709,3 +709,188 @@ fn auto_setup_requested_requires_receipt_or_verified_install_env() {
     assert!(auto_setup_requested_for(&paths, &other_managed, Some("1")).is_err());
     assert!(!auto_setup_requested_for(&paths, &other_managed, None).unwrap());
 }
+
+#[test]
+fn app_bundle_and_system_path_installs_are_recognized_without_forcing_managed_bin() {
+    let (root, paths, _, _) = handoff_paths_fixture(false, false);
+    std::fs::remove_file(paths.receipt()).unwrap();
+
+    // 1. User-home AgentSCM.app bundle is recognized by auto_setup_requested_for with
+    //    AGENTSCM_VERIFIED_INSTALL=1, stays false without it, and resolves in-place without
+    //    creating ~/.agentscm/bin.
+    let app_bin = paths
+        .home
+        .join("Applications/AgentSCM.app/Contents/MacOS/agentscm");
+    std::fs::create_dir_all(app_bin.parent().unwrap()).unwrap();
+    std::fs::write(&app_bin, b"app-bundle-v1").unwrap();
+
+    assert!(!auto_setup_requested_for(&paths, &app_bin, None).unwrap());
+    assert!(auto_setup_requested_for(&paths, &app_bin, Some("1")).unwrap());
+
+    let resolved_app = resolve_resident_executable(&paths.home, &app_bin).unwrap();
+    assert_eq!(resolved_app, app_bin.canonicalize().unwrap());
+    assert!(
+        !crate::quickstart::binary::bin_dir(&paths.home).exists(),
+        "app-bundle install must not be forced into ~/.agentscm/bin"
+    );
+
+    // 2. A symlink candidate pointing to a real PackageManager target (AgentSCM.app) resolves
+    //    back to the stable symlink path, while a symlink candidate pointing to an unmanaged
+    //    binary is rejected by both find_system_executable_for and auto_setup_requested_with.
+    let brew_link = root.path().join("opt/homebrew/bin/agentscm");
+    std::fs::create_dir_all(brew_link.parent().unwrap()).unwrap();
+    std::os::unix::fs::symlink(&app_bin, &brew_link).unwrap();
+
+    let candidates = vec![brew_link.clone(), app_bin.clone()];
+    assert_eq!(
+        find_system_executable_for(&paths.home, &app_bin, None, &candidates),
+        Some(brew_link.clone())
+    );
+    assert!(auto_setup_requested_with(&paths, &app_bin, Some("1"), None, &candidates).unwrap());
+    assert!(!auto_setup_requested_with(&paths, &app_bin, None, None, &candidates).unwrap());
+
+    let dev_bin = root.path().join("target/release/agentscm");
+    std::fs::create_dir_all(dev_bin.parent().unwrap()).unwrap();
+    std::fs::write(&dev_bin, b"dev-binary").unwrap();
+    let spoofed_link = root.path().join("spoofed/agentscm");
+    std::fs::create_dir_all(spoofed_link.parent().unwrap()).unwrap();
+    std::os::unix::fs::symlink(&dev_bin, &spoofed_link).unwrap();
+    let spoofed_candidates = vec![spoofed_link];
+    assert_eq!(
+        find_system_executable_for(&paths.home, &dev_bin, None, &spoofed_candidates),
+        None
+    );
+    assert!(
+        auto_setup_requested_with(&paths, &dev_bin, Some("1"), None, &spoofed_candidates).is_err()
+    );
+
+    // 3. An in-place upgrade or removal (NotFound) of a PackageManager executable does not trip
+    //    check_files executable-drift refusal, while symlink replacement (O_NOFOLLOW) and plist
+    //    tampering are still refused.
+    let mut app_receipt = Receipt {
+        schema: SCHEMA,
+        generation: "d".repeat(32),
+        executable: resolved_app.clone(),
+        executable_sha256: executable_hash(&resolved_app).unwrap(),
+        version: "0.16.0".into(),
+        plist: paths.plist.clone(),
+        plist_sha256: String::new(),
+        label: paths.label.clone(),
+        installed: true,
+        desired_running: true,
+        env: BTreeMap::new(),
+    };
+    app_receipt.plist_sha256 = sha_hex(plist(&paths, &app_receipt).as_bytes());
+    crate::hub_cli::write_private(&paths.plist, &plist(&paths, &app_receipt)).unwrap();
+    write(&paths.receipt(), &app_receipt).unwrap();
+
+    std::fs::write(&app_bin, b"app-bundle-v2-upgraded-in-place").unwrap();
+    check_files(&paths, &app_receipt).unwrap();
+
+    // Missing PackageManager executable (e.g. old Cellar version removed) is tolerated,
+    // while replacing it with a symlink must still fail via O_NOFOLLOW.
+    std::fs::remove_file(&app_bin).unwrap();
+    check_files(&paths, &app_receipt).unwrap();
+    std::os::unix::fs::symlink(&dev_bin, &app_bin).unwrap();
+    assert!(check_files(&paths, &app_receipt).is_err());
+    std::fs::remove_file(&app_bin).unwrap();
+    std::fs::write(&app_bin, b"app-bundle-v2-upgraded-in-place").unwrap();
+
+    crate::hub_cli::write_private(&paths.plist, "tampered plist").unwrap();
+    assert!(check_files(&paths, &app_receipt).is_err());
+
+    // 4. An unmanaged source binary is still retained in ~/.agentscm/bin/agentscm-<VERSION>.
+    let retained = resolve_resident_executable(&paths.home, &dev_bin).unwrap();
+    assert_eq!(
+        retained.parent(),
+        Some(
+            crate::quickstart::binary::bin_dir(&paths.home)
+                .canonicalize()
+                .unwrap()
+                .as_path()
+        )
+    );
+}
+
+#[tokio::test]
+async fn recover_cleans_up_pending_handoff_when_package_manager_previous_upgraded_in_place() {
+    let (_root, paths, _, _) = handoff_paths_fixture(true, true);
+    let app_bin = paths
+        .home
+        .join("Applications/AgentSCM.app/Contents/MacOS/agentscm");
+    std::fs::create_dir_all(app_bin.parent().unwrap()).unwrap();
+    std::fs::write(&app_bin, b"app-v1").unwrap();
+    let app_canon = app_bin.canonicalize().unwrap();
+
+    let mut previous = Receipt {
+        schema: SCHEMA,
+        generation: "a".repeat(32),
+        executable: app_canon.clone(),
+        executable_sha256: executable_hash(&app_canon).unwrap(),
+        version: "0.15.0".into(),
+        plist: paths.plist.clone(),
+        plist_sha256: String::new(),
+        label: paths.label.clone(),
+        installed: true,
+        desired_running: true,
+        env: BTreeMap::new(),
+    };
+    previous.plist_sha256 = sha_hex(plist(&paths, &previous).as_bytes());
+
+    // Upgrade AgentSCM.app in-place to v2 and record an interrupted handoff pending.json.
+    std::fs::write(&app_bin, b"app-v2").unwrap();
+    let mut candidate = previous.clone();
+    candidate.generation = "b".repeat(32);
+    candidate.executable_sha256 = executable_hash(&app_canon).unwrap();
+    candidate.version = "0.16.0".into();
+    candidate.plist_sha256 = sha_hex(plist(&paths, &candidate).as_bytes());
+
+    crate::hub_cli::write_private(&paths.plist, &plist(&paths, &candidate)).unwrap();
+    write(&paths.receipt(), &candidate).unwrap();
+    write(
+        &paths.pending(),
+        &Pending {
+            schema: SCHEMA,
+            previous: Some(previous.clone()),
+            candidate: candidate.clone(),
+            previous_loaded: true,
+        },
+    )
+    .unwrap();
+
+    let not_found_msg = format!("Could not find service \"{}\"", paths.label);
+    recover_with(&paths, &|args| {
+        assert_eq!(args[0], "print");
+        Ok(fake_output(false, Some(113), "", &not_found_msg))
+    })
+    .await
+    .unwrap();
+
+    assert!(!paths.pending().exists());
+    assert!(!paths.plist.exists());
+    let after = receipt(&paths).unwrap().expect("receipt retained");
+    assert!(!after.installed);
+    assert!(after.desired_running);
+
+    // Candidate tampering is still strictly refused during recovery.
+    crate::hub_cli::write_private(&paths.plist, &plist(&paths, &candidate)).unwrap();
+    write(&paths.receipt(), &candidate).unwrap();
+    write(
+        &paths.pending(),
+        &Pending {
+            schema: SCHEMA,
+            previous: Some(previous),
+            candidate,
+            previous_loaded: true,
+        },
+    )
+    .unwrap();
+    std::fs::write(&app_bin, b"tampered-candidate").unwrap();
+    let err = recover_with(&paths, &|_| {
+        panic!("run_manager must not be called when candidate executable drifted")
+    })
+    .await
+    .unwrap_err();
+    assert!(err.to_string().contains("changed during handoff"), "{err}");
+    assert!(paths.pending().exists());
+}

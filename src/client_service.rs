@@ -509,13 +509,30 @@ pub(crate) fn executable_hash(path: &Path) -> Result<String> {
     Ok(agentscm::store::hex_encode(&hash.finalize()))
 }
 
+fn check_receipt_executable(home: &Path, saved: &Receipt, drift_msg: &str) -> Result<bool> {
+    let externally_managed = crate::client_update::install_channel_in(home, &saved.executable)
+        == crate::client_update::InstallChannel::PackageManager;
+    match executable_hash(&saved.executable) {
+        Ok(actual) => {
+            if !externally_managed && actual != saved.executable_sha256 {
+                return Err(invalid(drift_msg));
+            }
+            Ok(true)
+        }
+        Err(Error::Io(err)) if externally_managed && err.kind() == std::io::ErrorKind::NotFound => {
+            Ok(false)
+        }
+        Err(err) => Err(err),
+    }
+}
+
 fn check_files(paths: &Paths, saved: &Receipt) -> Result<()> {
     validate(paths, saved)?;
-    if executable_hash(&saved.executable)? != saved.executable_sha256 {
-        return Err(invalid(
-            "resident executable changed; recovery receipt was retained",
-        ));
-    }
+    check_receipt_executable(
+        &paths.home,
+        saved,
+        "resident executable changed; recovery receipt was retained",
+    )?;
     check_plist(saved)
 }
 
@@ -1122,6 +1139,13 @@ fn check_optional_plist_digest(path: &Path, expected_hashes: &[&str]) -> Result<
 
 /// Finish an interrupted handoff conservatively before another setup/stop/uninstall mutation.
 async fn recover(paths: &Paths) -> Result<()> {
+    recover_with(paths, &manager).await
+}
+
+async fn recover_with(
+    paths: &Paths,
+    run_manager: &dyn Fn(&[&str]) -> Result<crate::quickstart::process::Output>,
+) -> Result<()> {
     let Some(pending) = read::<Pending>(&paths.pending())? else {
         return Ok(());
     };
@@ -1179,43 +1203,73 @@ async fn recover(paths: &Paths) -> Result<()> {
     if let Some(previous) = &pending.previous {
         allowed.push(previous);
     }
-    for saved in &allowed {
-        if saved.installed && executable_hash(&saved.executable)? != saved.executable_sha256 {
-            return Err(invalid(
-                "resident executable changed during handoff; no process was stopped",
-            ));
-        }
+    if pending.candidate.installed
+        && executable_hash(&pending.candidate.executable)? != pending.candidate.executable_sha256
+    {
+        return Err(invalid(
+            "resident executable changed during handoff; no process was stopped",
+        ));
+    }
+    if let Some(previous) = &pending.previous
+        && previous.installed
+    {
+        check_receipt_executable(
+            &paths.home,
+            previous,
+            "resident executable changed during handoff; no process was stopped",
+        )?;
     }
     if let Some(previous) = &pending.previous
         && previous.label != pending.candidate.label
     {
-        stop_loaded(
+        stop_loaded_with(
             &pending.candidate.label,
             &pending.candidate.plist,
             &[&pending.candidate],
+            run_manager,
         )?;
-        stop_loaded(&previous.label, &previous.plist, &[previous])?;
+        stop_loaded_with(&previous.label, &previous.plist, &[previous], run_manager)?;
     } else {
-        stop_loaded(&pending.candidate.label, &pending.candidate.plist, &allowed)?;
+        stop_loaded_with(
+            &pending.candidate.label,
+            &pending.candidate.plist,
+            &allowed,
+            run_manager,
+        )?;
     }
     if let Some(previous) = &pending.previous {
         if previous.plist != pending.candidate.plist && pending.candidate.plist.try_exists()? {
             std::fs::remove_file(&pending.candidate.plist)?;
         }
-        if previous.installed {
-            if executable_hash(&previous.executable)? != previous.executable_sha256 {
-                return Err(invalid(
-                    "previous resident executable changed; rollback evidence retained",
-                ));
+        let previous_externally_managed =
+            crate::client_update::install_channel_in(&paths.home, &previous.executable)
+                == crate::client_update::InstallChannel::PackageManager;
+        let previous_exact = previous.installed
+            && executable_hash(&previous.executable).ok().as_deref()
+                == Some(previous.executable_sha256.as_str());
+        if previous.installed && !previous_exact && previous_externally_managed {
+            if previous.plist.try_exists()? {
+                std::fs::remove_file(&previous.plist)?;
             }
-            crate::hub_cli::write_private(&previous.plist, &plist(paths, previous))?;
-        } else if previous.plist.try_exists()? {
-            std::fs::remove_file(&previous.plist)?;
-        }
-        write(&paths.receipt(), previous)?;
-        if previous.installed && pending.previous_loaded && previous.desired_running {
-            start_loaded(&previous.label, &previous.plist)?;
-            healthy(paths, previous).await?;
+            let mut cleaned = previous.clone();
+            cleaned.installed = false;
+            write(&paths.receipt(), &cleaned)?;
+        } else {
+            if previous.installed {
+                if !previous_exact {
+                    return Err(invalid(
+                        "previous resident executable changed; rollback evidence retained",
+                    ));
+                }
+                crate::hub_cli::write_private(&previous.plist, &plist(paths, previous))?;
+            } else if previous.plist.try_exists()? {
+                std::fs::remove_file(&previous.plist)?;
+            }
+            write(&paths.receipt(), previous)?;
+            if previous.installed && pending.previous_loaded && previous.desired_running {
+                start_loaded_with(&previous.label, &previous.plist, run_manager)?;
+                healthy(paths, previous).await?;
+            }
         }
     } else {
         if pending.candidate.plist.try_exists()? {
@@ -1246,6 +1300,92 @@ pub(crate) fn has_receipt() -> Result<bool> {
     Ok(receipt(&Paths::new()?)?.is_some())
 }
 
+/// Standard system and app-bundle locations for an externally installed `agentscm` binary.
+pub(crate) fn system_install_candidates(home: &Path) -> Vec<PathBuf> {
+    #[cfg(unix)]
+    {
+        vec![
+            PathBuf::from("/Applications/AgentSCM.app/Contents/MacOS/agentscm"),
+            home.join("Applications/AgentSCM.app/Contents/MacOS/agentscm"),
+            PathBuf::from("/opt/homebrew/bin/agentscm"),
+            PathBuf::from("/usr/local/bin/agentscm"),
+            PathBuf::from("/home/linuxbrew/.linuxbrew/bin/agentscm"),
+            PathBuf::from("/usr/bin/agentscm"),
+        ]
+    }
+    #[cfg(not(unix))]
+    {
+        let mut out = Vec::new();
+        for key in ["ProgramFiles", "ProgramFiles(x86)"] {
+            if let Some(root) = std::env::var_os(key).filter(|v| !v.is_empty()) {
+                out.push(PathBuf::from(root).join("AgentSCM").join("agentscm.exe"));
+            }
+        }
+        out.push(
+            home.join("AppData")
+                .join("Local")
+                .join("Programs")
+                .join("AgentSCM")
+                .join("agentscm.exe"),
+        );
+        out.push(
+            home.join("AppData")
+                .join("Local")
+                .join("Microsoft")
+                .join("WinGet")
+                .join("Links")
+                .join("agentscm.exe"),
+        );
+        out
+    }
+}
+
+/// Resolve a canonical `current_exe` back to its stable app-bundle or system-PATH entry
+/// (e.g. `/Applications/AgentSCM.app/Contents/MacOS/agentscm`, `/opt/homebrew/bin/agentscm`,
+/// `/usr/local/bin/agentscm`) when one points to the same binary.
+pub(crate) fn find_system_executable_for(
+    home: &Path,
+    current_exe: &Path,
+    path_env: Option<&std::ffi::OsStr>,
+    system_candidates: &[PathBuf],
+) -> Option<PathBuf> {
+    let canon_exe = current_exe.canonicalize().ok()?;
+    for candidate in system_candidates {
+        if candidate.canonicalize().ok().as_ref() == Some(&canon_exe)
+            && crate::client_update::install_channel_in(home, candidate)
+                == crate::client_update::InstallChannel::PackageManager
+        {
+            return Some(candidate.clone());
+        }
+    }
+    let path_env = path_env?;
+    let bin_dir_canon = crate::quickstart::binary::bin_dir(home).canonicalize().ok();
+    let temp = std::env::temp_dir();
+    let temp = temp.canonicalize().unwrap_or(temp);
+    for dir in std::env::split_paths(path_env) {
+        if !dir.is_absolute() {
+            continue;
+        }
+        let candidate = dir.join(crate::quickstart::binary::LINK);
+        if crate::quickstart::binary::is_cache_path(&candidate, &temp) {
+            continue;
+        }
+        if bin_dir_canon
+            .as_ref()
+            .is_some_and(|managed| candidate.parent() == Some(managed.as_path()))
+        {
+            continue;
+        }
+        if candidate.canonicalize().ok().as_ref() == Some(&canon_exe)
+            && crate::client_update::install_channel_in(home, &candidate)
+                == crate::client_update::InstallChannel::PackageManager
+        {
+            return Some(candidate);
+        }
+    }
+    None
+}
+
 /// The marker selects the existing installer flow; it confers no new process or Hub authority.
 pub(crate) fn auto_setup_requested() -> Result<bool> {
     let paths = Paths::new()?;
@@ -1259,6 +1399,23 @@ fn auto_setup_requested_for(
     current_exe: &Path,
     verified_install: Option<&str>,
 ) -> Result<bool> {
+    let candidates = system_install_candidates(&paths.home);
+    auto_setup_requested_with(
+        paths,
+        current_exe,
+        verified_install,
+        std::env::var_os("PATH").as_deref(),
+        &candidates,
+    )
+}
+
+fn auto_setup_requested_with(
+    paths: &Paths,
+    current_exe: &Path,
+    verified_install: Option<&str>,
+    path_env: Option<&std::ffi::OsStr>,
+    system_candidates: &[PathBuf],
+) -> Result<bool> {
     let existing = receipt(paths)?.is_some();
     let installer = verified_install == Some("1");
     if installer {
@@ -1267,7 +1424,19 @@ fn auto_setup_requested_for(
             env!("AGENTSCM_INSTALL_VERSION"),
             std::env::consts::EXE_SUFFIX
         ));
-        if selected.canonicalize().ok() != current_exe.canonicalize().ok() {
+        let canon_exe = current_exe.canonicalize().ok();
+        let matches_managed = canon_exe.is_some() && selected.canonicalize().ok() == canon_exe;
+        let matches_system = canon_exe.is_some()
+            && (crate::client_update::install_channel_in(&paths.home, current_exe)
+                == crate::client_update::InstallChannel::PackageManager
+                || find_system_executable_for(
+                    &paths.home,
+                    current_exe,
+                    path_env,
+                    system_candidates,
+                )
+                .is_some());
+        if !matches_managed && !matches_system {
             return Err(invalid(
                 "installer invocation does not match its selected versioned native executable; no resident handoff was attempted",
             ));
@@ -1338,6 +1507,31 @@ async fn apply_handoff(
     Ok(())
 }
 
+fn resolve_resident_executable(home: &Path, program: &Path) -> Result<PathBuf> {
+    let source = program.canonicalize()?;
+    if crate::client_update::install_channel_in(home, &source)
+        == crate::client_update::InstallChannel::PackageManager
+    {
+        return Ok(source);
+    }
+    let bin_dir = crate::quickstart::binary::bin_dir(home);
+    let versioned = bin_dir.join(format!(
+        "agentscm-{}{}",
+        env!("AGENTSCM_INSTALL_VERSION"),
+        std::env::consts::EXE_SUFFIX
+    ));
+    if versioned.try_exists()? && executable_hash(&versioned)? != executable_hash(&source)? {
+        return Err(invalid(
+            "the selected resident version already has different bytes; retain a distinct immutable version before setup",
+        ));
+    }
+    crate::quickstart::binary::install(&bin_dir, &source, env!("AGENTSCM_INSTALL_VERSION"))
+        .map_err(|why| {
+            Error::Invalid(format!("could not retain the resident executable: {why}"))
+        })?;
+    Ok(versioned.canonicalize()?)
+}
+
 async fn setup_inner(
     program: &Path,
     desired: Option<bool>,
@@ -1395,23 +1589,7 @@ async fn setup_inner(
             "a foreground resident is still running; stop it before changing managed startup",
         ));
     }
-    let source = program.canonicalize()?;
-    let bin_dir = crate::quickstart::binary::bin_dir(&paths.home);
-    let versioned = bin_dir.join(format!(
-        "agentscm-{}{}",
-        env!("AGENTSCM_INSTALL_VERSION"),
-        std::env::consts::EXE_SUFFIX
-    ));
-    if versioned.try_exists()? && executable_hash(&versioned)? != executable_hash(&source)? {
-        return Err(invalid(
-            "the selected resident version already has different bytes; retain a distinct immutable version before setup",
-        ));
-    }
-    crate::quickstart::binary::install(&bin_dir, &source, env!("AGENTSCM_INSTALL_VERSION"))
-        .map_err(|why| {
-            Error::Invalid(format!("could not retain the resident executable: {why}"))
-        })?;
-    let executable = versioned.canonicalize()?;
+    let executable = resolve_resident_executable(&paths.home, program)?;
     let executable_sha256 = executable_hash(&executable)?;
     let env = captured_proxy_env();
     let desired_running =
