@@ -232,17 +232,21 @@ impl From<postgres::Error> for HubError {
     fn from(error: postgres::Error) -> Self {
         use postgres::error::SqlState;
         // The server rolled the whole transaction back, so nothing was written and a retry is safe.
+        // A lock timeout aborts the transaction the same way: a stalled lock holder is transient.
         if error.code().is_some_and(|code| {
-            *code == SqlState::T_R_DEADLOCK_DETECTED || *code == SqlState::T_R_SERIALIZATION_FAILURE
+            *code == SqlState::T_R_DEADLOCK_DETECTED
+                || *code == SqlState::T_R_SERIALIZATION_FAILURE
+                || *code == SqlState::LOCK_NOT_AVAILABLE
         }) {
             return Self::Busy;
         }
-        // The driver's Display omits the server detail, so keep the SQLSTATE of a unique
-        // violation: the online rename repair reports it as a collision.
-        if error.code() == Some(&SqlState::UNIQUE_VIOLATION) {
-            return Self::Unavailable(format!("{error} (SQLSTATE 23505)"));
+        // The driver's Display omits the server detail, so keep the SQLSTATE: operators can tell
+        // a statement timeout from a constraint failure, and the online rename repair reports a
+        // unique violation (23505) as a collision. The code names a class, never row data.
+        match error.code() {
+            Some(code) => Self::Unavailable(format!("{error} (SQLSTATE {})", code.code())),
+            None => Self::Unavailable(error.to_string()),
         }
-        Self::Unavailable(error.to_string())
     }
 }
 

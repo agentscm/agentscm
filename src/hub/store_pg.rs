@@ -364,6 +364,19 @@ impl PgStore {
             .unwrap_or_else(|| HubError::Unavailable("postgres connection unavailable".into())))
     }
 
+    /// `run` for a write whose closure is one idempotent transaction: a `Busy` error (deadlock,
+    /// serialization failure or lock timeout) rolled it back, so it is retried a bounded number
+    /// of times before the caller sees `Busy`.
+    fn run_retrying_busy<T>(&self, mut op: impl FnMut(&mut Client) -> Result<T>) -> Result<T> {
+        let mut retries = 2;
+        loop {
+            match self.run(false, &mut op) {
+                Err(HubError::Busy) if retries > 0 => retries -= 1,
+                result => return result,
+            }
+        }
+    }
+
     fn set_disabled(&self, actor: Option<&str>, user: &str, disabled: bool) -> Result<()> {
         self.run(false, |client| {
             let mut tx = client.transaction()?;

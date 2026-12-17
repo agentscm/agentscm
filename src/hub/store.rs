@@ -3240,7 +3240,7 @@ impl RenameRepair {
 /// The `work_repair_reason` for a repair that failed. Only a refusal (an invalid
 /// repair or a unique-index collision) is a `conflict`; a busy store, a lock
 /// timeout, a deadlock or any other failure is `unavailable`. The store error
-/// mapping keeps no error code on `HubError::Unavailable`, so a
+/// mapping keeps an error code on `HubError::Unavailable` only as text, so a
 /// collision is recognised by the text the store mappings leave (SQLite's
 /// `UNIQUE constraint failed`, PostgreSQL's `SQLSTATE 23505` suffix).
 pub(super) fn rename_repair_failure_reason(error: &super::HubError) -> &'static str {

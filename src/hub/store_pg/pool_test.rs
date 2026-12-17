@@ -401,13 +401,19 @@ fn pg_pool_overlaps_transactions_recovers_dropped_connection_and_enforces_timeou
             let err = client
                 .execute("SELECT pg_sleep(2)", &[])
                 .expect_err("pg_sleep(2) must trip 250ms statement_timeout");
-            Ok(err.code().cloned())
+            Ok((err.code().cloned(), HubError::from(err)))
         })
         .unwrap();
     assert_eq!(
-        stmt_code.as_ref(),
+        stmt_code.0.as_ref(),
         Some(&SqlState::QUERY_CANCELED),
         "expected SQLSTATE 57014 (query_canceled), got {stmt_code:?}"
+    );
+    // The store error keeps the code, so an operator can tell a timeout from other failures.
+    assert!(
+        matches!(&stmt_code.1, HubError::Unavailable(m) if m.contains("(SQLSTATE 57014)")),
+        "{:?}",
+        stmt_code.1
     );
 
     // 4. Prove lock_timeout triggers SQLSTATE 55P03 (LOCK_NOT_AVAILABLE) on a contended row lock.
@@ -467,6 +473,50 @@ fn pg_pool_overlaps_transactions_recovers_dropped_connection_and_enforces_timeou
         Some(&SqlState::LOCK_NOT_AVAILABLE),
         "expected SQLSTATE 55P03 (lock_not_available), got {lock_code:?}"
     );
+
+    // 4b. A lock timeout rolled the transaction back, so it is Busy, and a retrying write waits
+    // out a holder that keeps the lock past one lock_timeout.
+    let (locked_tx, locked_rx) = mpsc::channel();
+    let (unlock_tx, unlock_rx) = mpsc::channel();
+    let pg_holder = lock_pg.clone();
+    let holder = std::thread::spawn(move || {
+        pg_holder
+            .run(false, |client| {
+                let mut tx = client.transaction()?;
+                tx.execute("SELECT id FROM _pool_lock_t WHERE id = 1 FOR UPDATE", &[])?;
+                let _ = locked_tx.send(());
+                let _ = unlock_rx.recv_timeout(Duration::from_secs(5));
+                tx.commit()?;
+                Ok(())
+            })
+            .unwrap();
+    });
+    locked_rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("holder acquired row lock");
+    let lock_row = "SELECT id FROM _pool_lock_t WHERE id = 1 FOR UPDATE";
+    assert!(matches!(
+        lock_pg.run(false, |client| Ok(client
+            .transaction()?
+            .execute(lock_row, &[])?)),
+        Err(HubError::Busy)
+    ));
+    let mut attempts = 0;
+    lock_pg
+        .run_retrying_busy(|client| {
+            attempts += 1;
+            if attempts == 2 {
+                // The first attempt timed out while the holder kept the lock; release it now.
+                let _ = unlock_tx.send(());
+            }
+            let mut tx = client.transaction()?;
+            tx.execute(lock_row, &[])?;
+            tx.commit()?;
+            Ok(())
+        })
+        .expect("a retried write outlasts a lock held past one lock_timeout");
+    holder.join().unwrap();
+    assert!(attempts > 1, "the first attempt must have timed out");
 
     // 5. Prove HubState aligns concurrency limit with PgStore pool size (pool_size * 2).
     let dir = tempfile::tempdir().unwrap();

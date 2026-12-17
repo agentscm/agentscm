@@ -1590,7 +1590,8 @@ impl PgStore {
 
     pub(super) fn work_ack(&self, token: &str, ack: &BriefingAck, now: i64) -> Result<()> {
         ack.validate()?;
-        self.run(false, |client| {
+        // An ack raises a cursor and sets a flag, so repeating it after a rollback is safe.
+        self.run_retrying_busy(|client| {
             let mut tx = client.transaction()?;
             let who = work_who(&mut tx, token, now)?;
             if who.read_only {
