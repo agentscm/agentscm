@@ -77,6 +77,8 @@ pub enum ClientCommand {
     /// Connect this checkout through a Hub with auto-connect on; prints one JSON result.
     #[command(hide = true)]
     AutoConnect(AutoConnectArgs),
+    /// Handle an `agentscm://connect?hub=<origin>` deep link with origin trust enforcement.
+    ConnectUri(ConnectUriArgs),
 }
 
 #[derive(Debug, Subcommand)]
@@ -257,12 +259,28 @@ pub struct RemoveArgs {
     root: Option<PathBuf>,
 }
 
+#[derive(Debug, Args)]
+pub struct ConnectUriArgs {
+    /// Deep link URI (`agentscm://connect?hub=<origin>`).
+    uri: String,
+    /// Explicitly confirm connecting to an unknown third-party Hub origin.
+    #[arg(long)]
+    confirm: bool,
+    /// Evaluate the URI and trust policy without starting interactive sign-in.
+    #[arg(long)]
+    dry_run: bool,
+    /// Print the structured JSON outcome instead of a human summary.
+    #[arg(long)]
+    json: bool,
+}
+
 pub(crate) async fn run(command: ClientCommand) -> Result<()> {
     if !matches!(
         command,
         ClientCommand::Mcp(_)
             | ClientCommand::Renew(_)
             | ClientCommand::AutoConnect(_)
+            | ClientCommand::ConnectUri(_)
             | ClientCommand::Run { .. }
             | ClientCommand::Service { .. }
     ) {
@@ -354,7 +372,39 @@ pub(crate) async fn run(command: ClientCommand) -> Result<()> {
             let root = selected_root(args.checkout.root.as_deref())?;
             auto_connect_command(&root, args.agent.as_deref()).await
         }
+        ClientCommand::ConnectUri(args) => connect_uri(args).await,
     }
+}
+
+async fn connect_uri(args: ConnectUriArgs) -> Result<()> {
+    let config = crate::hub_cli::config_dir()?;
+    let outcome = crate::client_uri::evaluate_connect_uri(&args.uri, &config, args.confirm)?;
+    if outcome.status == crate::client_uri::ConnectUriStatus::ConfirmationRequired {
+        if args.json {
+            println!("{}", serde_json::to_string_pretty(&outcome)?);
+        }
+        return Err(invalid(&format!(
+            "{}; re-run with --confirm to continue",
+            outcome.message
+        )));
+    }
+    if args.dry_run {
+        if args.json {
+            println!("{}", serde_json::to_string_pretty(&outcome)?);
+        } else {
+            println!("{} ({})", outcome.origin, outcome.message);
+        }
+        return Ok(());
+    }
+    let who = crate::hub_cli::sign_in_for_setup(&outcome.origin, None).await?;
+    if args.json {
+        let mut value = serde_json::to_value(&outcome)?;
+        value["signed_in_as"] = json!(who);
+        println!("{}", serde_json::to_string_pretty(&value)?);
+    } else {
+        println!("Connected {} as {}.", outcome.origin, who);
+    }
+    Ok(())
 }
 
 /// Onboarding's last step after `client setup` or `client connect`: the checkout's agent

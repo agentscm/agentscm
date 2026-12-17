@@ -36,6 +36,11 @@ src/client_mcp.rs let message: Value = match serde_json::from_slice(&line) {
 # src/client_update.rs: the local quickstart.json manifest
 src/client_update.rs let manifest = serde_json::from_slice::<Manifest>(&bytes)
 
+# src/client_uri.rs: local hub-sessions.json, hub-session.json, and connections.json for known-origin checks
+src/client_uri.rs && let Ok(file) = serde_json::from_slice::<SessionsFile>(&bytes)
+src/client_uri.rs ) && let Ok(entry) = serde_json::from_slice::<HubField>(&bytes)
+src/client_uri.rs ) && let Ok(file) = serde_json::from_slice::<ConnectionsFile>(&bytes)
+
 # src/continuity.rs: rows of the local continuity database
 src/continuity.rs .map(|s| serde_json::from_str(&s).map_err(Error::from))
 src/continuity.rs serde_json::from_str(&body.ok_or_else(|| Error::NotFound("continuity task".into()))?)?;

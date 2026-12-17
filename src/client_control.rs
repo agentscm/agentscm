@@ -184,6 +184,11 @@ pub(crate) enum Request {
         minutes: u32,
     },
     PopupMenu,
+    ConnectUri {
+        uri: String,
+        #[serde(default)]
+        confirmed: bool,
+    },
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -205,6 +210,7 @@ pub(crate) enum Response {
         accepted: bool,
         pending_count: u64,
     },
+    ConnectUri(crate::client_uri::ConnectUriOutcome),
     Error {
         message: String,
     },
@@ -635,6 +641,16 @@ async fn dispatch_request(
                 accepted: true,
                 pending_count,
             })
+        }
+        Request::ConnectUri { uri, confirmed } => {
+            let dir = state.config_dir.clone();
+            tokio::task::spawn_blocking(move || {
+                crate::client_uri::evaluate_connect_uri(&uri, &dir, confirmed)
+            })
+            .await
+            .map_err(|_| "connect URI evaluation failed".to_owned())?
+            .map(Response::ConnectUri)
+            .map_err(|e| sanitize(&e.to_string()))
         }
     }
 }

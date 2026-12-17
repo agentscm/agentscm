@@ -729,4 +729,127 @@ mod unix_tests {
             h2.join().unwrap();
         });
     }
+
+    #[test]
+    fn connect_uri_ipc_enforces_trust_confirmation_known_session_and_rejects_bad_uri() {
+        in_hermetic_sentinel_env(|_home, config| {
+            let agentscm_dir = config.join("agentscm");
+            std::fs::create_dir_all(&agentscm_dir).unwrap();
+            std::fs::write(
+                agentscm_dir.join("hub-sessions.json"),
+                serde_json::json!({
+                    "version": 2,
+                    "default_hub": "https://saved-hub.example",
+                    "sessions": [
+                        {"hub": "https://saved-hub.example", "session": "secret-should-not-leak"}
+                    ]
+                })
+                .to_string(),
+            )
+            .unwrap();
+
+            block_on(async {
+                let addr = ControlAddress::for_config(config)
+                    .unwrap()
+                    .with_socket_dir(config.join("sock"));
+                let server = Server::bind(addr.clone()).await.unwrap().unwrap();
+
+                // 1. First-party origin -> auto-trusted Ready.
+                let Response::ConnectUri(first_party) = request(
+                    &addr,
+                    &Request::ConnectUri {
+                        uri: "agentscm://connect?hub=https://app.agentscm.ai".into(),
+                        confirmed: false,
+                    },
+                )
+                .await
+                .unwrap() else {
+                    panic!("expected ConnectUri response");
+                };
+                assert_eq!(first_party.origin, "https://app.agentscm.ai");
+                assert_eq!(
+                    first_party.trust,
+                    crate::client_uri::OriginTrust::TrustedFirstParty
+                );
+                assert_eq!(
+                    first_party.status,
+                    crate::client_uri::ConnectUriStatus::Ready
+                );
+
+                // 2. Known saved session origin -> auto-trusted Ready.
+                let Response::ConnectUri(known) = request(
+                    &addr,
+                    &Request::ConnectUri {
+                        uri: "agentscm://connect?hub=https://saved-hub.example".into(),
+                        confirmed: false,
+                    },
+                )
+                .await
+                .unwrap() else {
+                    panic!("expected ConnectUri response");
+                };
+                assert_eq!(
+                    known.trust,
+                    crate::client_uri::OriginTrust::TrustedKnownSession
+                );
+                assert_eq!(known.status, crate::client_uri::ConnectUriStatus::Ready);
+
+                // 3. Unknown third-party origin without confirm -> ConfirmationRequired.
+                let Response::ConnectUri(unconfirmed) = request(
+                    &addr,
+                    &Request::ConnectUri {
+                        uri: "agentscm://connect?hub=https://third-party.example".into(),
+                        confirmed: false,
+                    },
+                )
+                .await
+                .unwrap() else {
+                    panic!("expected ConnectUri response");
+                };
+                assert_eq!(
+                    unconfirmed.trust,
+                    crate::client_uri::OriginTrust::RequiresConfirmation
+                );
+                assert_eq!(
+                    unconfirmed.status,
+                    crate::client_uri::ConnectUriStatus::ConfirmationRequired
+                );
+
+                // 4. Unknown third-party origin with confirm -> Ready.
+                let Response::ConnectUri(confirmed) = request(
+                    &addr,
+                    &Request::ConnectUri {
+                        uri: "agentscm://connect?hub=https://third-party.example".into(),
+                        confirmed: true,
+                    },
+                )
+                .await
+                .unwrap() else {
+                    panic!("expected ConnectUri response");
+                };
+                assert_eq!(
+                    confirmed.trust,
+                    crate::client_uri::OriginTrust::RequiresConfirmation
+                );
+                assert_eq!(confirmed.status, crate::client_uri::ConnectUriStatus::Ready);
+
+                // 5. Malicious URI with raw token param -> Response::Error without echoing secret.
+                let Response::Error { message } = request(
+                    &addr,
+                    &Request::ConnectUri {
+                        uri: "agentscm://connect?hub=https://app.agentscm.ai&token=leak_me_123"
+                            .into(),
+                        confirmed: false,
+                    },
+                )
+                .await
+                .unwrap() else {
+                    panic!("expected Error response");
+                };
+                assert!(!message.contains("leak_me_123"));
+
+                server.stop().await;
+            });
+        });
+    }
 }

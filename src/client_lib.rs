@@ -22,6 +22,7 @@ mod client_session;
 mod client_setup;
 mod client_status;
 mod client_update;
+pub mod client_uri;
 mod client_watcher;
 pub mod cloud_cli;
 #[cfg(unix)]
@@ -345,6 +346,7 @@ pub fn triggers_background_maintenance(command: &ClientCommand) -> bool {
                     | client_cli::ClientCommand::Remove(_)
                     | client_cli::ClientCommand::Renew(_)
                     | client_cli::ClientCommand::AutoConnect(_)
+                    | client_cli::ClientCommand::ConnectUri(_)
             }
     )
 }
