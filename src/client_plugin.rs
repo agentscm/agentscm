@@ -17,7 +17,7 @@ pub struct PluginArgs {
 
 use crate::client_setup::HOOKED_SKILL;
 
-static CLAUDE_SKILL: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| {
+pub(crate) static CLAUDE_SKILL: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| {
     format!(
         "---\nname: coordinate-edits\ndescription: Coordinate shared repository work and edits through AgentSCM when hooks flag an overlap, refusal, or handoff.\n---\n\n# AgentSCM coordination\n\n## Required rules\n\n{}\n\n## Details\n\nNative Claude Code hooks track session start, file claims, checkpoints, and finish automatically, so routine edits need no AgentSCM MCP tool calls.\n\nUse AgentSCM MCP tools only when a hook notice asks you to coordinate, resolve a handoff, check a shell write, or act on an AgentSCM Hub message. Follow the exact next step and arguments a hook notice or tool reply names.\n\nWhen a hook notice reports another agent holds a file you are editing, bring in their branch if they pushed changes, or patch only your own lines if their task text leaves your lines alone; otherwise coordinate or use `agentscm_handoff` / `agentscm_coordination_inbox` as the notice directs. Ask your user only for incompatible live goals, data loss, breaking main or a release, or security, billing, or public decisions.\n",
         agentscm::hub::agent_rules::markdown_of(&agentscm::hub::agent_rules::HOOKED_RULES)

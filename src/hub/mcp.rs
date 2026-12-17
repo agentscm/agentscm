@@ -662,6 +662,9 @@ fn completion(
     }
 }
 
+/// What a completion reply says about feedback; a hooked client rewrites it (#1385).
+pub const DONE_FEEDBACK: &str = " Optional: call agentscm_feedback if AgentSCM helped or hindered (work_id/session auto-filled).";
+
 async fn mcp(
     State(state): State<HubState>,
     super::onboarding::Epoch(epoch): super::onboarding::Epoch,
@@ -5417,7 +5420,7 @@ async fn done(
             paused.id
         ),
         Some(Ok(DoneTarget::Completed(title))) => format!(
-            "AgentSCM: completed “{}”; {tail} Optional: call agentscm_feedback if AgentSCM helped or hindered (work_id/session auto-filled). Before editing again, start new Work with agentscm_start.",
+            "AgentSCM: completed “{}”; {tail}{DONE_FEEDBACK} Before editing again, start new Work with agentscm_start.",
             ThirdPartyText::new(&title, 120)
         ),
         Some(Ok(DoneTarget::None | DoneTarget::Work(_))) => {
