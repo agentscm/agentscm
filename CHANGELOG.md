@@ -2,6 +2,82 @@
 
 All notable changes are listed here, newest first. The AgentSCM Community Edition is in public beta (`0.x`): Hub database migrations run automatically on startup (back up before upgrading; downgrades are not supported), and CLI flags or HTTP APIs may evolve between `0.x` releases.
 
+## [0.18.0](https://github.com/agentscm/agentscm/compare/v0.17.0...v0.18.0) - 2026-12-16
+
+### Added
+
+- *(work)* let a lead's Work span several worktrees
+- *(client)* Add user-scoped Sentinel control IPC and state
+- *(client)* add zero-token local savings ledger and SessionEnd receipt
+- *(hub)* extend context source to silent hooks, preflight, tool turns
+- *(vscode)* register local stdio and remote OAuth MCP providers
+- *(hub)* add external loopback login and default auto-connect
+- *(hook)* support --client-connection routing for generic IDE hooks
+- *(vscode)* scaffold extension with bootstrap and 1-click connect
+- *(installer)* resolve latest release in install.sh and drop gh stall
+- *(hub)* log per-request route, status and latency
+- *(client)* add <120ms CPU contract probe and mutation spot-check
+- *(merge)* add deterministic commutative AST union auto-merge
+- *(git)* add opt-in stale-base Stop hook gate
+- *(client)* expand harness support, hooked skills, and Windows setup
+- *(client)* serve live-worktree discovery slice in daemon and hooks
+- *(client)* wire thrash breaker and warm TTL guard into hooks
+- *(client)* add pure-Rust live-worktree lexical/BM25 discovery slice
+- *(client)* add thrash loop detector and failure manifest
+- *(store)* pool PostgreSQL connections with TLS and align concurrency
+
+### Fixed
+
+- *(engine)* widen AST auto-merge for named imports and templates
+- *(engine)* support Cursor stop hook in skill stop
+- *(client)* deliver Cursor discovery slice and quiet solo dormant MCP
+- *(hub)* let a resumed session get its own Work back
+- Complete Work when its pull request merges
+- Allow 512 MiB debug self-exe in bundles and require stdout TTY
+- name why a Work transition was refused
+- *(hub)* keep a live lead's claim through session ends
+- *(capture)* evict oldest undelivered records at spool cap
+- Harden savings ledger file opens and Stop stale-head resolution
+- release a reviewer whose review was recorded through MCP
+- Harden delimiter checks, stale-base HEAD resolution, and install.sh
+- Keep a claimed Work start from failing on its later reads
+- *(client)* add cross-OS ACLs and locking for journal and session
+- wire stale-base Stop gate and commutative AST auto-merge
+- Keep a committed Work start from failing on its announce
+- Refuse stale or duplicate capture without taking the Work's lock
+- Give the Hub's repository list one 12 second budget
+- *(client)* wire CPU contract probe into thrash breaker observe_hook
+- *(client)* emit UserPromptSubmit slice and fix PG local-token
+- *(client)* report the real cause of a failed MCP exchange
+- *(client)* make a retried agentscm_start safe after a timeout
+- *(hub)* align core MCP tools with rules and add feedback tool
+- harden silent hooks, refresh retries, and resident reliability
+- improve Remote MCP OAuth DCR interop and cloud init output
+- *(capture)* stop resending records the Hub refused for good
+- *(hook)* always answer before the host's hook timeout
+- *(cli)* Dispatch local-validation to companion binary ([#717](https://github.com/agentscm/agentscm/pull/717))
+- *(hooks)* enable silent hook default on Unix for multi-host agents
+- *(skill)* release stop hook on paused work, deferral, or cap
+- *(hub)* Persist CLI bearer sessions across Hub restarts
+
+### Other
+
+- Bound Cargo target caches and prune idle detached worktrees
+- *(install)* lead with curl install, demote npx, and Windows setup
+- *(client)* cut ps and deliver-worker spawns from the hook hot path
+- drop tautological tests and ban them in agent rules
+- *(mcp)* dormant 0-tool mode, cache-stable connect, compact replies
+- *(client)* gate latency SLA tests on the median
+- *(mcp)* add negotiated receipt-only checkpoint projection
+- *(git)* batch blob reads via git cat-file --batch
+- *(windows)* run test-shard after skipped changes on main
+- *(store)* coalesce routine hook heartbeats within 30s window
+- shard Windows tests, add container hub-e2e, and bound test time
+
+### Known limitations
+
+- On Windows, a resumed session whose session incarnation changed does not yet recover on its own: its first `agentscm_start` is refused with `invalid_session`, and the refusal names the call to retry. macOS and Linux recover automatically.
+
 ## [0.17.0](https://github.com/agentscm/agentscm/compare/v0.16.0...v0.17.0) - 2026-12-14
 
 v0.16.0 was tagged but never published to GitHub Releases or npm: its release qualification failed (silent hooks denied a second Claude Code session in the same checkout, fixed below). Upgrading from 0.15.0 to 0.17.0 also brings in every change in the [0.16.0 changelog](https://github.com/agentscm/agentscm/blob/v0.16.0/CHANGELOG.md).
