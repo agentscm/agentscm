@@ -357,8 +357,22 @@ struct Hook {
     body: String,
 }
 
+/// How a hook that could not coordinate reports it.
+#[derive(Clone, Copy)]
+enum Failure {
+    /// The relay died after accepting the request: a failed request, not a slow Hub.
+    Unreachable,
+    /// The Hub accepted the request and stayed silent until the hook's budget ran out.
+    NoAnswer,
+}
+
 impl Hook {
     fn finish(self, success: bool) -> Duration {
+        self.finish_as((!success).then_some(Failure::Unreachable))
+    }
+
+    fn finish_as(self, failure: Option<Failure>) -> Duration {
+        let success = failure.is_none();
         let output = self.child.wait_with_output().unwrap();
         let elapsed = self.started.elapsed();
         assert!(
@@ -374,11 +388,27 @@ impl Hook {
             assert!(context.contains("synthetic Hub reply"), "{reply}");
         } else {
             assert!(
-                context.contains("coordination unknown (hub http://127.0.0.1:")
-                    && (context.contains(" unreachable (hub request failed);")
-                        || context.contains(" unreachable (timed out);")),
+                context.contains("coordination unknown (hub http://127.0.0.1:"),
                 "{reply}"
             );
+            match failure {
+                Some(Failure::Unreachable) => {
+                    assert!(
+                        context.contains(" unreachable (hub request failed);"),
+                        "{reply}"
+                    );
+                }
+                _ => {
+                    // The Hub was asked, so the notice says how long it waited and how much
+                    // of the budget local checks had used first, and does not blame the network.
+                    assert!(
+                        context.contains(" did not answer within ")
+                            && context.contains(" ms went to local checks first)"),
+                        "{reply}"
+                    );
+                    assert!(!context.contains("unreachable"), "{reply}");
+                }
+            }
             assert!(
                 reply["hookSpecificOutput"]
                     .get("permissionDecision")
@@ -516,7 +546,12 @@ async fn accepted_then_dead_is_not_resent_and_wedged_calls_keep_the_hook_deadlin
             host.child.kill().unwrap();
             host.child.wait().unwrap();
         }
-        let elapsed = hook.finish(false);
+        let failure = if kill {
+            Failure::Unreachable
+        } else {
+            Failure::NoAnswer
+        };
+        let elapsed = hook.finish_as(Some(failure));
         assert!(
             elapsed <= budget + Duration::from_millis(500),
             "{elapsed:?} > {budget:?}"
@@ -638,6 +673,85 @@ async fn a_real_hub_registers_and_ends_a_session_over_the_relay_pool() {
         peer, owner,
         "SessionEnd must reuse the relay's pooled connection"
     );
+}
+
+/// The one saved session record under `config`, as JSON, with the path it is saved at.
+#[cfg(unix)]
+fn session_route(config: &Path) -> (PathBuf, Value) {
+    let mut files = std::fs::read_dir(config.join("agentscm/session-routes"))
+        .unwrap()
+        .map(|entry| entry.unwrap().path());
+    let (file, none) = (files.next().unwrap(), files.next());
+    assert!(none.is_none(), "one session was saved");
+    let record = serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap();
+    (file, record)
+}
+
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_capability_check_nearing_its_end_is_renewed_after_the_hub_request() {
+    let mut fixture = Fixture::new().await;
+    let (_, _, app) = fixture.real_hub();
+    let (send, seen) = mpsc::channel();
+    fixture.seen = seen;
+    let app = app.layer(axum::middleware::from_fn(
+        move |request: axum::extract::Request, next: axum::middleware::Next| {
+            let _ = send.send(Seen {
+                peer: request
+                    .extensions()
+                    .get::<ConnectInfo<SocketAddr>>()
+                    .unwrap()
+                    .0,
+                uri: request.uri().path().to_owned(),
+                headers: request.headers().clone(),
+                body: Vec::new(),
+            });
+            async move { next.run(request).await }
+        },
+    ));
+    fixture.serve(app).await;
+    let _host = fixture.host();
+    let output = fixture
+        .hook("SessionStart", true, |_| {})
+        .child
+        .wait_with_output()
+        .unwrap();
+    assert!(output.status.success());
+    let checked_at = |config: &Path| {
+        let (_, record) = session_route(config);
+        assert_eq!(record["lifecycle"]["registered"], true, "{record}");
+        record["lifecycle"]["protocol_checked_at"].as_i64().unwrap()
+    };
+    // (seconds since the last check, whether the check precedes the Hub request): the 300 s
+    // bound is the Hub's, so a hook renews a check that is older than it before asking.
+    for (age, renewed_first) in [(270, false), (400, true)] {
+        let (file, mut record) = session_route(&fixture.config);
+        record["lifecycle"]["protocol_checked_at"] = json!(unix_now() - age);
+        std::fs::write(&file, serde_json::to_vec(&record).unwrap()).unwrap();
+        while fixture.seen.try_recv().is_ok() {}
+        let output = fixture
+            .hook("PreToolUse", true, |_| {})
+            .child
+            .wait_with_output()
+            .unwrap();
+        assert!(output.status.success());
+        let paths: Vec<_> = fixture
+            .seen
+            .try_iter()
+            .map(|seen| seen.uri)
+            .filter(|uri| uri == "/v1/hub/whoami" || uri.starts_with("/v1/hub/hook/"))
+            .collect();
+        let order = if renewed_first {
+            ["/v1/hub/whoami", "/v1/hub/hook/claude"]
+        } else {
+            ["/v1/hub/hook/claude", "/v1/hub/whoami"]
+        };
+        assert_eq!(paths, order, "check {age} s old");
+        assert!(
+            unix_now() - checked_at(&fixture.config) < 10,
+            "the check is fresh again after the hook, as MCP and the next hook rely on it"
+        );
+    }
 }
 
 /// The Hub records an incarnation the client never hears of, as when a registration reply is

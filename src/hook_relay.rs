@@ -510,6 +510,10 @@ impl Drop for Relay {
     }
 }
 
+/// A request is kept this long past the hook's own deadline, so that the hook ends a silent
+/// Hub's wait and reports a timeout, not the relay's earlier "no reply" as a failed request.
+const RELAY_GRACE: Duration = Duration::from_millis(250);
+
 async fn serve(
     mut stream: transport::ServerStream,
     address: Address,
@@ -544,7 +548,7 @@ async fn serve(
             pool.lock().map_err(|_| unavailable())?.last_reply = Some(SystemTime::now());
             Ok::<_, io::Error>(reply)
         };
-        let response = tokio::time::timeout_at(deadline.into(), response)
+        let response = tokio::time::timeout_at((deadline + RELAY_GRACE).into(), response)
             .await
             .ok()
             .and_then(Result::ok);

@@ -17,6 +17,8 @@ use crate::client_journal::{self, Kind, Phase, Record};
 use crate::client_session::{self, HostIdentity, HostObservation, SessionContext};
 
 const CAPABILITY_SECONDS: i64 = 300;
+/// A hook renews a capability check this old after its Hub request, not before it.
+pub(crate) const CAPABILITY_RENEW_SECONDS: i64 = 240;
 const RESPONSE_BYTES: usize = 256 * 1024;
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(3);
 
@@ -165,6 +167,49 @@ async fn negotiate(connection: &Connection, context: &mut SessionContext) -> Res
     {
         return Ok(());
     }
+    negotiate_now(connection, context).await
+}
+
+/// Seconds since the saved capability check of this session, while that check is still fresh.
+pub(crate) fn capability_age(connection: &Connection, session: &str) -> Option<i64> {
+    let config = crate::hub_cli::config_dir().ok()?;
+    let context =
+        client_session::context(&config, session, &connection.hub, &connection.repo).ok()??;
+    let age = unix_now() - context.protocol_checked_at;
+    (matches(connection, &context)
+        && !context.revoked
+        && context.protocol_checked_at > 0
+        && (0..CAPABILITY_SECONDS).contains(&age))
+    .then_some(age)
+}
+
+/// Checks the Hub's capability again, for a hook that has already had its Hub reply.
+pub(crate) async fn renew_capability(connection: &Connection, session: &str) {
+    let Ok(config) = crate::hub_cli::config_dir() else {
+        return;
+    };
+    let Ok(Some(mut context)) =
+        client_session::context(&config, session, &connection.hub, &connection.repo)
+    else {
+        return;
+    };
+    // Another hook may have renewed it since this one looked: ask only when it is still due.
+    let due = unix_now() - context.protocol_checked_at >= CAPABILITY_RENEW_SECONDS;
+    if due
+        && matches(connection, &context)
+        && !(context.terminal || context.revoked || context.explicit_end_requested)
+    {
+        let before = (context.protocol_checked_at, context.revoked);
+        let _ = negotiate_now(connection, &mut context).await;
+        // A failed check changes nothing, so it must not overwrite a newer one.
+        if (context.protocol_checked_at, context.revoked) != before {
+            let _ = client_session::save_context(&config, &context);
+        }
+    }
+}
+
+async fn negotiate_now(connection: &Connection, context: &mut SessionContext) -> Result<()> {
+    let now = unix_now();
     let (status, value) = request(connection, "/v1/hub/whoami", None).await?;
     response_state(context, status, &value, now);
     if status != 200

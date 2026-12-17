@@ -1815,6 +1815,12 @@ fn shell_event_with(
 /// stalls for eight seconds.
 #[cfg(unix)]
 fn status_stalling_git(dir: &TempDir) -> String {
+    status_delaying_git(dir, "8")
+}
+
+/// A `git` that behaves except that `status` first sleeps for `seconds`.
+#[cfg(unix)]
+fn status_delaying_git(dir: &TempDir, seconds: &str) -> String {
     use std::os::unix::fs::PermissionsExt;
     let real = String::from_utf8(
         Command::new("sh")
@@ -1828,8 +1834,8 @@ fn status_stalling_git(dir: &TempDir) -> String {
     std::fs::create_dir(&bin).unwrap();
     let script = bin.join("git");
     let text = format!(
-        "#!/bin/sh\ncase \"$*\" in *status*) /bin/sleep 8;; *) exec {} \"$@\";; esac\n",
-        real.trim()
+        "#!/bin/sh\ncase \"$*\" in *status*) /bin/sleep {seconds}; exec {real} \"$@\";; *) exec {real} \"$@\";; esac\n",
+        real = real.trim()
     );
     std::fs::write(&script, text).unwrap();
     std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
@@ -2256,6 +2262,117 @@ fn a_failed_pre_snapshot_is_reported_as_such() {
     );
 }
 
+/// A Bash PreToolUse against a Git whose `status` takes `delay` seconds: when the Hub got the
+/// request after the hook started, and how long the hook ran.
+#[cfg(unix)]
+fn bash_pre_with_slow_git(
+    delay: &str,
+) -> (
+    TempDir,
+    std::path::PathBuf,
+    Receiver<Seen>,
+    Duration,
+    Duration,
+) {
+    let dir = home();
+    let arrived = std::sync::Arc::new(std::sync::Mutex::new(None));
+    let (hub, seen) = serve({
+        let arrived = arrived.clone();
+        move |_| {
+            arrived.lock().unwrap().get_or_insert(Instant::now());
+            (200, json!({}))
+        }
+    });
+    let root = connected_checkout(&dir, &hub);
+    let slow = status_delaying_git(&dir, delay);
+    let payload = json!({"hook_event_name": "PreToolUse", "session_id": "s1", "cwd": root,
+        "tool_name": "Bash", "tool_use_id": "t1", "tool_input": {"command": "true"}});
+    let started = Instant::now();
+    let run = run_with(
+        CLAUDE,
+        &[("PATH", &slow)],
+        &dir,
+        payload.to_string().as_bytes(),
+    );
+    assert_eq!(run.code, Some(0));
+    let arrival = arrived.lock().unwrap().expect("the Hub got a request") - started;
+    (dir, root, seen, arrival, run.elapsed)
+}
+
+#[cfg(unix)]
+#[test]
+fn a_bash_pre_snapshot_runs_beside_the_hub_request_and_is_still_stored() {
+    let (dir, root, seen, arrival, elapsed) = bash_pre_with_slow_git("0.35");
+    // The request left while the snapshot was still running, and the hook still waited for it:
+    // the host does not run the command before the snapshot is taken.
+    assert!(
+        elapsed >= arrival + Duration::from_millis(150),
+        "the Hub request waited for the snapshot: arrived {arrival:?}, hook ran {elapsed:?}"
+    );
+    assert!(elapsed >= Duration::from_millis(350), "{elapsed:?}");
+    std::fs::write(root.join("out.txt"), "x").unwrap();
+    let at = ("PostToolUse", "Bash", "t1");
+    let post = shell_event(CLAUDE, &dir, &seen, &root, at, &real_path()).unwrap();
+    assert_eq!(post["observed"]["outcome"], "changed", "{post}");
+    assert_eq!(post["observed"]["paths"], json!(["out.txt"]), "{post}");
+}
+
+#[cfg(unix)]
+#[test]
+fn a_bash_call_that_fails_before_its_request_still_gets_its_snapshot() {
+    let dir = home();
+    let (hub, _seen) = empty_hub();
+    let root = connected_checkout(&dir, &hub);
+    // Without its token the hook cannot send a request at all.
+    std::fs::remove_file(dir.path().join("client.token")).unwrap();
+    let slow = status_delaying_git(&dir, "0.35");
+    let event = |name: &str, path: &str| {
+        let payload = json!({"hook_event_name": name, "session_id": "s1", "cwd": root,
+            "tool_name": "Bash", "tool_use_id": "t1", "tool_input": {"command": "true"}});
+        run_with(
+            CLAUDE,
+            &[("PATH", path)],
+            &dir,
+            payload.to_string().as_bytes(),
+        )
+    };
+    let pre = event("PreToolUse", &slow);
+    assert!(
+        pre.elapsed >= Duration::from_millis(350),
+        "{:?}",
+        pre.elapsed
+    );
+    std::fs::write(root.join("out.txt"), "x").unwrap();
+    let post = event("PostToolUse", &real_path());
+    assert!(
+        post.stdout.contains("out.txt") && !post.stdout.contains("missing_snapshot"),
+        "{}",
+        post.stdout
+    );
+}
+
+#[test]
+fn a_hub_that_cannot_be_connected_to_is_unreachable_not_slow() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let hub = format!("http://{}", listener.local_addr().unwrap());
+    drop(listener);
+    let run = run_with(
+        &["claude", "--hub-url", &hub, "--repo", "acme/widgets"],
+        &[("AGENTSCM_HUB_TOKEN", TOKEN)],
+        &home(),
+        CLAUDE_PRE.as_bytes(),
+    );
+    let reply = run.json();
+    let context = reply["hookSpecificOutput"]["additionalContext"]
+        .as_str()
+        .unwrap_or_default();
+    assert!(
+        context.contains(&format!("hub {hub} unreachable (could not connect)"))
+            && !context.contains("did not answer"),
+        "{reply}"
+    );
+}
+
 #[cfg(unix)]
 #[test]
 fn only_a_shell_tool_failure_reaches_the_hub() {
@@ -2320,9 +2437,12 @@ fn hanging_hub_session_start_fails_open_inside_host_timeout_with_url() {
     let context = reply["hookSpecificOutput"]["additionalContext"]
         .as_str()
         .unwrap_or("");
+    // The Hub took the connection and never answered: slow, not unreachable, and the note
+    // says how long the hook waited.
     assert!(
-        context.contains(&format!("hub {hub} unreachable")),
-        "expected Hub URL in fail-open context: {reply}"
+        context.contains(&format!("hub {hub} did not answer within "))
+            && !context.contains("unreachable"),
+        "expected Hub URL and the wait in fail-open context: {reply}"
     );
 }
 

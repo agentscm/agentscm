@@ -30,6 +30,8 @@ const SESSION_START_LIMIT: Duration = Duration::from_millis(3500);
 /// unknown" itself, whatever the main thread or the runtime is blocked on.
 const WATCHDOG_LIMIT: Duration = Duration::from_millis(2800);
 const WATCHDOG_SESSION_START_LIMIT: Duration = Duration::from_millis(4500);
+/// What work after the Hub's reply leaves of the deadline for the reply to be printed.
+const AFTER_REPLY_HEADROOM: Duration = Duration::from_millis(150);
 /// How long a session start waits for auto-connect before going on without it.
 const AUTO_CONNECT_WAIT: Duration = Duration::from_millis(2500);
 /// A failed auto-connect or renewal is not retried for this long.
@@ -68,6 +70,35 @@ impl HookFailure {
         Self {
             text,
             code: agentscm::hub::error_envelope::ErrorCode::HubUnreachable
+                .as_str()
+                .into(),
+            token_marker: None,
+        }
+    }
+
+    /// The Hub was asked and did not answer in time: how long the hook waited, and how much of
+    /// its budget local checks had used before the request left.
+    fn request_timeout(url: &str, started: Instant, sent: Instant) -> Self {
+        let waited = sent.elapsed().as_millis();
+        let local = sent.saturating_duration_since(started).as_millis();
+        let origin = hub_origin(url).map_or_else(|| "hub".to_owned(), |o| format!("hub {o}"));
+        Self::timeout(format!(
+            "{origin} did not answer within {waited} ms ({local} ms went to local checks first)"
+        ))
+    }
+
+    /// The hook's budget ran out before the Hub was asked: nothing is known about the Hub.
+    fn local_timeout(started: Instant) -> Self {
+        Self::timeout(format!(
+            "local checks took the hook's {} ms before the Hub was asked",
+            started.elapsed().as_millis()
+        ))
+    }
+
+    fn timeout(text: String) -> Self {
+        Self {
+            text,
+            code: agentscm::hub::error_envelope::ErrorCode::RequestTimeout
                 .as_str()
                 .into(),
             token_marker: None,
@@ -1312,6 +1343,8 @@ async fn coordinate(
     let local_note = std::sync::Arc::new(std::sync::Mutex::new(None));
     let observed = std::sync::Arc::new(std::sync::Mutex::new(None));
     let hub_url = std::sync::Arc::new(std::sync::Mutex::new(None));
+    let sent_at: SentAt = std::sync::Arc::default();
+    let snapshot: SnapshotSlot = std::sync::Arc::default();
     let measured = Instant::now();
     let report = crate::hook_report::Pending::load(
         config_dir().ok().as_deref(),
@@ -1330,12 +1363,21 @@ async fn coordinate(
             local_note: local_note.clone(),
             observed: observed.clone(),
             hub_url: hub_url.clone(),
+            sent_at: sent_at.clone(),
+            snapshot: snapshot.clone(),
+            started,
             deadline,
             report: report.header(),
             end_contexts,
         },
     ));
     let result = tokio::time::timeout(remaining, &mut call).await;
+    // A call that failed before its request left still leaves the host's command a snapshot.
+    let left = snapshot.lock().ok().and_then(|mut slot| slot.take());
+    if let Some(left) = left {
+        let _ =
+            tokio::time::timeout(deadline.saturating_duration_since(Instant::now()), left).await;
+    }
     let sent = match &result {
         Ok(Ok(Ok(_))) => Some(crate::hook_report::Sent::Answered),
         // Routing failed before a token was found: no Hub call was made.
@@ -1365,9 +1407,11 @@ async fn coordinate(
         Ok(Err(_)) => unknown_output(agent, &payload, "bad reply"),
         Err(_) => {
             call.abort();
-            let failure = match hub_url.lock().ok().and_then(|slot| slot.clone()) {
-                Some(url) => HookFailure::hub_unreachable(&url, "timed out"),
-                None => HookFailure::from("hub unreachable"),
+            let url = hub_url.lock().ok().and_then(|slot| slot.clone());
+            let sent = sent_at.lock().ok().and_then(|slot| *slot);
+            let failure = match (url, sent) {
+                (Some(url), Some(sent)) => HookFailure::request_timeout(&url, started, sent),
+                _ => HookFailure::local_timeout(started),
             };
             unknown_failure(agent, &payload, &failure)
         }
@@ -1483,12 +1527,22 @@ type LocalObservation =
 
 /// What `observe_shell` found, kept where a failed Hub call can still reach it.
 type ObservedSlot = std::sync::Arc<std::sync::Mutex<Option<Value>>>;
+/// When the Hub request was first handed to the relay or sent, so a timeout can tell a Hub that
+/// was asked and stayed silent from local checks that used the whole budget.
+/// The Bash PreToolUse snapshot while it runs beside the Hub request. `coordinate` waits for it
+/// too, for a call that failed before its request left.
+type SnapshotSlot =
+    std::sync::Arc<std::sync::Mutex<Option<tokio::task::JoinHandle<Option<Value>>>>>;
+type SentAt = std::sync::Arc<std::sync::Mutex<Option<Instant>>>;
 
 struct HubCallContext {
     original_body: Vec<u8>,
     local_note: LocalObservation,
     observed: ObservedSlot,
     hub_url: std::sync::Arc<std::sync::Mutex<Option<String>>>,
+    sent_at: SentAt,
+    snapshot: SnapshotSlot,
+    started: Instant,
     deadline: Instant,
     report: Option<String>,
     end_contexts: Option<(Vec<crate::client_session::SessionContext>, bool)>,
@@ -1728,6 +1782,9 @@ async fn call_hub(
         local_note,
         observed: observed_slot,
         hub_url,
+        sent_at,
+        snapshot,
+        started,
         deadline,
         report,
         end_contexts,
@@ -1744,6 +1801,7 @@ async fn call_hub(
     let mut note = None;
     let mut checkout_id = None;
     let mut checkout_dir: Option<PathBuf> = None;
+    let mut renew_capability_after = false;
     let (url, token, repo, root, endpoint_agent, outbound, client_connection, report_completion) =
         if plugin_route {
             let mut routed = match route_client_blocking(&agent, &payload).await {
@@ -1808,6 +1866,14 @@ async fn call_hub(
             if end_contexts.is_none()
                 && let Some(session) = session_of(&payload)
             {
+                // `prepare` checks the Hub's capability only once it is 300 s old, ahead of the
+                // request. A check nearing that age is renewed after the request (below), so an
+                // active session does not spend the Hub's budget on it.
+                let age = (!session_start)
+                    .then(|| crate::client_cooperation::capability_age(&routed.connection, session))
+                    .flatten();
+                renew_capability_after = age
+                    .is_some_and(|age| age >= crate::client_cooperation::CAPABILITY_RENEW_SECONDS);
                 let prepare_budget = deadline
                     .saturating_duration_since(Instant::now())
                     .min(Duration::from_millis(1500));
@@ -1844,12 +1910,27 @@ async fn call_hub(
             }
             #[cfg(unix)]
             if observes_shell(&agent, &payload) {
-                let observation = observe_shell(&agent, &payload, &routed.checkout, deadline).await;
-                // `null` records that the observation finished with nothing to report.
-                if let Ok(mut slot) = observed_slot.lock() {
-                    *slot = Some(observation.clone().unwrap_or(Value::Null));
-                }
-                if let Some(observation) = observation {
+                let (agent, payload, slot) =
+                    (agent.clone(), payload.clone(), observed_slot.clone());
+                let (checkout, before) = (
+                    routed.checkout.clone(),
+                    payload["hook_event_name"] == "PreToolUse",
+                );
+                let observe = async move {
+                    let observation = observe_shell(&agent, &payload, &checkout, deadline).await;
+                    // `null` records that the observation finished with nothing to report.
+                    if let Ok(mut slot) = slot.lock() {
+                        *slot = Some(observation.clone().unwrap_or(Value::Null));
+                    }
+                    observation
+                };
+                if before {
+                    // The snapshot is only stored for the call's end, so the Hub request does
+                    // not wait for it: it runs beside the request and is joined after it.
+                    if let Ok(mut slot) = snapshot.lock() {
+                        *slot = Some(tokio::spawn(observe));
+                    }
+                } else if let Some(observation) = observe.await {
                     routed.payload["observed"] = observation;
                 }
             }
@@ -2062,8 +2143,37 @@ async fn call_hub(
             cli_version: Some(env!("CARGO_PKG_VERSION").into()),
             body: outbound_body.clone(),
         };
-    let (mut status, mut reply) =
-        forward_hook(&url, request(&token, native_context.as_ref()), deadline).await?;
+    let first = forward_hook(
+        &url,
+        request(&token, native_context.as_ref()),
+        deadline,
+        started,
+        &sent_at,
+    )
+    .await;
+    // Work after the reply stops short of the deadline: reaching it would end this call and
+    // lose a reply already received.
+    let after = deadline
+        .checked_sub(AFTER_REPLY_HEADROOM)
+        .unwrap_or(deadline);
+    // The snapshot ran beside the request; the host still waits for it before the command runs.
+    let running = snapshot.lock().ok().and_then(|mut slot| slot.take());
+    if let Some(running) = running {
+        let _ =
+            tokio::time::timeout(after.saturating_duration_since(Instant::now()), running).await;
+    }
+    // Only after the Hub answered: a refused token or a failing Hub is not asked again here.
+    if renew_capability_after
+        && matches!(first, Ok((200, _)))
+        && let (Some(connection), Some(session)) = (&client_connection, session_of(&payload))
+    {
+        let _ = tokio::time::timeout(
+            after.saturating_duration_since(Instant::now()),
+            crate::client_cooperation::renew_capability(connection, session),
+        )
+        .await;
+    }
+    let (mut status, mut reply) = first?;
     let renewal_notice = client_connection
         .as_ref()
         .filter(|_| status == 401)
@@ -2077,7 +2187,8 @@ async fn call_hub(
         && let Some((_, refreshed)) = recover_token(connection, &routed.checkout, deadline).await
     {
         // The prior token's incarnation is not authority under the new token.
-        (status, reply) = forward_hook(&url, request(&refreshed, None), deadline).await?;
+        (status, reply) =
+            forward_hook(&url, request(&refreshed, None), deadline, started, &sent_at).await?;
         token = refreshed;
         retried = true;
     }
@@ -2368,12 +2479,7 @@ fn hub_origin(url: &str) -> Option<String> {
     })
 }
 
-fn relay_cause(error: &std::io::Error) -> &'static str {
-    match error.kind() {
-        std::io::ErrorKind::TimedOut => "timed out",
-        _ => "hub request failed",
-    }
-}
+const RELAY_FAILED: &str = "hub request failed";
 
 fn hub_send_cause(error: &agentscm::hub::HubError) -> String {
     match error {
@@ -2390,8 +2496,15 @@ async fn forward_hook(
     url: &str,
     request: HookRequest,
     deadline: Instant,
+    started: Instant,
+    sent_at: &SentAt,
 ) -> Result<(u16, Value), HookFailure> {
     let token = request.token.clone();
+    let sent = *sent_at
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .get_or_insert_with(Instant::now);
+    let unanswered = || HookFailure::request_timeout(url, started, sent).with_token(&token);
     // Legacy hooks also use the relay: its key binds the Hub/config, and framing preserves raw JSON.
     let forwarded = match config_dir()
         .ok()
@@ -2408,8 +2521,10 @@ async fn forward_hook(
         None => None,
     };
     match forwarded {
-        Some(reply) => reply
-            .map_err(|err| HookFailure::hub_unreachable(url, relay_cause(&err)).with_token(&token)),
+        Some(reply) => reply.map_err(|err| match err.kind() {
+            std::io::ErrorKind::TimedOut => unanswered(),
+            _ => HookFailure::hub_unreachable(url, RELAY_FAILED).with_token(&token),
+        }),
         None => {
             let client = forge_http::client().map_err(|_| {
                 HookFailure::hub_unreachable(url, "http client unavailable").with_token(&token)
@@ -2418,9 +2533,12 @@ async fn forward_hook(
                 HookFailure::hub_unreachable(url, "invalid hub request").with_token(&token)
             })?;
             // `send` errors carry no URL or credentials. An accepted relay call is never resent.
-            send(request, REPLY_BYTES).await.map_err(|err| {
-                HookFailure::hub_unreachable(url, &hub_send_cause(&err)).with_token(&token)
-            })
+            send(request, REPLY_BYTES)
+                .await
+                .map_err(|err| match hub_send_cause(&err) {
+                    cause if cause == forge_http::TIMED_OUT => unanswered(),
+                    cause => HookFailure::hub_unreachable(url, &cause).with_token(&token),
+                })
         }
     }
 }
@@ -5213,12 +5331,19 @@ pub(crate) fn clear_mark(config: &Path, key: &str) {
 fn fail_open(agent: &str, payload: &Value, note: Option<&str>) -> Value {
     match note {
         Some(reason) => {
-            let message = (if reason == "hub unreachable"
+            let timed_out = (reason.starts_with("hub")
+                && reason.contains(" did not answer within"))
+                || reason.starts_with("local checks took");
+            let message = (if timed_out
+                || reason == "hub unreachable"
                 || (reason.starts_with("hub ") && reason.contains(" unreachable"))
             {
-                let mut error = agentscm::hub::error_envelope::ErrorEnvelope::local(
-                    agentscm::hub::error_envelope::ErrorCode::HubUnreachable,
-                );
+                use agentscm::hub::error_envelope::ErrorCode;
+                let mut error = agentscm::hub::error_envelope::ErrorEnvelope::local(if timed_out {
+                    ErrorCode::RequestTimeout
+                } else {
+                    ErrorCode::HubUnreachable
+                });
                 error.message = reason.to_owned();
                 error.hook_note()
             } else {
@@ -8119,6 +8244,26 @@ mod tests {
 
     fn event(name: &str) -> Value {
         json!({"hook_event_name": name})
+    }
+
+    #[test]
+    fn a_budget_spent_before_the_hub_was_asked_is_a_timeout_that_names_local_checks() {
+        let started = Instant::now() - Duration::from_millis(2500);
+        let failure = HookFailure::local_timeout(started);
+        assert_eq!(failure.code, "request_timeout");
+        let out = fail_open("claude", &event("PreToolUse"), Some(&failure.text));
+        let text = out["hookSpecificOutput"]["additionalContext"]
+            .as_str()
+            .unwrap();
+        assert!(
+            text.contains("coordination unknown (local checks took the hook's 25"),
+            "{text}"
+        );
+        assert!(text.contains("before the Hub was asked"), "{text}");
+        assert!(!text.contains("unreachable"), "{text}");
+        // One recovery sentence, the timeout's, not the unreachable Hub's or a reconnect.
+        assert_eq!(text.matches("; Retry").count(), 1, "{text}");
+        assert!(!text.contains("Check the Hub connection"), "{text}");
     }
 
     #[test]
