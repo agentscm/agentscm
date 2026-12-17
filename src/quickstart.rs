@@ -2133,6 +2133,7 @@ mod tests {
                 "hub-url",
                 "json",
                 "local",
+                "only",
                 "yes"
             ]
         );
