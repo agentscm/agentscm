@@ -1,12 +1,10 @@
 {
   "name": "agentscm",
   "version": "0.18.0",
-  "description": "Catch rework and merge conflicts across parallel coding agents (Claude Code, Codex, Copilot, Cursor, Gemini CLI). Overlap warnings before an edit, branch and worktree conflict checks, and a self-hosted Hub, alongside Git. Downloads, verifies and starts the AgentSCM binary.",
-  "keywords": ["ai-coding-agents", "claude-code", "codex", "copilot", "cursor", "gemini-cli", "mcp", "multi-agent", "git", "git-worktrees", "merge-conflicts", "code-review", "ci-cost", "developer-tools"],
+  "description": "Downloads, verifies and starts the AgentSCM release binary.",
   "license": "FSL-1.1-ALv2",
   "repository": {"type": "git", "url": "git+https://github.com/agentscm/agentscm.git"},
   "homepage": "https://github.com/agentscm/agentscm",
-  "bugs": {"url": "https://github.com/agentscm/agentscm/issues"},
   "bin": {"agentscm": "bin/agentscm.js"},
   "files": ["bin", "lib", "README.md", "LICENSE", "NOTICE", "THIRD_PARTY_NOTICES.md", "SHA256SUMS"],
   "engines": {"node": ">=18"},

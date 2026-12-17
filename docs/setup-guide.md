@@ -108,7 +108,7 @@ It reads `quickstart.json`, shows exactly what it will remove, and asks (or `--y
 ## Limits
 
 - The release workflow builds and tests native `linux/amd64` and `linux/arm64` children before assembling the versioned image index. Older published images may contain only AMD64. Quickstart does not silently enable emulation: an operator can explicitly choose `DOCKER_DEFAULT_PLATFORM=linux/amd64`, subject to the Docker runtime supporting it. Emulation is slower and is not universal. Remote Docker contexts are refused because their loopback port would not reach this machine.
-- The Docker fallback needs Docker Engine, Compose and the published image `ghcr.io/agentscm/agentscm:<version>` (the version of this binary, without a `v`). An image is published with every release. To use another image, set `AGENTSCM_HUB_IMAGE`; quickstart saves it in the hub's `.env`. If the image can't be pulled, quickstart says so and offers an existing hub or skipping.
+- The Docker fallback needs Docker Engine, Compose and the published image `ghcr.io/agentscm/agentscm:<version>` (the version of this binary, without a `v`). An image is published with each published release from 0.1.0-alpha.1. To use another image, set `AGENTSCM_HUB_IMAGE`; quickstart saves it in the hub's `.env`. If the image can't be pulled, quickstart says so and offers an existing hub or skipping.
 
 Existing npm packages and installed binaries retain their original Docker image defaults. During
 the organization-rename window, a successful old-package download/provenance check does not

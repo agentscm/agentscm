@@ -1,6 +1,6 @@
 # AgentSCM documentation
 
-> AgentSCM catches rework and merge conflicts across parallel coding agents (Claude Code, Codex, Cursor, GitHub Copilot, Gemini CLI, Grok Build, Antigravity and MCP clients). Agents share which files and tasks they are working on, get a one-time warning before they edit a file another agent holds, and can check branches and worktrees for conflicts before merge, alongside existing Git repositories and GitHub or GitLab. It never locks a file, needs no repository migration, and its hooks fail open.
+> AgentSCM catches rework and merge conflicts across parallel coding agents (Claude Code, Codex, Cursor, GitHub Copilot, Gemini CLI, Grok Build, Antigravity and MCP clients). Agents share which files and tasks they are working on, get a one-time note when they edit a file another agent holds, and can check branches and worktrees for conflicts before merge, alongside existing Git repositories and GitHub or GitLab. It never locks a file, needs no repository migration, and its hooks fail open.
 
 These pages document the self-hosted Community Edition (source: https://github.com/agentscm/agentscm, npm: agentscm, licence FSL-1.1-ALv2). They follow main; for a packaged binary, read the docs at the matching release tag. The managed service, AgentSCM Hosted, is described at https://agentscm.ai/llms.txt.
 

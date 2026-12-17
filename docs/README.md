@@ -8,7 +8,7 @@ description: "AgentSCM documentation: coordinate parallel coding agents (Claude 
 AgentSCM shows people and their coding agents who is working on what, what changed and what needs
 attention next, alongside your existing Git repositories and GitHub or GitLab.
 
-> The Community Edition (0.18) is released regularly on npm and GitHub. No repository migration is
+> The Community Edition is released regularly on npm and GitHub. No repository migration is
 > required (default quickstart writes nothing to your repos), hooks fail open if the Hub is
 > unreachable, and Hub database migrations run automatically on startup (back up before upgrading).
 > CLI flags and HTTP APIs can change between minor releases; see the [project README](../README.md)

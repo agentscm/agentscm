@@ -12,7 +12,7 @@ pays again in tokens, review and CI. **Our mission is to cut about 30% off that 
 (a target, not yet a measured result; see [the figures](#the-figures-and-their-labels)).
 
 AgentSCM gives coding agents (Claude Code, Codex, Cursor, GitHub Copilot, Gemini CLI, Grok Build, Antigravity
-and any MCP client) a shared view of who is working on which files, warns an agent before it edits a file another
+and any MCP client) a shared view of who is working on which files, gives an agent a one-time note when it edits a file another
 agent holds, and checks branches and worktrees for conflicts before merge, alongside **your existing Git
 repositories and GitHub or GitLab workflow**. It never locks a file, needs no repository migration, and its hooks
 fail open.
@@ -72,12 +72,12 @@ second CI run.
 Cash savings and reclaimed engineering time are reported separately, and no target is called measured until a
 controlled pilot compares a team's current tools, the Community Edition and Hosted.
 
-> **Community Edition 0.18.** Released regularly on npm and GitHub. It runs alongside your existing Git
+> **Community Edition.** Released regularly on npm and GitHub. It runs alongside your existing Git
 > repositories and forge with no repository migration (default quickstart writes nothing to your repos);
 > hooks fail open if the Hub is unreachable, and Hub database migrations run automatically on startup (back
 > up before upgrading; downgrades are not supported). CLI flags and HTTP APIs can change between minor
 > releases; the [changelog](CHANGELOG.md) lists each change. You own scale and security qualification for
-> self-hosted deployments, and Git and your forge keep merge authority. Features marked **Preview** below are
+> self-hosted deployments, and Git and your forge keep merge authority. Features marked **experimental** below are
 > shipped and opt-in, and may change; the [roadmap](docs/roadmap.md) gives each one's status.
 
 ## Quickstart
@@ -167,9 +167,9 @@ Silicon macOS; Docker is an explicit fallback. Self-hosted server deployment is
 | Coordinate concurrent edits | Shared file intents, overlap notices and handoff requests across machines; read-only Git branch/worktree collision checks | [Coordination](docs/intents.md) · [Collision checks](docs/collisions.md) |
 | Inspect what an agent changed and checked | Source-bound action records with separate outcome, coverage, freshness and evidence availability | [Change capture](docs/change-capture.md) |
 | Connect code and context | Read-only committed Git files, history and diffs beside available local conversations and recorded actions | [Repository explorer](docs/repository-explorer.md) · [Open this computer](docs/connect-this-computer.md) |
-| Make a team's PR process visible | Preview: `pr-gate` v1: adopted steps, head-bound evidence, findings and next actions; opt-in Claude Code/Codex Stop hooks | [Supported skills](docs/design/supported-skills.md) |
-| Continue a managed task with another agent | Preview: local Claude Code/Codex continuation of enrolled Work, with bounded source edits, artifacts and retained context | [Portable responsibility](docs/advanced/portable-responsibility.md) |
-| Run reviewed team rules | Preview: owner-reviewed contracts, rehearsal and guarded post-merge artifact workflows | [Operating policy](docs/advanced/operating-policy.md) |
+| Make a team's PR process visible | Experimental: `pr-gate` v1: adopted steps, head-bound evidence, findings and next actions; opt-in Claude Code/Codex Stop hooks | [Supported skills](docs/design/supported-skills.md) |
+| Continue a managed task with another agent | Experimental: local Claude Code/Codex continuation of enrolled Work, with bounded source edits, artifacts and retained context | [Portable responsibility](docs/advanced/portable-responsibility.md) |
+| Run reviewed team rules | Experimental: owner-reviewed contracts, rehearsal and guarded post-merge artifact workflows | [Operating policy](docs/advanced/operating-policy.md) |
 | Retain an owner's commitment | Living Promises keep versioned requests, criteria and constraints; agent proposals and reports remain advisory | [Living Promises](docs/advanced/living-promises.md) |
 | Pilot controlled native landing | Immutable revisions, pinned checks, bounded Claude Code review and human approval checked at native admission | [Native workflow loop](docs/advanced/claude-code-workflows.md) |
 
@@ -223,7 +223,7 @@ available.
 
 ## Git, forge checks and native workflows
 
-Keep using your existing Git merge path. Preview bridges can capture clean commits,
+Keep using your existing Git merge path. Experimental bridges can capture clean commits,
 reconcile changes, export native source and publish a separate candidate branch with a GitHub
 PR or GitLab MR. These bridges have synthetic/fake-provider qualification; live forge and
 attached SSH operation are not qualified. See [Git exchange](docs/advanced/git-remote-network.md).

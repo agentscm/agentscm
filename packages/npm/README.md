@@ -1,21 +1,5 @@
 # agentscm
 
-**Stop paying for the same code twice.** AgentSCM catches rework and merge conflicts across parallel coding agents
-(Claude Code, Codex, Cursor, GitHub Copilot, Gemini CLI and MCP clients): each agent sees who else is editing a
-file before it edits, and branches and worktrees are checked for conflicts before merge, alongside your existing
-Git and GitHub or GitLab. It never locks a file and its hooks fail open. The project's mission is to cut about 30%
-off the coding-agent SDLC bill (a target, not yet a measured result).
-
-```sh
-npx agentscm demo                    # three scripted agents against a real local Hub, no setup
-npx agentscm collisions --worktrees  # read-only conflict check of this repository's worktrees
-npx agentscm                         # set up this computer for every coding agent it finds
-```
-
-Documentation: https://docs.agentscm.dev · Website: https://agentscm.ai
-
-## What this package does
-
 ```
 npx agentscm downloads the release binary from GitHub Releases and checks its SHA-256 checksum before it runs; no install scripts. Usage reporting is off until you run `agentscm telemetry on`.
 ```

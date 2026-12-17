@@ -764,8 +764,9 @@ v0.16.0 was tagged but never published to GitHub Releases or npm: its release qu
 - Prepare releases from Cargo versions and Git tags with version-free PR text; keep binary/container qualification and npm approval in the existing publishing workflow.
 - Known limits: platform, service and live runtime coverage depend on the release qualification jobs; a passing local suite alone does not establish them.
 
-<!-- Early 0.1.0 builds -->
-The sections below are the early 0.1.0 builds published as pre-releases in October 2026, before 0.10.0. Their version names are kept exactly because release signatures and tags use them; the limits they list describe those builds, not current releases.
+## Early 0.1.0 builds (October 2026)
+
+The sections below are the early 0.1.0 builds from October 2026, before 0.1.2. All except 0.1.0-alpha.7 were published as pre-releases. Their version names are kept exactly because release signatures and tags use them; the limits they list describe those builds, not current releases.
 
 ## 0.1.0-alpha.9 (2026-10-28)
 
