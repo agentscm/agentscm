@@ -21,6 +21,7 @@ mod client_service;
 mod client_session;
 mod client_setup;
 mod client_status;
+mod client_tray;
 mod client_update;
 pub mod client_uri;
 mod client_watcher;
@@ -84,9 +85,8 @@ pub enum ClientCommand {
         #[command(subcommand)]
         command: walkthrough_cli::WalkthroughCommand,
     },
-    /// Removed: the menu bar app. Kept so an old Start at Login entry cleans itself up.
-    #[command(hide = true)]
-    Tray(quickstart::RetiredTrayArgs),
+    /// Run the native Menu Bar Sentinel talking over local `client_control` IPC.
+    Tray(client_tray::TrayArgs),
     /// Stop a legacy local dashboard with --stop; opening it is no longer supported.
     #[cfg(unix)]
     Open(open_cli::OpenArgs),
@@ -183,7 +183,7 @@ pub enum ClientCommand {
 }
 pub async fn run(command: ClientCommand, no_telemetry: bool) -> Result<i32> {
     match command {
-        ClientCommand::Tray(_) => quickstart::retired_tray()?,
+        ClientCommand::Tray(args) => client_tray::run(args).await?,
         #[cfg(unix)]
         ClientCommand::Open(args) => open_cli::run(args).await?,
         #[cfg(unix)]

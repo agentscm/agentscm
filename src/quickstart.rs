@@ -1501,30 +1501,6 @@ fn cli_command(cx: &Cx<'_>) -> String {
     }
 }
 
-/// `agentscm tray`, kept hidden. The menu bar app was removed; a Start at Login entry or app
-/// launcher from an earlier version still runs this command, and removes itself here.
-#[derive(Debug, Args)]
-pub struct RetiredTrayArgs {
-    /// What the old Start at Login entry passes.
-    #[arg(hide = true, long)]
-    foreground: bool,
-    #[arg(hide = true, long)]
-    panel: bool,
-}
-
-pub fn retired_tray() -> Result<()> {
-    println!("The AgentSCM menu bar app has been removed.");
-    #[cfg(unix)]
-    println!("Check this computer with `agentscm client status` or `agentscm client doctor`.");
-    #[cfg(target_os = "macos")]
-    {
-        let _lifecycle = crate::client_cli::lifecycle_lock()?;
-        login_item::remove()?;
-        launcher::remove(&launcher::app(&home_dir()?))?;
-    }
-    Ok(())
-}
-
 enum PathOutcome {
     NotNeeded,
     #[cfg(unix)]

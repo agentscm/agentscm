@@ -829,6 +829,21 @@ pub(crate) fn is_resident_running() -> bool {
         .is_some()
 }
 
+/// Returns the executable path recorded for the currently running resident (or its installed
+/// receipt if stopped), so local IPC clients match the resident's `ControlAddress` slot even when
+/// launched from an app bundle copy.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+pub(crate) fn active_resident_executable() -> Option<PathBuf> {
+    let paths = Paths::new().ok()?;
+    if let Ok(Some(run)) = running(&paths) {
+        return Some(run.executable);
+    }
+    if let Ok(Some(saved)) = receipt(&paths) {
+        return Some(saved.executable);
+    }
+    None
+}
+
 fn managed_startup_supported() -> bool {
     #[cfg(target_os = "macos")]
     {

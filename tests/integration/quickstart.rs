@@ -4078,34 +4078,15 @@ fn old_login_entry(machine: &Machine) -> PathBuf {
     path
 }
 
-/// What an old Start at Login entry still runs: it opens nothing, and takes the entry and the
-/// app launcher of earlier versions away.
+/// `agentscm tray` is the native Menu Bar Sentinel and keeps `--foreground` and `--reopen`.
 #[test]
-fn the_retired_tray_command_removes_what_the_menu_bar_app_left() {
+fn tray_command_accepts_foreground_and_reopen_flags() {
     let machine = Machine::new();
-    #[cfg(target_os = "macos")]
-    let (entry, app) = {
-        let app = machine.home.path().join("Applications/AgentSCM.app");
-        std::fs::create_dir_all(app.join("Contents/MacOS")).unwrap();
-        std::fs::write(
-            app.join("Contents/Info.plist"),
-            "<plist><string>com.counterbranch.agentscm.launcher</string></plist>",
-        )
-        .unwrap();
-        std::fs::write(app.join("Contents/MacOS/AgentSCM"), "#!/bin/sh\n").unwrap();
-        (old_login_entry(&machine), app)
-    };
-    let ran = machine.run(
-        machine.home.path(),
-        &["--no-telemetry", "tray", "--foreground"],
-    );
+    let ran = machine.run(machine.home.path(), &["--no-telemetry", "tray", "--help"]);
     assert!(ran.status.success(), "{ran:?}");
-    assert!(
-        out(&ran).contains("menu bar app has been removed"),
-        "{ran:?}"
-    );
-    #[cfg(target_os = "macos")]
-    assert!(!entry.exists() && !app.exists());
+    let help = out(&ran);
+    assert!(help.contains("--reopen"), "{help}");
+    assert!(help.contains("--foreground"), "{help}");
 }
 
 #[test]

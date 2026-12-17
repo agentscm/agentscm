@@ -496,6 +496,26 @@ pub(crate) fn aggregate_sentinel_state(
     }
 }
 
+pub(crate) fn set_local_snooze(config_dir: &Path, minutes: u32) -> Result<Option<i64>> {
+    if minutes > 1440 {
+        return Err(Error::Invalid(
+            "snooze duration must be at most 1440 minutes".into(),
+        ));
+    }
+    let until = (minutes > 0).then(|| agentscm::hub::store::unix_now() + i64::from(minutes) * 60);
+    let val = until.unwrap_or(0).to_string();
+    write_private_checked(config_dir, &state_path(config_dir), &val)?;
+    Ok(until)
+}
+
+pub(crate) async fn collect_local_state(
+    config_dir: &Path,
+    check_hub: bool,
+) -> Result<SentinelState> {
+    let state = ControlState::new(config_dir.to_path_buf());
+    collect_sentinel_state(&state, check_hub).await
+}
+
 async fn collect_sentinel_state(state: &ControlState, check_hub: bool) -> Result<SentinelState> {
     let snapshot = crate::client_status::snapshot_for(check_hub, None).await?;
     let (snoozed_until, unmonitored_activity) = state
