@@ -174,7 +174,7 @@ from a flag. A half-configured provider stops startup.
 
 ## Signing in and agent tokens
 
-Team members join with one command from their clone: `npx agentscm --hub-url URL`. It signs in
+Team members join with one command from their clone: `curl -fsSL https://agentscm.ai/install.sh | sh -s -- --hub-url URL` (or `npx agentscm --hub-url URL` on Windows). It signs in
 and connects their agents; see [team member onboarding](team-member-onboarding.md).
 
 `agentscm hub login --hub URL [--provider github|gitlab] [--device] [--no-auto-connect]`

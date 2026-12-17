@@ -156,7 +156,7 @@ less than fully:
 |---|---|---|
 | **PR reviewer** | Nothing (browser on GitHub) | Hub coordination and workflow commit statuses on GitHub pull requests (org-managed local-validation summaries live in [AgentSCM Hosted](hosted-vs-community.md)). |
 | **Zero-binary remote MCP** | `POST /mcp` with OAuth 2.1 (or Hub UI Bearer token) and `?repo=owner/name` / `X-AgentSCM-Repo` | Advisory MCP coordination tools only; no local edit hooks. |
-| **Guided local hooks** | `npx agentscm` / `agentscm client setup` | Local helper, native hooks/plugins, local MCP proxy, pre-edit overlap notes, and `WORK_UNDECLARED`/`EDIT_UNLINKED` guardrails. |
+| **Guided local hooks** | `install.sh` / `agentscm client setup` | Local helper, native hooks/plugins, local MCP proxy, pre-edit overlap notes, and `WORK_UNDECLARED`/`EDIT_UNLINKED` guardrails. |
 | **Signed PR checks (Hosted)** | [AgentSCM Hosted](hosted-vs-community.md) | Org-managed signed PR check attestation, reconciliation and device enrollment live in Hosted; Community Edition provides Rust [local CI plan contracts](advanced/local-ci-plans.md) without a top-level CLI runner. |
 
 | Tier | Agents | How |
@@ -268,7 +268,7 @@ every agent obeyed it. Hooks still handle coordination only.
 
 ### What needs the `agentscm` binary
 
-- **Every agent connected with `client setup`** runs the `agentscm` binary on that machine: its hooks call `agentscm hook <agent> --client-connection` and its MCP server is the stdio `agentscm client mcp` proxy, both by absolute path. Install it with `npx agentscm` or see [install](install.md).
+- **Every agent connected with `client setup`** runs the `agentscm` binary on that machine: its hooks call `agentscm hook <agent> --client-connection` and its MCP server is the stdio `agentscm client mcp` proxy, both by absolute path. Install it with `curl -fsSL https://agentscm.ai/install.sh | sh` (`npx agentscm` on Windows) or see [install](install.md).
 - **Agents set up by `agentscm quickstart`** are the same: quickstart runs `client setup` for them.
 
 If the binary or the hub is missing, the hooks do nothing visible (see below).

@@ -37,6 +37,9 @@ not require migrating your repository.
 npx agentscm demo
 ```
 
+With Node.js 18+ this needs no install. Without Node, `curl -fsSL https://agentscm.ai/install.sh | sh -s -- demo`
+installs the binary and runs the same demo.
+
 It starts a temporary local Hub, simulates three agents through its real hook endpoint, prints the
 results in your terminal and opens the Hub's [local page](docs/local-page.md) to show their tasks,
 shared files and decisions. Inside a Git repository it uses your file names; anywhere else, sample
@@ -57,23 +60,25 @@ Press Ctrl-C to stop. `--no-open` prints the page's link without opening a brows
 
 ### Connect your agents
 
-On a supported Unix host (macOS or Linux), run once per computer, not once per repository.
-Requires Node 18 or later; see [Windows support](docs/install.md#windows) for its current limits:
+On macOS or Linux, run once per computer, not once per repository. It needs `curl` and Git; no
+Node.js. On Windows, use `npx agentscm` in PowerShell (Node.js 18+); see
+[Windows support](docs/install.md#windows) for its current limits:
 
 ```sh
-npx agentscm
+curl -fsSL https://agentscm.ai/install.sh | sh
 ```
 
-This installs a release binary, guides local Hub setup, signs you in and sets up **every detected
-agent**: Claude Code, Codex, Cursor, GitHub Copilot, Gemini CLI, Factory Droid, Qwen Code, Junie
-CLI, Crush, Grok Build's terminal app and Antigravity. A managed Hub runs natively
+This installs a verified release binary into `~/.agentscm/bin`, guides local Hub setup, signs you in and sets up **every detected
+agent**: hooks for Claude Code, Codex, Cursor, GitHub Copilot, Gemini CLI, Factory Droid, Qwen Code,
+Junie CLI, Crush, Grok Build's terminal app and Antigravity, and MCP for Windsurf, Cline, Roo Code,
+OpenCode, Amp, Orca and T3 Code. A managed Hub runs natively
 on Apple Silicon macOS; Linux and Intel macOS need Docker or an existing Hub. Setup writes no
 repository files. The local Hub's first run opens a page to create and install its GitHub App.
 
 To join a Hub that already runs:
 
 ```sh
-npx agentscm --hub-url https://hub.example.com
+curl -fsSL https://agentscm.ai/install.sh | sh -s -- --hub-url https://hub.example.com
 ```
 
 Or let your coding agent do it: copy the prompt from
@@ -90,8 +95,8 @@ live sessions; see [agent support and qualification](docs/agents.md#support-tier
 Check this computer's connection and agent setup:
 
 ```sh
-npx agentscm client status --check
-npx agentscm client doctor
+agentscm client status --check
+agentscm client doctor
 ```
 
 The self-hosted engine ships one read-only page, [AgentSCM on this computer](docs/local-page.md), and no other web interface; the CLI retains setup, sharing controls,
@@ -104,7 +109,7 @@ OWNER/NAME --login you` for the link; see [the local page](docs/local-page.md).
 ![AgentSCM on this computer, the Now tab: one lane per task with its agent, state, latest note and files.](docs/images/local-page-now.png)
 
 See [install options](docs/install.md) for platform/runtime requirements, `--only`, `--dry-run`,
-containers and uninstall (`npx agentscm uninstall`). A managed native Hub is qualified on Apple
+containers and uninstall (`agentscm uninstall`). A managed native Hub is qualified on Apple
 Silicon macOS; Docker is an explicit fallback. Self-hosted server deployment is
 [agent-guided](docs/hosted.md).
 

@@ -8,7 +8,7 @@ The installed native engine connects your coding agents to a Hub.
 Use the existing setup command to connect to your team's Hub:
 
 ```sh
-npx agentscm --hub-url https://hub.example.com
+curl -fsSL https://agentscm.ai/install.sh | sh -s -- --hub-url https://hub.example.com
 ```
 
 The Hub is the authority for shared Work, repository access and coordination. The self-hosted engine serves one [read-only local page](local-page.md) on a loopback Hub and no other web interface (the full web UI is part of [AgentSCM Hosted](https://agentscm.ai)); native source/workflow commands, local capture data

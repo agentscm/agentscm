@@ -8,10 +8,10 @@ title: "Self-hosted team Hub setup (agent-guided)"
 
 This guide is for a coding agent working through a self-hosted team Hub setup with a person. A self-hosted team Hub is one shared `agentscm hub serve` process on a server, which a team's agents connect to over HTTPS.
 
-**First, confirm with the person that they really want to operate their own team Hub.** If their team's hub already runs, they do not need this guide: have them run `npx agentscm --hub-url URL` in their terminal, which signs them in through the browser. If they only want live collision warnings for their own machine, stop and have them run the following and choose "Run it on this machine":
+**First, confirm with the person that they really want to operate their own team Hub.** If their team's hub already runs, they do not need this guide: have them run `curl -fsSL https://agentscm.ai/install.sh | sh -s -- --hub-url URL` in their terminal, which signs them in through the browser. If they only want live collision warnings for their own machine, stop and have them run the following and choose "Run it on this machine":
 
 ```sh
-npx agentscm
+curl -fsSL https://agentscm.ai/install.sh | sh
 ```
 
 ## How to work
@@ -105,7 +105,7 @@ A program that runs the hub as a library can replace the allow list and the forg
 Each developer, from a clone of the connected repository:
 
 ```sh
-npx agentscm --hub-url https://hub.example.com
+curl -fsSL https://agentscm.ai/install.sh | sh -s -- --hub-url https://hub.example.com
 ```
 
 This signs that machine in to the hub and sets up every detected coding agent on supported Unix hosts (the same setup as `agentscm client setup`). To choose agents, pass `--only` once for each, such as `--only claude --only codex`. See [team member onboarding](team-member-onboarding.md).
