@@ -365,6 +365,14 @@ const REGISTER: &[Gate] = &[
     },
     Gate {
         file: "src/hook_cli.rs",
+        item: "fetch_ctx",
+        agents: "claude codex cursor",
+        reason: "host limit: Cursor discards beforeSubmitPrompt context so discovery runs once per \
+                 turn on postToolUse; Claude Code and Codex accept PostToolUseFailure context \
+                 under hookSpecificOutput.additionalContext",
+    },
+    Gate {
+        file: "src/hook_cli.rs",
         item: "hook",
         agents: "claude cursor",
         reason: "host limit: grok runs Claude Code's and Cursor's hook files too, so those hooks \

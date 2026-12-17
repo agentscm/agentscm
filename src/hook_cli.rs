@@ -822,6 +822,16 @@ async fn answer(
     } else {
         reply
     };
+    let reply = match (client_connection && !refuses(&reply))
+        .then(|| fetch_ctx(agent, &payload, budget))
+    {
+        Some(f) => match f.await {
+            Some((true, c)) => within_context_limit(with_post_context(reply, agent, &payload, &c)),
+            Some((false, c)) => within_context_limit(with_local_note(reply, agent, &payload, &c)),
+            None => reply,
+        },
+        None => reply,
+    };
     #[cfg(unix)]
     let reply = {
         let mut reply = reply;
@@ -2144,6 +2154,197 @@ async fn call_hub(
             &token,
         )),
     }
+}
+
+async fn fetch_ctx(ag: &str, p: &std::sync::Arc<Value>, end: Instant) -> Option<(bool, String)> {
+    use {crate::discovery_slice::*, agentscm::store::hex_encode, sha2::*, std::collections::*};
+    let (ev, sess) = (
+        p["hook_event_name"].as_str()?,
+        session_of(p).unwrap_or("").to_owned(),
+    );
+    let (fail, c_turn) = (
+        matches!(ev, "PostToolUseFailure" | "postToolUseFailure"),
+        ag == "cursor" && ev == "postToolUse",
+    );
+    let ok = matches!(ag, "claude" | "codex" | "cursor")
+        && (fail || c_turn || matches!(ev, "UserPromptSubmit" | "userPromptSubmitted"))
+        && (fail || !sess.trim().is_empty());
+    (ok && Instant::now() < end).then_some(())?;
+    let (p, ev_s) = (std::sync::Arc::clone(p), ev.to_owned());
+    let prep = tokio::task::spawn_blocking(move || {
+        let input = cache_input(fail, &p)?;
+        let conns = client_config::load().ok()?;
+        let (conn, root) = client_config::connection_for_checkout(&conns, &cwd_of(&p))?;
+        (is_current_in_once(conn, &root) && !crate::client_cli::reconnect_required(conn))
+            .then_some(())?;
+        let croot = std::fs::canonicalize(&root).ok()?;
+        let tok = crate::client_cli::read_token(&conn.token_file).ok()?;
+        let cfg = config_dir().ok()?;
+        let hub = conn.hub.trim_end_matches('/').to_owned();
+        let win = Duration::from_secs(600);
+        let hub_k = format!("ctx-ce\0{hub}");
+        let turn_k = c_turn.then(|| format!("ctx-turn\0{sess}\0{input}"));
+        if marked_within(&cfg, &hub_k, win)
+            || turn_k
+                .as_deref()
+                .is_some_and(|k| marked_within(&cfg, k, win))
+        {
+            return None;
+        }
+        let bad = |c: &str| {
+            c.is_empty()
+                || c == ".."
+                || c.starts_with('.')
+                || ["node_modules", "target", "dist", "build", "__pycache__"].contains(&c)
+        };
+        let (mut digests, mut q, mut seen) = (BTreeMap::new(), VecDeque::new(), BTreeSet::new());
+        let add = |digests: &mut BTreeMap<String, String>, raw: &str| -> bool {
+            let full = root.join(raw);
+            let Ok(canon) = std::fs::canonicalize(&full) else {
+                return false;
+            };
+            let Ok(sub) = canon.strip_prefix(&croot) else {
+                return false;
+            };
+            let rel = sub.to_string_lossy().replace('\\', "/");
+            digests.len() < 64
+                && !digests.contains_key(&rel)
+                && !rel.split('/').any(bad)
+                && read_reg(&full, 256 * 1024, false).is_some_and(|b| {
+                    digests
+                        .insert(rel, hex_encode(&Sha256::digest(&b)))
+                        .is_none()
+                })
+        };
+        for k in ["/tool_input/file_path", "/tool_input/path"] {
+            add(
+                &mut digests,
+                p.pointer(k).and_then(Value::as_str).unwrap_or(""),
+            );
+        }
+        for l in shared_cache()
+            .slice_for_prompt(&root, &input, SLICE_BUDGET)
+            .as_deref()
+            .unwrap_or("")
+            .lines()
+        {
+            let f = l
+                .strip_prefix("- ")
+                .unwrap_or("")
+                .split([':', ' '])
+                .next()
+                .unwrap_or("");
+            add(&mut digests, f);
+            q.extend(
+                Path::new(f)
+                    .parent()
+                    .filter(|x| !x.as_os_str().is_empty())
+                    .map(|d| root.join(d)),
+            );
+        }
+        q.push_back(root.clone());
+        let t0 = Instant::now();
+        'w: while let Some(d) = q.pop_front() {
+            if seen.insert(d.clone()) {
+                let (mut n, cap) = (0usize, if d == root { 64 } else { 16 });
+                for e in std::fs::read_dir(&d).into_iter().flatten().flatten() {
+                    if digests.len() >= 64 || t0.elapsed() >= Duration::from_millis(30) {
+                        break 'w;
+                    }
+                    if let Ok(ft) = e.file_type()
+                        && e.file_name().to_str().is_some_and(|s| !bad(s))
+                    {
+                        if ft.is_dir() {
+                            q.push_back(e.path());
+                        } else if n < cap
+                            && ft.is_file()
+                            && add(&mut digests, &e.path().to_string_lossy())
+                        {
+                            n += 1;
+                        }
+                    }
+                }
+            }
+        }
+        Some((hub, tok, cfg, hub_k, turn_k, json!({"session": sess, "event": ev_s, "error": fail.then_some(input), "digests": digests}).to_string()))
+    });
+    let rem = || end.saturating_duration_since(Instant::now());
+    let (hub, tok, cfg, hub_k, turn_k, body) =
+        tokio::time::timeout(rem(), prep).await.ok()?.ok()??;
+    let req = forge_http::client()
+        .ok()?
+        .post(format!("{hub}/v1/hub/context-cache"))
+        .bearer_auth(tok)
+        .header("content-type", "application/json")
+        .body(body);
+    let (st, val) = tokio::time::timeout(
+        rem().min(Duration::from_millis(200)),
+        send(req, REPLY_BYTES),
+    )
+    .await
+    .ok()?
+    .ok()?;
+    let _ = (st < 500).then(|| turn_k.as_deref().map(|k| mark(&cfg, k)));
+    let _ = (st == 404).then(|| mark(&cfg, &hub_k));
+    let ctx = (st != 404).then(|| val["context"].as_str()).flatten()?;
+    (!ctx.is_empty()).then(|| (fail && matches!(ag, "claude" | "codex"), ctx.to_owned()))
+}
+
+fn cache_input(fail: bool, p: &Value) -> Option<String> {
+    let cap = |s: &str| {
+        (!s.trim().is_empty()).then(|| s.trim()[..s.trim().floor_char_boundary(2048)].to_owned())
+    };
+    let ptr = |v: &Value, k: &str| v.pointer(k)?.as_str().and_then(cap);
+    if fail {
+        return "/error /error_message /tool_response/stderr /tool_response/error /tool_response/output /tool_output"
+            .split(' ')
+            .find_map(|k| {
+                let mut v = p.pointer(k)?.clone();
+                agentscm::redact::redact_json(&mut v);
+                let t = v.as_str().map_or_else(|| v.to_string(), str::to_owned);
+                (!v.is_null() && t != "{}" && t != "[]")
+                    .then(|| cap(&t))
+                    .flatten()
+            });
+    }
+    if let Some(s) = p["prompt"].as_str().and_then(cap) {
+        return Some(s);
+    }
+    let tb = p["transcript_path"]
+        .as_str()
+        .and_then(|x| read_reg(Path::new(x), 16384, true))
+        .unwrap_or_default();
+    if let Some(s) = String::from_utf8_lossy(&tb).lines().rev().find_map(|l| {
+        let v = serde_json::from_str::<Value>(l).ok()?;
+        (v["role"] == "user" || v["type"] == "user" || v["message"]["role"] == "user").then(
+            || {
+                "/message/content /content /text /message/content/0/text /content/0/text"
+                    .split(' ')
+                    .find_map(|k| ptr(&v, k))
+            },
+        )?
+    }) {
+        return Some(s);
+    }
+    let tv: Vec<_> = "/tool_input/file_path /tool_input/path /tool_input/command /tool_input/pattern /tool_input/query".split(' ').filter_map(|k| ptr(p, k)).collect();
+    if !tv.is_empty() {
+        return cap(&tv.join(" "));
+    }
+    (!p["tool_input"].is_null() && p["tool_input"] != json!({}))
+        .then(|| cap(&p["tool_input"].to_string()))?
+}
+
+fn read_reg(path: &Path, max: usize, tail: bool) -> Option<Vec<u8>> {
+    let mut oo = std::fs::OpenOptions::new();
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::custom_flags(&mut oo, libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    let (mut f, mut b) = (oo.read(true).open(path).ok()?, Vec::new());
+    let len = f.metadata().ok().filter(|m| m.is_file())?.len();
+    (tail || len <= max as u64).then_some(())?;
+    let _ = (tail && len > max as u64)
+        .then(|| std::io::Seek::seek(&mut f, std::io::SeekFrom::End(-(max as i64))));
+    f.take(max as u64 + 1).read_to_end(&mut b).ok()?;
+    (tail || b.len() <= max).then_some(b)
 }
 
 fn signed_in_for_recovery(connection: &Connection) -> bool {
@@ -3623,7 +3824,7 @@ fn with_note(reply: Value, agent: &str, payload: &Value, note: &str) -> Value {
         // Only these events take context; any other key fails a permission event's schema.
         if !matches!(
             payload["hook_event_name"].as_str(),
-            Some("sessionStart" | "postToolUse")
+            Some("sessionStart" | "postToolUse" | "postToolUseFailure")
         ) {
             return Value::Object(top);
         }
@@ -5192,7 +5393,7 @@ fn context_reply_with(agent: &str, payload: &Value, note: Option<&str>) -> Value
         // Cursor blocks on invalid JSON, so a tool call it did not name an event for still
         // gets an explicit allow.
         ("cursor", Some("preToolUse"), _) => json!({"permission": "allow"}),
-        ("cursor", Some("sessionStart" | "postToolUse"), Some(r)) => {
+        ("cursor", Some("sessionStart" | "postToolUse" | "postToolUseFailure"), Some(r)) => {
             json!({"additional_context": text(r)})
         }
         ("gemini", Some(name @ ("SessionStart" | "BeforeAgent")), Some(r)) => json!({
