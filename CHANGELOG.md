@@ -2,6 +2,39 @@
 
 All notable changes are listed here, newest first. The AgentSCM Community Edition is in public beta (`0.x`): Hub database migrations run automatically on startup (back up before upgrading; downgrades are not supported), and CLI flags or HTTP APIs may evolve between `0.x` releases.
 
+## [0.19.0](https://github.com/agentscm/agentscm/compare/v0.18.0...v0.19.0) - 2026-12-17
+
+### Added
+
+- *(hook)* enrich connected client hooks via optional context-cache
+- project measured runtime savings in Hub value-metrics
+- wire all savings ledger triggers and show in client status
+- *(client)* add native macOS AgentSCM menu bar app and CLI tray
+- *(client)* add agentscm://connect URI trust policy and MDM reader
+- *(engine)* support multi-line imports and default-on AST auto-merge
+- Add daemon dark-edit watcher across connected repositories
+
+### Fixed
+
+- Create Windows session and journal files private from the start
+- *(hub)* retry Postgres work acks that hit a lock timeout
+- *(client)* add a hooked passthrough tool and compact schemas
+- *(hook)* report a silent Hub as a timeout, not unreachable
+- *(hook)* report only commits made during a shell call when HEAD moves
+- *(hub)* agentscm_done leaves a paused Work behind a newer finished one
+- *(hub)* keep the recorded branch on a start that omits it
+- *(hub)* say why a partly merged Work stays active
+- *(client)* fail closed on unknown or missing macOS menu bar health
+- *(client)* list the tools hooked agents are told to call
+- *(client)* enable Gemini slice and Cursor preCompact advisory
+
+### Other
+
+- run every Windows test shard to the end
+- Count a timed-out discovery slice as a latency sample
+- *(hook_relay)* resend until the relay's pooled connection is seen
+- lead the README and remaining guides with the curl installer
+
 ## [0.18.0](https://github.com/agentscm/agentscm/compare/v0.17.0...v0.18.0) - 2026-12-16
 
 ### Added
