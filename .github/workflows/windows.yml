@@ -138,8 +138,9 @@ jobs:
     defaults:
       run:
         shell: bash
+    # Run every shard and test to the end: one failure must not hide the others (#1372).
     strategy:
-      fail-fast: true
+      fail-fast: false
       matrix:
         shard: [1, 2, 3]
     env:
@@ -154,17 +155,19 @@ jobs:
       - uses: taiki-e/install-action@43dc658ea8a4fa76c68a84c0acd17c34169b6e2a # v2.90.12
         with:
           tool: nextest@0.9.148
-      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+      - id: download
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: windows-nextest-archive
           path: ${{ runner.temp }}
-      # Short-circuit daemon/pipe/hook regressions (#951) on shard 1 so fail-fast cancels all shards in ~1-2m.
-      - name: Fast short-circuit client and hook tests
+      # Client and hook tests (#951) run first on shard 1; the shard's partition still runs if they fail.
+      - name: Run client and hook tests
         if: ${{ matrix.shard == 1 }}
-        run: cargo nextest run --profile nightly --archive-file "$RUNNER_TEMP/windows-nextest.tar.zst" --extract-to "$GITHUB_WORKSPACE" --fail-fast -E 'test(/^(client|hook)/)'
+        run: cargo nextest run --profile nightly --archive-file "$RUNNER_TEMP/windows-nextest.tar.zst" --extract-to "$GITHUB_WORKSPACE" --no-fail-fast -E 'test(/^(client|hook)/)'
       # Nextest filters `-E` before `--partition`, so excluding `client|hook` on every shard partitions the remaining tests cleanly.
       - name: Run test shard
-        run: cargo nextest run --profile nightly --archive-file "$RUNNER_TEMP/windows-nextest.tar.zst" --extract-to "$GITHUB_WORKSPACE" --extract-overwrite --fail-fast --partition "count:$SHARD/3" -E 'not test(/^(client|hook)/)'
+        if: ${{ !cancelled() && steps.download.outcome == 'success' }}
+        run: cargo nextest run --profile nightly --archive-file "$RUNNER_TEMP/windows-nextest.tar.zst" --extract-to "$GITHUB_WORKSPACE" --extract-overwrite --no-fail-fast --partition "count:$SHARD/3" -E 'not test(/^(client|hook)/)'
 
   windows:
     if: ${{ always() }}
