@@ -1974,10 +1974,32 @@ async fn call_hub(
             fast_stop_attached = true;
         }
     }
+    let mut runtime_savings_attached = false;
+    if outbound.get("runtime_savings").is_none()
+        && let (Ok(config), Some(session)) = (config_dir(), session_of(&payload))
+    {
+        let summary = crate::savings_ledger::summarize_session(&config, session);
+        if summary.total_events() > 0
+            && let Some(obj) = outbound.to_mut().as_object_mut()
+        {
+            obj.insert(
+                "runtime_savings".into(),
+                json!({
+                    "discovery_slices": summary.discovery_slices,
+                    "thrash_halts": summary.thrash_halts,
+                    "ast_auto_merges": summary.ast_auto_merges,
+                    "compact_vetoes": summary.compact_vetoes,
+                    "mcp_compacts": summary.mcp_compacts,
+                }),
+            );
+            runtime_savings_attached = true;
+        }
+    }
     let outbound_body = if plugin_route
         || agent == "codex"
         || (agent != "generic" && generic_route(&agent))
         || fast_stop_attached
+        || runtime_savings_attached
     {
         serde_json::to_vec(&outbound).map_err(|_| "payload unreadable")?
     } else {

@@ -245,6 +245,8 @@ struct Call {
     stop_hook_active: bool,
     /// Optional `<500ms` deterministic `fast-stop` check result attached to a `Stop` hook.
     fast_stop: Option<super::stop_bounce::FastStopInput>,
+    /// Optional cumulative local runtime savings counts reported by the hook client.
+    runtime_savings: Option<super::value_metrics::RuntimeSavingsCounts>,
 }
 
 /// At most this many paths in one observation; more set `truncated`. Defined here, not in the
@@ -1143,7 +1145,61 @@ async fn hook(
         &rendered,
         &parts.headers,
     );
-    super::hook_overhead::record(&state, measured.0.as_deref(), measured.1, sample);
+    super::hook_overhead::record(&state, measured.0.as_deref(), measured.1.clone(), sample);
+    if failure.is_none()
+        && let (Some(counts), Some(session), Some(token)) = (
+            call.runtime_savings.clone(),
+            call.session.as_deref(),
+            measured.0.clone(),
+        )
+        && counts.total() > 0
+        && let Some(identity) = sanitize_value_text(session, 255)
+    {
+        let repo = measured.1;
+        let source = call.agent.name().to_owned();
+        let branch = call
+            .branch
+            .as_deref()
+            .and_then(|b| sanitize_value_text(b, 255))
+            .unwrap_or_else(|| "detached".to_owned());
+        let reason = counts.encode_compact();
+        let store = state.store.clone();
+        let state_ref = state.clone();
+        let now = unix_now();
+        let record = async move {
+            let Ok(principal) = authenticate(&state_ref, Some(token), repo).await else {
+                return;
+            };
+            if principal.read_only {
+                return;
+            }
+            let observation = super::value_metrics::ValueObservation {
+                work_id: None,
+                generation: None,
+                identity,
+                kind: "runtime_savings".to_owned(),
+                state: "reported".to_owned(),
+                branch,
+                source,
+                recipe: "runtime_savings".to_owned(),
+                policy: "savings_ledger".to_owned(),
+                gate: "hook".to_owned(),
+                evidence_id: None,
+                reason,
+            };
+            let _ = blocking(&state_ref, move || {
+                super::value_metrics::observe(
+                    store.as_ref(),
+                    &principal.token_id,
+                    &observation,
+                    now,
+                );
+                Ok(())
+            })
+            .await;
+        };
+        let _ = timeout_at(deadline, record).await;
+    }
     if parts
         .headers
         .get(AUTH_STATUS_HEADER)
@@ -1693,6 +1749,37 @@ fn auto_operation_id(
     format!("{prefix}-{}", &digest[..16])
 }
 
+fn parse_runtime_savings(value: &Value) -> Option<super::value_metrics::RuntimeSavingsCounts> {
+    let obj = value.as_object()?;
+    let cap = super::value_metrics::MAX_RUNTIME_SAVINGS_COUNTER;
+    let count = |key: &str| {
+        obj.get(key)
+            .and_then(Value::as_u64)
+            .map_or(0, |n| n.min(cap))
+    };
+    let counts = super::value_metrics::RuntimeSavingsCounts {
+        discovery_slices: count("discovery_slices"),
+        thrash_halts: count("thrash_halts"),
+        ast_auto_merges: count("ast_auto_merges"),
+        compact_vetoes: count("compact_vetoes"),
+        mcp_compacts: count("mcp_compacts"),
+    };
+    (counts.total() > 0).then_some(counts)
+}
+
+fn sanitize_value_text(raw: &str, max_bytes: usize) -> Option<String> {
+    let cleaned: String = raw
+        .trim()
+        .chars()
+        .filter(|c| !c.is_control() && !crate::third_party::invisible(*c))
+        .collect();
+    if cleaned.is_empty() {
+        return None;
+    }
+    let bounded = super::stop_bounce::truncate_utf8_bytes(&cleaned, max_bytes);
+    (!bounded.is_empty()).then_some(bounded)
+}
+
 impl Call {
     fn new(agent: Agent, kind: Kind, shape: Shape) -> Self {
         Self {
@@ -1720,6 +1807,7 @@ impl Call {
             branch: None,
             stop_hook_active: false,
             fast_stop: None,
+            runtime_savings: None,
         }
     }
 
@@ -2088,6 +2176,7 @@ impl Call {
             Agent::Generic => (generic(&v, &scope), false),
         };
         call.context_hook = context_hook;
+        call.runtime_savings = v.get("runtime_savings").and_then(parse_runtime_savings);
         call
     }
 

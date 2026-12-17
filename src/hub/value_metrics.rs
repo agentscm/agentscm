@@ -175,6 +175,103 @@ pub struct LinkedHandoff {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pickup: Option<HandoffPickupObservation>,
 }
+/// Upper bound for any single runtime savings counter reported by a hook client.
+pub const MAX_RUNTIME_SAVINGS_COUNTER: u64 = 100_000;
+
+#[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
+pub struct RuntimeSavingsCounts {
+    pub discovery_slices: u64,
+    pub thrash_halts: u64,
+    pub ast_auto_merges: u64,
+    pub compact_vetoes: u64,
+    pub mcp_compacts: u64,
+}
+
+#[derive(Clone, Copy, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
+struct CompactRuntimeSavings {
+    #[serde(default)]
+    d: u64,
+    #[serde(default)]
+    t: u64,
+    #[serde(default)]
+    a: u64,
+    #[serde(default)]
+    c: u64,
+    #[serde(default)]
+    m: u64,
+}
+
+impl RuntimeSavingsCounts {
+    pub fn total(&self) -> u64 {
+        self.discovery_slices
+            .saturating_add(self.thrash_halts)
+            .saturating_add(self.ast_auto_merges)
+            .saturating_add(self.compact_vetoes)
+            .saturating_add(self.mcp_compacts)
+    }
+
+    pub fn encode_compact(&self) -> String {
+        let compact = CompactRuntimeSavings {
+            d: self.discovery_slices.min(MAX_RUNTIME_SAVINGS_COUNTER),
+            t: self.thrash_halts.min(MAX_RUNTIME_SAVINGS_COUNTER),
+            a: self.ast_auto_merges.min(MAX_RUNTIME_SAVINGS_COUNTER),
+            c: self.compact_vetoes.min(MAX_RUNTIME_SAVINGS_COUNTER),
+            m: self.mcp_compacts.min(MAX_RUNTIME_SAVINGS_COUNTER),
+        };
+        serde_json::to_string(&compact).expect("compact runtime savings serializes")
+    }
+
+    pub fn decode_compact(reason: &str) -> Option<Self> {
+        let compact: CompactRuntimeSavings = serde_json::from_str(reason).ok()?;
+        Some(Self {
+            discovery_slices: compact.d.min(MAX_RUNTIME_SAVINGS_COUNTER),
+            thrash_halts: compact.t.min(MAX_RUNTIME_SAVINGS_COUNTER),
+            ast_auto_merges: compact.a.min(MAX_RUNTIME_SAVINGS_COUNTER),
+            compact_vetoes: compact.c.min(MAX_RUNTIME_SAVINGS_COUNTER),
+            mcp_compacts: compact.m.min(MAX_RUNTIME_SAVINGS_COUNTER),
+        })
+    }
+
+    fn max_with(&mut self, other: &Self) {
+        self.discovery_slices = self.discovery_slices.max(other.discovery_slices);
+        self.thrash_halts = self.thrash_halts.max(other.thrash_halts);
+        self.ast_auto_merges = self.ast_auto_merges.max(other.ast_auto_merges);
+        self.compact_vetoes = self.compact_vetoes.max(other.compact_vetoes);
+        self.mcp_compacts = self.mcp_compacts.max(other.mcp_compacts);
+    }
+
+    fn saturating_add_assign(&mut self, other: &Self) {
+        self.discovery_slices = self.discovery_slices.saturating_add(other.discovery_slices);
+        self.thrash_halts = self.thrash_halts.saturating_add(other.thrash_halts);
+        self.ast_auto_merges = self.ast_auto_merges.saturating_add(other.ast_auto_merges);
+        self.compact_vetoes = self.compact_vetoes.saturating_add(other.compact_vetoes);
+        self.mcp_compacts = self.mcp_compacts.saturating_add(other.mcp_compacts);
+    }
+}
+
+/// Measured zero-token local runtime savings counts across sessions in the window.
+/// `availability` is `observed`, `none_observed`, or `not_scoped_to_work`.
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+pub struct RuntimeSavingsMetrics {
+    pub availability: String,
+    pub partial: bool,
+    pub sessions_reporting: usize,
+    pub sessions_without_report: usize,
+    pub counts: Option<RuntimeSavingsCounts>,
+}
+
+impl Default for RuntimeSavingsMetrics {
+    fn default() -> Self {
+        Self {
+            availability: "none_observed".into(),
+            partial: false,
+            sessions_reporting: 0,
+            sessions_without_report: 0,
+            counts: None,
+        }
+    }
+}
+
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
 pub struct ValueMetrics {
     pub version: u32,
@@ -201,6 +298,9 @@ pub struct ValueMetrics {
     /// Per-week overlap, log-only rehearsal collisions, resolution outcomes, fix cost, and finish checks.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub weekly_collisions: Vec<super::value_metrics_weekly::WeeklyCollisionBucket>,
+    /// Measured zero-token local runtime savings counts reported by hook clients.
+    #[serde(default)]
+    pub runtime_savings: RuntimeSavingsMetrics,
 }
 
 /// Produced only by existing admission/evidence paths, never accepted from a public metrics API.
@@ -272,6 +372,7 @@ impl ValueObservation {
                     | "bounced"
                     | "suppressed_unknown_or_timeout"
             ),
+            "runtime_savings" => self.state == "reported",
             _ => false,
         };
         if !valid_kind_state {
@@ -483,8 +584,13 @@ pub fn project(
     let mut duplicate_starts_complete = true;
     let mut overhead = super::hook_overhead::OverheadMetrics::default();
     let mut overhead_complete = true;
+    let mut observations_complete = true;
+    let mut runtime_savings_by_session: BTreeMap<(String, String), RuntimeSavingsCounts> =
+        BTreeMap::new();
+    let mut overhead_sessions: BTreeSet<(String, String)> = BTreeSet::new();
     for fact in facts {
         complete &= fact.complete;
+        observations_complete &= fact.complete && !fact.capture_failures;
         handoffs_complete &= fact.handoffs_complete;
         contested.add(&fact.contested);
         contested_complete &= fact.contested_complete;
@@ -492,6 +598,12 @@ pub fn project(
         duplicate_starts_complete &= fact.duplicate_starts_complete;
         overhead.add(&fact.overhead);
         overhead_complete &= fact.overhead_complete;
+        let repo_key = failure_scope(&fact.scope);
+        for row in &fact.overhead {
+            if row.hub_calls > 0 && !row.session.is_empty() && row.session != "unknown" {
+                overhead_sessions.insert((repo_key.clone(), row.session.clone()));
+            }
+        }
         membership_complete &= fact.request_membership_complete;
         for (request, works) in fact.request_membership {
             request_works.entry(request).or_default().extend(works);
@@ -664,6 +776,21 @@ pub fn project(
                 continue;
             }
             let o = &stored.observation;
+            if o.kind == "runtime_savings" {
+                if query.work_id.is_none()
+                    && stored.at >= since
+                    && o.state == "reported"
+                    && !o.identity.is_empty()
+                    && let Some(counts) = RuntimeSavingsCounts::decode_compact(&o.reason)
+                    && counts.total() > 0
+                {
+                    runtime_savings_by_session
+                        .entry((repo_key.clone(), o.identity.clone()))
+                        .and_modify(|existing| existing.max_with(&counts))
+                        .or_insert(counts);
+                }
+                continue;
+            }
             if !matches!(o.kind.as_str(), "issue" | "followup") {
                 continue;
             }
@@ -1195,8 +1322,8 @@ pub fn project(
         "unknown"
     }
     .into();
-    // Contested edits and hook overhead are recorded per session, never per Work.
-    if query.work_id.is_some() {
+    // Contested edits, hook overhead and runtime savings are recorded per session, never per Work.
+    let runtime_savings = if query.work_id.is_some() {
         contested = super::refusal_outcomes::ContestedMetrics {
             availability: "not_scoped_to_work".into(),
             ..Default::default()
@@ -1209,6 +1336,13 @@ pub fn project(
             availability: "not_scoped_to_work".into(),
             ..Default::default()
         };
+        RuntimeSavingsMetrics {
+            availability: "not_scoped_to_work".into(),
+            partial: false,
+            sessions_reporting: 0,
+            sessions_without_report: 0,
+            counts: None,
+        }
     } else {
         // Duplicate starts feed no issue total: stood down is inferred, never resolved.
         duplicate_starts.partial = !duplicate_starts_complete;
@@ -1242,7 +1376,40 @@ pub fn project(
         if overhead.sessions_without_client_report > 0 {
             gaps.insert("Some sessions' hook clients sent no measurement; their latency, timeouts and fail-open answers are unknown".into());
         }
-    }
+        let sessions_reporting = runtime_savings_by_session.len();
+        let sessions_without_report = overhead_sessions
+            .iter()
+            .filter(|key| !runtime_savings_by_session.contains_key(*key))
+            .count();
+        let partial = !observations_complete || !overhead_complete;
+        if (sessions_reporting > 0 && !observations_complete) || !overhead_complete {
+            gaps.insert("Runtime savings for this window are partial: observation or overhead records were bounded or incomplete".into());
+        }
+        if sessions_without_report > 0 {
+            gaps.insert("Some sessions active in this window sent no runtime savings report; their local savings counts are unknown".into());
+        }
+        let counts = if sessions_reporting > 0 {
+            let mut total = RuntimeSavingsCounts::default();
+            for session_counts in runtime_savings_by_session.values() {
+                total.saturating_add_assign(session_counts);
+            }
+            Some(total)
+        } else {
+            None
+        };
+        RuntimeSavingsMetrics {
+            availability: if sessions_reporting > 0 {
+                "observed"
+            } else {
+                "none_observed"
+            }
+            .into(),
+            partial,
+            sessions_reporting,
+            sessions_without_report,
+            counts,
+        }
+    };
     issues.contested_edits = contested;
     issues.duplicate_starts = duplicate_starts;
     issues.availability = if issues.unresolved + issues.resolved > 0 {
@@ -1382,6 +1549,7 @@ pub fn project(
         merge_observations: merges.len(),
         overhead,
         weekly_collisions,
+        runtime_savings,
     })
 }
 
@@ -2345,3 +2513,7 @@ mod tests {
 #[cfg(test)]
 #[path = "value_metrics_test.rs"]
 mod handoff_tests;
+
+#[cfg(test)]
+#[path = "value_metrics_runtime_savings_test.rs"]
+mod runtime_savings_tests;

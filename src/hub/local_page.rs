@@ -33,6 +33,7 @@ fn asset(file: &str) -> Response {
         "marks.json" => ("application/json", include_bytes!("local_page/marks.json")),
         "logo.png" => ("image/png", include_bytes!("local_page/logo.png")),
         "icon.png" => ("image/png", include_bytes!("local_page/icon.png")),
+        "piggy.webp" => ("image/webp", include_bytes!("local_page/piggy.webp")),
         "onest.woff2" => ("font/woff2", include_bytes!("local_page/onest.woff2")),
         _ => return StatusCode::NOT_FOUND.into_response(),
     };
@@ -135,6 +136,7 @@ mod tests {
             "page.js",
             "marks.json",
             "logo.png",
+            "piggy.webp",
             "onest.woff2",
         ] {
             let asset = client()

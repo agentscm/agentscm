@@ -1,10 +1,44 @@
 const AGENT = { claude: ['Claude Code', 'claudecode', 'h-bloom'], codex: ['Codex', 'codex', 'h-lagoon'], cursor: ['Cursor', 'cursor', 'h-sky'], copilot: ['Copilot', 'copilot', 'h-ink'], gemini: ['Gemini', 'gemini', 'h-ink'], grok: ['Grok', 'grok', 'h-ink'] }
-const TABS = [['now', 'Now', 'broadcast'], ['tamed', 'Tamed', 'shield-check'], ['activity', 'Activity', 'clock-history']]
+const TABS = [['now', 'Now', 'broadcast'], ['savings', 'Savings', 'shield-check'], ['activity', 'Activity', 'clock-history']]
 // Low starting guesses, rounded down. Duplicate starts and catch-ups are counted, never timed.
 const MINUTES = { headsup: 2, pickup: 5 }
+const RS_KEY = 'agentscm-local-savings'
+const RS_DEF = { discovery_slices: 1800, ast_auto_merges: 12000, thrash_halts: 4500, compact_vetoes: 8000, mcp_compacts: 2400, rate: 3, turn: 15000, plan: 'sub' }
+const RS_META = [
+  ['ast_auto_merges', '0-token AST auto-merge', '0-token AST auto-merges', 'var(--lagoon)', 'h-lagoon', 'signpost-split', 'Two agents edited the same file — merged their code automatically with zero AI tokens.'],
+  ['discovery_slices', 'Discovery slice', 'Discovery slices', 'var(--brand)', 'h-brand', 'journal-arrow-down', 'Gave the agent the exact code context upfront so it skipped blind repo search turns.'],
+  ['compact_vetoes', 'Compaction veto', 'Compaction vetoes', 'var(--sky)', 'h-sky', 'shield-check', 'Blocked early context-clearing so the agent kept its warm prompt cache instead of rebuilding it.'],
+  ['mcp_compacts', '0-tool compact MCP session', '0-tool compact MCP sessions', 'var(--bloom)', 'h-bloom', 'robot', 'Hid unused tool schemas in solo sessions so every prompt stayed lean.'],
+  ['thrash_halts', 'Thrash halt', 'Thrash halts', 'var(--warn-fill)', 'h-warn', 'exclamation-octagon', 'Caught an agent stuck in a failing retry loop and stopped it before burning more quota.'],
+]
+const WINS = [['today', 'Today'], ['7d', '7 Days'], ['30d', '30 Days'], ['90d', '90 Days']]
+let winKey = '7d'
+const winSince = () => {
+  const now = Math.floor(Date.now() / 1000)
+  if (winKey === 'today') { const d = new Date(); d.setHours(0, 0, 0, 0); return Math.floor(d.getTime() / 1000) }
+  if (winKey === '7d') return now - 7 * 86400
+  if (winKey === '30d') return now - 30 * 86400
+  return now - 90 * 86400 + 3600 // the Hub refuses a window over 90 days; an hour of slack covers clock drift
+}
+const winLabel = () => (WINS.find(([k]) => k === winKey)?.[1] ?? '7 Days')
+const clamp = (v, lo, hi, fb) => { const n = Number(v); return Number.isFinite(n) ? Math.min(hi, Math.max(lo, Math.round(n))) : fb }
+const loadRsPrefs = () => { try { const p = JSON.parse(localStorage.getItem(RS_KEY) || '{}'); return {
+  discovery_slices: clamp(p.discovery_slices, 0, 500000, RS_DEF.discovery_slices),
+  ast_auto_merges: clamp(p.ast_auto_merges, 0, 500000, RS_DEF.ast_auto_merges),
+  thrash_halts: clamp(p.thrash_halts, 0, 500000, RS_DEF.thrash_halts),
+  compact_vetoes: clamp(p.compact_vetoes, 0, 500000, RS_DEF.compact_vetoes),
+  mcp_compacts: clamp(p.mcp_compacts, 0, 500000, RS_DEF.mcp_compacts),
+  rate: clamp(p.rate, 0, 100, RS_DEF.rate),
+  turn: clamp(p.turn, 1000, 200000, RS_DEF.turn),
+  plan: p.plan === 'api' ? 'api' : 'sub',
+} } catch { return { ...RS_DEF } } }
+let rsPrefs = loadRsPrefs()
+const saveRsPrefs = () => { try { localStorage.setItem(RS_KEY, JSON.stringify(rsPrefs)) } catch {} }
+const fmtTok = (n) => (n >= 1e6 ? `${(n / 1e6).toFixed(1).replace(/\.0$/, '')}M` : n >= 1e3 ? `${(n / 1e3).toFixed(n >= 1e4 ? 0 : 1).replace(/\.0$/, '')}k` : String(Math.round(n)))
+const fmtUsd = (n) => (n < 0.01 && n > 0 ? '<$0.01' : `~$${n.toFixed(2)}`)
 const PAGE = 6
 const MAX_PAGES = 6 // shortcut: the newest 300 tasks plus everything in progress; page Activity from the Hub when history goes deeper
-let MARKS = {}, drawn = false, last = null, shown = PAGE, filter = 'all', who = '', file = '', counted = false, lastAt = 0, tshown = 12, nshown = 8
+let MARKS = {}, drawn = false, last = null, shown = PAGE, filter = 'all', who = '', file = '', lastAt = 0, tshown = 12, nshown = 8
 const $ = (id) => document.getElementById(id)
 const name = (a) => AGENT[a]?.[0] ?? a ?? 'An agent'
 const hue = (a) => AGENT[a]?.[2] ?? 'h-ink'
@@ -31,7 +65,7 @@ const put = (id, html) => { if ($(id).dataset.html !== html) { $(id).innerHTML =
 const BOILERPLATE = /^Session ended without a reported final work outcome\.?$/
 
 async function load() {
-  const since = Math.floor(Date.now() / 1000) - 90 * 86400 + 3600 // the Hub refuses a window over 90 days; an hour of slack covers clock drift
+  const since = winSince()
   const missed = [] // 3: a measurement read that failed is said, never shown as zero
   const soft = (p, empty, what) => get(p).catch(() => { missed.push(what); return empty })
   const [first, overview, insights, metrics] = await Promise.all([
@@ -62,11 +96,11 @@ async function load() {
   const notices = []
   const gone = (await Promise.all(works.filter((w) => w.state === 'finished').slice(0, 60).map((w) => get(`/v1/hub/standup/work/${w.id}/operational`).then((o) => o.outcome?.value === 'abandoned' && w.id, () => null)))).filter(Boolean)
   const requests = (await soft('/v1/hub/standup/coordination?limit=100', { requests: [] }, 'requests between agents')).requests ?? []
-  return { works, overview, insight, metrics, picked, notices, repo, usage, requests, gone, missed, cut }
+  return { works, overview, insight, metrics, picked, notices, repo, usage, requests, gone, missed, cut, since }
 }
 
 function render(d) {
-  const { works, overview, insight, metrics, picked, notices, repo, usage, requests, gone, missed, cut } = d
+  const { works, overview, insight, metrics, picked, notices, repo, usage, requests, gone, missed, cut, since } = d
   const gap = missed.length ? `<p class="err" role="status">The Hub did not answer for ${esc(missed.join(', '))} just now, so those parts may read low. The page tries again by itself.</p>` : ''
   const byId = Object.fromEntries(works.map((w) => [w.id, w]))
   const active = works.filter((w) => w.state !== 'finished' && w.state !== 'abandoned')
@@ -90,7 +124,7 @@ function render(d) {
     : `working${insight[w.id]?.timing?.active_seconds >= 60 ? `, ${span(insight[w.id].timing.active_seconds)} active` : ''}, ${w.claim_status === 'stale' ? 'quiet since' : 'last check-in'} ${esc(when(w.last_checkin_at ?? w.updated_at))}`
 
   const o0 = [...overlaps].sort((x, y) => y.late.updated_at - x.late.updated_at)[0]
-  put('hero', o0 ? `<a class="hero" href="#tamed" aria-label="The latest catch: see the record">
+  put('hero', o0 ? `<a class="hero" href="#savings" aria-label="The latest catch: see the record">
     <p class="lede"><b>Latest catch</b>${esc(when(o0.late.updated_at))}</p>
     <ol class="beats">
       <li style="--i:0" class="${hue(o0.early.lead_agent)}">${mark(o0.early.lead_agent)}<b>${esc(name(o0.early.lead_agent))}</b><span class="say">was already changing <code>${esc(base(o0.files[0] ?? 'a file'))}</code></span></li>
@@ -146,6 +180,17 @@ function render(d) {
 
   // what the agents' token reports say about rework
   const reports = Object.values(usage).flat(), tok = (u) => (u.input_tokens ?? 0) + (u.output_tokens ?? 0), allTok = reports.reduce((n, u) => n + tok(u), 0)
+  const winTok = (() => {
+    const res = metrics.resources
+    if (!res) return null
+    const keys = ['input_tokens', 'output_tokens', 'cache_read_input_tokens', 'cache_creation_input_tokens']
+    const srcs = res.groups?.length ? res.groups : [res]
+    let sum = 0, seen = false
+    for (const s of srcs) for (const k of keys) {
+      if (s?.[k] != null) { const n = Number(s[k]); if (Number.isFinite(n)) { sum += n; seen = true } }
+    }
+    return seen ? sum : null
+  })()
   const phases = [['implementation', 'Building', 'var(--brand)'], ['review', 'Review', 'var(--sky)'], ['test', 'Testing', 'var(--lagoon)'], ['repair', 'Repair', 'var(--warn-fill)'], ['other', 'Other', 'var(--rule-strong)']]
     .map(([k, l, c]) => [l, reports.filter((u) => u.phase === k).reduce((n, u) => n + tok(u), 0), c])
   const failed = reports.filter((u) => u.outcome === 'failed'), repairTok = phases[3][1]
@@ -153,12 +198,129 @@ function render(d) {
   const time = (k) => Object.values(insight).reduce((n, i) => n + (i.timing?.[k] ?? 0), 0)
   const outcomes = [['Went ahead knowing', told.proceeded, 'var(--ok-fill)'], ['Moved to other work', told.went_elsewhere, 'var(--brand)'], ['Asked for the file', told.asked, 'var(--sky)'], ['Was handed the file', told.handed_off, 'var(--lagoon)'], ['Pushed through', told.pushed_through, 'var(--warn-fill)'], ['Not settled yet', (told.pending ?? 0) + (told.unknown ?? 0), 'var(--rule-strong)']]
   const times = [['Active', time('active_seconds'), 'var(--ok-fill)'], ['Paused', time('paused_seconds'), 'var(--brand)'], ['Blocked', time('blocked_seconds'), 'var(--warn-fill)'], ['Handing over', time('handover_seconds'), 'var(--sky)'], ['Between check-ins', time('unknown_seconds'), 'var(--rule-strong)']]
+  const rs = metrics.runtime_savings, rsc = rs?.availability === 'observed' && rs?.counts ? rs.counts : null
+  const rsPartial = rs?.partial ? ' (partial — records bounded)' : ''
+  const rsRows = rsc ? RS_META.map(([k, one, many, color, hueClass, icon, eli5]) => {
+    const count = Number(rsc[k] ?? 0) || 0, each = rsPrefs[k], est = count * each
+    return { k, one, many, color, hueClass, icon, eli5, count, each, est }
+  }) : []
+  const rsEvents = rsRows.reduce((n, r) => n + r.count, 0)
+  const rsTokens = rsRows.reduce((n, r) => n + r.est, 0)
+  const rsMaxEst = Math.max(1, ...rsRows.map((r) => r.est))
+  const rsUsd = (rsTokens / 1e6) * rsPrefs.rate
+  const rsShare = rsc && winTok !== null && winTok > 0 && rsTokens > 0 ? Math.round((rsTokens / (winTok + rsTokens)) * 100) : null
+  const rsStretchPct = rsc && winTok !== null && winTok > 0 && rsTokens > 0 ? Math.round((rsTokens / winTok) * 100) : null
+  const rsStretchX = rsc && winTok !== null && winTok > 0 && rsTokens > 0 ? (1 + rsTokens / winTok).toFixed(2) : null
+  const rsTurns = rsc && rsTokens > 0 ? Math.max(1, Math.round(rsTokens / rsPrefs.turn)) : 0
+  const isApi = rsPrefs.plan === 'api'
+  const rsFormula = rsRows.filter((r) => r.count > 0).map((r) => `${num(r.count)} × ${fmtTok(r.each)}`).join(' + ')
+  const rsEdited = ['discovery_slices', 'ast_auto_merges', 'thrash_halts', 'compact_vetoes', 'mcp_compacts', 'rate', 'turn'].some((k) => rsPrefs[k] !== RS_DEF[k])
+  const tag = (label, cls) => `<span class="sv-tag ${cls}">${label}</span>`
+  const svDonut = (() => {
+    if (!rsc || rsTokens <= 0) return ''
+    const R = 52, C = 2 * Math.PI * R
+    let off = 0
+    const segs = rsRows.filter((r) => r.est > 0).map((r) => {
+      const len = (r.est / rsTokens) * C, dash = `${len.toFixed(1)} ${(C - len).toFixed(1)}`, cur = off
+      off += len
+      return `<circle cx="68" cy="68" r="${R}" fill="none" stroke="${r.color}" stroke-width="16" stroke-dasharray="${dash}" stroke-dashoffset="${(-cur).toFixed(1)}" transform="rotate(-90 68 68)"/>`
+    }).join('')
+    return `<div class="sv-donut"><svg viewBox="0 0 136 136" role="img" aria-label="Avoided tokens share by mechanism: ~${esc(fmtTok(rsTokens))} tokens total"><circle cx="68" cy="68" r="${R}" fill="none" stroke="var(--sunken)" stroke-width="16"/>${segs}<text x="68" y="64" text-anchor="middle" class="sv-donut-n">${esc(fmtTok(rsTokens))}</text><text x="68" y="81" text-anchor="middle" class="sv-donut-l">tokens est.</text></svg><ul class="sv-dleg">${rsRows.filter((r) => r.count > 0).map((r) => `<li><i style="background:${r.color}"></i><span>${esc(r.many)}</span><b>${Math.round((r.est / rsTokens) * 100)}%</b></li>`).join('')}</ul></div>`
+  })()
+  const svSpark = (() => {
+    const pts = [...acts.map((a) => a.at), ...works.map((w) => w.updated_at || w.created_at)].filter((t) => t > 0)
+    if (pts.length < 2) return ''
+    const byDay = new Map()
+    for (const t of pts) { const d = new Date(t * 1000).toISOString().slice(0, 10); byDay.set(d, (byDay.get(d) ?? 0) + 1) }
+    const days = [...byDay.entries()].sort((a, b) => a[0].localeCompare(b[0])).slice(-14)
+    if (days.length < 2) return ''
+    const max = Math.max(1, ...days.map((d) => d[1])), W = 320, H = 56
+    const xy = days.map((d, i) => [Math.round((i / (days.length - 1)) * (W - 12) + 6), Math.round(H - 8 - (d[1] / max) * (H - 18))])
+    const line = xy.map((p) => p.join(',')).join(' ')
+    const area = `6,${H - 6} ${line} ${W - 6},${H - 6}`
+    return `<div class="sv-spark"><div><h4>Activity over ${days.length} active days</h4><p class="small">Daily recorded tasks and coordination events (${days[0][0]} to ${days.at(-1)[0]}).</p></div><svg viewBox="0 0 ${W} ${H}" role="img" aria-label="Activity trend across ${days.length} days"><polygon points="${area}" fill="var(--brand-soft)"/><polyline points="${line}" fill="none" stroke="var(--brand)" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"/>${xy.map((p) => `<circle cx="${p[0]}" cy="${p[1]}" r="3" fill="var(--brand)"/>`).join('')}</svg></div>`
+  })()
+  const rsZeroEst = Boolean(rsc && rsTokens === 0)
+  const apiReady = rsPrefs.rate > 0
+  const leadCard = isApi
+    ? `<li class="sv-kpi is-lead h-ok">
+        <div class="sv-kpi-head"><i class="bi bi-shield-check" aria-hidden="true"></i>${tag('API Key Stretch · Est.', 'is-ok')}</div>
+        <p class="sv-n">${apiReady && rsStretchPct !== null ? `+${rsStretchPct}%` : (apiReady && rsc && rsTokens > 0 ? esc(fmtUsd(rsUsd)) : '–')}${apiReady && rsStretchX ? `<span class="sv-pct">${rsStretchX}×</span>` : ''}</p>
+        <h3>${apiReady && rsStretchPct !== null ? `API key goes ${rsStretchX}× further` : 'Est. API spend avoided'}</h3>
+        <p>${!apiReady ? 'Set a $/1M rate below to estimate API spend avoided.' : !rsc ? 'Waiting on session runtime reports in this window.' : rsZeroEst ? 'Token estimates are set to 0 — adjust or reset defaults below.' : rsStretchPct !== null ? `${esc(fmtUsd(rsUsd))} avoided at $${rsPrefs.rate}/1M across ${num(rsEvents)} measured speedups.` : `At $${rsPrefs.rate}/1M (~${esc(fmtTok(rsTokens))} tokens avoided). Send token reports for exact % stretch.`}</p>
+      </li>`
+    : `<li class="sv-kpi is-lead h-brand">
+        <div class="sv-kpi-head"><i class="bi bi-shield-check" aria-hidden="true"></i>${tag('Quota Capacity · Est.', 'is-est')}</div>
+        <p class="sv-n">${rsStretchPct !== null ? `+${rsStretchPct}%` : (rsc && rsTokens > 0 ? `~${num(rsTurns)}<small>turns</small>` : '–')}${rsStretchX ? `<span class="sv-pct">${rsStretchX}×</span>` : ''}</p>
+        <h3>${rsStretchPct !== null ? `Subscription goes ${rsStretchX}× further` : 'Extra coding turns before limits'}</h3>
+        <p>${rsc ? (rsZeroEst ? 'Token estimates are set to 0 — adjust or reset defaults below.' : rsStretchPct !== null ? `More work from the same flat-rate plan (~${num(rsTurns)} extra turns at ${esc(fmtTok(rsPrefs.turn))}/turn; $0 direct cash).` : `Runway gained at ${esc(fmtTok(rsPrefs.turn))}/turn ($0 direct cash). Send token reports for exact % stretch.`) : 'Waiting on session runtime reports in this window.'}</p>
+      </li>`
+  const rsHero = `
+    <div class="sv-hero">
+      <div class="sv-hero-top">
+        <div>
+          <p class="sv-eyebrow"><i class="bi bi-shield-check" aria-hidden="true"></i>Free CE Savings · ${esc(winLabel())}</p>
+          <p class="sv-sub">See how much further your subscription or API key goes — plus tokens and time back.</p>
+          <div class="sv-controls">
+            <div class="seg sv-win" role="group" aria-label="Time window">${WINS.map(([k, l]) => `<button type="button" data-win="${k}" aria-pressed="${winKey === k}">${l}</button>`).join('')}</div>
+            <div class="seg sv-win" role="group" aria-label="Billing mode"><button type="button" data-plan="sub" aria-pressed="${!isApi}">Flat-rate plan</button><button type="button" data-plan="api" aria-pressed="${isApi}">API key</button></div>
+          </div>
+        </div>
+        <img class="sv-mascot" src="/local/piggy.webp" alt="AgentSCM savings mascot holding a piggy bank" width="92" height="92">
+      </div>
+      <ul class="sv-kpis">
+        ${leadCard}
+        <li class="sv-kpi h-sky">
+          <div class="sv-kpi-head"><i class="bi bi-journal-arrow-down" aria-hidden="true"></i>${tag('Estimated', 'is-est')}</div>
+          <p class="sv-n">${rsc ? esc(fmtTok(rsTokens)) : '–'}${rsShare !== null ? `<span class="sv-pct">−${rsShare}%</span>` : ''}</p>
+          <h3>Tokens saved</h3>
+          <p>${rsc ? `AI tokens not burned across <b>${num(rsEvents)}</b> measured speedups (${plural(Number(rs.sessions_reporting ?? 0) || 0, 'session')}).` : 'Waiting on session runtime reports in this window.'}</p>
+        </li>
+        <li class="sv-kpi h-lagoon">
+          <div class="sv-kpi-head"><i class="bi bi-clock-history" aria-hidden="true"></i>${tag('Delivery Capacity', 'is-cap')}</div>
+          <p class="sv-n">${mins}<small>min</small></p>
+          <h3>Time saved</h3>
+          <p>Minutes saved skipping file clashes and re-explaining tasks (${plural(heads + picks, 'catch', 'catches')}; not payroll).</p>
+        </li>
+      </ul>
+      <p class="sv-honesty"><b>Measured</b> = local events &amp; reported tokens · <b>Estimated</b> = editable defaults (Free CE) · Flat-rate = quota ($0 cash); time = capacity (≠ payroll).</p>
+    </div>`
+  const rsSection = rsc ? `<div class="sv-grid">
+    <section class="sv-card">
+      <div class="sv-card-head"><h2>How AgentSCM saved you tokens</h2>${tag(`${num(rsEvents)} measured`, 'is-meas')}</div>
+      <p class="small sv-card-sub">From ${plural(Number(rs.sessions_reporting ?? 0) || 0, 'session')} (${esc(winLabel())})${rsPartial}.</p>
+      <ul class="sv-bars">${rsRows.map((r) => {
+        const pct = Math.max(r.est > 0 ? 4 : 0, Math.round((r.est / rsMaxEst) * 100))
+        return `<li class="${r.hueClass}"><div class="sv-bar-meta"><span class="sv-bar-ico"><i class="bi bi-${r.icon}" aria-hidden="true"></i></span><b>${esc(r.count === 1 ? r.one : r.many)}</b><span class="sv-pill">${num(r.count)}×</span><span class="sv-bar-val">~${esc(fmtTok(r.est))}</span></div><p class="sv-eli5">${esc(r.eli5)}</p><div class="sv-track" role="img" aria-label="${esc(r.many)}: ${num(r.count)} recorded, ~${esc(fmtTok(r.est))} tokens avoided"><i style="width:${pct}%;background:${r.color}"></i></div></li>`
+      }).join('')}</ul>
+      <details id="rs-prefs" class="rs-prefs"><summary><i class="bi bi-chevron-right" aria-hidden="true"></i>Adjust token &amp; rate estimates</summary><div class="detail rs-form">
+        ${RS_META.map(([k, , many]) => `<label><span>${esc(many)}</span><input type="number" min="0" max="500000" step="100" data-rs="${k}" value="${rsPrefs[k]}"><small>tokens</small></label>`).join('')}
+        <label><span>Blended API-equivalent rate</span><input type="number" min="0" max="100" step="1" data-rs="rate" value="${rsPrefs.rate}"><small>$/1M</small></label>
+        <label><span>Typical coding turn size</span><input type="number" min="1000" max="200000" step="1000" data-rs="turn" value="${rsPrefs.turn}"><small>tokens</small></label>
+        ${rsEdited ? `<button type="button" class="more rs-reset" id="rs-reset">Reset to defaults</button>` : ''}
+      </div></details>
+    </section>
+    <section class="sv-card">
+      <div class="sv-card-head"><h2>Savings mix</h2>${tag('Visual breakdown', 'is-cap')}</div>
+      <p class="small sv-card-sub">Share of your estimated avoided tokens by mechanism (${esc(winLabel())}).</p>
+      ${svDonut}
+      ${winTok !== null && winTok > 0 && rsTokens > 0 ? `<div class="sv-subbox"><h4>Avoided vs. reported spent (${rsShare}% est. share)</h4>${meter([['Avoided (est.)', rsTokens, 'var(--lagoon)'], ['Reported spent', winTok, 'var(--rule-strong)']], fmtTok, 'tokens')}</div>` : `<p class="small sv-subbox">${rsZeroEst ? 'Token estimates are set to 0 — adjust or reset defaults below.' : 'Once agents send token usage reports in this window, your live <b>% avoided vs. spent</b> bar shows here.'}</p>`}
+    </section>
+  </div>
+  ${svSpark}
+  <details class="sv-audit-fold"><summary><i class="bi bi-chevron-right" aria-hidden="true"></i>See full audit &amp; math breakdown</summary><div class="sv-card sv-card-wide">
+    ${rsFormula ? `<p class="small rs-formula">Formula: ${esc(rsFormula)} = ~${esc(fmtTok(rsTokens))} tokens avoided</p>` : ''}
+    <div class="scroll"><table class="sv-audit"><thead><tr><th>Bucket</th><th>Label</th><th>Net Value</th><th>Basis &amp; Scope</th></tr></thead><tbody>
+      <tr><td>Runtime mechanisms</td><td>${tag('Measured', 'is-meas')}</td><td><b>${num(rsEvents)} events</b></td><td>${plural(Number(rs.sessions_reporting ?? 0) || 0, 'session')} reporting (${esc(winLabel())})${rsPartial}</td></tr>
+      <tr><td>Avoided tokens (API-equiv. / quota)</td><td>${tag('Estimated', 'is-est')}</td><td><b>~${esc(fmtTok(rsTokens))} tokens</b>${rsPrefs.rate > 0 && rsTokens > 0 ? ` (${esc(fmtUsd(rsUsd))} usage-billed; $0 flat-rate)` : ''}</td><td>Recorded counts × editable defaults</td></tr>
+      <tr><td>Reclaimed engineering time</td><td>${tag('Delivery Capacity', 'is-cap')}</td><td><b>${mins} min</b></td><td>${plural(heads, 'heads-up')} × ${MINUTES.headsup}m + ${plural(picks, 'pickup')} × ${MINUTES.pickup}m (not payroll cash)</td></tr>
+    </tbody></table></div>
+  </div></details>` : ''
 
-  put('p-tamed', works.length ? `
-    <ul class="figures">
-      <li><p class="n">${stepped}</p><h3>${stepped === 1 ? 'time AgentSCM stepped in' : 'times AgentSCM stepped in'}</h3><p>${[heads && plural(heads, 'heads-up') + ' on a shared file', picks && plural(picks, 'task') + ' carried over', catchups && plural(catchups, 'catch-up'), requests.length && plural(requests.length, 'request') + ' between agents', plural(dup, 'duplicate start') + ' caught'].filter(Boolean).join(' · ')}</p></li>
-      <li><p class="n">${mins}<small>min</small></p><h3>saved, at a low guess</h3><p>${plural(heads, 'heads-up')} × ${MINUTES.headsup} min + ${plural(picks, 'pickup')} × ${MINUTES.pickup} min. Everything else is counted, not timed.</p></li>
-    </ul>
+  const rsOpen = $('rs-prefs')?.open
+  put('p-savings', (works.length || rsc || winKey !== '7d') ? `
+    ${rsHero}
+    ${rsSection}
 
     <h2>Rework, measured</h2>
     <p class="small since">${reports.length ? `From the ${plural(reports.length, 'token report')} your agents sent, ${num(allTok)} tokens in all. Repair is work on something already written.` : 'No agent has sent a token report yet. Rework shows here once they do.'}</p>
@@ -181,6 +343,7 @@ function render(d) {
       <p class="side small">${MINUTES[a.kind] ? `<b>${MINUTES[a.kind]} min</b>` : ''}<time datetime="${new Date(a.at * 1000).toISOString()}">${when(a.at)}</time></p></li>`).join('')}</ol>
     ${acts.length > shown ? `<button type="button" class="more" id="older">Show ${Math.min(PAGE, acts.length - shown)} older</button>` : ''}` : `<p class="quiet">AgentSCM has not had to step in yet. When two agents reach for the same file, or a new session picks up a paused task, it shows here with what was recorded.</p>`}`
     : `<p class="quiet">Nothing recorded yet. This fills in as your agents work.</p>`)
+  if (rsOpen && $('rs-prefs')) $('rs-prefs').open = true
 
   // ---- Activity: tasks, newest first, each with its moments and stored detail ----
   const ev = {}
@@ -208,7 +371,7 @@ function render(d) {
       <details data-task="${esc(w.id)}"><summary><i class="bi bi-chevron-right" aria-hidden="true"></i>Task detail</summary><div class="detail"><p class="small">Reading this task from the Hub…</p></div></details></div></li>`).join('')}</ul>${sorted.length > tshown ? `<button type="button" class="more" id="more-tasks">Show ${Math.min(12, sorted.length - tshown)} more</button>` : ''}` : `<p class="quiet">No task matches. Try another agent or file.</p>`}`
     : `<p class="quiet">No activity yet. It shows here once an agent starts a task.</p>`)
 
-  const counts = { now: active.length, tamed: stepped, activity: works.length }
+  const counts = { now: active.length, savings: stepped + rsEvents, activity: works.length }
   for (const [id] of TABS) $(`t-${id}`).querySelector('b').textContent = counts[id]
 }
 
@@ -271,15 +434,12 @@ function join(overlaps) {
 }
 
 function show(id, focus) {
+  if (id === 'tamed') id = 'savings'
   if (!TABS.some(([t]) => t === id)) id = 'now'
   for (const [t] of TABS) { const on = t === id; $(`t-${t}`).setAttribute('aria-selected', on); $(`t-${t}`).tabIndex = on ? 0 : -1; $(`p-${t}`).hidden = !on }
   if (focus) $(`t-${id}`).focus()
   history.replaceState(null, '', `#${id}`)
   if (id === 'now' && last?.overlaps) join(last.overlaps)
-  if (id === 'tamed' && last && !counted && !matchMedia('(prefers-reduced-motion: reduce)').matches) { counted = true
-    for (const n of document.querySelectorAll('.figures .n')) { const t = n.firstChild, to = Number(t.nodeValue), t0 = performance.now()
-      const step = (now) => { const k = Math.min(1, (now - t0) / 900); t.nodeValue = Math.round(to * (1 - (1 - k) ** 3)); if (k < 1) requestAnimationFrame(step) }; requestAnimationFrame(step)
-      setTimeout(() => { t.nodeValue = to }, 1000) } } // a hidden tab pauses the frames; the figure must still end on its real value
 }
 $('tabs').innerHTML = TABS.map(([id, label, icon]) => `<button type="button" role="tab" id="t-${id}" aria-controls="p-${id}"><i class="bi bi-${icon}" aria-hidden="true"></i>${label}<b>0</b></button>`).join('')
 $('tabs').addEventListener('click', (e) => { const b = e.target.closest('[role=tab]'); if (b) show(b.id.slice(2)) })
@@ -292,16 +452,31 @@ document.addEventListener('click', (e) => {
   if (e.target.id === 'older') { shown += PAGE; render(last) }
   if (e.target.id === 'more-tasks') { tshown += 12; render(last) }
   if (e.target.id === 'more-now') { nshown += 8; render(last) }
+  if (e.target.id === 'rs-reset') { rsPrefs = { ...RS_DEF }; saveRsPrefs(); render(last); $('rs-prefs').open = true }
+  const w = e.target.closest('[data-win]'); if (w && w.dataset.win !== winKey) { winKey = w.dataset.win; tick().then(() => document.querySelector(`[data-win="${winKey}"]`)?.focus()); return }
+  const pl = e.target.closest('[data-plan]'); if (pl && pl.dataset.plan !== rsPrefs.plan) { rsPrefs.plan = pl.dataset.plan; saveRsPrefs(); render(last); document.querySelector(`[data-plan="${rsPrefs.plan}"]`)?.focus(); return }
   const f = e.target.closest('[data-filter]'); if (f) { filter = f.dataset.filter; render(last); document.querySelector(`[data-filter="${filter}"]`)?.focus() }
 })
-document.addEventListener('change', (e) => { if (e.target.id === 'f-who') who = e.target.value; else if (e.target.id === 'f-file') file = e.target.value; else return; const id = e.target.id; render(last); $(id)?.focus() })
+document.addEventListener('change', (e) => {
+  if (e.target.dataset?.rs) {
+    const k = e.target.dataset.rs
+    rsPrefs[k] = k === 'rate' ? clamp(e.target.value, 0, 100, RS_DEF.rate) : k === 'turn' ? clamp(e.target.value, 1000, 200000, RS_DEF.turn) : clamp(e.target.value, 0, 500000, RS_DEF[k])
+    saveRsPrefs(); render(last); if ($('rs-prefs')) $('rs-prefs').open = true; return
+  }
+  if (e.target.id === 'f-who') who = e.target.value; else if (e.target.id === 'f-file') file = e.target.value; else return; const id = e.target.id; render(last); $(id)?.focus()
+})
 document.addEventListener('toggle', (e) => { if (e.target.open && e.target.dataset.task && !e.target.dataset.read) { e.target.dataset.read = 1; detail(e.target).catch(() => { e.target.querySelector('.detail').innerHTML = '<p class="small">Could not read this task from the Hub.</p>' }) } }, true)
 
+let reqSeq = 0
 async function tick() {
+  const seq = ++reqSeq
   try {
-    last = await load(); render(last)
+    const data = await load()
+    if (seq !== reqSeq) return
+    last = data; render(last)
     put('err', ''); document.body.classList.remove('cold'); lastAt = Date.now() / 1000; $('live').className = 'live'; $('live').lastElementChild.textContent = `Read ${clock(Date.now() / 1000)}, updates on its own`
   } catch (e) {
+    if (seq !== reqSeq) return
     const denied = / answered 40[13]/.test(e.message)
     $('live').className = 'live off'; $('live').lastElementChild.textContent = denied ? 'Link expired' : 'Local Hub not answering'
     if (!last) { document.body.classList.add('cold'); $('h1').textContent = denied ? 'This link has expired.' : 'The Hub on this computer is not answering.' }
