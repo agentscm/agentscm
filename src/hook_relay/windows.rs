@@ -16,22 +16,22 @@ use windows_sys::Win32::Foundation::{
 };
 use windows_sys::Win32::Security::Authorization::{
     ConvertSidToStringSidW, ConvertStringSecurityDescriptorToSecurityDescriptorW, GetSecurityInfo,
-    SDDL_REVISION_1, SE_FILE_OBJECT, SetSecurityInfo,
+    SDDL_REVISION_1, SE_FILE_OBJECT,
 };
 use windows_sys::Win32::Security::{
     ACCESS_ALLOWED_ACE, ACE_HEADER, ACL_SIZE_INFORMATION, AclSizeInformation, CopySid,
     DACL_SECURITY_INFORMATION, EqualSid, GetAce, GetAclInformation, GetLengthSid,
-    GetSecurityDescriptorDacl, GetTokenInformation, IsValidSid, IsWellKnownSid,
-    OWNER_SECURITY_INFORMATION, PROTECTED_DACL_SECURITY_INFORMATION, PSID, SECURITY_ATTRIBUTES,
-    TOKEN_QUERY, TOKEN_USER, TokenUser, WinBuiltinAdministratorsSid, WinLocalSystemSid,
+    GetTokenInformation, IsValidSid, IsWellKnownSid, OWNER_SECURITY_INFORMATION, PSID,
+    SECURITY_ATTRIBUTES, TOKEN_QUERY, TOKEN_USER, TokenUser, WinBuiltinAdministratorsSid,
+    WinLocalSystemSid,
 };
 use windows_sys::Win32::Storage::FileSystem::{
-    BY_HANDLE_FILE_INFORMATION, CreateDirectoryW, CreateFileW, DELETE, FILE_APPEND_DATA,
-    FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_NORMAL, FILE_ATTRIBUTE_REPARSE_POINT,
-    FILE_DELETE_CHILD, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_SHARE_DELETE,
-    FILE_SHARE_READ, FILE_SHARE_WRITE, FILE_WRITE_ATTRIBUTES, FILE_WRITE_DATA, FILE_WRITE_EA,
-    GetFileInformationByHandle, OPEN_ALWAYS, OPEN_EXISTING, READ_CONTROL, ReOpenFile, WRITE_DAC,
-    WRITE_OWNER,
+    BY_HANDLE_FILE_INFORMATION, CREATE_NEW, CreateDirectoryW, CreateFileW, DELETE,
+    FILE_APPEND_DATA, FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_NORMAL,
+    FILE_ATTRIBUTE_REPARSE_POINT, FILE_DELETE_CHILD, FILE_FLAG_BACKUP_SEMANTICS,
+    FILE_FLAG_OPEN_REPARSE_POINT, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE,
+    FILE_WRITE_ATTRIBUTES, FILE_WRITE_DATA, FILE_WRITE_EA, GetFileInformationByHandle, OPEN_ALWAYS,
+    OPEN_EXISTING, READ_CONTROL, WRITE_DAC, WRITE_OWNER,
 };
 use windows_sys::Win32::System::Pipes::GetNamedPipeServerProcessId;
 use windows_sys::Win32::System::SystemServices::{ACCESS_ALLOWED_ACE_TYPE, ACCESS_DENIED_ACE_TYPE};
@@ -206,6 +206,18 @@ pub fn create_private_dir_all(path: &Path) -> io::Result<()> {
 }
 
 pub fn open_private_file(path: &Path, create: bool) -> io::Result<File> {
+    open_file(path, create.then_some(OPEN_ALWAYS))
+}
+
+/// A new file at `path`, owner-only from creation: nothing has to change its DACL later.
+pub fn create_private_file(path: &Path) -> io::Result<File> {
+    open_file(path, Some(CREATE_NEW))
+}
+
+/// `create` is the disposition that makes the file owner-only; `None` opens one to read.
+fn open_file(path: &Path, create: Option<u32>) -> io::Result<File> {
+    let disposition = create.unwrap_or(OPEN_EXISTING);
+    let create = create.is_some();
     let wide = wide_path(path)?;
     let sd = if create {
         Some(owner_only_sd(&current_user()?, false)?)
@@ -222,7 +234,6 @@ pub fn open_private_file(path: &Path, create: bool) -> io::Result<File> {
     } else {
         GENERIC_READ
     };
-    let disposition = if create { OPEN_ALWAYS } else { OPEN_EXISTING };
     // SAFETY: `wide` is NUL-terminated; `FILE_FLAG_OPEN_REPARSE_POINT` avoids following links.
     let handle = unsafe {
         CreateFileW(
@@ -248,47 +259,6 @@ pub fn open_private_file(path: &Path, create: bool) -> io::Result<File> {
         return Err(io::Error::other("file is not private"));
     }
     Ok(file)
-}
-
-pub fn protect_private_file(file: &File) -> io::Result<()> {
-    let sd = owner_only_sd(&current_user()?, false)?;
-    let (mut present, mut defaulted, mut dacl) = (0, 0, ptr::null_mut());
-    // SAFETY: `sd.0` is a valid security descriptor owned by `sd`.
-    if unsafe { GetSecurityDescriptorDacl(sd.0, &mut present, &mut dacl, &mut defaulted) } == 0
-        || present == 0
-        || dacl.is_null()
-    {
-        return Err(unavailable());
-    }
-    // SAFETY: `file` is live; `ReOpenFile` opens a `WRITE_DAC` handle on the same file object.
-    let reopened = unsafe {
-        ReOpenFile(
-            file.as_raw_handle().cast(),
-            WRITE_DAC,
-            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
-            0,
-        )
-    };
-    if reopened == INVALID_HANDLE_VALUE || reopened.is_null() {
-        return Err(io::Error::last_os_error());
-    }
-    // SAFETY: `reopened` is an owned kernel handle; `dacl` lives inside `sd`.
-    let reopened = unsafe { OwnedHandle::from_raw_handle(reopened.cast()) };
-    let status = unsafe {
-        SetSecurityInfo(
-            reopened.as_raw_handle().cast(),
-            SE_FILE_OBJECT,
-            DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION,
-            ptr::null_mut(),
-            ptr::null_mut(),
-            dacl,
-            ptr::null(),
-        )
-    };
-    if status != 0 {
-        return Err(io::Error::from_raw_os_error(status as i32));
-    }
-    Ok(())
 }
 
 pub fn verify_private_path(path: &Path, directory: bool) -> bool {

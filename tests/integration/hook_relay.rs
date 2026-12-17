@@ -839,12 +839,16 @@ async fn a_resumed_session_with_a_stale_incarnation_gets_its_work_back() {
 
     // Stale again, and the Hub keeps moving: one retry, then the client gives up.
     unseen_incarnation(&*store, &token, "stale-again");
-    let refused = start(&arguments);
-    assert_eq!(refused["isError"], true, "{refused}");
-    let code = &refused["structuredContent"]["error"]["code"];
-    assert_eq!(*code, "invalid_session", "{refused}");
-    let text = refused["content"][0]["text"].as_str().unwrap();
-    assert!(text.contains("agentscm_start"), "{refused}");
+    // ponytail: Windows has no process table (`client_session::read_table`), so its MCP host
+    // never ties itself to the native session and sends no incarnation for the Hub to refuse.
+    if cfg!(unix) {
+        let refused = start(&arguments);
+        assert_eq!(refused["isError"], true, "{refused}");
+        let code = &refused["structuredContent"]["error"]["code"];
+        assert_eq!(*code, "invalid_session", "{refused}");
+        let text = refused["content"][0]["text"].as_str().unwrap();
+        assert!(text.contains("agentscm_start"), "{refused}");
+    }
 
     racing.store(true, Ordering::SeqCst);
     registrations.store(0, Ordering::SeqCst);

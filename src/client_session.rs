@@ -513,11 +513,14 @@ fn ensure_private_directory(directory: &Path) -> std::io::Result<()> {
     private_directory(directory)
 }
 
-fn create_private_temp(directory: &Path) -> std::io::Result<tempfile::NamedTempFile> {
-    let file = tempfile::NamedTempFile::new_in(directory)?;
+/// A temporary file in `directory`, private from creation, to write whole and rename.
+pub(crate) fn create_private_temp(directory: &Path) -> std::io::Result<tempfile::NamedTempFile> {
     #[cfg(windows)]
-    agentscm::hook_relay::windows::protect_private_file(file.as_file())?;
-    Ok(file)
+    return tempfile::Builder::new().make_in(directory, |path| {
+        agentscm::hook_relay::windows::create_private_file(path)
+    });
+    #[cfg(not(windows))]
+    tempfile::NamedTempFile::new_in(directory)
 }
 
 /// Records that `host` has `session` open.

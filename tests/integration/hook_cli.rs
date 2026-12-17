@@ -2411,6 +2411,8 @@ fn hanging_hub_session_start_fails_open_inside_host_timeout_with_url() {
             "acme/widgets",
         ])
         .env_clear()
+        // Windows sockets fail to start without SystemRoot.
+        .envs(std::env::var_os("SystemRoot").map(|v| ("SystemRoot", v)))
         .env("HOME", dir.path())
         .env("XDG_CONFIG_HOME", dir.path().join("config"))
         .env("APPDATA", dir.path().join("config"))

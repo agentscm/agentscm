@@ -26,7 +26,7 @@ mod transport;
 #[cfg(windows)]
 pub mod windows {
     pub use super::transport::{
-        create_private_dir, create_private_dir_all, open_private_file, protect_private_file,
+        create_private_dir, create_private_dir_all, create_private_file, open_private_file,
         verify_private_path, verify_shared_dir_path,
     };
 }

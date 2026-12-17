@@ -282,9 +282,7 @@ fn write(config: &Path, record: &Record) -> io::Result<()> {
     if bytes.len() as u64 > MAX_BYTES {
         return Err(invalid());
     }
-    let mut file = tempfile::NamedTempFile::new_in(directory(config))?;
-    #[cfg(windows)]
-    agentscm::hook_relay::windows::protect_private_file(file.as_file())?;
+    let mut file = crate::client_session::create_private_temp(&directory(config))?;
     file.write_all(&bytes)?;
     file.as_file().sync_all()?;
     file.persist(&destination).map_err(|error| error.error)?;
