@@ -301,6 +301,13 @@ const REGISTER: &[Gate] = &[
     },
     Gate {
         file: "src/hook_cli.rs",
+        item: "evaluate_pre_compact_in",
+        agents: "copilot cursor",
+        reason: "host limit: Copilot expects `additionalContext` on PreCompact while Cursor \
+                 does not accept `additional_context` on preCompact (fails open)",
+    },
+    Gate {
+        file: "src/hook_cli.rs",
         item: "branch_advisory_at",
         agents: "copilot cursor",
         reason: "host limit: Copilot CLI's and Cursor's preToolUse cannot carry advisory text \
@@ -527,7 +534,7 @@ const REGISTER: &[Gate] = &[
     },
     Gate {
         file: "src/skill_cli.rs",
-        item: "stop",
+        item: "stop_in",
         agents: "cursor",
         reason: "host limit: Cursor's stop hook allows stopping with `{}` at the attempt cap \
                  instead of `continue: false` / `stopReason`",

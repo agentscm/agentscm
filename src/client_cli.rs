@@ -480,10 +480,20 @@ async fn status(args: StatusArgs) -> Result<()> {
             serde_json::json!({"coverage":"unknown","next_action":"Inspect retained native journal and session records; nothing was removed."})
         }
     };
+    let savings = match crate::hub_cli::config_dir() {
+        Ok(config) => crate::savings_ledger::summarize_windows(
+            &config,
+            u64::try_from(unix_now()).unwrap_or(0),
+        ),
+        Err(error) => crate::savings_ledger::LedgerOverview::unreadable(format!(
+            "config directory unavailable: {error}"
+        )),
+    };
     if args.json {
         let mut value = serde_json::to_value(&snapshot)?;
         value["resident"] = resident;
         value["cooperation"] = cooperation;
+        value["runtime_savings"] = serde_json::to_value(&savings)?;
         println!("{}", serde_json::to_string_pretty(&value)?);
         return Ok(());
     }
@@ -505,6 +515,9 @@ async fn status(args: StatusArgs) -> Result<()> {
         "Native cooperation: {}",
         serde_json::to_string(&cooperation)?
     );
+    for line in format_runtime_savings(&savings) {
+        println!("{line}");
+    }
     if snapshot.connections.is_empty() {
         println!("No client connections configured.");
     }
@@ -556,6 +569,65 @@ async fn status(args: StatusArgs) -> Result<()> {
         }
     }
     Ok(())
+}
+
+fn format_runtime_savings(overview: &crate::savings_ledger::LedgerOverview) -> Vec<String> {
+    use crate::savings_ledger::{SessionSavingsSummary, format_commas};
+    if overview.status == "unreadable" {
+        let reason = overview.note.as_deref().unwrap_or("ledger unreadable");
+        return vec![format!("Local runtime savings: unknown ({reason})")];
+    }
+    let partial_suffix = if overview.status == "partial" {
+        let detail = overview.note.clone().unwrap_or_else(|| {
+            let word = if overview.skipped_lines == 1 {
+                "line"
+            } else {
+                "lines"
+            };
+            format!("{} corrupt {word} skipped", overview.skipped_lines)
+        });
+        Some(format!("(partial: {detail})"))
+    } else {
+        None
+    };
+    if overview.all_time.total_events() == 0 {
+        return vec![match partial_suffix {
+            Some(suffix) => format!("Local runtime savings: none recorded yet {suffix}"),
+            None => "Local runtime savings: none recorded yet".to_owned(),
+        }];
+    }
+    let window_line = |label: &str, s: &SessionSavingsSummary, sessions: u64| {
+        if s.total_events() == 0 {
+            return format!("  {label:<8} none");
+        }
+        let mut parts = Vec::new();
+        let mut push = |n: u64, sing: &str, plur: &str| {
+            if n > 0 {
+                parts.push(format!("{n} {}", if n == 1 { sing } else { plur }));
+            }
+        };
+        push(s.discovery_slices, "discovery slice", "discovery slices");
+        push(s.thrash_halts, "thrash halt", "thrash halts");
+        push(s.ast_auto_merges, "AST auto-merge", "AST auto-merges");
+        push(s.compact_vetoes, "compaction veto", "compaction vetoes");
+        push(s.mcp_compacts, "0-tool MCP session", "0-tool MCP sessions");
+        format!(
+            "  {label:<8} Measured: {} ({sessions} {}) | Estimated: ~{} tokens avoided",
+            parts.join(", "),
+            if sessions == 1 { "session" } else { "sessions" },
+            format_commas(s.est_tokens_saved),
+        )
+    };
+    let header = match partial_suffix {
+        Some(suffix) => format!("Local runtime savings {suffix}:"),
+        None => "Local runtime savings:".to_owned(),
+    };
+    vec![
+        header,
+        window_line("7d", &overview.last_7d, overview.sessions_7d),
+        window_line("30d", &overview.last_30d, overview.sessions_30d),
+        window_line("all-time", &overview.all_time, overview.sessions_all_time),
+    ]
 }
 
 fn coverage_text(coverage: crate::client_status::Coverage) -> &'static str {

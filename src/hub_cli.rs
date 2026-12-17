@@ -2034,7 +2034,7 @@ fn wait_for_code(listener: &TcpListener) -> Result<(Returned, std::net::TcpStrea
 }
 
 /// `$XDG_CONFIG_HOME`, else `$HOME/.config`.
-pub(crate) fn config_dir() -> Result<PathBuf> {
+pub fn config_dir() -> Result<PathBuf> {
     match std::env::var_os("XDG_CONFIG_HOME").filter(|v| !v.is_empty()) {
         Some(dir) => Ok(PathBuf::from(dir)),
         None => Ok(PathBuf::from(

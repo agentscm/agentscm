@@ -201,23 +201,43 @@ async fn stop_auto_merges_additive_rust_conflict_when_stale_base_gate_enabled() 
     let feature = "use std::collections::BTreeSet;\nuse std::fmt;\n\nfn base() -> i32 {\n    0\n}\n\nfn from_feature() -> i32 {\n    1\n}\n";
     let main_src = "use std::fmt;\nuse std::path::PathBuf;\n\nfn base() -> i32 {\n    0\n}\n\nfn from_main() -> i32 {\n    2\n}\n";
 
-    // With .agentscm/no-stale-base-gate opt-out, stop returns {} without touching the branch.
+    // With .agentscm/no-stale-base-gate opt-out, stop returns {} without touching the branch or ledger.
     let (_r_off, work_off) = setup_stale_base_repo(base, feature, main_src, false);
     let data_off = tempfile::tempdir().unwrap();
+    let cfg_off = tempfile::tempdir().unwrap();
     let payload_off = stop_payload(&work_off, "sess-off", false);
-    let out_off = stop(data_off.path(), StopAgent::Claude, &payload_off[..]).await;
+    let out_off = stop_in(
+        data_off.path(),
+        Some(cfg_off.path()),
+        StopAgent::Claude,
+        &payload_off[..],
+    )
+    .await;
     assert_eq!(out_off, json!({}));
     assert!(
         !std::fs::read_to_string(work_off.join("shared.rs"))
             .unwrap()
             .contains("from_main")
     );
+    assert_eq!(
+        agentscm_client::savings_ledger::summarize_session(cfg_off.path(), "sess-off")
+            .ast_auto_merges,
+        0
+    );
 
-    // By default (no opt-out marker), stop auto-merges cleanly at 0 LLM tokens.
+    // By default (no opt-out marker), stop auto-merges cleanly at 0 LLM tokens
+    // and records an AstAutoMerge savings event.
     let (_r_on, work_on) = setup_stale_base_repo(base, feature, main_src, true);
     let data_on = tempfile::tempdir().unwrap();
+    let cfg_on = tempfile::tempdir().unwrap();
     let payload_on = stop_payload(&work_on, "sess-ast", false);
-    let out_on = stop(data_on.path(), StopAgent::Claude, &payload_on[..]).await;
+    let out_on = stop_in(
+        data_on.path(),
+        Some(cfg_on.path()),
+        StopAgent::Claude,
+        &payload_on[..],
+    )
+    .await;
     assert_eq!(out_on, json!({}));
 
     let merged = std::fs::read_to_string(work_on.join("shared.rs")).unwrap();
@@ -226,6 +246,10 @@ async fn stop_auto_merges_additive_rust_conflict_when_stale_base_gate_enabled() 
     assert!(merged.contains("fn from_feature() -> i32"));
     assert!(merged.contains("fn from_main() -> i32"));
     assert!(!merged.contains("<<<<<<<"));
+
+    let summary = agentscm_client::savings_ledger::summarize_session(cfg_on.path(), "sess-ast");
+    assert_eq!(summary.ast_auto_merges, 1);
+    assert_eq!(summary.est_tokens_saved, 12_000);
 }
 
 #[tokio::test]

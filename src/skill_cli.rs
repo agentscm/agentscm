@@ -1377,7 +1377,17 @@ fn read_refusals(path: &Path, head: &str) -> u32 {
     }
 }
 
-pub async fn stop(data_dir: &Path, agent: StopAgent, mut stdin: impl Read) -> Value {
+pub async fn stop(data_dir: &Path, agent: StopAgent, stdin: impl Read) -> Value {
+    let config = crate::hub_cli::config_dir().ok();
+    stop_in(data_dir, config.as_deref(), agent, stdin).await
+}
+
+pub(crate) async fn stop_in(
+    data_dir: &Path,
+    savings_config: Option<&Path>,
+    agent: StopAgent,
+    mut stdin: impl Read,
+) -> Value {
     let mut bytes = Vec::new();
     if stdin
         .by_ref()
@@ -1523,25 +1533,41 @@ pub async fn stop(data_dir: &Path, agent: StopAgent, mut stdin: impl Read) -> Va
                 prior_refusals_for_head: prior,
                 timeout: budget,
             };
-            if let Ok(StaleBaseVerdict::Refuse {
-                head_sha: h,
-                imperative_line: l,
-                ..
-            }) = tokio::task::spawn_blocking(move || stale_base_stop_check(&req)).await
-            {
-                let n = read_refusals(&p, &h).saturating_add(1);
-                let _ = crate::hub_cli::write_private(&p, &format!("{h}\n{n}"));
-                let reason = with_release_hint(&l);
-                let res = json!({"failures": [], "next_action": reason});
-                let mut out = guard
-                    .finish(&res, "Run `agentscm skill status`.", MAX_REASON)
-                    .unwrap_or_else(allow);
-                if out["decision"] == "block" {
-                    out["reason"] = json!(reason);
-                } else if out.get("followup_message").is_some() {
-                    out["followup_message"] = json!(reason);
+            match tokio::task::spawn_blocking(move || stale_base_stop_check(&req)).await {
+                Ok(StaleBaseVerdict::AstAutoMerged) => {
+                    if let Some(config) = savings_config {
+                        let sid = if session_key.is_empty() {
+                            "stop-ast-merge"
+                        } else {
+                            session_key
+                        };
+                        agentscm_client::savings_ledger::record_event(
+                            config,
+                            sid,
+                            agentscm_client::savings_ledger::SavingsKind::AstAutoMerge,
+                        );
+                    }
                 }
-                return out;
+                Ok(StaleBaseVerdict::Refuse {
+                    head_sha: h,
+                    imperative_line: l,
+                    ..
+                }) => {
+                    let n = read_refusals(&p, &h).saturating_add(1);
+                    let _ = crate::hub_cli::write_private(&p, &format!("{h}\n{n}"));
+                    let reason = with_release_hint(&l);
+                    let res = json!({"failures": [], "next_action": reason});
+                    let mut out = guard
+                        .finish(&res, "Run `agentscm skill status`.", MAX_REASON)
+                        .unwrap_or_else(allow);
+                    if out["decision"] == "block" {
+                        out["reason"] = json!(reason);
+                    } else if out.get("followup_message").is_some() {
+                        out["followup_message"] = json!(reason);
+                    }
+                    return out;
+                }
+                _ => {}
             }
         }
     }

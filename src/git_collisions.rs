@@ -2114,6 +2114,8 @@ pub struct StaleBaseCheckRequest {
 pub enum StaleBaseVerdict {
     /// Branch cleanly merges with the fetched base or already contains it.
     Clean,
+    /// Commutative AST auto-merge resolved the stale-base conflict at 0 LLM tokens.
+    AstAutoMerged,
     /// Non-refusal guard fired (disabled, human session, cap reached, peer-only, resolving).
     Allow { reason: &'static str },
     /// Check could not complete (fetch failed/timed out, host lacks Stop hook); never refuse.
@@ -2393,7 +2395,7 @@ pub fn stale_base_stop_check(req: &StaleBaseCheckRequest) -> StaleBaseVerdict {
             if verdict["conflicted_paths_total"].as_u64() == Some(conflicted_paths.len() as u64)
                 && try_ast_auto_merge(&git, req, &head_sha, &base_sha, &conflicted_paths).is_some()
             {
-                return StaleBaseVerdict::Clean;
+                return StaleBaseVerdict::AstAutoMerged;
             }
             let imperative_line =
                 format_stale_base_imperative(&req.remote, &req.default_branch, &conflicted_paths);

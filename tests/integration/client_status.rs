@@ -853,3 +853,169 @@ fn default_status_runs_online_hub_check_unless_offline_is_passed() {
         "configured"
     );
 }
+
+#[test]
+fn client_status_json_and_human_output_surface_runtime_savings() {
+    use agentscm_client::savings_ledger::{SavingsKind, record_event};
+
+    let config = tempfile::tempdir().unwrap();
+    let home = tempfile::tempdir().unwrap();
+    let bin = env!("CARGO_BIN_EXE_agentscm");
+
+    // Empty ledger: human output says none recorded yet.
+    let empty_human = Command::new(bin)
+        .args(["--no-telemetry", "client", "status", "--offline"])
+        .env("XDG_CONFIG_HOME", config.path())
+        .env("HOME", home.path())
+        .output()
+        .unwrap();
+    assert!(
+        empty_human.status.success(),
+        "stderr={}",
+        String::from_utf8_lossy(&empty_human.stderr)
+    );
+    let empty_stdout = String::from_utf8(empty_human.stdout).unwrap();
+    assert!(
+        empty_stdout.contains("Local runtime savings: none recorded yet"),
+        "stdout={empty_stdout}"
+    );
+
+    // Record real events into <XDG_CONFIG_HOME>/savings.jsonl.
+    record_event(config.path(), "sess-a", SavingsKind::DiscoverySlice);
+    record_event(config.path(), "sess-a", SavingsKind::AstAutoMerge);
+    record_event(config.path(), "sess-b", SavingsKind::McpCompact);
+
+    let json_out = Command::new(bin)
+        .args(["--no-telemetry", "client", "status", "--offline", "--json"])
+        .env("XDG_CONFIG_HOME", config.path())
+        .env("HOME", home.path())
+        .output()
+        .unwrap();
+    assert!(
+        json_out.status.success(),
+        "stderr={}",
+        String::from_utf8_lossy(&json_out.stderr)
+    );
+    let parsed: serde_json::Value = serde_json::from_slice(&json_out.stdout).unwrap();
+    assert_eq!(parsed["runtime_savings"]["sessions_7d"], 2);
+    assert_eq!(parsed["runtime_savings"]["sessions_all_time"], 2);
+    assert_eq!(parsed["runtime_savings"]["last_7d"]["discovery_slices"], 1);
+    assert_eq!(parsed["runtime_savings"]["last_7d"]["ast_auto_merges"], 1);
+    assert_eq!(parsed["runtime_savings"]["last_7d"]["mcp_compacts"], 1);
+    assert_eq!(
+        parsed["runtime_savings"]["all_time"]["est_tokens_saved"],
+        1_800 + 12_000 + 2_400
+    );
+
+    let human_out = Command::new(bin)
+        .args(["--no-telemetry", "client", "status", "--offline"])
+        .env("XDG_CONFIG_HOME", config.path())
+        .env("HOME", home.path())
+        .output()
+        .unwrap();
+    assert!(
+        human_out.status.success(),
+        "stderr={}",
+        String::from_utf8_lossy(&human_out.stderr)
+    );
+    let stdout = String::from_utf8(human_out.stdout).unwrap();
+    assert!(stdout.contains("Local runtime savings:"), "stdout={stdout}");
+    assert!(
+        stdout.contains("Measured: 1 discovery slice, 1 AST auto-merge, 1 0-tool MCP session (2 sessions) | Estimated: ~16,200 tokens avoided"),
+        "stdout={stdout}"
+    );
+    assert_eq!(parsed["runtime_savings"]["status"], "ok");
+    assert_eq!(parsed["runtime_savings"]["skipped_lines"], 0);
+}
+
+#[test]
+fn client_status_reports_unreadable_partial_and_rotated_savings_ledgers_honestly() {
+    use std::io::Write as _;
+    use std::os::unix::fs::symlink;
+
+    use agentscm_client::savings_ledger::{SavingsKind, record_event};
+
+    let bin = env!("CARGO_BIN_EXE_agentscm");
+    let home = tempfile::tempdir().unwrap();
+
+    // 1. Symlink ledger -> status "unreadable", human output says "unknown (...)", never "none recorded yet".
+    let sym_cfg = tempfile::tempdir().unwrap();
+    let outside = sym_cfg.path().join("outside.jsonl");
+    std::fs::write(&outside, "").unwrap();
+    std::fs::set_permissions(&outside, std::fs::Permissions::from_mode(0o600)).unwrap();
+    symlink(&outside, sym_cfg.path().join("savings.jsonl")).unwrap();
+
+    let sym_json_out = Command::new(bin)
+        .args(["--no-telemetry", "client", "status", "--offline", "--json"])
+        .env("XDG_CONFIG_HOME", sym_cfg.path())
+        .env("HOME", home.path())
+        .output()
+        .unwrap();
+    assert!(sym_json_out.status.success());
+    let sym_json: serde_json::Value = serde_json::from_slice(&sym_json_out.stdout).unwrap();
+    assert_eq!(sym_json["runtime_savings"]["status"], "unreadable");
+    assert!(sym_json["runtime_savings"]["note"].as_str().is_some());
+
+    let sym_human_out = Command::new(bin)
+        .args(["--no-telemetry", "client", "status", "--offline"])
+        .env("XDG_CONFIG_HOME", sym_cfg.path())
+        .env("HOME", home.path())
+        .output()
+        .unwrap();
+    assert!(sym_human_out.status.success());
+    let sym_human = String::from_utf8(sym_human_out.stdout).unwrap();
+    assert!(
+        sym_human.contains("Local runtime savings: unknown ("),
+        "stdout={sym_human}"
+    );
+    assert!(
+        !sym_human.contains("none recorded yet"),
+        "unreadable ledger must never print 'none recorded yet': {sym_human}"
+    );
+
+    // 2. Rotated savings.jsonl.1 + corrupt line in savings.jsonl -> includes rotated history and reports "partial".
+    let part_cfg = tempfile::tempdir().unwrap();
+    record_event(part_cfg.path(), "sess-old", SavingsKind::ThrashHalt);
+    std::fs::rename(
+        part_cfg.path().join("savings.jsonl"),
+        part_cfg.path().join("savings.jsonl.1"),
+    )
+    .unwrap();
+    record_event(part_cfg.path(), "sess-new", SavingsKind::DiscoverySlice);
+    let mut f = std::fs::OpenOptions::new()
+        .append(true)
+        .open(part_cfg.path().join("savings.jsonl"))
+        .unwrap();
+    writeln!(f, "{{corrupt-line").unwrap();
+    drop(f);
+
+    let part_json_out = Command::new(bin)
+        .args(["--no-telemetry", "client", "status", "--offline", "--json"])
+        .env("XDG_CONFIG_HOME", part_cfg.path())
+        .env("HOME", home.path())
+        .output()
+        .unwrap();
+    assert!(part_json_out.status.success());
+    let part_json: serde_json::Value = serde_json::from_slice(&part_json_out.stdout).unwrap();
+    assert_eq!(part_json["runtime_savings"]["status"], "partial");
+    assert_eq!(part_json["runtime_savings"]["skipped_lines"], 1);
+    assert_eq!(part_json["runtime_savings"]["all_time"]["thrash_halts"], 1);
+    assert_eq!(
+        part_json["runtime_savings"]["all_time"]["discovery_slices"],
+        1
+    );
+    assert_eq!(part_json["runtime_savings"]["sessions_all_time"], 2);
+
+    let part_human_out = Command::new(bin)
+        .args(["--no-telemetry", "client", "status", "--offline"])
+        .env("XDG_CONFIG_HOME", part_cfg.path())
+        .env("HOME", home.path())
+        .output()
+        .unwrap();
+    assert!(part_human_out.status.success());
+    let part_human = String::from_utf8(part_human_out.stdout).unwrap();
+    assert!(
+        part_human.contains("(partial: 1 corrupt line skipped)"),
+        "stdout={part_human}"
+    );
+}

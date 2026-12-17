@@ -254,7 +254,7 @@ fn additive_non_overlapping_rust_edits_auto_merge_cleanly() {
     let (_root, work) = setup_additive_rust_conflict();
     let req = base_req(&work);
 
-    assert_eq!(stale_base_stop_check(&req), StaleBaseVerdict::Clean);
+    assert_eq!(stale_base_stop_check(&req), StaleBaseVerdict::AstAutoMerged);
 
     let merged = std::fs::read_to_string(work.join("shared.rs")).unwrap();
     assert!(merged.contains("use std::collections::BTreeSet;"));
@@ -362,7 +362,7 @@ fn multiline_ts_and_rust_imports_auto_merge_and_duplicate_bindings_refuse() {
     let (_r_ts, work_ts) = setup_diverged_file("shared.ts", ts_base, ts_feat, ts_main);
     assert_eq!(
         stale_base_stop_check(&base_req(&work_ts)),
-        StaleBaseVerdict::Clean
+        StaleBaseVerdict::AstAutoMerged
     );
     let merged_ts = std::fs::read_to_string(work_ts.join("shared.ts")).unwrap();
     assert!(merged_ts.contains("import { join, posix, resolve } from 'node:path';"));
@@ -376,7 +376,7 @@ fn multiline_ts_and_rust_imports_auto_merge_and_duplicate_bindings_refuse() {
     let (_r_rs, work_rs) = setup_diverged_file("shared.rs", rs_base, rs_feat, rs_main);
     assert_eq!(
         stale_base_stop_check(&base_req(&work_rs)),
-        StaleBaseVerdict::Clean
+        StaleBaseVerdict::AstAutoMerged
     );
     let merged_rs = std::fs::read_to_string(work_rs.join("shared.rs")).unwrap();
     assert!(merged_rs.contains("use std::fmt::{Debug, Display, Formatter};"));
@@ -406,7 +406,7 @@ fn typescript_named_imports_auto_merge_and_conflicting_bindings_fail_closed() {
     let (_root, work) = setup_diverged_file("shared.ts", base, feature, main_src);
     assert_eq!(
         stale_base_stop_check(&base_req(&work)),
-        StaleBaseVerdict::Clean
+        StaleBaseVerdict::AstAutoMerged
     );
     let merged = std::fs::read_to_string(work.join("shared.ts")).unwrap();
     assert!(merged.contains("import { createHash } from 'node:crypto';"));
@@ -436,7 +436,7 @@ fn rust_lifetime_signatures_and_grouped_imports_auto_merge_cleanly() {
     let (_root, work) = setup_diverged_file("lifetimes.rs", base, feature, main_src);
     assert_eq!(
         stale_base_stop_check(&base_req(&work)),
-        StaleBaseVerdict::Clean
+        StaleBaseVerdict::AstAutoMerged
     );
     let merged = std::fs::read_to_string(work.join("lifetimes.rs")).unwrap();
     assert!(merged.contains("use std::collections::{BTreeMap, BTreeSet};"));
@@ -486,7 +486,7 @@ class FromMain:
     let (_root, work) = setup_diverged_file("calc.py", base, feature, main_src);
     assert_eq!(
         stale_base_stop_check(&base_req(&work)),
-        StaleBaseVerdict::Clean
+        StaleBaseVerdict::AstAutoMerged
     );
     let merged = std::fs::read_to_string(work.join("calc.py")).unwrap();
     assert!(!merged.contains("<<<<<<<"));

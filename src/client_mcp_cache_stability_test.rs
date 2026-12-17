@@ -119,6 +119,110 @@ fn pinned_skills_dir() -> tempfile::TempDir {
 }
 
 #[test]
+fn dormant_tools_list_records_mcp_compact_once_across_repeated_calls() {
+    let config = tempfile::tempdir().unwrap();
+    let input = concat!(
+        "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/list\"}\n",
+        "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/list\"}\n",
+    );
+    let mut reader = std::io::Cursor::new(input.as_bytes());
+    let mut out = Vec::new();
+    let mut prompted = false;
+    let mut update_notice = super::UpdateNoticeState::default();
+    let mut recorded_mcp_compact = false;
+
+    let waited = super::unconnected_in(
+        &mut reader,
+        &mut out,
+        || Err::<(), String>(super::NOT_CONNECTED.to_owned()),
+        std::time::Duration::from_millis(5),
+        |_| Ok(false),
+        &mut prompted,
+        &mut update_notice,
+        None,
+        &mut recorded_mcp_compact,
+        Some(config.path()),
+        Some(&[]),
+    )
+    .unwrap();
+    assert!(waited.is_none());
+    assert!(recorded_mcp_compact);
+
+    let replies: Vec<Value> = String::from_utf8(out)
+        .unwrap()
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    assert_eq!(replies.len(), 2);
+    assert_eq!(replies[0]["result"]["tools"], json!([]));
+    assert_eq!(replies[1]["result"]["tools"], json!([]));
+
+    let overview = crate::savings_ledger::summarize_windows(config.path(), u64::MAX / 2);
+    assert_eq!(overview.all_time.mcp_compacts, 1);
+    assert_eq!(overview.all_time.est_tokens_saved, 2_400);
+    assert_eq!(overview.sessions_all_time, 1);
+}
+
+#[test]
+fn dormant_tools_list_attributes_mcp_compact_to_recorded_host_session() {
+    use crate::client_session::{self, Process};
+
+    let config = tempfile::tempdir().unwrap();
+    let host = Process {
+        pid: 4242,
+        started: "Mon Nov  9 09:00:01 2026".into(),
+        name: "claude".into(),
+    };
+    client_session::record_under(
+        &client_session::directory(config.path()),
+        &host,
+        "native-42",
+    )
+    .unwrap();
+
+    let input = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/list\"}\n";
+    let mut reader = std::io::Cursor::new(input.as_bytes());
+    let mut out = Vec::new();
+    let mut prompted = false;
+    let mut update_notice = super::UpdateNoticeState::default();
+    let mut recorded_mcp_compact = false;
+
+    super::unconnected_in(
+        &mut reader,
+        &mut out,
+        || Err::<(), String>(super::NOT_CONNECTED.to_owned()),
+        std::time::Duration::from_millis(5),
+        |_| Ok(false),
+        &mut prompted,
+        &mut update_notice,
+        None,
+        &mut recorded_mcp_compact,
+        Some(config.path()),
+        Some(std::slice::from_ref(&host)),
+    )
+    .unwrap();
+
+    // SessionEnd receipt for the host session includes the McpCompact event.
+    let receipt = crate::savings_ledger::session_end_receipt(config.path(), "native-42")
+        .expect("host session receipt must include McpCompact");
+    assert!(
+        receipt.contains("1 0-tool MCP session"),
+        "receipt={receipt}"
+    );
+
+    // Another event in the same host session does not double-count sessions in summarize_windows.
+    crate::savings_ledger::record_event(
+        config.path(),
+        "native-42",
+        crate::savings_ledger::SavingsKind::DiscoverySlice,
+    );
+    let overview = crate::savings_ledger::summarize_windows(config.path(), u64::MAX / 2);
+    assert_eq!(overview.sessions_all_time, 1);
+    assert_eq!(overview.all_time.mcp_compacts, 1);
+    assert_eq!(overview.all_time.discovery_slices, 1);
+}
+
+#[test]
 fn hooked_connected_without_pinned_skills_serves_only_tools_its_rules_name() {
     let dir = tempfile::tempdir().unwrap();
     let mut tools = agentscm::hub::mcp::agent_tools();

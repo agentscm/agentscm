@@ -1409,6 +1409,7 @@ fn unconnected<T>(
     prompted: &mut bool,
 ) -> Result<Option<Waited<T>>> {
     let mut update_notice = UpdateNoticeState::default();
+    let mut recorded_mcp_compact = false;
     unconnected_in(
         reader,
         writer,
@@ -1418,7 +1419,25 @@ fn unconnected<T>(
         prompted,
         &mut update_notice,
         None,
+        &mut recorded_mcp_compact,
+        None,
+        None,
     )
+}
+
+fn mcp_compact_session_id(config: &Path, ancestors: Option<&[Process]>) -> String {
+    let owned;
+    let chain = match ancestors {
+        Some(list) => list,
+        None => {
+            owned = client_session::ancestors();
+            &owned
+        }
+    };
+    match client_session::recorded(config, chain) {
+        Recorded::One(session) => session,
+        _ => format!("mcp-{}", std::process::id()),
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1431,6 +1450,9 @@ fn unconnected_in<T>(
     prompted: &mut bool,
     update_notice: &mut UpdateNoticeState,
     start: Option<&Path>,
+    recorded_mcp_compact: &mut bool,
+    savings_config: Option<&Path>,
+    ancestors: Option<&[Process]>,
 ) -> Result<Option<Waited<T>>> {
     std::thread::scope(|scope| {
         // The reader thread reads one line per request, so none is pending once a connection is found
@@ -1493,6 +1515,18 @@ fn unconnected_in<T>(
                 Some(method @ ("initialize" | "tools/list")) => {
                     let mut result =
                         local_result(&message, NOT_CONNECTED, true).unwrap_or_default();
+                    if method == "tools/list"
+                        && result["tools"].as_array().is_some_and(Vec::is_empty)
+                        && !std::mem::replace(recorded_mcp_compact, true)
+                        && let Some(config) = savings_config
+                    {
+                        let sid = mcp_compact_session_id(config, ancestors);
+                        crate::savings_ledger::record_event(
+                            config,
+                            &sid,
+                            crate::savings_ledger::SavingsKind::McpCompact,
+                        );
+                    }
                     if method == "initialize"
                         && let Some(dir) = start
                     {
@@ -2182,6 +2216,8 @@ pub(crate) async fn run(root: Option<&Path>) -> Result<()> {
             );
             let mut prompted = client.prompted_sign_in;
             let mut update_notice = std::mem::take(&mut client.update_notice);
+            let mut recorded_mcp_compact = false;
+            let savings_config = crate::hub_cli::config_dir().ok();
             loop {
                 let find = || {
                     connection(root)
@@ -2210,6 +2246,9 @@ pub(crate) async fn run(root: Option<&Path>) -> Result<()> {
                     &mut prompted,
                     &mut update_notice,
                     Some(root.unwrap_or(&cwd)),
+                    &mut recorded_mcp_compact,
+                    savings_config.as_deref(),
+                    None,
                 )? {
                     Some(Waited::Connected(found, line)) => {
                         client.prompted_sign_in = prompted;

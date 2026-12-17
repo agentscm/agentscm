@@ -685,16 +685,16 @@ async fn answer(
     // and runs beside it otherwise.
     let early = (wants_capture && !session_start).then(spawn_capture);
     // Events only capture needs never reach the Hub's hook.
+    let hook_event = payload["hook_event_name"]
+        .as_str()
+        .or_else(|| event_hint.as_ref().ok().and_then(|hint| hint.as_deref()))
+        .unwrap_or("");
     let reply = if cursor_reply {
         json!({})
+    } else if let Some(veto) = evaluate_pre_compact(agent, hook_event, &payload) {
+        veto
     } else if client_connection
-        && capture_only(
-            agent,
-            payload["hook_event_name"]
-                .as_str()
-                .or_else(|| event_hint.as_ref().ok().and_then(|hint| hint.as_deref()))
-                .unwrap_or(""),
-        )
+        && capture_only(agent, hook_event)
         && !observes_shell(agent, &payload)
         // Native failure events also close delegated calls, without shell observation.
         && !(matches!(agent, "claude" | "codex" | "copilot")
@@ -1169,6 +1169,68 @@ async fn observe_shell(
 /// (5 at session start), and the reply still has to be printed.
 const CAPTURE_BUDGET: Duration = Duration::from_millis(2500);
 const CAPTURE_SESSION_START_BUDGET: Duration = Duration::from_millis(4000);
+
+fn is_pre_compact_event(event: &str) -> bool {
+    matches!(event, "PreCompact" | "preCompact" | "PreCompress")
+}
+
+fn compact_u64_field(payload: &Value, name: &str) -> Option<u64> {
+    payload
+        .get(name)
+        .or_else(|| payload.get("compaction").and_then(|c| c.get(name)))
+        .or_else(|| payload.get("context").and_then(|c| c.get(name)))
+        .and_then(Value::as_u64)
+}
+
+fn compact_bool_field(payload: &Value, name: &str) -> bool {
+    payload
+        .get(name)
+        .or_else(|| payload.get("compaction").and_then(|c| c.get(name)))
+        .or_else(|| payload.get("context").and_then(|c| c.get(name)))
+        .and_then(Value::as_bool)
+        .unwrap_or(false)
+}
+
+fn evaluate_pre_compact(agent: &str, event: &str, payload: &Value) -> Option<Value> {
+    let config = config_dir().ok();
+    evaluate_pre_compact_in(agent, event, payload, config.as_deref())
+}
+
+fn evaluate_pre_compact_in(
+    agent: &str,
+    event: &str,
+    payload: &Value,
+    savings_config: Option<&Path>,
+) -> Option<Value> {
+    if !is_pre_compact_event(event) {
+        return None;
+    }
+    let cached = compact_u64_field(payload, "cached_prefix_tokens")?;
+    let post = compact_u64_field(payload, "post_compaction_tokens")?;
+    let remaining = compact_u64_field(payload, "remaining_turns").unwrap_or(3);
+    let advisory = crate::client_mcp::compaction_veto_advisory(cached, post, remaining)?;
+    // Only record a measured CompactVeto when the host explicitly confirms compaction was
+    // blocked/vetoed — a passive advisory alone does not stop compaction.
+    let compaction_blocked =
+        compact_bool_field(payload, "compaction_blocked") || compact_bool_field(payload, "vetoed");
+    if compaction_blocked
+        && let (Some(config), Some(session)) = (savings_config, session_of(payload))
+    {
+        crate::savings_ledger::record_event(
+            config,
+            session,
+            crate::savings_ledger::SavingsKind::CompactVeto,
+        );
+    }
+    let reply = match agent {
+        // Cursor `preCompact` does not support `additional_context`; fail open cleanly.
+        "cursor" => return None,
+        "copilot" => json!({"additionalContext": advisory}),
+        "generic" => json!({"status": "fyi", "text": advisory}),
+        _ => json!({"systemMessage": advisory}),
+    };
+    Some(within_context_limit(reply))
+}
 
 /// Events the plugin registers only so capture sees them. A Claude Code subagent's start and
 /// stop are not among them: the Hub keeps each session's subagents from those.
@@ -8494,3 +8556,7 @@ mod startup_version_test;
 #[cfg(test)]
 #[path = "hook_cli_generic_test.rs"]
 mod generic_test;
+
+#[cfg(test)]
+#[path = "hook_cli_pre_compact_test.rs"]
+mod pre_compact_test;
