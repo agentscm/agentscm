@@ -270,7 +270,10 @@ Work the session leads (active, blocked or paused), fenced by the generation and
 reads just before, with operation id `mcp-done-complete-<work>-<generation>` so a retry replays.
 The `summary` becomes the reason as one line of at most 500 bytes. The release then finds no Work
 to pause. If the completion fails, the release still runs and pauses the Work, and the call returns
-the completion's error, so the files are never left held; a retry completes the paused Work. After
+the completion's error, so the files are never left held; a retry completes the paused Work. Without
+`work_id`, a paused Work is not completed when this session has led a newer Work since it paused
+and that Work is finished (the Hub completes merged Work): the call completes nothing and names the
+paused Work's id, which `work_id` then completes. After
 a completion, the session's next edit needs a new `agentscm_start`, and the reply says so.
 
 ## 6. The WorkOperationalV1 projection

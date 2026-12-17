@@ -457,6 +457,7 @@ struct DoneArgs {
     usage: Option<super::insights::InlineUsageArgs>,
     #[serde(default)]
     turn_summary: Option<String>,
+    work_id: Option<String>,
 }
 
 /// What `agentscm_done` says about the Work the session leads.
@@ -1660,6 +1661,7 @@ fn tool_list(read_only: bool, tool_set: ToolSet) -> Value {
              "source_revision": {"type": "string", "description": "Full commit id pushed."},
              "usage": inline_usage_schema,
              "turn_summary": turn_summary_schema,
+             "work_id": {"type": "string", "description": "Act on this Work, not the session's latest."},
              "session": session}), &[])},
         {"name": "agentscm_ask",
          "description": "Asks the agent that holds a file to hand it over to this session. One request per file; the holder answers with agentscm_handoff.",
@@ -5234,6 +5236,7 @@ async fn done(
         source_revision,
         usage,
         turn_summary,
+        work_id,
     } = args;
     if let Some(inline_usage) = &usage {
         inline_usage.validate_fields()?;
@@ -5253,13 +5256,13 @@ async fn done(
             }
             let (store, token) = (state.store.clone(), principal.token_id.clone());
             let (sess, note, inc) = (session.clone(), summary.clone(), incarnation.clone());
+            let wid = work_id.clone();
             let complete = outcome == DoneOutcome::Complete;
             !blocking(state, move || {
                 let now = unix_now();
                 let name = store.session_name_for(&token, sess.as_deref(), now)?;
-                let Some(item) = store
-                    .capture_work_for_session(&token, &name, now)?
-                    .filter(|i| i.lead_token == token && i.lead_session == name)
+                let DoneTarget::Work(item) =
+                    done_target(store.as_ref(), &token, &name, wid.as_deref(), complete, now)?
                 else {
                     return Ok(false);
                 };
@@ -5320,13 +5323,16 @@ async fn done(
         let principal_owned = principal.clone();
         let token = principal.token_id.clone();
         let sess = session.clone();
+        let wid = work_id.clone();
         let complete = outcome == DoneOutcome::Complete;
         let _ = blocking(state, move || -> Result<()> {
             let now = unix_now();
             let name = store.session_name_for(&token, sess.as_deref(), now)?;
-            let Some(item) = store.capture_work_for_session(&token, &name, now)? else {
-                return Ok(());
-            };
+            let item =
+                match done_target(store.as_ref(), &token, &name, wid.as_deref(), complete, now)? {
+                    DoneTarget::Work(item) => item,
+                    _ => return Ok(()),
+                };
             if let Some(inline_usage) = usage {
                 let default_outcome = if complete {
                     super::insights::AttemptOutcome::Succeeded
@@ -5377,6 +5383,7 @@ async fn done(
                 state,
                 principal,
                 session.clone(),
+                work_id,
                 summary,
                 completion_reporting && !has_usage,
                 incarnation.clone(),
@@ -5401,11 +5408,19 @@ async fn done(
     let mut reply: String = match completed {
         None => released.into(),
         Some(Err(error)) => return Err(error),
-        Some(Ok(Some(title))) => format!(
+        Some(Ok(DoneTarget::Superseded { paused, newer })) => format!(
+            "AgentSCM: nothing completed: this session's latest Work “{}” ({}) is already finished; “{}” ({}), paused before that, stays paused. To complete it, call agentscm_done with outcome complete and work_id {}. {tail}",
+            ThirdPartyText::new(&newer.title, 120),
+            newer.id,
+            ThirdPartyText::new(&paused.title, 120),
+            paused.id,
+            paused.id
+        ),
+        Some(Ok(DoneTarget::Completed(title))) => format!(
             "AgentSCM: completed “{}”; {tail} Optional: call agentscm_feedback if AgentSCM helped or hindered (work_id/session auto-filled). Before editing again, start new Work with agentscm_start.",
             ThirdPartyText::new(&title, 120)
         ),
-        Some(Ok(None)) => {
+        Some(Ok(DoneTarget::None | DoneTarget::Work(_))) => {
             format!("AgentSCM: nothing to complete: this session leads no unfinished Work; {tail}")
         }
     };
@@ -5826,27 +5841,97 @@ pub(super) fn done_reason(summary: Option<String>) -> String {
     }
 }
 
-/// `agentscm_done` with `outcome: complete`: completes the unfinished Work this session leads.
-/// The Hub reads its generation and sequence here, so the agent need not carry them; a retried
-/// call replays the same operation. `None` when the session leads no unfinished Work.
+/// What `agentscm_done` acts on, resolved once for its branch, usage and completion steps.
+enum DoneTarget {
+    Work(Box<WorkItem>),
+    /// The only candidate is a paused Work, and this session led a newer one since, now finished.
+    Superseded {
+        paused: Box<WorkItem>,
+        newer: Box<WorkItem>,
+    },
+    /// `complete_led` result: the completed Work's title.
+    Completed(String),
+    None,
+}
+
+/// The Work `agentscm_done` targets: the named `work_id`, else the session's capture Work. A
+/// completion never picks a paused Work this session has since led a newer finished one past (the
+/// Hub completes merged Work); a retry after a failed completion still finds its paused Work.
+fn done_target(
+    store: &dyn super::store::Store,
+    token: &str,
+    name: &str,
+    work_id: Option<&str>,
+    complete: bool,
+    now: i64,
+) -> Result<DoneTarget> {
+    let Some(item) = store
+        .capture_work_for_session_at(token, name, work_id, now)?
+        .filter(|item| item.lead_token == token && item.lead_session == name)
+    else {
+        return Ok(DoneTarget::None);
+    };
+    if !complete || work_id.is_some() || item.state != WorkState::Paused {
+        return Ok(DoneTarget::Work(Box::new(item)));
+    }
+    let overview = store.work_overview(
+        token,
+        &WorkOverviewQuery {
+            recent_since: Some(item.updated_at.min(now)),
+            limit: 100,
+            ..Default::default()
+        },
+        now,
+    )?;
+    let newer = overview
+        .recent
+        .into_iter()
+        .filter(|outcome| {
+            outcome.kind == super::work::WorkOutcomeKind::Completion
+                && outcome.seq > item.updated_seq
+                && outcome.item.state == WorkState::Finished
+                && outcome.item.lead_token == token
+                && outcome.item.lead_session == name
+                && outcome.item.id != item.id
+        })
+        .max_by_key(|outcome| outcome.seq)
+        .map(|outcome| outcome.item);
+    if newer.is_none() && !overview.recent_complete {
+        return Err(HubError::Invalid(format!(
+            "cannot tell whether newer Work of this session finished since {} paused; pass work_id {} to complete it",
+            item.id, item.id
+        )));
+    }
+    Ok(match newer {
+        Some(newer) => DoneTarget::Superseded {
+            paused: Box::new(item),
+            newer: Box::new(newer),
+        },
+        None => DoneTarget::Work(Box::new(item)),
+    })
+}
+
+/// `agentscm_done` with `outcome: complete`: completes the unfinished Work this session leads (or
+/// the one named by `work_id`). The Hub reads its generation and sequence here, so the agent need
+/// not carry them; a retried call replays the same operation.
 async fn complete_led(
     state: &HubState,
     principal: &Principal,
     session: Option<String>,
+    work_id: Option<String>,
     summary: Option<String>,
     completion_reporting: bool,
     incarnation: Option<String>,
-) -> Result<Option<String>> {
+) -> Result<DoneTarget> {
     let store = state.store.clone();
     let token = principal.token_id.clone();
     blocking(state, move || {
         let now = unix_now();
         let name = store.session_name_for(&token, session.as_deref(), now)?;
-        let Some(item) = store
-            .capture_work_for_session(&token, &name, now)?
-            .filter(|item| item.lead_token == token && item.lead_session == name)
-        else {
-            return Ok(None);
+        let item = match done_target(store.as_ref(), &token, &name, work_id.as_deref(), true, now)?
+        {
+            DoneTarget::Work(item) => *item,
+            other => return Ok(other),
         };
         let request = WorkTransitionRequest {
             operation_id: format!("mcp-done-complete-{}-{}", item.id, item.generation),
@@ -5873,7 +5958,7 @@ async fn complete_led(
         {
             eprintln!("hub: completion report failed");
         }
-        Ok(Some(result.item.title))
+        Ok(DoneTarget::Completed(result.item.title))
     })
     .await
 }

@@ -2587,6 +2587,146 @@ async fn done_with_outcome_complete_finishes_the_led_work_without_fences() {
     assert!(error, "{bad}");
 }
 
+/// #1374: Work A is paused, Work B is started and finished (as the Hub does when its pull request
+/// merges), then `agentscm_done` must not complete the older paused A. Naming A's work_id does.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn done_complete_leaves_older_paused_work_after_a_newer_one_finished() {
+    let hub = Hub::start().await;
+    let alice = hub.secret(1, "alice-agent");
+    let a = hub
+        .tool_result(
+            &alice,
+            "agentscm_start",
+            json!({"task": "release", "request_key": "release", "session": "s1",
+                "paths": ["src/release.rs"]}),
+        )
+        .await["structuredContent"]["work"]["item"]
+        .clone();
+    let (paused, _) = hub
+        .tool(&alice, "/mcp", "agentscm_done", json!({"session": "s1"}))
+        .await;
+    assert!(paused.contains("paused"), "{paused}");
+    let b = hub
+        .tool_result(
+            &alice,
+            "agentscm_start",
+            json!({"task": "the fix", "request_key": "fix", "session": "s1",
+                "paths": ["src/fix.rs"]}),
+        )
+        .await["structuredContent"]["work"]["item"]
+        .clone();
+    assert_ne!(a["id"], b["id"], "{a} {b}");
+    let finished = hub
+        .tool_result(
+            &alice,
+            "agentscm_work_transition",
+            json!({"work_id": b["id"], "operation_id": "hub-merge", "generation": b["generation"],
+                "expected_updated_seq": b["updated_seq"], "session": "s1",
+                "transition": "complete", "reason": "merged"}),
+        )
+        .await;
+    assert_eq!(finished["isError"], false, "{finished}");
+
+    // The unfinished Work of the overview, by id (finished Work is not listed).
+    let unfinished = |id: Value| {
+        let (hub, alice) = (&hub, &alice);
+        async move {
+            let overview = hub
+                .tool_result(alice, "agentscm_work_overview", json!({"detail": "full"}))
+                .await;
+            overview["structuredContent"]["current"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|item| item["id"] == id)
+                .cloned()
+        }
+    };
+    // Branch and usage steps must not land on the paused Work either.
+    let (refused, error) = hub
+        .tool(
+            &alice,
+            "/mcp",
+            "agentscm_done",
+            json!({"session": "s1", "outcome": "complete", "branch": "feat/other"}),
+        )
+        .await;
+    assert!(!error, "{refused}");
+    assert!(
+        refused.starts_with("AgentSCM: nothing completed"),
+        "{refused}"
+    );
+    assert!(refused.contains("the fix"), "{refused}");
+    assert!(refused.contains(a["id"].as_str().unwrap()), "{refused}");
+    let still = unfinished(a["id"].clone())
+        .await
+        .expect("A stays unfinished");
+    assert_eq!(still["state"], "paused", "{still}");
+    assert!(still["branch"].is_null(), "{still}");
+
+    let (done, error) = hub
+        .tool(
+            &alice,
+            "/mcp",
+            "agentscm_done",
+            json!({"session": "s1", "outcome": "complete", "work_id": a["id"]}),
+        )
+        .await;
+    assert!(!error, "{done}");
+    assert!(done.starts_with("AgentSCM: completed “release”;"), "{done}");
+    assert!(unfinished(a["id"].clone()).await.is_none());
+}
+
+/// #1374: a newer Work this session decided on and handed over is not finished, so it must not
+/// stop `agentscm_done` from completing the older paused Work.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn done_complete_ignores_a_newer_work_that_was_handed_over_unfinished() {
+    let hub = Hub::start().await;
+    let alice = hub.secret(1, "alice-agent");
+    let start = |task: &'static str, path: &'static str| {
+        let (hub, alice) = (&hub, &alice);
+        async move {
+            hub.tool_result(
+                alice,
+                "agentscm_start",
+                json!({"task": task, "request_key": task, "session": "s1", "paths": [path]}),
+            )
+            .await["structuredContent"]["work"]["item"]
+                .clone()
+        }
+    };
+    start("release", "src/release.rs").await;
+    let (paused, _) = hub
+        .tool(&alice, "/mcp", "agentscm_done", json!({"session": "s1"}))
+        .await;
+    assert!(paused.contains("paused"), "{paused}");
+    let b = start("the fix", "src/fix.rs").await;
+    let mut seq = b["updated_seq"].clone();
+    for (kind, op) in [("decision", "decide"), ("handover", "hand-over")] {
+        let checkpoint = hub
+            .tool_result(
+                &alice,
+                "agentscm_work_checkpoint",
+                json!({"work_id": b["id"], "operation_id": op, "generation": b["generation"],
+                    "expected_updated_seq": seq, "session": "s1", "kind": kind,
+                    "summary": "for another lead"}),
+            )
+            .await;
+        assert_eq!(checkpoint["isError"], false, "{checkpoint}");
+        seq = checkpoint["structuredContent"]["item"]["updated_seq"].clone();
+    }
+    let (done, error) = hub
+        .tool(
+            &alice,
+            "/mcp",
+            "agentscm_done",
+            json!({"session": "s1", "outcome": "complete"}),
+        )
+        .await;
+    assert!(!error, "{done}");
+    assert!(done.starts_with("AgentSCM: completed “release”;"), "{done}");
+}
+
 /// Starts Work on `feat/one` and returns the fields a checkpoint needs.
 async fn branch_work(hub: &Hub, secret: &str) -> (String, i64, i64) {
     let started = hub
