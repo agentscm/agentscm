@@ -1,5 +1,6 @@
 ---
 title: "Coding agents: what is supported"
+description: "Which coding agents AgentSCM supports (Claude Code, Codex, Cursor, GitHub Copilot, Gemini CLI, Grok Build, Antigravity, MCP clients), what each hook does and how hooks fail open."
 ---
 
 # Coding agents: what is supported

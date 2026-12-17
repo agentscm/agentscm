@@ -1,5 +1,6 @@
 ---
 title: "How AgentSCM works"
+description: "How AgentSCM works: the Hub, file intents, pre-edit hooks and Work records that let parallel coding agents see each other's edits without locking files."
 ---
 
 # How AgentSCM works

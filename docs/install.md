@@ -1,5 +1,6 @@
 ---
 title: "Install"
+description: "Install AgentSCM with one command (npx agentscm) on macOS or Linux: set up every coding agent on this computer, run or join a Hub, verify releases, and uninstall."
 ---
 
 # Install

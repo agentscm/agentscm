@@ -1,5 +1,6 @@
 ---
 title: "See it in action"
+description: "See AgentSCM in one command: npx agentscm demo runs three scripted coding agents against a real local Hub, with overlap notes, a handoff and the local page. No account or setup."
 ---
 
 # See it in action

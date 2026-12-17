@@ -1,5 +1,6 @@
 ---
 title: "The local page"
+description: "The AgentSCM local page: a read-only browser view of what your coding agents are doing on this computer, the files they hold, their decisions and how often AgentSCM stepped in."
 ---
 
 # The local page

@@ -5,29 +5,80 @@
   </picture>
 </h1>
 
-**Catch Git rework and merge conflicts across parallel coding agents.**
+**Stop paying for the same code twice. Catch rework and merge conflicts across parallel coding agents before they merge.**
 
-AgentSCM gives developers and coding agents (Claude Code, Codex, Cursor, GitHub Copilot, and MCP
-clients) advisory overlap warnings (pre-edit where hooks support it), branch and worktree collision
-checks, and a shared view of who is working on what—alongside **your existing Git repositories and
-GitHub or GitLab workflow**.
+Parallel coding agents redo each other's work: two sessions change the same file, one PR lands, and the other
+pays again in tokens, review and CI. **Our mission is to cut about 30% off that coding-agent SDLC bill**
+(a target, not yet a measured result; see [the figures](#the-figures-and-their-labels)).
 
-A self-hosted Hub holds coordination and shared records. Your computer can connect local
-source and saved agent conversations to that view. Experimental native workflows add
-revision-bound checks, review and explicit human approval; adopting coordination does
-not require migrating your repository.
+AgentSCM gives coding agents (Claude Code, Codex, Cursor, GitHub Copilot, Gemini CLI, Grok Build, Antigravity
+and any MCP client) a shared view of who is working on which files, warns an agent before it edits a file another
+agent holds, and checks branches and worktrees for conflicts before merge, alongside **your existing Git
+repositories and GitHub or GitLab workflow**. It never locks a file, needs no repository migration, and its hooks
+fail open.
 
-> **Community Edition (public beta, `0.x`).** AgentSCM runs alongside your existing Git repositories
-> and forge with no repository migration (default quickstart writes nothing to your repos); hooks
-> fail open if the Hub is unreachable, and Hub database schema migrations run automatically on
-> startup (back up before upgrading; downgrades are not supported). CLI flags and HTTP APIs may
-> evolve between `0.x` releases, and you own scale and security qualification for self-hosted
-> deployments. Git and your forge retain merge authority.
+```sh
+npx agentscm demo   # three scripted agents against a real local Hub, no setup
+npx agentscm        # set up this computer for every coding agent it finds
+```
 
-[Website](https://agentscm.ai) · [Install](docs/install.md) · [Supported agents](docs/agents.md) ·
-[Documentation](docs/README.md) · [Releases](https://github.com/agentscm/agentscm/releases)
+[Website](https://agentscm.ai) · [Documentation](https://docs.agentscm.dev) · [Install](docs/install.md) ·
+[Supported agents](docs/agents.md) · [Releases](https://github.com/agentscm/agentscm/releases) ·
+[Changelog](CHANGELOG.md)
 
-[![npm downloads per week](https://img.shields.io/npm/dw/agentscm?label=npm)](https://npm-stat.com/charts.html?package=agentscm) [![npm downloads per month](https://img.shields.io/npm/dm/agentscm?label=npm)](https://npm-stat.com/charts.html?package=agentscm) [![npm downloads in the last 18 months](https://img.shields.io/npm/d18m/agentscm?label=npm%2018mo)](https://npm-stat.com/charts.html?package=agentscm)
+[![npm version](https://img.shields.io/npm/v/agentscm?label=npm)](https://www.npmjs.com/package/agentscm) [![npm downloads per month](https://img.shields.io/npm/dm/agentscm?label=downloads)](https://npm-stat.com/charts.html?package=agentscm) [![License: FSL-1.1-ALv2](https://img.shields.io/badge/license-FSL--1.1--ALv2-6850dc)](LICENSE)
+
+## See it
+
+These are real captures of the Community Edition's local page (`/local/`) from `npx agentscm demo` on
+release 0.18.0: a real Hub on this computer, three scripted agents and sample file names.
+
+**Now: what every agent is doing.** Codex took `handlers.rs` over from a Claude Code session instead of
+rewriting it; each lane shows the agent, its latest decision and the files it holds.
+
+![AgentSCM on this computer, the Now tab: two tasks in progress, Codex adding tests for parser.rs after taking handlers.rs over from another session, and Claude Code refactoring error handling in errors.rs.](docs/images/local-page-now.png)
+
+<details>
+<summary><b>Activity: every task, its decisions and where it lands</b></summary>
+
+![The Activity tab: three tasks with their start, decisions and finish, filters by state, agent and file, and one task opened to show active time, sessions, decisions, held files and where it lands.](docs/images/local-page-activity.png)
+
+</details>
+
+## When to use it
+
+| You are | AgentSCM helps when | Start with |
+|---|---|---|
+| A developer running parallel sessions, subagents or worktrees | Two of your own sessions touch the same files and one ends up redoing the other | `npx agentscm collisions --worktrees` |
+| A team mixing Claude Code, Codex, Copilot or Cursor | Each tool can't see what the others are editing; cross-tool pairs conflict about twice as often | `npx agentscm` on each computer, one shared Hub |
+| The owner of the AI or CI budget | Agents re-push, rerun CI and re-review the same change | [The figures](#the-figures-and-their-labels) and the [Hosted CI scan](https://agentscm.ai/#scan) |
+| A coding agent asked to "stop my agents from conflicting" | Your user runs more than one agent on a repository | [Let your coding agent set it up](docs/install.md#let-your-coding-agent-set-it-up) |
+
+One agent doing one task at a time saves close to nothing. A merge queue still catches conflicts; AgentSCM
+tells the second agent while the code is still in its context, before a cold restart, a second review and a
+second CI run.
+
+## The figures and their labels
+
+| Figure | Label | Source |
+|---|---|---|
+| 79% of agent PRs overlap in time with another agent PR in the same repo | Measured, published | 26,691 of 33,596 ([Xu et al. 2026](https://arxiv.org/abs/2607.04697)) |
+| Cross-tool overlapping pairs conflict about 2× as often as same-tool pairs | Measured, published | 41.7% against 19.8% (Xu et al. 2026) |
+| 1 in 5 of our merged PRs was open when another change to the same file merged | Measured, our repos | 175 of 875 ([write-up](https://blog.agentscm.ai/one-in-five-prs-overlapped/)) |
+| ~30% off the coding-agent SDLC bill | Mission target | Tokens, CI minutes and review and rework time together |
+| −12% model spend, −20% CI minutes, +10% work on a fixed plan | Modeled targets | Active parallel teams; [calculator](https://agentscm.ai/#keep) |
+| Under 0.5% token overhead, no extra model turns on clean sessions | Design target | Silent per-edit hooks; a note only on a real overlap |
+
+Cash savings and reclaimed engineering time are reported separately, and no target is called measured until a
+controlled pilot compares a team's current tools, the Community Edition and Hosted.
+
+> **Community Edition 0.18.** Released regularly on npm and GitHub. It runs alongside your existing Git
+> repositories and forge with no repository migration (default quickstart writes nothing to your repos);
+> hooks fail open if the Hub is unreachable, and Hub database migrations run automatically on startup (back
+> up before upgrading; downgrades are not supported). CLI flags and HTTP APIs can change between minor
+> releases; the [changelog](CHANGELOG.md) lists each change. You own scale and security qualification for
+> self-hosted deployments, and Git and your forge keep merge authority. Features marked **Preview** below are
+> shipped and opt-in, and may change; the [roadmap](docs/roadmap.md) gives each one's status.
 
 ## Quickstart
 
@@ -101,7 +152,6 @@ managed Hub with a web UI, see [AgentSCM Hosted](https://agentscm.ai).
 A Hub on your own computer also serves a read-only page at `/local/`. Run `agentscm hub page --repo
 OWNER/NAME --login you` for the link; see [the local page](docs/local-page.md).
 
-![AgentSCM on this computer, the Now tab: one lane per task with its agent, state, latest note and files.](docs/images/local-page-now.png)
 
 See [install options](docs/install.md) for platform/runtime requirements, `--only`, `--dry-run`,
 containers and uninstall (`npx agentscm uninstall`). A managed native Hub is qualified on Apple
@@ -117,9 +167,9 @@ Silicon macOS; Docker is an explicit fallback. Self-hosted server deployment is
 | Coordinate concurrent edits | Shared file intents, overlap notices and handoff requests across machines; read-only Git branch/worktree collision checks | [Coordination](docs/intents.md) · [Collision checks](docs/collisions.md) |
 | Inspect what an agent changed and checked | Source-bound action records with separate outcome, coverage, freshness and evidence availability | [Change capture](docs/change-capture.md) |
 | Connect code and context | Read-only committed Git files, history and diffs beside available local conversations and recorded actions | [Repository explorer](docs/repository-explorer.md) · [Open this computer](docs/connect-this-computer.md) |
-| Make a team's PR process visible | Experimental `pr-gate` v1: adopted steps, head-bound evidence, findings and next actions; opt-in Claude Code/Codex Stop hooks | [Supported skills](docs/design/supported-skills.md) |
-| Continue a managed task with another agent | Experimental local Claude Code/Codex continuation of enrolled Work, with bounded source edits, artifacts and retained context | [Portable responsibility](docs/advanced/portable-responsibility.md) |
-| Run reviewed team rules | Experimental owner-reviewed contracts, rehearsal and guarded post-merge artifact workflows | [Operating policy](docs/advanced/operating-policy.md) |
+| Make a team's PR process visible | Preview: `pr-gate` v1: adopted steps, head-bound evidence, findings and next actions; opt-in Claude Code/Codex Stop hooks | [Supported skills](docs/design/supported-skills.md) |
+| Continue a managed task with another agent | Preview: local Claude Code/Codex continuation of enrolled Work, with bounded source edits, artifacts and retained context | [Portable responsibility](docs/advanced/portable-responsibility.md) |
+| Run reviewed team rules | Preview: owner-reviewed contracts, rehearsal and guarded post-merge artifact workflows | [Operating policy](docs/advanced/operating-policy.md) |
 | Retain an owner's commitment | Living Promises keep versioned requests, criteria and constraints; agent proposals and reports remain advisory | [Living Promises](docs/advanced/living-promises.md) |
 | Pilot controlled native landing | Immutable revisions, pinned checks, bounded Claude Code review and human approval checked at native admission | [Native workflow loop](docs/advanced/claude-code-workflows.md) |
 
@@ -173,7 +223,7 @@ available.
 
 ## Git, forge checks and native workflows
 
-Keep using your existing Git merge path. Experimental bridges can capture clean commits,
+Keep using your existing Git merge path. Preview bridges can capture clean commits,
 reconcile changes, export native source and publish a separate candidate branch with a GitHub
 PR or GitLab MR. These bridges have synthetic/fake-provider qualification; live forge and
 attached SSH operation are not qualified. See [Git exchange](docs/advanced/git-remote-network.md).

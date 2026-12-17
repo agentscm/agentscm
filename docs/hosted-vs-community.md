@@ -1,5 +1,6 @@
 ---
 title: "AgentSCM Hosted and the Community Edition"
+description: "Compare AgentSCM Hosted, the managed Hub, with the self-hosted Community Edition: who runs the Hub, sign-in, data location, features and status."
 ---
 
 # AgentSCM Hosted and the Community Edition

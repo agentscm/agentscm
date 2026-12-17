@@ -1,5 +1,6 @@
 ---
 title: "Early collision warnings (Git only)"
+description: "Check Git branches and worktrees for overlapping edits and merge conflicts before merge with npx agentscm collisions --worktrees: read-only, local git merge-tree, no network."
 ---
 
 # Early collision warnings (Git only)

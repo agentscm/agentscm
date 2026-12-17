@@ -1,5 +1,6 @@
 ---
 title: "Who holds a file: warn agents before they collide"
+description: "Who holds a file: AgentSCM file intents tell a coding agent which other session is editing a file, its task and latest checkpoint, before it edits. Advisory, never a lock."
 ---
 
 # Who holds a file: warn agents before they collide

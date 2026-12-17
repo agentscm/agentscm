@@ -1,5 +1,6 @@
 ---
 title: "Documentation"
+description: "AgentSCM documentation: coordinate parallel coding agents (Claude Code, Codex, Copilot, Cursor, Gemini CLI) on one Git repository, catch overlapping edits and merge conflicts before merge, and cut rework, token and CI spend."
 ---
 
 # Documentation
@@ -7,12 +8,13 @@ title: "Documentation"
 AgentSCM shows people and their coding agents who is working on what, what changed and what needs
 attention next, alongside your existing Git repositories and GitHub or GitLab.
 
-> The Community Edition is in public beta (`0.x`). No repository migration is required (default
-> quickstart writes nothing to your repos), hooks fail open if the Hub is unreachable, and Hub
-> database migrations run automatically on startup (back up before upgrading). CLI flags and HTTP
-> APIs may evolve between `0.x` releases; see the [project README](../README.md) and
-> [changelog](../CHANGELOG.md). For a managed Hub with a web UI, see
-> [AgentSCM Hosted](https://agentscm.ai/hosted/) (private, closed beta).
+> The Community Edition (0.18) is released regularly on npm and GitHub. No repository migration is
+> required (default quickstart writes nothing to your repos), hooks fail open if the Hub is
+> unreachable, and Hub database migrations run automatically on startup (back up before upgrading).
+> CLI flags and HTTP APIs can change between minor releases; see the [project README](../README.md)
+> and [changelog](../CHANGELOG.md). Pages marked **experimental** describe shipped features that
+> are opt-in or still being qualified, and may change. For a managed Hub with a web UI, see
+> [AgentSCM Hosted](https://agentscm.ai/hosted/) (closed beta).
 
 ## Start here
 
