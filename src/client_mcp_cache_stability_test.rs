@@ -96,13 +96,47 @@ fn compaction_veto_warns_when_remaining_turns_do_not_amortize_cold_write() {
     assert!(super::compaction_veto_advisory(0, 20_000, 5).is_none());
 }
 
+fn tool_names(tools: &serde_json::Value) -> Vec<&str> {
+    let mut names: Vec<&str> = tools
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|tool| tool["name"].as_str().unwrap())
+        .collect();
+    names.sort_unstable();
+    names
+}
+
+fn pinned_skills_dir() -> tempfile::TempDir {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(
+        dir.path()
+            .join(agentscm::skill_workflow::supported::LOCK_PATH),
+        include_bytes!("../agentscm-skills.lock.json"),
+    )
+    .unwrap();
+    dir
+}
+
 #[test]
-fn hooked_connected_without_pinned_skills_serves_zero_tools_and_compact_instructions() {
+fn hooked_connected_without_pinned_skills_serves_only_tools_its_rules_name() {
     let dir = tempfile::tempdir().unwrap();
     let mut tools = agentscm::hub::mcp::agent_tools();
     assert_eq!(tools.as_array().unwrap().len(), 14);
+    let full_bytes = tools.to_string().len();
     super::apply_hooked_tools(&mut tools, dir.path(), true, None);
-    assert_eq!(tools, json!([]));
+    assert_eq!(
+        tool_names(&tools),
+        [
+            "agentscm_done",
+            "agentscm_hub_message",
+            "agentscm_start",
+            "agentscm_work_checkpoint",
+            "agentscm_work_transition",
+        ]
+    );
+    // #1365's point was a smaller per-turn schema; the hooked list must stay well under the core one.
+    assert!(tools.to_string().len() * 3 < full_bytes * 2);
 
     let mut init = json!({
         "protocolVersion": "2025-06-18",
@@ -113,9 +147,28 @@ fn hooked_connected_without_pinned_skills_serves_zero_tools_and_compact_instruct
     super::apply_hooked_initialize(&mut init, dir.path(), true, None);
     assert_eq!(init["capabilities"]["tools"]["listChanged"], false);
     let instr = init["instructions"].as_str().unwrap();
-    assert!(instr.len() < 350, "compact instructions too large: {instr}");
-    assert!(!instr.contains("agentscm_start"));
-    assert!(!instr.contains("agentscm_done"));
+    assert!(instr.len() < 450, "compact instructions too large: {instr}");
+    // A hooked agent can only call what is listed (#1373): every tool its instructions, hooked
+    // rules or pinned-skill instructions name must be in the list it is served.
+    let skills_dir = pinned_skills_dir();
+    let mut skills_init = json!({"instructions": "verbose"});
+    super::apply_hooked_initialize(&mut skills_init, skills_dir.path(), true, None);
+    let mut skills_tools = agentscm::hub::mcp::agent_tools();
+    super::apply_hooked_tools(&mut skills_tools, skills_dir.path(), true, None);
+    let rules = agentscm::hub::agent_rules::hooked_prose();
+    for (text, listed) in [
+        (instr, &tools),
+        (rules.as_str(), &tools),
+        (skills_init["instructions"].as_str().unwrap(), &skills_tools),
+    ] {
+        let listed = tool_names(listed);
+        for word in text.split(|c: char| !c.is_ascii_alphanumeric() && c != '_') {
+            assert!(
+                !word.starts_with("agentscm_") || listed.contains(&word),
+                "{word} is named but not listed: {text}"
+            );
+        }
+    }
 
     // Explicit AGENTSCM_MCP_TOOLS=core/all or unhooked mode keeps full tools untouched.
     for (hooked, env) in [(false, None), (true, Some("core")), (true, Some("all"))] {
@@ -126,29 +179,21 @@ fn hooked_connected_without_pinned_skills_serves_zero_tools_and_compact_instruct
 }
 
 #[test]
-fn hooked_connected_with_pinned_skills_keeps_only_skill_gate_tools() {
-    let dir = tempfile::tempdir().unwrap();
-    std::fs::write(
-        dir.path()
-            .join(agentscm::skill_workflow::supported::LOCK_PATH),
-        include_bytes!("../agentscm-skills.lock.json"),
-    )
-    .unwrap();
+fn hooked_connected_with_pinned_skills_adds_the_skill_gate_tools() {
+    let dir = pinned_skills_dir();
     let mut tools = agentscm::hub::mcp::agent_tools();
     super::apply_hooked_tools(&mut tools, dir.path(), true, None);
-    let mut names: Vec<&str> = tools
-        .as_array()
-        .unwrap()
-        .iter()
-        .map(|tool| tool["name"].as_str().unwrap())
-        .collect();
-    names.sort_unstable();
     assert_eq!(
-        names,
+        tool_names(&tools),
         [
+            "agentscm_done",
+            "agentscm_hub_message",
             "agentscm_skill_evidence",
             "agentscm_skill_list",
             "agentscm_skill_status",
+            "agentscm_start",
+            "agentscm_work_checkpoint",
+            "agentscm_work_transition",
         ]
     );
 
@@ -162,7 +207,7 @@ fn hooked_connected_with_pinned_skills_keeps_only_skill_gate_tools() {
     assert!(instr.contains("agentscm_skill_status"));
     assert!(instr.contains("agentscm_skill_evidence"));
 
-    // An empty skills lockfile serves zero tools.
+    // An empty skills lockfile adds no skill tools.
     let empty_dir = tempfile::tempdir().unwrap();
     std::fs::write(
         empty_dir
@@ -173,7 +218,7 @@ fn hooked_connected_with_pinned_skills_keeps_only_skill_gate_tools() {
     .unwrap();
     let mut empty_tools = agentscm::hub::mcp::agent_tools();
     super::apply_hooked_tools(&mut empty_tools, empty_dir.path(), true, None);
-    assert_eq!(empty_tools, json!([]));
+    assert_eq!(tool_names(&empty_tools).len(), 5);
 }
 
 #[test]
