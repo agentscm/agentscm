@@ -1264,6 +1264,17 @@ async fn coordinate(
         report.settle(measured.elapsed(), sent);
     }
     let hub_failed = !matches!(&result, Ok(Ok(Ok(_))));
+    let is_session_end = matches!(
+        payload["hook_event_name"].as_str(),
+        Some("SessionEnd" | "sessionEnd")
+    );
+    if !hub_failed
+        && !is_session_end
+        && !waits(agent, &payload)
+        && let (Some(session), Ok(config)) = (session_of(&payload), config_dir())
+    {
+        mark(&config, &activity_marker(agent, session, &payload));
+    }
     let timed_out = result.is_err();
     let mut reply = match result {
         Ok(Ok(Ok(reply))) => reply,
@@ -2742,7 +2753,9 @@ fn valid_path_text(path: &str) -> bool {
 }
 
 fn tool_call(agent: &str, payload: &Value) -> (String, Value) {
-    if agent == "copilot" && payload.get("hook_event_name").is_none() {
+    if agent == "copilot"
+        && (payload.get("hook_event_name").is_none() || payload.get("toolName").is_some())
+    {
         let input = match payload.get("toolArgs") {
             Some(Value::String(text)) => serde_json::from_str(text).unwrap_or_else(|_| {
                 if payload["toolName"]
@@ -4512,10 +4525,12 @@ fn activity_key(agent: &str, payload: &Value) -> Option<String> {
             Some(Event::PostTool) => true,
             _ => false,
         },
-        ("cursor", Some("postToolUse")) => !edit,
+        ("cursor", Some("preToolUse" | "postToolUse")) => !edit,
         ("cursor", _) => false,
         ("gemini", Some("AfterTool")) | (_, Some("PostToolUse")) => true,
         ("gemini", Some("BeforeTool")) | (_, Some("PreToolUse")) => !edit,
+        ("copilot", Some("postToolUse")) => true,
+        ("copilot", Some("preToolUse")) => !edit,
         ("copilot", None) => {
             payload.get("toolName").is_some() && (payload.get("toolResult").is_some() || !edit)
         }

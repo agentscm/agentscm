@@ -226,3 +226,90 @@ fn not_connected_cache_is_short_and_invalidates_immediately() {
         crate::client_cli::computer::NOT_CONNECTED_FOR
     ));
 }
+
+#[test]
+fn cursor_and_copilot_read_only_tool_events_use_activity_throttle() {
+    for tool in ["Read", "Grep", "Glob", "Shell"] {
+        assert_eq!(
+            super::activity_key(
+                "cursor",
+                &json!({"hook_event_name": "preToolUse", "conversation_id": "c1", "tool_name": tool})
+            )
+            .as_deref(),
+            Some("activity\0cursor\0c1"),
+            "Cursor read-only preToolUse({tool}) must be throttled"
+        );
+        assert_eq!(
+            super::activity_key(
+                "cursor",
+                &json!({"hook_event_name": "postToolUse", "conversation_id": "c1", "tool_name": tool})
+            )
+            .as_deref(),
+            Some("activity\0cursor\0c1"),
+            "Cursor read-only postToolUse({tool}) must be throttled"
+        );
+    }
+    // Cursor edits still hit the Hub on both preToolUse (check/refuse) and postToolUse (notes).
+    for event in ["preToolUse", "postToolUse"] {
+        assert_eq!(
+            super::activity_key(
+                "cursor",
+                &json!({
+                    "hook_event_name": event,
+                    "conversation_id": "c1",
+                    "tool_name": "Edit",
+                    "tool_input": {"file_path": "/r/a.rs"}
+                })
+            ),
+            None,
+            "Cursor edit {event} must never be throttled"
+        );
+    }
+    // Copilot lowercase hook_event_name events match the same read-only vs edit boundary.
+    assert_eq!(
+        super::activity_key(
+            "copilot",
+            &json!({"hook_event_name": "preToolUse", "session_id": "p1", "tool_name": "Read"})
+        )
+        .as_deref(),
+        Some("activity\0copilot\0p1")
+    );
+    assert_eq!(
+        super::activity_key(
+            "copilot",
+            &json!({
+                "hook_event_name": "preToolUse",
+                "session_id": "p1",
+                "tool_name": "Edit",
+                "tool_input": {"file_path": "/r/a.rs"}
+            })
+        ),
+        None
+    );
+    assert_eq!(
+        super::activity_key(
+            "copilot",
+            &json!({
+                "hook_event_name": "postToolUse",
+                "session_id": "p1",
+                "tool_name": "Edit",
+                "tool_input": {"file_path": "/r/a.rs"}
+            })
+        )
+        .as_deref(),
+        Some("activity\0copilot\0p1")
+    );
+    // Hybrid Copilot payload (hook_event_name + camelCase toolName/toolArgs) must still detect edits.
+    assert_eq!(
+        super::activity_key(
+            "copilot",
+            &json!({
+                "hook_event_name": "preToolUse",
+                "sessionId": "p1",
+                "toolName": "edit",
+                "toolArgs": {"path": "/r/a.rs"}
+            })
+        ),
+        None
+    );
+}

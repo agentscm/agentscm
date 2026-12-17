@@ -95,3 +95,105 @@ fn compaction_veto_warns_when_remaining_turns_do_not_amortize_cold_write() {
     assert!(super::compaction_veto_advisory(100_000, 20_000, 20).is_none());
     assert!(super::compaction_veto_advisory(0, 20_000, 5).is_none());
 }
+
+#[test]
+fn hooked_connected_without_pinned_skills_serves_zero_tools_and_compact_instructions() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut tools = agentscm::hub::mcp::agent_tools();
+    assert_eq!(tools.as_array().unwrap().len(), 14);
+    super::apply_hooked_tools(&mut tools, dir.path(), true, None);
+    assert_eq!(tools, json!([]));
+
+    let mut init = json!({
+        "protocolVersion": "2025-06-18",
+        "capabilities": {"tools": {"listChanged": true}},
+        "serverInfo": {"name": "agentscm", "version": "0.17.0"},
+        "instructions": agentscm::hub::agent_rules::mcp_instructions(false, false),
+    });
+    super::apply_hooked_initialize(&mut init, dir.path(), true, None);
+    assert_eq!(init["capabilities"]["tools"]["listChanged"], false);
+    let instr = init["instructions"].as_str().unwrap();
+    assert!(instr.len() < 350, "compact instructions too large: {instr}");
+    assert!(!instr.contains("agentscm_start"));
+    assert!(!instr.contains("agentscm_done"));
+
+    // Explicit AGENTSCM_MCP_TOOLS=core/all or unhooked mode keeps full tools untouched.
+    for (hooked, env) in [(false, None), (true, Some("core")), (true, Some("all"))] {
+        let mut kept = agentscm::hub::mcp::agent_tools();
+        super::apply_hooked_tools(&mut kept, dir.path(), hooked, env);
+        assert_eq!(kept.as_array().unwrap().len(), 14);
+    }
+}
+
+#[test]
+fn hooked_connected_with_pinned_skills_keeps_only_skill_gate_tools() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(
+        dir.path()
+            .join(agentscm::skill_workflow::supported::LOCK_PATH),
+        include_bytes!("../agentscm-skills.lock.json"),
+    )
+    .unwrap();
+    let mut tools = agentscm::hub::mcp::agent_tools();
+    super::apply_hooked_tools(&mut tools, dir.path(), true, None);
+    let mut names: Vec<&str> = tools
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|tool| tool["name"].as_str().unwrap())
+        .collect();
+    names.sort_unstable();
+    assert_eq!(
+        names,
+        [
+            "agentscm_skill_evidence",
+            "agentscm_skill_list",
+            "agentscm_skill_status",
+        ]
+    );
+
+    let mut init = json!({
+        "capabilities": {"tools": {"listChanged": true}},
+        "instructions": "verbose",
+    });
+    super::apply_hooked_initialize(&mut init, dir.path(), true, None);
+    assert_eq!(init["capabilities"]["tools"]["listChanged"], false);
+    let instr = init["instructions"].as_str().unwrap();
+    assert!(instr.contains("agentscm_skill_status"));
+    assert!(instr.contains("agentscm_skill_evidence"));
+
+    // An empty skills lockfile serves zero tools.
+    let empty_dir = tempfile::tempdir().unwrap();
+    std::fs::write(
+        empty_dir
+            .path()
+            .join(agentscm::skill_workflow::supported::LOCK_PATH),
+        r#"{"version":1,"skills":[]}"#,
+    )
+    .unwrap();
+    let mut empty_tools = agentscm::hub::mcp::agent_tools();
+    super::apply_hooked_tools(&mut empty_tools, empty_dir.path(), true, None);
+    assert_eq!(empty_tools, json!([]));
+}
+
+#[test]
+fn hooked_connected_preserves_read_only_token_tools_and_instructions() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut ro_tools = json!([
+        {"name": "agentscm_work_status"},
+        {"name": "agentscm_work_overview"},
+        {"name": "agentscm_work_preflight"},
+    ]);
+    super::apply_hooked_tools(&mut ro_tools, dir.path(), true, None);
+    assert_eq!(ro_tools.as_array().unwrap().len(), 3);
+
+    let mut ro_init = json!({
+        "capabilities": {"tools": {"listChanged": false}},
+        "instructions": "Read-only AgentSCM access. Stay read-only.",
+    });
+    super::apply_hooked_initialize(&mut ro_init, dir.path(), true, None);
+    assert_eq!(
+        ro_init["instructions"],
+        "Read-only AgentSCM access. Stay read-only."
+    );
+}
