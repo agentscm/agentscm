@@ -299,6 +299,31 @@ impl Fixture {
             tokio::time::sleep(Duration::from_millis(25)).await;
         }
     }
+
+    /// The next hook that reaches the Hub on the relay's pooled connection, with the stdin it was
+    /// sent. A hook whose 10 ms relay probe misses on a loaded runner falls back to its own direct
+    /// connection, which is correct, so send again until a hook is seen on `owner`.
+    fn via_relay(
+        &self,
+        owner: SocketAddr,
+        plugin: bool,
+        extra: impl Fn(&mut Command),
+    ) -> (Seen, String) {
+        let started = Instant::now();
+        loop {
+            let hook = self.hook("PreToolUse", plugin, &extra);
+            let raw = hook.body.clone();
+            hook.finish(true);
+            let seen = self.only_hook();
+            if seen.peer == owner {
+                return (seen, raw);
+            }
+            assert!(
+                started.elapsed() < WAIT,
+                "separate hook processes must reuse the relay connection"
+            );
+        }
+    }
 }
 
 impl Drop for Fixture {
@@ -377,14 +402,7 @@ async fn real_hooks_share_the_relays_own_pool_and_keep_legacy_bytes_and_rotated_
         "relay and MCP must have independent pools"
     );
     for plugin in [true, false] {
-        let hook = fixture.hook("PreToolUse", plugin, |_| {});
-        let raw = hook.body.clone();
-        hook.finish(true);
-        let seen = fixture.only_hook();
-        assert_eq!(
-            seen.peer, owner,
-            "separate hook processes must reuse the relay connection"
-        );
+        let (seen, raw) = fixture.via_relay(owner, plugin, |_| {});
         assert_eq!(seen.headers["authorization"], format!("Bearer {TOKEN}"));
         if plugin {
             assert!(seen.headers.contains_key("x-agentscm-client"));
@@ -399,9 +417,7 @@ async fn real_hooks_share_the_relays_own_pool_and_keep_legacy_bytes_and_rotated_
         }
     }
     private_file(&fixture.token, b"synthetic-rotated-token");
-    fixture.hook("PreToolUse", true, |_| {}).finish(true);
-    let rotated = fixture.only_hook();
-    assert_eq!(rotated.peer, owner);
+    let (rotated, _) = fixture.via_relay(owner, true, |_| {});
     assert_eq!(
         rotated.headers["authorization"],
         "Bearer synthetic-rotated-token"
@@ -457,8 +473,7 @@ async fn a_second_host_takes_over_when_the_owners_stdio_ends() {
     let owner = fixture.relay_owner().await;
     let _second = fixture.host();
     let standby = fixture.received().peer;
-    fixture.hook("PreToolUse", true, |_| {}).finish(true);
-    assert_eq!(fixture.only_hook().peer, owner);
+    fixture.via_relay(owner, true, |_| {});
     first.stop();
     let started = Instant::now();
     let mut previous = None;
@@ -786,8 +801,10 @@ async fn on_demand_daemon_hosts_the_relay_reports_status_and_exits_when_supersed
         previous = Some(peer);
         tokio::time::sleep(Duration::from_millis(25)).await;
     };
-    hook().finish(true);
-    assert_eq!(fixture.only_hook().peer, owner);
+    fixture.via_relay(owner, true, |command| {
+        *command = fixture.command(&binary);
+        command.args(["hook", "claude", "--client-connection"]);
+    });
     let status = loop {
         let output = fixture
             .command(&binary)
