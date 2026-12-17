@@ -2179,23 +2179,92 @@ fn try_ast_auto_merge(
 ) -> Option<()> {
     use crate::ast_merge::{AstMergeOutcome, MergeLang, commutative_ast_merge};
     fn safe_imports(s: &str) -> bool {
+        let ident = |n: &str| {
+            !n.is_empty()
+                && n.chars()
+                    .all(|c| c.is_alphanumeric() || c == '_' || c == '$')
+        };
         let mut seen = BTreeSet::new();
         s.lines().map(str::trim).all(|l| {
-            let imp = l.strip_prefix("pub ").unwrap_or(l);
-            let Some(r) = imp
+            let Some((rust, r)) = l
+                .strip_prefix("pub ")
+                .unwrap_or(l)
                 .strip_prefix("use ")
-                .or_else(|| imp.strip_prefix("import "))
+                .map(|r| (true, r))
+                .or_else(|| l.strip_prefix("import ").map(|r| (false, r)))
             else {
                 return true;
             };
-            if r.contains(['{', '*', ',']) || r.contains(" as ") {
+            if r.contains('*')
+                || r.contains(" as ")
+                || r.split(|c: char| !c.is_alphanumeric() && c != '_' && c != '$')
+                    .any(|t| t == "self")
+            {
                 return false;
             }
-            let leaf = r
-                .split_once(" from ")
-                .map_or(r.trim_end_matches(';'), |(a, _)| a);
-            let name = leaf.rsplit("::").next().unwrap_or("").trim();
-            !name.is_empty() && !name.contains(char::is_whitespace) && seen.insert(name)
+            let (opens, stmt) = (
+                r.matches('{').count(),
+                r.trim().trim_end_matches(';').trim(),
+            );
+            if opens > 1 || opens != r.matches('}').count() {
+                return false;
+            }
+            let clause = if rust {
+                stmt
+            } else if let Some((c, m)) = stmt.split_once(" from ") {
+                if m.trim().is_empty() {
+                    return false;
+                }
+                c.trim()
+                    .strip_prefix("type ")
+                    .map_or(c.trim(), str::trim_start)
+            } else {
+                return opens == 0
+                    && !stmt.contains(',')
+                    && stmt.len() >= 2
+                    && ((stmt.starts_with('\'') && stmt.ends_with('\''))
+                        || (stmt.starts_with('"') && stmt.ends_with('"')));
+            };
+            let Some((o, c)) = (opens == 1)
+                .then(|| clause.find('{').zip(clause.find('}')))
+                .flatten()
+            else {
+                let n = if rust {
+                    clause.rsplit("::").next().unwrap_or("")
+                } else {
+                    clause
+                }
+                .trim();
+                return opens == 0 && !clause.contains(',') && ident(n) && seen.insert(n);
+            };
+            if o >= c || !clause[c + 1..].trim().is_empty() {
+                return false;
+            }
+            let before = clause[..o].trim();
+            let ok = if rust {
+                before.ends_with("::")
+            } else {
+                before.is_empty()
+                    || before
+                        .strip_suffix(',')
+                        .map(str::trim)
+                        .is_some_and(|d| ident(d) && seen.insert(d))
+            };
+            let list = clause[o + 1..c]
+                .trim()
+                .strip_suffix(',')
+                .map_or_else(|| clause[o + 1..c].trim(), str::trim_end);
+            ok && !list.is_empty()
+                && list.split(',').all(|item| {
+                    let s = item.trim();
+                    let n = if rust {
+                        s.rsplit("::").next().unwrap_or("")
+                    } else {
+                        s.strip_prefix("type ").unwrap_or(s)
+                    }
+                    .trim();
+                    ident(n) && seen.insert(n)
+                })
         })
     }
     let safe_lang = |p: &str| {

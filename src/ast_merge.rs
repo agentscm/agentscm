@@ -101,43 +101,61 @@ fn is_import_line(lang: MergeLang, trimmed: &str) -> bool {
                 && trimmed.ends_with(';')
         }
         MergeLang::TypeScript => {
-            trimmed.starts_with("import ") && !trimmed.contains('{')
-                || (trimmed.starts_with("import ") && trimmed.contains(" from "))
+            trimmed.starts_with("import ")
+                && trimmed.matches('{').count() == trimmed.matches('}').count()
+                && (!trimmed.contains('{') || trimmed.contains(" from "))
         }
     }
 }
 
-fn brace_delta(line: &str) -> i32 {
-    let mut delta: i32 = 0;
-    let mut in_single = false;
-    let mut in_double = false;
-    let mut escaped = false;
-    for ch in line.chars() {
-        if escaped {
-            escaped = false;
-            continue;
-        }
-        if (in_single || in_double) && ch == '\\' {
-            escaped = true;
-            continue;
-        }
-        if !in_double && ch == '\'' {
-            in_single = !in_single;
-            continue;
-        }
-        if !in_single && ch == '"' {
-            in_double = !in_double;
-            continue;
-        }
-        if !in_single && !in_double {
-            match ch {
-                '{' => delta += 1,
-                '}' => delta -= 1,
-                _ => {}
+fn brace_delta(lang: MergeLang, line: &str) -> Option<i32> {
+    let (mut chars, mut delta, mut q, mut tpl) =
+        (line.chars(), 0i32, None::<char>, Vec::<usize>::new());
+    while let Some(ch) = chars.next() {
+        if q.is_some() && ch == '\\' {
+            chars.next();
+        } else if q == Some('`') && ch == '$' && chars.as_str().starts_with('{') {
+            chars.next();
+            q = None;
+            tpl.push(0);
+        } else if q.is_none() && ch == '/' && chars.as_str().starts_with('/') {
+            break;
+        } else if q.is_none() && lang == MergeLang::Rust && ch == '\'' {
+            let rest = chars.as_str();
+            if rest.starts_with('\\')
+                && let Some(end) = rest.get(2..).and_then(|s| s.find('\'')).filter(|&e| e < 12)
+            {
+                chars = rest[end + 3..].chars();
+            } else {
+                let mut look = rest.chars();
+                if look.next().is_some_and(|c| c != '\'') && look.next() == Some('\'') {
+                    chars = look;
+                }
+            }
+        } else if q == Some(ch) {
+            q = None;
+        } else if q.is_none()
+            && (ch == '"' || (lang == MergeLang::TypeScript && (ch == '\'' || ch == '`')))
+        {
+            q = Some(ch);
+        } else if q.is_none() && ch == '{' {
+            if let Some(d) = tpl.last_mut() {
+                *d += 1;
+            } else {
+                delta += 1;
+            }
+        } else if q.is_none() && ch == '}' {
+            match tpl.last_mut() {
+                Some(0) => {
+                    tpl.pop();
+                    q = Some('`');
+                }
+                Some(d) => *d -= 1,
+                None => delta -= 1,
             }
         }
     }
-    delta
+    (q.is_none() && tpl.is_empty()).then_some(delta)
 }
 
 fn parse_unit(lang: MergeLang, src: &str) -> Result<ParsedUnit, &'static str> {
@@ -181,13 +199,13 @@ fn parse_unit(lang: MergeLang, src: &str) -> Result<ParsedUnit, &'static str> {
         let Some(sym_key) = detect_symbol_key(lang, decl_line) else {
             return Err("unsupported_top_level_item");
         };
-        let mut depth = brace_delta(lines[i]);
+        let mut depth = brace_delta(lang, lines[i]).ok_or("unbalanced_braces")?;
         let mut end = i;
         if depth == 0 && !decl_line.ends_with(';') {
             // Multi-line signature before opening `{`.
             while end + 1 < lines.len() && depth == 0 {
                 end += 1;
-                depth += brace_delta(lines[end]);
+                depth += brace_delta(lang, lines[end]).ok_or("unbalanced_braces")?;
                 if lines[end].trim().ends_with(';') && depth == 0 {
                     break;
                 }
@@ -198,7 +216,7 @@ fn parse_unit(lang: MergeLang, src: &str) -> Result<ParsedUnit, &'static str> {
                 return Err("unbalanced_braces");
             }
             end += 1;
-            depth += brace_delta(lines[end]);
+            depth += brace_delta(lang, lines[end]).ok_or("unbalanced_braces")?;
         }
         if depth < 0 {
             return Err("unbalanced_braces");

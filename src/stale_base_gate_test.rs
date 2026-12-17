@@ -314,3 +314,88 @@ fn dirty_tracked_worktree_skips_ast_auto_merge_and_refuses() {
     );
     assert!(!work.join(".git/MERGE_HEAD").exists());
 }
+
+fn setup_diverged_file(
+    filename: &str,
+    base_src: &str,
+    feature_src: &str,
+    main_src: &str,
+) -> (tempfile::TempDir, PathBuf) {
+    let root = tempdir().unwrap();
+    let bare = root.path().join("origin.git");
+    let work = root.path().join("work");
+    let other = root.path().join("other");
+    std::fs::create_dir_all(&bare).unwrap();
+    run_git(&bare, &["init", "--bare", "-b", "main"]);
+    run_git(
+        root.path(),
+        &["clone", bare.to_str().unwrap(), work.to_str().unwrap()],
+    );
+    std::fs::write(work.join(filename), base_src).unwrap();
+    run_git(&work, &["add", filename]);
+    run_git(&work, &["commit", "-m", "initial"]);
+    run_git(&work, &["push", "-u", "origin", "main"]);
+
+    run_git(&work, &["checkout", "-b", "feat/work"]);
+    std::fs::write(work.join(filename), feature_src).unwrap();
+    run_git(&work, &["commit", "-am", "feature edit"]);
+
+    run_git(
+        root.path(),
+        &["clone", bare.to_str().unwrap(), other.to_str().unwrap()],
+    );
+    std::fs::write(other.join(filename), main_src).unwrap();
+    run_git(&other, &["commit", "-am", "main edit"]);
+    run_git(&other, &["push", "origin", "main"]);
+    (root, work)
+}
+
+#[test]
+fn typescript_named_imports_auto_merge_and_conflicting_bindings_fail_closed() {
+    let base = "import { join } from 'node:path';\n\nexport function baseFn(): string {\n  return join('a', 'b');\n}\n";
+    let feature = "import { createHash } from 'node:crypto';\nimport { join } from 'node:path';\n\nexport function baseFn(): string {\n  return join('a', 'b');\n}\n\nexport function fromFeature(): string {\n  return createHash('sha256').digest('hex');\n}\n";
+    let main_src = "import { join, posix } from 'node:path';\n\nexport function baseFn(): string {\n  return join('a', 'b');\n}\n\nexport function fromMain(): string {\n  return posix.join('x', 'y');\n}\n";
+
+    let (_root, work) = setup_diverged_file("shared.ts", base, feature, main_src);
+    assert_eq!(
+        stale_base_stop_check(&base_req(&work)),
+        StaleBaseVerdict::Clean
+    );
+    let merged = std::fs::read_to_string(work.join("shared.ts")).unwrap();
+    assert!(merged.contains("import { createHash } from 'node:crypto';"));
+    assert!(merged.contains("import { join, posix } from 'node:path';"));
+    assert!(merged.contains("export function fromFeature()"));
+    assert!(merged.contains("export function fromMain()"));
+    assert!(!merged.contains("<<<<<<<"));
+
+    // Conflicting local binding (`parse` from two different modules) must fail closed.
+    let c_base = "export function keep(): number {\n  return 1;\n}\n";
+    let c_feat = "import { parse } from 'a';\n\nexport function keep(): number {\n  return 1;\n}\n\nexport function f1(): unknown {\n  return parse('x');\n}\n";
+    let c_main = "import { parse } from 'b';\n\nexport function keep(): number {\n  return 1;\n}\n\nexport function f2(): unknown {\n  return parse('y');\n}\n";
+    let (_c_root, c_work) = setup_diverged_file("conflict.ts", c_base, c_feat, c_main);
+    let verdict = stale_base_stop_check(&base_req(&c_work));
+    assert!(
+        matches!(verdict, StaleBaseVerdict::Refuse { ref conflicted_paths, .. } if conflicted_paths == &vec!["conflict.ts".to_string()]),
+        "conflicting same-name named imports must refuse, got {verdict:?}"
+    );
+}
+
+#[test]
+fn rust_lifetime_signatures_and_grouped_imports_auto_merge_cleanly() {
+    let base = "use std::fmt::{Display, Formatter};\n\npub fn first<'a>(s: &'a str) -> &'a str {\n    s\n}\n";
+    let feature = "use std::collections::{BTreeMap, BTreeSet};\nuse std::fmt::{Display, Formatter};\n\npub fn first<'a>(s: &'a str) -> &'a str {\n    s\n}\n\npub fn second<'a>(s: &'a str) -> &'a str {\n    s\n}\n";
+    let main_src = "use std::fmt::{Display, Formatter};\nuse std::path::{Path, PathBuf};\n\npub fn first<'a>(s: &'a str) -> &'a str {\n    s\n}\n\npub fn third<'a>(s: &'a str) -> &'a str {\n    s\n}\n";
+
+    let (_root, work) = setup_diverged_file("lifetimes.rs", base, feature, main_src);
+    assert_eq!(
+        stale_base_stop_check(&base_req(&work)),
+        StaleBaseVerdict::Clean
+    );
+    let merged = std::fs::read_to_string(work.join("lifetimes.rs")).unwrap();
+    assert!(merged.contains("use std::collections::{BTreeMap, BTreeSet};"));
+    assert!(merged.contains("use std::path::{Path, PathBuf};"));
+    assert!(merged.contains("pub fn first<'a>(s: &'a str) -> &'a str"));
+    assert!(merged.contains("pub fn second<'a>(s: &'a str) -> &'a str"));
+    assert!(merged.contains("pub fn third<'a>(s: &'a str) -> &'a str"));
+    assert!(!merged.contains("<<<<<<<"));
+}

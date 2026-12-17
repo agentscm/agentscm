@@ -133,3 +133,74 @@ fn unbalanced_syntax_fails_closed_to_escalate() {
     );
     assert_eq!(MergeLang::from_path("README.md"), None);
 }
+
+#[test]
+fn rust_lifetimes_char_literals_and_ts_template_literals_merge_and_multiline_imports_escalate() {
+    let base = "pub fn first<'a>(s: &'a str) -> &'a str {\n    s\n}\n";
+    let ours = "pub fn first<'a>(s: &'a str) -> &'a str {\n    s\n}\n\npub fn is_brace(c: char) -> bool {\n    c == '{' || c == '\\'' || c == '\\u{7d}'\n}\n";
+    let theirs = "pub fn first<'a>(s: &'a str) -> &'a str {\n    s\n}\n\npub fn tail<'a>(s: &'a str) -> &'a str {\n    s\n}\n";
+    let merged = commutative_ast_merge(MergeLang::Rust, base, ours, theirs);
+    assert_eq!(
+        merged,
+        commutative_ast_merge(MergeLang::Rust, base, theirs, ours)
+    );
+    assert!(matches!(
+        merged,
+        AstMergeOutcome::Merged {
+            merged_symbols: 3,
+            ..
+        }
+    ));
+
+    let ts_base = "export function baseFn(): string {\n  return `{`;\n}\n";
+    let ts_ours = "export function baseFn(): string {\n  return `{`;\n}\n\nexport function oursFn(a: string, b: string): string {\n  // Agent's comment with unmatched {\n  return `${a.trim()}:${fn(`{`, { k: \"}\" })}:${b}`;\n}\n";
+    let ts_theirs = "export function baseFn(): string {\n  return `{`;\n}\n\nexport function theirsFn(): string {\n  return `}`; \n}\n";
+    assert!(matches!(
+        commutative_ast_merge(MergeLang::TypeScript, ts_base, ts_ours, ts_theirs),
+        AstMergeOutcome::Merged {
+            merged_symbols: 3,
+            ..
+        }
+    ));
+
+    let multiline_import =
+        "import {\n  a\n} from './a';\n\nexport function baseFn() { return 1; }\n";
+    assert!(matches!(
+        commutative_ast_merge(MergeLang::TypeScript, ts_base, multiline_import, ts_theirs),
+        AstMergeOutcome::Escalate { .. }
+    ));
+
+    let multiline_str_rs =
+        "pub fn first<'a>(_s: &'a str) -> &'a str {\n    \"hello\n}\nworld\"\n}\n";
+    assert_eq!(
+        commutative_ast_merge(MergeLang::Rust, base, multiline_str_rs, theirs),
+        AstMergeOutcome::Escalate {
+            reason: "unbalanced_braces",
+            conflicting_symbols: vec![],
+        }
+    );
+
+    let multiline_str_ts = "export function baseFn(): string {\n  return \"hello\n}\nworld\";\n}\n";
+    assert_eq!(
+        commutative_ast_merge(MergeLang::TypeScript, ts_base, multiline_str_ts, ts_theirs),
+        AstMergeOutcome::Escalate {
+            reason: "unbalanced_braces",
+            conflicting_symbols: vec![],
+        }
+    );
+
+    let multiline_template_interp =
+        "export function baseFn(): string {\n  return `${fn(\n    1\n  )}`;\n}\n";
+    assert_eq!(
+        commutative_ast_merge(
+            MergeLang::TypeScript,
+            ts_base,
+            multiline_template_interp,
+            ts_theirs
+        ),
+        AstMergeOutcome::Escalate {
+            reason: "unbalanced_braces",
+            conflicting_symbols: vec![],
+        }
+    );
+}
