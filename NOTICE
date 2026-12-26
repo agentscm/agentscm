@@ -1,7 +1,10 @@
 AgentSCM
 Copyright 2026 DUVATL, Inc.
 
-Licensed under FSL-1.1-ALv2; see LICENSE.
+Precompiled AgentSCM CLI binaries are proprietary software of DUVATL, Inc.
+governed by LICENSE and https://agentscm.ai/terms.html. The open installer,
+npm launcher package, documentation, and release workflows in the public
+distribution repository are licensed under Apache-2.0; see LICENSE.
 
 This product includes third-party software. Their licenses and notices are
 listed in THIRD_PARTY_NOTICES.md.

@@ -16,4 +16,4 @@ npx agentscm uninstall    # runs any other subcommand as given
 
 The binary is kept in `~/.agentscm/bin` (`%USERPROFILE%\.agentscm\bin` on Windows). The checksum is always verified; provenance is verified when the GitHub CLI (`gh`) is installed and signed in, and otherwise the script says it was not checked. The notice above and that one-line result are printed when a version is first downloaded (not before `--help`); later runs start AgentSCM directly, and `AGENTSCM_INSTALL_VERBOSE=1` prints them on every run. Prebuilt release binaries are published for Linux (x86_64, arm64), macOS (arm64, x86_64) and Windows (x86_64 via `npx agentscm`).
 
-Details and manual verification: [docs/install.md](https://github.com/agentscm/agentscm/blob/main/docs/install.md). Releases and license (FSL-1.1-ALv2): https://github.com/agentscm/agentscm
+Details and manual verification: [docs/install.md](https://github.com/agentscm/agentscm/blob/main/docs/install.md). Releases and license: https://github.com/agentscm/agentscm

@@ -191,6 +191,6 @@ These docs describe the release tag or branch you are viewing. See
 guidelines.
 For setup help or hosted Hub questions: support@agentscm.ai.
 
-AgentSCM is licensed under FSL-1.1-ALv2; see [LICENSE](LICENSE).
+See [LICENSE](LICENSE) for binary and distribution license terms.
 AgentSCM and Counterbranch are trademarks of DUVATL, Inc.; see [TRADEMARKS](TRADEMARKS.md).
 Other product names describe compatibility and belong to their respective owners.

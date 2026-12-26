@@ -2,6 +2,19 @@
 
 All notable changes are listed here, newest first. AgentSCM is in public beta (`0.x`): CLI flags and HTTP APIs may evolve between `0.x` releases.
 
+## [0.20.1](https://github.com/agentscm/agentscm/compare/v0.20.0...v0.20.1) - 2026-12-26
+
+### Changed
+
+- *(license)* replace `FSL-1.1-ALv2` on public distributions with a two-part `LICENSE` (`SEE LICENSE IN LICENSE` on npm): proprietary terms for precompiled `agentscm` CLI binaries and `Apache-2.0` for the open installer, npm launcher, documentation, and release workflows
+- *(docs)* prune remaining Community Edition pages and local-page assets from the staged public distribution tree, stage `.gitattributes` for Windows LF checkouts, and update the `--help` tagline
+
+### Fixed
+
+- *(client)* include `agentscm skill` (`skill stop`, `skill status`, `skill show`, `skill evidence`) in thin-CLI builds (with a fail-open Windows `skill stop` hook handler) so installed Claude Code, Codex, and Cursor Stop hooks run cleanly
+- *(hooks)* wrap monorepo `cd`, `2>&1`, `-v`, and workspace test runs in quiet test-output wrapping
+- *(git)* probe `--no-lazy-fetch` support for Git < 2.45 and add review-packet base-branch fallback
+
 ## [0.20.0] - 2026-12-26
 
 ### Changed

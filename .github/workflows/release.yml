@@ -188,6 +188,7 @@ jobs:
           esac
           "$bin" --help >/dev/null
           "$bin" login --help >/dev/null
+          "$bin" skill --help >/dev/null
           if "$bin" serve --help >/dev/null 2>&1; then echo "unexpected serve command in thin CLI" >&2; exit 1; fi
           if "$bin" hub serve --help >/dev/null 2>&1; then echo "unexpected hub serve command in thin CLI" >&2; exit 1; fi
           if "$bin" demo --help >/dev/null 2>&1; then echo "unexpected demo command in thin CLI" >&2; exit 1; fi

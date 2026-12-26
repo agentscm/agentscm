@@ -1,8 +1,8 @@
 {
   "name": "agentscm",
-  "version": "0.20.0",
+  "version": "0.20.1",
   "description": "Downloads, verifies and starts the AgentSCM release binary.",
-  "license": "FSL-1.1-ALv2",
+  "license": "SEE LICENSE IN LICENSE",
   "repository": {"type": "git", "url": "git+https://github.com/agentscm/agentscm.git"},
   "homepage": "https://github.com/agentscm/agentscm",
   "bin": {"agentscm": "bin/agentscm.js"},
