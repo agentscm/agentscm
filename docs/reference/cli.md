@@ -775,7 +775,7 @@ Task-only profiles do not download native source or authority state. The collect
 
 ## Local validation and local CI devices
 
-Org-managed `local-validation` attestation, Hub validation summaries, reconciliation and `local-ci device` enrollment moved to [AgentSCM Hosted](../hosted-vs-community.md); Community Edition retains immutable local CI plan contracts.
+Org-managed `local-validation` attestation, Hub validation summaries, reconciliation and `local-ci device` enrollment live in [AgentSCM Hosted](https://agentscm.ai/hosted/).
 
 ## Local workspaces and offline exchange
 

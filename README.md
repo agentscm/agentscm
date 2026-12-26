@@ -61,44 +61,15 @@ Then fully quit and reopen your agents, open a repository and ask one:
 
 > Get started with AgentSCM.
 
-**Just looking?** `npx agentscm demo` runs three scripted agents against a throwaway local Hub
-and opens the page below. No account, Docker or repository changes.
-
 **Check your repo right now:** `npx agentscm collisions --worktrees` lists which open
 branches and worktrees touch the same files and which would conflict. Read-only, local, about
 ten seconds.
 
 ## See what your agents are doing
 
-The Community Edition serves one read-only page on your computer, **AgentSCM on this computer**
-(`agentscm hub page --repo OWNER/NAME --login you` prints its link; see
-the local page). It updates on its own.
-
-**Now: every live task, and who shares which file.** Each row is one task: the agent working on it,
-how long it has been active, its next step, the files it holds and the tokens it reported. The
-orange line ties together agents in the same file (here three agents in `cart.ts`, each told
-before editing). The dark card at the top is the latest catch: Cursor was already changing
-`cart.ts`, Codex reached for it, and AgentSCM told Codex first, with Cursor's task and latest note.
-
-![AgentSCM on this computer, Now tab: one row per task with its agent, state, next step, files and reported tokens; an orange line joins three agents working in cart.ts.](docs/images/local-page-now.png)
-
-**Tamed: what AgentSCM stepped in on, and what that saved, with the sum shown.** The time saved is
-a deliberately low guess with its calculation printed underneath (heads-ups × 2 min + pickups ×
-5 min). Below it: how much of your agents' reported tokens went to repairing work already written,
-failed attempts, reopened tasks, what agents did after a heads-up, and where the time went
-(active, paused, blocked).
-
-![AgentSCM on this computer, Tamed tab: 4 times AgentSCM stepped in and 11 minutes saved at a low guess, the sum shown; rework measured as 5% of reported tokens spent on repair; a bar of building, review, testing and repair tokens.](docs/images/local-page-tamed.png)
-
-**Activity: the record behind every task.** Filter by state, agent or file. Each task shows its
-timeline (started, told that Cursor and Claude Code were in the same file before editing), and
-opens to who worked on it, the files it held and which other tasks touched them, and the branch it
-lands on.
-
-![AgentSCM on this computer, Activity tab: a task timeline with "Told that Cursor is in the same file, before editing it", and a task detail with active time, sessions, held files and the branch.](docs/images/local-page-activity.png)
-
-Want a full web app for a team, with sign-in, Slack and history across computers? See
-[AgentSCM Hosted](https://agentscm.ai).
+[AgentSCM Hosted](https://app.agentscm.ai) provides your team's live web view across computers and
+agents: every active task and who shares which file, overlap notices delivered before conflicting
+edits happen, estimated time and token savings, and the activity timeline behind each branch and PR.
 
 Check this computer's connection and agent setup at any time:
 
@@ -111,11 +82,9 @@ In Codex, run `/hooks` once and trust the AgentSCM hooks. Other clients may ask 
 folder or enable MCP. Installation does not mean every integration has been qualified in live
 sessions; see [agent support and qualification](docs/agents.md#support-tiers).
 
-> **Community Edition (public beta, `0.x`).** No repository migration; the default setup writes
-> nothing to your repos, and hooks fail open if the Hub is unreachable. Hub database migrations
-> run automatically on startup (back up before upgrading; downgrades are not supported). CLI flags
-> and HTTP APIs may change between `0.x` releases, and you own scale and security qualification
-> for self-hosted deployments. Git and your forge keep merge authority.
+> **Public beta (`0.x`).** No repository migration; the default setup writes nothing to your repos,
+> and hooks fail open if the Hub is unreachable. CLI flags and HTTP APIs may change between `0.x`
+> releases. Git and your forge keep merge authority.
 
 See [install options](docs/install.md) for platform requirements, `--only`, `--dry-run`,
 build provenance verification, and uninstall (`agentscm uninstall`). Public release binaries
@@ -207,18 +176,12 @@ See GitHub merge queues.
 AgentSCM does not configure branch protection or grant forge merge authority. An old green run,
 a session report or an advisory status cannot authorize different source. Git remains authoritative.
 
-## Operating a self-hosted Hub
+## Telemetry and data handling
 
-- **You run the Hub.** Shared data goes to the service you configure. Review its
-  data handling and deployment guide.
-- **Native execution is a trusted-team pilot.** It needs persistent storage and explicit
-  recovery; automatic failover and production security/scale qualification are not provided.
-- **Back up native state separately.** Git exports preserve source, not workflow or approval
-  state. Follow the backup and recovery guide.
-- **Telemetry requires configuration.** No usage event can be sent until an endpoint and
-  data-handling profile are configured. See [data and controls](docs/telemetry.md).
+- **Telemetry is off by default.** No usage event can be sent unless an endpoint and
+  data-handling profile are configured and opted into. See [data and controls](docs/telemetry.md).
 
-## Documentation and contributing
+## Documentation
 
 Documentation index · [CLI reference](docs/reference/cli.md) ·
 Architecture · Current capabilities · [Changelog](CHANGELOG.md)
@@ -228,6 +191,6 @@ These docs describe the release tag or branch you are viewing. See
 guidelines.
 For setup help or hosted Hub questions: support@agentscm.ai.
 
-AgentSCM is **source-available under FSL-1.1-ALv2**; see [LICENSE](LICENSE).
+AgentSCM is licensed under FSL-1.1-ALv2; see [LICENSE](LICENSE).
 AgentSCM and Counterbranch are trademarks of DUVATL, Inc.; see [TRADEMARKS](TRADEMARKS.md).
 Other product names describe compatibility and belong to their respective owners.

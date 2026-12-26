@@ -4,7 +4,7 @@ title: "Install"
 
 # Install
 
-> The Community Edition is in public beta (`0.x`). Setup writes nothing to your Git repositories, hooks fail open if the Hub is unreachable, and Hub database migrations run automatically on startup (back up before upgrading). See the [changelog](../CHANGELOG.md) for release notes. Default setup connects to [AgentSCM Hosted](https://agentscm.ai/hosted/) (`https://app.agentscm.ai`), a managed Hub with a web UI.
+> AgentSCM is in public beta (`0.x`). Setup writes nothing to your Git repositories and hooks fail open if the Hub is unreachable. See the [changelog](../CHANGELOG.md) for release notes. Default setup connects to [AgentSCM Hosted](https://agentscm.ai/hosted/) (`https://app.agentscm.ai`), a managed Hub with a web UI.
 
 One command sets up this computer, once, for all your projects. It installs `agentscm`, connects to
 AgentSCM Hosted Hub (`https://app.agentscm.ai`) by default (or another Hub via `--hub-url` /
@@ -18,17 +18,17 @@ curl -fsSL https://agentscm.ai/install.sh | sh
 On macOS and Linux you need `curl` (or `wget` with `AGENTSCM_VERSION`) and Git—no Node.js
 required; quickstart adds `~/.agentscm/bin` to your `PATH`. On [Windows](#windows), `quickstart` and
 `client setup` wire all 18 harnesses via `npx agentscm` in PowerShell (Node.js 18+) or a downloaded
-release binary. Want to look first? See it in action: one command, no
-account and nothing to set up.
+release binary. Want to inspect your repository offline first? Run `npx agentscm collisions --worktrees`
+(read-only, no account and nothing to set up).
 
 ## Choose your path
 
 | Path | Who it is for | What to install | How it works |
 |---|---|---|---|
-| **PR reviewer** | Reviewers and maintainers inspecting pull requests | Nothing (zero-install) | Read the Hub's coordination and workflow commit statuses directly on the GitHub PR (org-managed local-validation summaries live in [AgentSCM Hosted](hosted-vs-community.md)). |
+| **PR reviewer** | Reviewers and maintainers inspecting pull requests | Nothing (zero-install) | Read the Hub's coordination and workflow commit statuses directly on the GitHub PR (org-managed local-validation summaries live in [AgentSCM Hosted](https://agentscm.ai/hosted/)). |
 | **Zero-binary remote MCP** | Teammates or cloud clients without a local helper | Nothing (zero-binary) | Point the MCP client at `POST /mcp` on the Hub with OAuth 2.1 (or a Hub UI Bearer token fallback) and `?repo=owner/name`. Advice only; see [member onboarding](team-member-onboarding.md#zero-binary-remote-mcp). |
 | **Guided local hooks** | Developers authoring locally with supported agents | `install.sh` / `agentscm client setup` | Installs the local helper, native hooks/plugins, and local MCP proxy for automatic pre-edit overlap notes and guardrails. |
-| **Signed PR checks (Hosted)** | Teams running org-trusted signed local PR checks | [AgentSCM Hosted](hosted-vs-community.md) | Org-managed signed PR check attestation, reconciliation and device enrollment live in Hosted; Community Edition provides Rust local CI plan contracts without a top-level CLI runner. |
+| **Signed PR checks (Hosted)** | Teams running org-trusted signed local PR checks | [AgentSCM Hosted](https://agentscm.ai/hosted/) | Org-managed signed PR check attestation, reconciliation and device enrollment live in AgentSCM Hosted. |
 
 ## Let your coding agent set it up
 

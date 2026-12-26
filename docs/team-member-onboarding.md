@@ -34,10 +34,10 @@ and 7 MCP-only harnesses). It does not configure general browser and desktop cha
 
 | Path | Who it is for | What to install | How it works |
 |---|---|---|---|
-| **PR reviewer** | Reviewers inspecting pull requests | Nothing | Read Hub coordination and workflow commit statuses directly on GitHub (org-managed local-validation summaries live in [AgentSCM Hosted](hosted-vs-community.md)). |
+| **PR reviewer** | Reviewers inspecting pull requests | Nothing | Read Hub coordination and workflow commit statuses directly on GitHub (org-managed local-validation summaries live in [AgentSCM Hosted](https://agentscm.ai/hosted/)). |
 | **Zero-binary remote MCP** | Teammates or cloud clients without a local binary | Nothing | Connect directly to `POST /mcp` on the Hub (see [below](#zero-binary-remote-mcp)). Advice only; no local edit hooks. |
 | **Guided local hooks** | Developers authoring locally with supported agents | `install.sh` / `agentscm client setup` | Installs the local helper, native hooks/plugins, and local MCP proxy ([Join with one command](#join-with-one-command)). |
-| **Signed PR checks (Hosted)** | Teams running org-trusted signed PR checks | [AgentSCM Hosted](hosted-vs-community.md) | Org-managed signed PR check attestation, reconciliation and device enrollment live in Hosted; Community Edition provides Rust local CI plan contracts without a top-level CLI runner. |
+| **Signed PR checks (Hosted)** | Teams running org-trusted signed PR checks | [AgentSCM Hosted](https://agentscm.ai/hosted/) | Org-managed signed PR check attestation, reconciliation and device enrollment live in AgentSCM Hosted. |
 
 ## Zero-binary remote MCP
 
