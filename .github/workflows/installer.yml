@@ -1,0 +1,68 @@
+name: Installer
+
+on:
+  pull_request:
+    types: [opened, synchronize, reopened]
+    paths:
+      - "install.sh"
+      - ".github/pin-release-installers.js"
+      - ".github/workflows/release.yml"
+      - "packages/npm/**"
+      - ".github/workflows/installer.yml"
+  push:
+    branches: [main]
+    paths:
+      - "install.sh"
+      - ".github/pin-release-installers.js"
+      - ".github/workflows/release.yml"
+      - "packages/npm/**"
+      - ".github/workflows/installer.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: installer-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  shellcheck:
+    if: ${{ github.event_name == 'workflow_dispatch' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: shellcheck -s sh install.sh # preinstalled on ubuntu-24.04 runners
+
+  # Windows remains automatic platform coverage when installer paths match.
+  npm-windows:
+    runs-on: windows-2025
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: 22
+          package-manager-cache: false
+      - run: node --test
+        working-directory: packages/npm
+
+  npm-linux:
+    if: ${{ github.event_name == 'workflow_dispatch' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: 22
+          package-manager-cache: false
+      - run: node --test
+        working-directory: packages/npm
