@@ -101,7 +101,7 @@ included below.
 | futures-util | 0.3.34 | MIT OR Apache-2.0 | notice-275c491d6d116055, notice-6652c868f35dfe5e |
 | generic-array | 0.14.7 | MIT | notice-ad4fcfaf8d5b12b9 |
 | getrandom | 0.2.17 | MIT OR Apache-2.0 | notice-aaff376532ea30a0, notice-42fa16951ce7f24b |
-| getrandom | 0.4.3 | MIT OR Apache-2.0 | notice-aaff376532ea30a0, notice-523a42c25d245dde |
+| getrandom | 0.4.4 | MIT OR Apache-2.0 | notice-aaff376532ea30a0, notice-523a42c25d245dde |
 | hashbrown | 0.15.5 | MIT OR Apache-2.0 | notice-a60eea8175145316, notice-ff8f68cb076caf8c |
 | hashbrown | 0.17.1 | MIT OR Apache-2.0 | notice-a60eea8175145316, notice-ff8f68cb076caf8c |
 | hashlink | 0.10.0 | MIT OR Apache-2.0 | notice-c144680885b29e47, notice-e915669a595b11a2 |
@@ -114,9 +114,9 @@ included below.
 | httparse | 1.10.1 | MIT OR Apache-2.0 | notice-a60eea8175145316, notice-391a5396cec6230b |
 | httpdate | 1.0.3 | MIT OR Apache-2.0 | notice-4d10fe5f3aa176b0, notice-934887691e05d69d |
 | hybrid-array | 0.4.15 | MIT OR Apache-2.0 | notice-a9040321c3712d8f, notice-70c9d40f1f9545c3 |
-| hyper | 1.13.0 | MIT | notice-2d01890414494742 |
+| hyper | 1.13.1 | MIT | notice-2d01890414494742 |
 | hyper-rustls | 0.27.10 | Apache-2.0 OR ISC OR MIT | notice-a60eea8175145316, notice-7cfafc877eccc46c, notice-709e3175b4212f7b |
-| hyper-util | 0.1.21 | MIT | notice-9e0a97848ea543ae |
+| hyper-util | 0.1.22 | MIT | notice-9e0a97848ea543ae |
 | icu_collections | 2.3.0 | Unicode-3.0 | notice-f367c1b8e1aa2624 |
 | icu_locale_core | 2.3.0 | Unicode-3.0 | notice-f367c1b8e1aa2624 |
 | icu_normalizer | 2.3.0 | Unicode-3.0 | notice-f367c1b8e1aa2624 |
@@ -141,7 +141,7 @@ included below.
 | libc | 0.2.191 | MIT OR Apache-2.0 | notice-62c7a1e35f564068, notice-123a331b5dbf04c3 |
 | libloading | 0.8.9 | ISC | notice-bbf1ea3140c4d068 |
 | libredox | 0.1.25 | MIT | notice-8d073a6a80d1ef2d |
-| libsqlite3-sys | 0.40.0 | MIT | notice-c10c1f2733754647 |
+| libsqlite3-sys | 0.41.0 | MIT | notice-c10c1f2733754647 |
 | linux-raw-sys | 0.12.1 | Apache-2.0 WITH LLVM-exception OR Apache-2.0 OR MIT | notice-a60eea8175145316, notice-268872b9816f90fd, notice-23f18e03dc49df91 |
 | linux-raw-sys | 0.4.15 | Apache-2.0 WITH LLVM-exception OR Apache-2.0 OR MIT | notice-3708458dee7f359a, notice-268872b9816f90fd, notice-23f18e03dc49df91 |
 | litemap | 0.8.3 | Unicode-3.0 | notice-f367c1b8e1aa2624 |
@@ -210,7 +210,7 @@ included below.
 | quinn-proto | 0.11.19 | MIT OR Apache-2.0 | notice-c71d239df91726fc, notice-4b2d0aca6789fa39 |
 | quinn-udp | 0.5.16 | MIT OR Apache-2.0 | notice-c71d239df91726fc, notice-4b2d0aca6789fa39 |
 | quote | 1.0.47 | MIT OR Apache-2.0 | notice-62c7a1e35f564068, notice-23f18e03dc49df91 |
-| r-efi | 6.0.0 | MIT OR Apache-2.0 OR LGPL-2.1-or-later | notice-d027e91dbc9cdbb2 |
+| r-efi | 7.2.0 | MIT OR Apache-2.0 OR LGPL-2.1-or-later | notice-d027e91dbc9cdbb2 |
 | rand | 0.10.3 | MIT OR Apache-2.0 | notice-90eb64f0279b0d94, notice-35242e7a83f69875, notice-209fbbe0ad52d923 |
 | rand_core | 0.10.1 | MIT OR Apache-2.0 | notice-92b81db30f7ab6d6, notice-6df43f6f4b5d4587, notice-8b6e9feec03e7c9a |
 | rand_core | 0.6.4 | MIT OR Apache-2.0 | notice-6df43f6f4b5d4587, notice-209fbbe0ad52d923 |
@@ -220,22 +220,22 @@ included below.
 | redox_syscall | 0.9.5 | MIT | notice-fde59e25bf5342ef |
 | reqwest | 0.12.28 | MIT OR Apache-2.0 | notice-751963a8b88c0e3a, notice-47d4e1803702728e |
 | ring | 0.17.14 | Apache-2.0 AND ISC | notice-b3d734001a94efff, notice-005fc765ddc5115d, notice-f025ccfb7dfb6bdf |
-| rusqlite | 0.43.0 | MIT | notice-c10c1f2733754647 |
+| rusqlite | 0.44.0 | MIT | notice-c10c1f2733754647 |
 | rustc-hash | 2.1.3 | Apache-2.0 OR MIT | notice-62c7a1e35f564068, notice-23f18e03dc49df91 |
 | rustc_version | 0.4.1 | MIT OR Apache-2.0 | notice-a60eea8175145316, notice-c9a75f18b9ab2927 |
 | rustix | 0.38.44 | Apache-2.0 WITH LLVM-exception OR Apache-2.0 OR MIT | notice-3708458dee7f359a, notice-268872b9816f90fd, notice-23f18e03dc49df91 |
 | rustix | 1.1.5 | Apache-2.0 WITH LLVM-exception OR Apache-2.0 OR MIT | notice-a60eea8175145316, notice-268872b9816f90fd, notice-23f18e03dc49df91 |
-| rustls | 0.23.46 | Apache-2.0 OR ISC OR MIT | notice-a60eea8175145316, notice-7cfafc877eccc46c, notice-709e3175b4212f7b |
-| rustls-pki-types | 1.15.1 | MIT OR Apache-2.0 | notice-45fd05c4865e7c35, notice-9117d922e6671255 |
+| rustls | 0.23.49 | Apache-2.0 OR ISC OR MIT | notice-a60eea8175145316, notice-7cfafc877eccc46c, notice-709e3175b4212f7b |
+| rustls-pki-types | 1.16.0 | MIT OR Apache-2.0 | notice-45fd05c4865e7c35, notice-9117d922e6671255 |
 | rustls-webpki | 0.103.16 | ISC | notice-5b698ca13897be3a |
 | rustversion | 1.0.23 | MIT OR Apache-2.0 | notice-62c7a1e35f564068, notice-23f18e03dc49df91 |
 | ryu | 1.0.23 | Apache-2.0 OR BSL-1.0 | notice-62c7a1e35f564068, notice-c9bff75738922193 |
 | same-file | 1.0.6 | Unlicense/MIT | notice-01c266bced4a434d, notice-739620ea44ad8f99 |
 | scopeguard | 1.2.0 | MIT OR Apache-2.0 | notice-a60eea8175145316, notice-fb77f0a9c53e473a |
 | semver | 1.0.28 | MIT OR Apache-2.0 | notice-62c7a1e35f564068, notice-23f18e03dc49df91 |
-| serde | 1.0.228 | MIT OR Apache-2.0 | notice-62c7a1e35f564068, notice-23f18e03dc49df91 |
-| serde_core | 1.0.228 | MIT OR Apache-2.0 | notice-62c7a1e35f564068, notice-23f18e03dc49df91 |
-| serde_derive | 1.0.228 | MIT OR Apache-2.0 | notice-62c7a1e35f564068, notice-23f18e03dc49df91 |
+| serde | 1.0.230 | MIT OR Apache-2.0 | notice-62c7a1e35f564068, notice-23f18e03dc49df91 |
+| serde_core | 1.0.230 | MIT OR Apache-2.0 | notice-62c7a1e35f564068, notice-23f18e03dc49df91 |
+| serde_derive | 1.0.230 | MIT OR Apache-2.0 | notice-62c7a1e35f564068, notice-23f18e03dc49df91 |
 | serde_json | 1.0.157 | MIT OR Apache-2.0 | notice-62c7a1e35f564068, notice-23f18e03dc49df91 |
 | serde_path_to_error | 0.1.20 | MIT OR Apache-2.0 | notice-62c7a1e35f564068, notice-23f18e03dc49df91 |
 | serde_urlencoded | 0.7.1 | MIT/Apache-2.0 | notice-62c7a1e35f564068, notice-b9eb266294324f67 |
@@ -258,7 +258,7 @@ included below.
 | strsim | 0.11.1 | MIT | notice-1e697ce8d21401fb |
 | subtle | 2.6.1 | BSD-3-Clause | notice-d1fc1bc0d155df60 |
 | syn | 2.0.119 | MIT OR Apache-2.0 | notice-62c7a1e35f564068, notice-23f18e03dc49df91 |
-| syn | 3.0.9 | MIT OR Apache-2.0 | notice-62c7a1e35f564068, notice-23f18e03dc49df91 |
+| syn | 3.0.10 | MIT OR Apache-2.0 | notice-62c7a1e35f564068, notice-23f18e03dc49df91 |
 | sync_wrapper | 1.0.2 | Apache-2.0 | notice-0d542e0c8804e39a |
 | synstructure | 0.14.0 | MIT | notice-219920e865eee70b |
 | tempfile | 3.27.0 | MIT OR Apache-2.0 | notice-a60eea8175145316, notice-8b427f5bc5017645 |
@@ -268,13 +268,13 @@ included below.
 | thiserror-impl | 2.0.21 | MIT OR Apache-2.0 | notice-62c7a1e35f564068, notice-23f18e03dc49df91 |
 | tinystr | 0.8.4 | Unicode-3.0 | notice-f367c1b8e1aa2624 |
 | tinyvec | 1.13.3 | Zlib OR Apache-2.0 OR MIT | notice-cfc7749b96f63bd3, notice-fd80a26fbb3f644a, notice-84b34dd7608f7fb9 |
-| tokio | 1.54.1 | MIT | notice-253cd04c6714889d |
+| tokio | 1.54.2 | MIT | notice-253cd04c6714889d |
 | tokio-macros | 2.7.0 | MIT | notice-0b83dc40cba89b99 |
 | tokio-postgres | 0.7.18 | MIT OR Apache-2.0 | notice-a60eea8175145316, notice-4d033ae2577fa505 |
 | tokio-rustls | 0.26.6 | MIT OR Apache-2.0 | notice-cc117d90b498b32b, notice-e20fa2b8e0a2565f |
 | tokio-util | 0.7.20 | MIT | notice-253cd04c6714889d |
 | toml_datetime | 1.1.3+spec-1.1.0 | MIT OR Apache-2.0 | notice-9b689eac99cd7407, notice-6efb0476a1cc0850 |
-| toml_edit | 0.25.21+spec-1.1.0 | MIT OR Apache-2.0 | notice-9b689eac99cd7407, notice-6efb0476a1cc0850 |
+| toml_edit | 0.25.22+spec-1.1.0 | MIT OR Apache-2.0 | notice-9b689eac99cd7407, notice-6efb0476a1cc0850 |
 | toml_parser | 1.1.7+spec-1.1.0 | MIT OR Apache-2.0 | notice-9b689eac99cd7407, notice-6efb0476a1cc0850 |
 | toml_writer | 1.2.0+spec-1.1.0 | MIT OR Apache-2.0 | notice-9b689eac99cd7407, notice-6efb0476a1cc0850 |
 | tower | 0.5.3 | MIT | notice-4249c8e6c5ebb85f |
@@ -310,7 +310,7 @@ included below.
 | wasm-bindgen-shared | 0.2.129 | MIT OR Apache-2.0 | notice-a60eea8175145316, notice-378f5840b258e277 |
 | web-sys | 0.3.106 | MIT OR Apache-2.0 | notice-a60eea8175145316, notice-378f5840b258e277 |
 | web-time | 1.1.0 | MIT OR Apache-2.0 | notice-54a744942eb3fa63, notice-f428305bbf2e70fb |
-| webpki-roots | 1.0.10 | CDLA-Permissive-2.0 | notice-e271993808fec50a |
+| webpki-roots | 1.0.12 | CDLA-Permissive-2.0 | notice-e271993808fec50a |
 | whoami | 2.1.3 | Apache-2.0 OR BSL-1.0 OR MIT | notice-62c7a1e35f564068, notice-c9bff75738922193, notice-508a77d2e7b51d98 |
 | winapi-util | 0.1.11 | Unlicense OR MIT | notice-01c266bced4a434d, notice-739620ea44ad8f99 |
 | windows-link | 0.2.1 | MIT OR Apache-2.0 | notice-c16f8dcf1a368b83, notice-c2cfccb812fe4821 |
@@ -556,7 +556,7 @@ Applies to: anstyle 1.0.14 / LICENSE-APACHE; anstyle-parse 1.0.1 / LICENSE-APACH
 
 ## notice-6efb0476a1cc0850
 
-Applies to: anstream 1.0.1 / LICENSE-MIT; anstyle 1.0.14 / LICENSE-MIT; anstyle-parse 1.0.1 / LICENSE-MIT; anstyle-query 1.1.5 / LICENSE-MIT; anstyle-wincon 3.0.11 / LICENSE-MIT; clap 4.6.7 / LICENSE-MIT; clap_builder 4.6.7 / LICENSE-MIT; clap_derive 4.6.7 / LICENSE-MIT; clap_lex 1.1.2 / LICENSE-MIT; colorchoice 1.0.5 / LICENSE-MIT; is_terminal_polyfill 1.70.2 / LICENSE-MIT; once_cell_polyfill 1.70.2 / LICENSE-MIT; toml_datetime 1.1.3+spec-1.1.0 / LICENSE-MIT; toml_edit 0.25.21+spec-1.1.0 / LICENSE-MIT; toml_parser 1.1.7+spec-1.1.0 / LICENSE-MIT; toml_writer 1.2.0+spec-1.1.0 / LICENSE-MIT
+Applies to: anstream 1.0.1 / LICENSE-MIT; anstyle 1.0.14 / LICENSE-MIT; anstyle-parse 1.0.1 / LICENSE-MIT; anstyle-query 1.1.5 / LICENSE-MIT; anstyle-wincon 3.0.11 / LICENSE-MIT; clap 4.6.7 / LICENSE-MIT; clap_builder 4.6.7 / LICENSE-MIT; clap_derive 4.6.7 / LICENSE-MIT; clap_lex 1.1.2 / LICENSE-MIT; colorchoice 1.0.5 / LICENSE-MIT; is_terminal_polyfill 1.70.2 / LICENSE-MIT; once_cell_polyfill 1.70.2 / LICENSE-MIT; toml_datetime 1.1.3+spec-1.1.0 / LICENSE-MIT; toml_edit 0.25.22+spec-1.1.0 / LICENSE-MIT; toml_parser 1.1.7+spec-1.1.0 / LICENSE-MIT; toml_writer 1.2.0+spec-1.1.0 / LICENSE-MIT
 
 ```text
 Copyright (c) Individual contributors
@@ -582,7 +582,7 @@ SOFTWARE.
 
 ## notice-a60eea8175145316
 
-Applies to: atomic-waker 1.1.2 / LICENSE-APACHE; bitflags 2.13.2 / LICENSE-APACHE; cc 1.5.1 / LICENSE-APACHE; cfg-if 1.0.5 / LICENSE-APACHE; errno 0.3.14 / LICENSE-APACHE; fastrand 2.4.1 / LICENSE-APACHE; find-msvc-tools 0.1.14 / LICENSE-APACHE; form_urlencoded 1.2.2 / LICENSE-APACHE; hashbrown 0.15.5 / LICENSE-APACHE; heck 0.5.0 / LICENSE-APACHE; httparse 1.10.1 / LICENSE-APACHE; linux-raw-sys 0.12.1 / LICENSE-APACHE; log 0.4.34 / LICENSE-APACHE; mime 0.3.17 / LICENSE-APACHE; once_cell 1.21.4 / LICENSE-APACHE; percent-encoding 2.3.2 / LICENSE-APACHE; pkg-config 0.3.32 / LICENSE-APACHE; rustix 1.1.5 / LICENSE-APACHE; signal-hook-registry 1.4.8 / LICENSE-APACHE; smallvec 1.16.2 / LICENSE-APACHE; socket2 0.6.5 / LICENSE-APACHE; tempfile 3.27.0 / LICENSE-APACHE; version_check 0.9.5 / LICENSE-APACHE; wasi 0.11.1+wasi-snapshot-preview1 / LICENSE-APACHE; base64 0.23.1 / LICENSE-APACHE; displaydoc 0.2.7 / LICENSE-APACHE; idna 1.1.0 / LICENSE-APACHE; idna_adapter 1.2.2 / LICENSE-APACHE; stable_deref_trait 1.2.1 / LICENSE-APACHE; url 2.5.8 / LICENSE-APACHE; wasm-bindgen-futures 0.4.79 / wasm-bindgen-futures-0.4.79/LICENSE-APACHE; curve25519-dalek-derive 0.1.1 / LICENSE-APACHE; rustc_version 0.4.1 / LICENSE-APACHE; diffy 0.5.2 / LICENSE-APACHE; hashbrown 0.17.1 / LICENSE-APACHE; hyper-rustls 0.27.10 / LICENSE-APACHE; rustls 0.23.46 / LICENSE-APACHE
+Applies to: atomic-waker 1.1.2 / LICENSE-APACHE; bitflags 2.13.2 / LICENSE-APACHE; cc 1.5.1 / LICENSE-APACHE; cfg-if 1.0.5 / LICENSE-APACHE; errno 0.3.14 / LICENSE-APACHE; fastrand 2.4.1 / LICENSE-APACHE; find-msvc-tools 0.1.14 / LICENSE-APACHE; form_urlencoded 1.2.2 / LICENSE-APACHE; hashbrown 0.15.5 / LICENSE-APACHE; heck 0.5.0 / LICENSE-APACHE; httparse 1.10.1 / LICENSE-APACHE; linux-raw-sys 0.12.1 / LICENSE-APACHE; log 0.4.34 / LICENSE-APACHE; mime 0.3.17 / LICENSE-APACHE; once_cell 1.21.4 / LICENSE-APACHE; percent-encoding 2.3.2 / LICENSE-APACHE; pkg-config 0.3.32 / LICENSE-APACHE; rustix 1.1.5 / LICENSE-APACHE; signal-hook-registry 1.4.8 / LICENSE-APACHE; smallvec 1.16.2 / LICENSE-APACHE; socket2 0.6.5 / LICENSE-APACHE; tempfile 3.27.0 / LICENSE-APACHE; version_check 0.9.5 / LICENSE-APACHE; wasi 0.11.1+wasi-snapshot-preview1 / LICENSE-APACHE; base64 0.23.1 / LICENSE-APACHE; displaydoc 0.2.7 / LICENSE-APACHE; idna 1.1.0 / LICENSE-APACHE; idna_adapter 1.2.2 / LICENSE-APACHE; stable_deref_trait 1.2.1 / LICENSE-APACHE; url 2.5.8 / LICENSE-APACHE; wasm-bindgen-futures 0.4.79 / wasm-bindgen-futures-0.4.79/LICENSE-APACHE; curve25519-dalek-derive 0.1.1 / LICENSE-APACHE; rustc_version 0.4.1 / LICENSE-APACHE; diffy 0.5.2 / LICENSE-APACHE; hashbrown 0.17.1 / LICENSE-APACHE; hyper-rustls 0.27.10 / LICENSE-APACHE; rustls 0.23.49 / LICENSE-APACHE
 
 ```text
                               Apache License
@@ -790,7 +790,7 @@ limitations under the License.
 
 ## notice-23f18e03dc49df91
 
-Applies to: adler2 2.0.1 / LICENSE-MIT; atomic-waker 1.1.2 / LICENSE-MIT; concurrent-queue 2.5.0 / LICENSE-MIT; curve25519-dalek-derive 0.1.1 / LICENSE-MIT; diffy 0.5.2 / LICENSE-MIT; displaydoc 0.2.7 / LICENSE-MIT; fastrand 2.4.1 / LICENSE-MIT; hermit-abi 0.5.3 / LICENSE-MIT; itoa 1.0.18 / LICENSE-MIT; linux-raw-sys 0.12.1 / LICENSE-MIT; linux-raw-sys 0.4.15 / LICENSE-MIT; num_enum 0.7.6 / LICENSE-MIT; num_enum_derive 0.7.6 / LICENSE-MIT; once_cell 1.21.4 / LICENSE-MIT; pin-project 1.1.13 / LICENSE-MIT; pin-project-internal 1.1.13 / LICENSE-MIT; pin-project-lite 0.2.19 / LICENSE-MIT; polling 3.11.0 / LICENSE-MIT; proc-macro-crate 3.5.0 / LICENSE-MIT; proc-macro2 1.0.107 / LICENSE-MIT; quote 1.0.47 / LICENSE-MIT; rustc-hash 2.1.3 / LICENSE-MIT; rustix 0.38.44 / LICENSE-MIT; rustix 1.1.5 / LICENSE-MIT; semver 1.0.28 / LICENSE-MIT; serde 1.0.228 / LICENSE-MIT; serde_core 1.0.228 / LICENSE-MIT; serde_derive 1.0.228 / LICENSE-MIT; serde_json 1.0.157 / LICENSE-MIT; serde_path_to_error 0.1.20 / LICENSE-MIT; simd_cesu8 1.2.0 / LICENSE-MIT; smol_str 0.2.2 / LICENSE-MIT; syn 2.0.119 / LICENSE-MIT; thiserror 1.0.69 / LICENSE-MIT; thiserror 2.0.21 / LICENSE-MIT; thiserror-impl 1.0.69 / LICENSE-MIT; thiserror-impl 2.0.21 / LICENSE-MIT; unicode-ident 1.0.26 / LICENSE-MIT; wasi 0.11.1+wasi-snapshot-preview1 / LICENSE-MIT; zmij 1.0.23 / LICENSE-MIT
+Applies to: adler2 2.0.1 / LICENSE-MIT; atomic-waker 1.1.2 / LICENSE-MIT; concurrent-queue 2.5.0 / LICENSE-MIT; curve25519-dalek-derive 0.1.1 / LICENSE-MIT; diffy 0.5.2 / LICENSE-MIT; displaydoc 0.2.7 / LICENSE-MIT; fastrand 2.4.1 / LICENSE-MIT; hermit-abi 0.5.3 / LICENSE-MIT; itoa 1.0.18 / LICENSE-MIT; linux-raw-sys 0.12.1 / LICENSE-MIT; linux-raw-sys 0.4.15 / LICENSE-MIT; num_enum 0.7.6 / LICENSE-MIT; num_enum_derive 0.7.6 / LICENSE-MIT; once_cell 1.21.4 / LICENSE-MIT; pin-project 1.1.13 / LICENSE-MIT; pin-project-internal 1.1.13 / LICENSE-MIT; pin-project-lite 0.2.19 / LICENSE-MIT; polling 3.11.0 / LICENSE-MIT; proc-macro-crate 3.5.0 / LICENSE-MIT; proc-macro2 1.0.107 / LICENSE-MIT; quote 1.0.47 / LICENSE-MIT; rustc-hash 2.1.3 / LICENSE-MIT; rustix 0.38.44 / LICENSE-MIT; rustix 1.1.5 / LICENSE-MIT; semver 1.0.28 / LICENSE-MIT; serde 1.0.230 / LICENSE-MIT; serde_core 1.0.230 / LICENSE-MIT; serde_derive 1.0.230 / LICENSE-MIT; serde_json 1.0.157 / LICENSE-MIT; serde_path_to_error 0.1.20 / LICENSE-MIT; simd_cesu8 1.2.0 / LICENSE-MIT; smol_str 0.2.2 / LICENSE-MIT; syn 2.0.119 / LICENSE-MIT; thiserror 1.0.69 / LICENSE-MIT; thiserror 2.0.21 / LICENSE-MIT; thiserror-impl 1.0.69 / LICENSE-MIT; thiserror-impl 2.0.21 / LICENSE-MIT; unicode-ident 1.0.26 / LICENSE-MIT; wasi 0.11.1+wasi-snapshot-preview1 / LICENSE-MIT; zmij 1.0.23 / LICENSE-MIT
 
 ```text
 Permission is hereby granted, free of charge, to any
@@ -1782,7 +1782,7 @@ SOFTWARE.
 
 ## notice-aaff376532ea30a0
 
-Applies to: getrandom 0.2.17 / LICENSE-APACHE; getrandom 0.4.3 / LICENSE-APACHE
+Applies to: getrandom 0.2.17 / LICENSE-APACHE; getrandom 0.4.4 / LICENSE-APACHE
 
 ```text
                               Apache License
@@ -1990,7 +1990,7 @@ limitations under the License.
 
 ## notice-523a42c25d245dde
 
-Applies to: getrandom 0.4.3 / LICENSE-MIT
+Applies to: getrandom 0.4.4 / LICENSE-MIT
 
 ```text
 Copyright (c) 2018-2026 The rust-random Project Developers
@@ -2860,7 +2860,7 @@ THE SOFTWARE.
 
 ## notice-2d01890414494742
 
-Applies to: hyper 1.13.0 / LICENSE
+Applies to: hyper 1.13.1 / LICENSE
 
 ```text
 Copyright (c) 2014-2026 Sean McArthur
@@ -2886,7 +2886,7 @@ THE SOFTWARE.
 
 ## notice-9e0a97848ea543ae
 
-Applies to: hyper-util 0.1.21 / LICENSE
+Applies to: hyper-util 0.1.22 / LICENSE
 
 ```text
 Copyright (c) 2023-2025 Sean McArthur
@@ -2912,7 +2912,7 @@ THE SOFTWARE.
 
 ## notice-62c7a1e35f564068
 
-Applies to: itoa 1.0.18 / LICENSE-APACHE; libc 0.2.191 / LICENSE-APACHE; num_enum 0.7.6 / LICENSE-APACHE; num_enum_derive 0.7.6 / LICENSE-APACHE; proc-macro2 1.0.107 / LICENSE-APACHE; quote 1.0.47 / LICENSE-APACHE; rustc-hash 2.1.3 / LICENSE-APACHE; ryu 1.0.23 / LICENSE-APACHE; semver 1.0.28 / LICENSE-APACHE; serde 1.0.228 / LICENSE-APACHE; serde_core 1.0.228 / LICENSE-APACHE; serde_derive 1.0.228 / LICENSE-APACHE; serde_json 1.0.157 / LICENSE-APACHE; serde_path_to_error 0.1.20 / LICENSE-APACHE; serde_urlencoded 0.7.1 / LICENSE-APACHE; syn 2.0.119 / LICENSE-APACHE; thiserror 1.0.69 / LICENSE-APACHE; thiserror 2.0.21 / LICENSE-APACHE; thiserror-impl 1.0.69 / LICENSE-APACHE; thiserror-impl 2.0.21 / LICENSE-APACHE; unicode-ident 1.0.26 / LICENSE-APACHE; utf8parse 0.2.2 / LICENSE-APACHE
+Applies to: itoa 1.0.18 / LICENSE-APACHE; libc 0.2.191 / LICENSE-APACHE; num_enum 0.7.6 / LICENSE-APACHE; num_enum_derive 0.7.6 / LICENSE-APACHE; proc-macro2 1.0.107 / LICENSE-APACHE; quote 1.0.47 / LICENSE-APACHE; rustc-hash 2.1.3 / LICENSE-APACHE; ryu 1.0.23 / LICENSE-APACHE; semver 1.0.28 / LICENSE-APACHE; serde 1.0.230 / LICENSE-APACHE; serde_core 1.0.230 / LICENSE-APACHE; serde_derive 1.0.230 / LICENSE-APACHE; serde_json 1.0.157 / LICENSE-APACHE; serde_path_to_error 0.1.20 / LICENSE-APACHE; serde_urlencoded 0.7.1 / LICENSE-APACHE; syn 2.0.119 / LICENSE-APACHE; thiserror 1.0.69 / LICENSE-APACHE; thiserror 2.0.21 / LICENSE-APACHE; thiserror-impl 1.0.69 / LICENSE-APACHE; thiserror-impl 2.0.21 / LICENSE-APACHE; unicode-ident 1.0.26 / LICENSE-APACHE; utf8parse 0.2.2 / LICENSE-APACHE
 
 ```text
                               Apache License
@@ -3127,7 +3127,7 @@ DEALINGS IN THE SOFTWARE.
 
 ## notice-c10c1f2733754647
 
-Applies to: libsqlite3-sys 0.40.0 / LICENSE; rusqlite 0.43.0 / LICENSE
+Applies to: libsqlite3-sys 0.41.0 / LICENSE; rusqlite 0.44.0 / LICENSE
 
 ```text
 Copyright (c) 2014 The rusqlite developers
@@ -4082,7 +4082,7 @@ DEALINGS IN THE SOFTWARE.
 
 ## notice-253cd04c6714889d
 
-Applies to: tokio 1.52.1 / LICENSE; tokio 1.54.1 / LICENSE
+Applies to: tokio 1.52.1 / LICENSE; tokio 1.54.2 / LICENSE
 
 ```text
 MIT License
@@ -7890,7 +7890,7 @@ The `cfg_aliases!` macro uses a lot of the code from [`tectonic_cfg_support::tar
 
 ## notice-7cfafc877eccc46c
 
-Applies to: hyper-rustls 0.27.10 / LICENSE-ISC; rustls 0.23.46 / LICENSE-ISC
+Applies to: hyper-rustls 0.27.10 / LICENSE-ISC; rustls 0.23.49 / LICENSE-ISC
 
 ```text
 ISC License (ISC)
@@ -7912,7 +7912,7 @@ THIS SOFTWARE.
 
 ## notice-709e3175b4212f7b
 
-Applies to: hyper-rustls 0.27.10 / LICENSE-MIT; rustls 0.23.46 / LICENSE-MIT
+Applies to: hyper-rustls 0.27.10 / LICENSE-MIT; rustls 0.23.49 / LICENSE-MIT
 
 ```text
 Copyright (c) 2016 Joseph Birr-Pixton <jpixton@gmail.com>
@@ -8554,7 +8554,7 @@ CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
 
 ## notice-45fd05c4865e7c35
 
-Applies to: rustls-pki-types 1.15.1 / LICENSE-APACHE
+Applies to: rustls-pki-types 1.16.0 / LICENSE-APACHE
 
 ```text
                               Apache License
@@ -8762,7 +8762,7 @@ limitations under the License.
 
 ## notice-9117d922e6671255
 
-Applies to: rustls-pki-types 1.15.1 / LICENSE-MIT
+Applies to: rustls-pki-types 1.16.0 / LICENSE-MIT
 
 ```text
 Copyright (c) 2023 Dirkjan Ochtman <dirkjan@ochtman.nl>
@@ -9316,7 +9316,7 @@ SOFTWARE.
 
 ## notice-e271993808fec50a
 
-Applies to: webpki-roots 1.0.10 / LICENSE
+Applies to: webpki-roots 1.0.12 / LICENSE
 
 ```text
 # Community Data License Agreement - Permissive - Version 2.0
@@ -9506,7 +9506,7 @@ DEALINGS IN THE SOFTWARE.
 
 ## notice-9b689eac99cd7407
 
-Applies to: anstream 1.0.1 / LICENSE-APACHE; clap 4.6.7 / LICENSE-APACHE; clap_builder 4.6.7 / LICENSE-APACHE; clap_derive 4.6.7 / LICENSE-APACHE; clap_lex 1.1.2 / LICENSE-APACHE; toml_datetime 1.1.3+spec-1.1.0 / LICENSE-APACHE; toml_edit 0.25.21+spec-1.1.0 / LICENSE-APACHE; toml_parser 1.1.7+spec-1.1.0 / LICENSE-APACHE; toml_writer 1.2.0+spec-1.1.0 / LICENSE-APACHE
+Applies to: anstream 1.0.1 / LICENSE-APACHE; clap 4.6.7 / LICENSE-APACHE; clap_builder 4.6.7 / LICENSE-APACHE; clap_derive 4.6.7 / LICENSE-APACHE; clap_lex 1.1.2 / LICENSE-APACHE; toml_datetime 1.1.3+spec-1.1.0 / LICENSE-APACHE; toml_edit 0.25.22+spec-1.1.0 / LICENSE-APACHE; toml_parser 1.1.7+spec-1.1.0 / LICENSE-APACHE; toml_writer 1.2.0+spec-1.1.0 / LICENSE-APACHE
 
 ```text
 Apache License

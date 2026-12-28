@@ -2,6 +2,28 @@
 
 All notable changes are listed here, newest first. AgentSCM is in public beta (`0.x`): CLI flags and HTTP APIs may evolve between `0.x` releases.
 
+## [0.21.0](https://github.com/agentscm/agentscm/compare/v0.20.1...v0.21.0) - 2026-12-28
+
+### Added
+
+- *(savings)* add `agentscm savings` (`--window`, `--json`, and `--compare` against unhooked baseline sessions across Claude Code, Codex, Cursor, and Gemini logs plus optional Hub team rollups) and a deterministic `SessionEnd` savings receipt
+- *(client)* add a local context-overhead audit (instruction files, external prompt hooks, and MCP server startup tax) to `agentscm client doctor` and `agentscm client status`
+- *(client)* expose `agentscm walkthrough map` (`--review-packet` and `--delta-from`) in thin-CLI builds with automatic repository policy resolution, import-resolved caller excerpts, transitive sensitive-caller escalation, and an advisory zero-covering-test rubric
+
+### Fixed
+
+- *(savings)* credit only confirmed helper model routes once per checkout, session, and tool invocation (with sliding-window audit ring recovery and Cursor `tool_output` support), preserve routing audit integrity across concurrent hook writes, and count route-only sessions in local and Hub rollups
+- *(policy)* enforce parent model budgets across helper dispatches and review packet recommendations without silently downgrading required frontier escalations, anchor sensitive path globs, and omit redundant `allow_tier_upgrade` defaults in starter policies
+- *(client)* require verified test execution evidence in `agentscm land` (failing closed on zero-test `unittest` and uncollected `pytest` runs) and support local `--base` refs with `agentscm land --no-push`
+- *(hooks)* keep host permission rules matching quiet-green wrapped test commands (including commands with trailing exit-status checks and interactive permission modes)
+- *(hooks)* bound `Stop`-hook retries on unchanged workflow failures, bound policy-gate Git subprocess waits with explicit incomplete status, and report `old -> new` `HEAD` SHAs when stale-base merge advances a branch
+- *(engine)* support Python `try`/module constants, ESM import extensions, and coalesced TypeScript overloads across automated merge rehearsal and delta review, hint Node's `--test` runner, and omit unsupported Python directory hints
+- *(client)* protect manual CLI launchers during setup and uninstall, bound Codex plugin catalog checks, and recognize managed versioned executables in `install-stop`
+
+### Other
+
+- *(deps)* update `rusqlite`, `rustls`, `rustls-pki-types`, `tokio`, `serde`, `toml_edit`, `webpki-roots`, and `getrandom`
+
 ## [0.20.1](https://github.com/agentscm/agentscm/compare/v0.20.0...v0.20.1) - 2026-12-26
 
 ### Changed
