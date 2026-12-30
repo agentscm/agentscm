@@ -2,7 +2,7 @@
 
 All notable changes are listed here, newest first. AgentSCM is in public beta (`0.x`): CLI flags and HTTP APIs may evolve between `0.x` releases.
 
-## [0.22.0](https://github.com/agentscm/agentscm/compare/v0.21.0...v0.22.0) - 2026-12-30
+## [0.22.1](https://github.com/agentscm/agentscm/compare/v0.21.0...v0.22.1) - 2026-12-30
 
 ### Added
 

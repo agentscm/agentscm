@@ -42,7 +42,7 @@ Quickstart and uninstall share one lock for the user configuration directory. An
 ## Conversation sharing controls
 
 A connected checkout follows the repository's conversation sharing setting, with nothing to
-configure. These commands, on macOS and Linux from 0.22.0, change what you share:
+configure. These commands, on macOS and Linux from 0.22.1, change what you share:
 
 ```sh
 agentscm change-capture opt-out   # stop sharing your own conversations in this repository

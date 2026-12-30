@@ -205,7 +205,7 @@ mismatch or blocked paths and clear the journal). Smudge/LFS filters are out of 
 ### `change-capture` (experimental, Unix)
 
 The released CLI has only `opt-out`, `opt-in`, `set-mode`, `unconfigure` and `forget` (from
-0.22.0). `opt-out` and `opt-in` stop and resume sharing your own conversations in the checkout's
+0.22.1). `opt-out` and `opt-in` stop and resume sharing your own conversations in the checkout's
 repository. The other commands below are experimental and not released.
 
 After `agentscm client connect` has saved a write-capable connection for a checkout, configure its

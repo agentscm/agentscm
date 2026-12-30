@@ -296,7 +296,7 @@ and limits.
 
 A connected checkout follows the repository's conversation sharing setting. To keep your own
 conversations out, run `agentscm change-capture opt-out` in the checkout (macOS and Linux, from
-0.22.0); `opt-in` undoes it. See local change capture.
+0.22.1); `opt-in` undoes it. See local change capture.
 
 ## Advanced: bind an existing token file
 

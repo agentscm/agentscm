@@ -1,6 +1,6 @@
 {
   "name": "agentscm",
-  "version": "0.22.0",
+  "version": "0.22.1",
   "description": "Downloads, verifies and starts the AgentSCM release binary.",
   "license": "SEE LICENSE IN LICENSE",
   "repository": {"type": "git", "url": "git+https://github.com/agentscm/agentscm.git"},

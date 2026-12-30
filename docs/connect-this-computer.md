@@ -164,7 +164,7 @@ explicitly on macOS, or `client run` in a Unix foreground session. Linux managed
 implemented; Windows retains next-call delivery. Without a running resident, ordinary hooks/MCP
 and hold expiry on the Hub remain available, with no background dependency-refresh guarantee.
 
-On macOS and Linux, from 0.22.0: to stop sharing your own conversation bodies for a repository on
+On macOS and Linux, from 0.22.1: to stop sharing your own conversation bodies for a repository on
 every computer, run `agentscm change-capture opt-out` in the checkout; `opt-in` resumes only while the repository shares them. `set-mode --root <checkout> --mode metadata-only`
 changes one local capture binding. `unconfigure` disables that checkout's capture and retains its
 spool. Turning sharing off stops future uploads; existing Hub copies need explicit deletion or

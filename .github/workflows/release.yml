@@ -256,10 +256,10 @@ jobs:
         run: |
           # `binaries` already verified `$SOURCE_COMMIT` ancestry, `Cargo.toml` version, and `RELEASE_PUBLIC_KEY_HEX`.
           gh api "repos/$REPO_OWNER/$ISSUE_REPO/tarball/$SOURCE_COMMIT" > "$RUNNER_TEMP/src.tar.gz"
-          prefix=$(tar -tzf "$RUNNER_TEMP/src.tar.gz" | awk -F/ 'NR==1 { print $1 }')
+          prefix=$(tar -tzf - < "$RUNNER_TEMP/src.tar.gz" | awk -F/ 'NR==1 { print $1 }')
           [ -n "$prefix" ] || { echo "empty source tarball for $SOURCE_COMMIT" >&2; exit 1; }
           mkdir _src
-          tar -xzf "$RUNNER_TEMP/src.tar.gz" -C _src --strip-components=1 "$prefix/engine/tools"
+          tar -xzf - -C _src --strip-components=1 "$prefix/engine/tools" < "$RUNNER_TEMP/src.tar.gz"
           rm -f "$RUNNER_TEMP/src.tar.gz"
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
