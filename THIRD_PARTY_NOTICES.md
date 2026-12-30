@@ -138,7 +138,7 @@ included below.
 | jobserver | 0.1.35 | MIT OR Apache-2.0 | notice-3708458dee7f359a, notice-378f5840b258e277 |
 | js-sys | 0.3.106 | MIT OR Apache-2.0 | notice-a60eea8175145316, notice-378f5840b258e277 |
 | keyboard-types | 0.8.3 | MIT OR Apache-2.0 | notice-3708458dee7f359a, notice-31dbbab009f1b2e5 |
-| libc | 0.2.191 | MIT OR Apache-2.0 | notice-62c7a1e35f564068, notice-123a331b5dbf04c3 |
+| libc | 0.2.192 | MIT OR Apache-2.0 | notice-62c7a1e35f564068, notice-123a331b5dbf04c3 |
 | libloading | 0.8.9 | ISC | notice-bbf1ea3140c4d068 |
 | libredox | 0.1.25 | MIT | notice-8d073a6a80d1ef2d |
 | libsqlite3-sys | 0.41.0 | MIT | notice-c10c1f2733754647 |
@@ -154,7 +154,7 @@ included below.
 | mime | 0.3.17 | MIT OR Apache-2.0 | notice-a60eea8175145316, notice-df9cfd06d8a44d9a |
 | miniz_oxide | 0.8.9 | MIT OR Zlib OR Apache-2.0 | notice-7427abc630365f63, notice-0d542e0c8804e39a, notice-ac9859ce4e9a80a4, notice-eac3911cc3d41ffb |
 | miniz_oxide | 0.9.1 | MIT OR Zlib OR Apache-2.0 | notice-7427abc630365f63, notice-0d542e0c8804e39a, notice-ac9859ce4e9a80a4, notice-eac3911cc3d41ffb |
-| mio | 1.2.3 | MIT | notice-07919255c7e04793 |
+| mio | 1.2.6 | MIT | notice-07919255c7e04793 |
 | muda | 0.21.2 | Apache-2.0 OR MIT | notice-3708458dee7f359a, notice-859a90323b684e46, notice-b99f9d43803f2ac9 |
 | ndk | 0.9.0 | MIT OR Apache-2.0 | notice-f2bbaa42e7813637 |
 | ndk-context | 0.1.1 | MIT OR Apache-2.0 | notice-f2bbaa42e7813637 |
@@ -268,7 +268,7 @@ included below.
 | thiserror-impl | 2.0.21 | MIT OR Apache-2.0 | notice-62c7a1e35f564068, notice-23f18e03dc49df91 |
 | tinystr | 0.8.4 | Unicode-3.0 | notice-f367c1b8e1aa2624 |
 | tinyvec | 1.13.3 | Zlib OR Apache-2.0 OR MIT | notice-cfc7749b96f63bd3, notice-fd80a26fbb3f644a, notice-84b34dd7608f7fb9 |
-| tokio | 1.54.2 | MIT | notice-253cd04c6714889d |
+| tokio | 1.55.0 | MIT | notice-253cd04c6714889d |
 | tokio-macros | 2.7.0 | MIT | notice-0b83dc40cba89b99 |
 | tokio-postgres | 0.7.18 | MIT OR Apache-2.0 | notice-a60eea8175145316, notice-4d033ae2577fa505 |
 | tokio-rustls | 0.26.6 | MIT OR Apache-2.0 | notice-cc117d90b498b32b, notice-e20fa2b8e0a2565f |
@@ -2912,7 +2912,7 @@ THE SOFTWARE.
 
 ## notice-62c7a1e35f564068
 
-Applies to: itoa 1.0.18 / LICENSE-APACHE; libc 0.2.191 / LICENSE-APACHE; num_enum 0.7.6 / LICENSE-APACHE; num_enum_derive 0.7.6 / LICENSE-APACHE; proc-macro2 1.0.107 / LICENSE-APACHE; quote 1.0.47 / LICENSE-APACHE; rustc-hash 2.1.3 / LICENSE-APACHE; ryu 1.0.23 / LICENSE-APACHE; semver 1.0.28 / LICENSE-APACHE; serde 1.0.230 / LICENSE-APACHE; serde_core 1.0.230 / LICENSE-APACHE; serde_derive 1.0.230 / LICENSE-APACHE; serde_json 1.0.157 / LICENSE-APACHE; serde_path_to_error 0.1.20 / LICENSE-APACHE; serde_urlencoded 0.7.1 / LICENSE-APACHE; syn 2.0.119 / LICENSE-APACHE; thiserror 1.0.69 / LICENSE-APACHE; thiserror 2.0.21 / LICENSE-APACHE; thiserror-impl 1.0.69 / LICENSE-APACHE; thiserror-impl 2.0.21 / LICENSE-APACHE; unicode-ident 1.0.26 / LICENSE-APACHE; utf8parse 0.2.2 / LICENSE-APACHE
+Applies to: itoa 1.0.18 / LICENSE-APACHE; libc 0.2.192 / LICENSE-APACHE; num_enum 0.7.6 / LICENSE-APACHE; num_enum_derive 0.7.6 / LICENSE-APACHE; proc-macro2 1.0.107 / LICENSE-APACHE; quote 1.0.47 / LICENSE-APACHE; rustc-hash 2.1.3 / LICENSE-APACHE; ryu 1.0.23 / LICENSE-APACHE; semver 1.0.28 / LICENSE-APACHE; serde 1.0.230 / LICENSE-APACHE; serde_core 1.0.230 / LICENSE-APACHE; serde_derive 1.0.230 / LICENSE-APACHE; serde_json 1.0.157 / LICENSE-APACHE; serde_path_to_error 0.1.20 / LICENSE-APACHE; serde_urlencoded 0.7.1 / LICENSE-APACHE; syn 2.0.119 / LICENSE-APACHE; thiserror 1.0.69 / LICENSE-APACHE; thiserror 2.0.21 / LICENSE-APACHE; thiserror-impl 1.0.69 / LICENSE-APACHE; thiserror-impl 2.0.21 / LICENSE-APACHE; unicode-ident 1.0.26 / LICENSE-APACHE; utf8parse 0.2.2 / LICENSE-APACHE
 
 ```text
                               Apache License
@@ -3095,7 +3095,7 @@ END OF TERMS AND CONDITIONS
 
 ## notice-123a331b5dbf04c3
 
-Applies to: libc 0.2.191 / LICENSE-MIT
+Applies to: libc 0.2.192 / LICENSE-MIT
 
 ```text
 Copyright (c) The Rust Project Developers
@@ -3538,7 +3538,7 @@ THE SOFTWARE.
 
 ## notice-07919255c7e04793
 
-Applies to: mio 1.2.3 / LICENSE
+Applies to: mio 1.2.6 / LICENSE
 
 ```text
 Copyright (c) 2014 Carl Lerche and other MIO contributors
@@ -4082,7 +4082,7 @@ DEALINGS IN THE SOFTWARE.
 
 ## notice-253cd04c6714889d
 
-Applies to: tokio 1.52.1 / LICENSE; tokio 1.54.2 / LICENSE
+Applies to: tokio 1.52.1 / LICENSE; tokio 1.55.0 / LICENSE
 
 ```text
 MIT License

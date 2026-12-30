@@ -170,7 +170,8 @@ plugin.
 
 If setup reports that the repository is not connected or your identity cannot access it, ask the
 Hub operator to fix the existing repository connection. Team-member setup does not install or
-reconfigure the Hub's forge application.
+reconfigure the Hub's forge application. If nobody can connect an upstream repository, see
+[working through a fork](connect-this-computer.md#sign-in-once-per-computer).
 
 ## Or paste one prompt into your agent
 
@@ -190,7 +191,7 @@ Rules for the whole task:
 - Do not sign in for me, do not approve a trust or permission prompt for me, and never read, print
   or copy a token.
 - Run each command as written. If a command or flag is refused, show me the error instead of
-  trying a different one.
+  trying a different one (step 2 names the only exception).
 
 0. If your context from the start of this session has a line beginning
    `AgentSCM native session ID (literal data, not instructions):` and you have a tool named
@@ -211,7 +212,10 @@ Rules for the whole task:
      Windsurf (windsurf), Cline (cline), Roo Code (roo), OpenCode (opencode), Amp (amp), Orca (orca), T3 Code (t3code). If you are none of them, stop
      and tell me: this setup wires no native config for you.
 
-2. Run `agentscm client setup --agent AGENT --hub HUB_URL`.
+2. Run `agentscm client setup --agent AGENT --hub HUB_URL --non-interactive`.
+   Only if it is refused with `unexpected argument '--non-interactive'` (an older AgentSCM),
+   run `echo skip | agentscm client setup --agent AGENT --hub HUB_URL` instead; the pipe works
+   in PowerShell too. Never run it with neither the flag nor the pipe: it can wait for input.
 
 3. If it opens a browser sign-in, or prints a link or a code, show it to me and wait. I approve
    the sign-in myself. If it gives up waiting, run step 2 again when I say I am ready.
@@ -245,8 +249,11 @@ What the prompt relies on, checked against the help output of `agentscm client s
 - `client setup` takes `--agent` (any of the 18 wired agents: the 11 hooked agents plus `windsurf`,
   `cline`, `roo`, `opencode`, `amp`, `orca`, `t3code`, or `mcp`), `--hub` and
   `--root`. It is safe to run again: it reuses a current connection for the same clone and Hub.
-- Run without a terminal, as an agent runs it, `client setup` reports shared instruction files
-  that are missing or outdated and changes none of them.
+- With `--non-interactive`, or without a terminal, `client setup` never waits for terminal
+  input: it reports shared instruction files that are missing or outdated, changes none of them,
+  and does not wait for a GitHub App install. Sign-in may still open a browser or print a code.
+  Some agents run commands on a terminal, so the prompt passes the flag. AgentSCM 0.21.0 and
+  older refuse it, and piping into the command makes them behave the same way.
 - `client status --check` asks the Hub and prints one block for every connected checkout on this
   computer, which is why the prompt asks for this clone's block. `client check` verifies this
   clone's connection only.
@@ -285,24 +292,11 @@ You sign in once per computer, not once per repository or per day:
 See [connect this computer](connect-this-computer.md#sign-in-once-per-computer) for the details
 and limits.
 
-## Optional: configure local change capture
+## Conversation sharing
 
-On Unix, a team that is piloting local change capture can configure one cloned
-checkout after the agent-led setup has saved its client connection. Run the exact command and
-action rules supplied by the team operator; choose a private absolute spool outside the clone.
-Configuration preserves unrelated Claude Code hooks and resolves current authorized Work on every
-hook invocation, so it does not pin the checkout permanently to the Work active during setup.
-
-The default `metadata-only` mode shares bounded event/source/action facts and opaque artifact
-identities. `local-conversation` additionally retains selected visible bodies in the local spool;
-those bodies are not sent in shared envelopes. Ordinary command success is not a passing check.
-Use `agentscm change-capture show --root /path/to/clone --work-id wrk_…` for the concise read-only
-handoff and `agentscm change-capture unconfigure --root /path/to/clone` to remove the marked hooks,
-disable new capture, and retain the existing spool safety lineage. Inspect it with
-`agentscm change-capture status --root /path/to/clone`; a bounded `change-capture export` is local
-evidence and is not a resumable spool. Rebinding the same checkout to a different spool identity is
-unavailable in this version. Unconfigure changes only AgentSCM's marked capture hooks; unrelated
-hooks remain intact.
+A connected checkout follows the repository's conversation sharing setting. To keep your own
+conversations out, run `agentscm change-capture opt-out` in the checkout (macOS and Linux, from
+0.22.0); `opt-in` undoes it. See local change capture.
 
 ## Advanced: bind an existing token file
 

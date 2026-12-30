@@ -4,9 +4,11 @@ name: Release
 # or release automation pushes a `v*` tag. It validates `RELEASE.json` and distribution metadata on
 # `main`, checks out the exact pinned private source commit via a read-only GitHub App token, builds
 # and smoke-tests thin `-p agentscm --no-default-features` CLI binaries across Linux, macOS and
-# Windows (withholding compiler output and scrubbing `_src` afterwards), signs and attests provenance
-# on the release artifacts, creates the GitHub release from `CHANGELOG.md`, publishes the `agentscm`
-# npm package unless the tag contains `-dry` (for example v0.20.0-dry1), and closes the tracking issue.
+# Windows, packages native macOS (`.pkg`, `.dmg`) and Windows (`.msi`) installers (withholding
+# compiler and packaging output on public runners and scrubbing `_src` afterwards), renders
+# Homebrew/Winget manifests, signs and attests provenance on the release artifacts, creates the
+# GitHub release from `CHANGELOG.md`, publishes the `agentscm` npm package unless the tag contains
+# `-dry` (for example v0.20.0-dry1), and closes the tracking issue.
 # Anyone who can push a `v*` tag can start this workflow, so protect `v*` tags with a repository
 # ruleset (maintainers only) and keep the `npm` environment's required reviewers set.
 on:
@@ -205,9 +207,237 @@ jobs:
           path: dist/agentscm-${{ matrix.target }}${{ matrix.exe }}
           if-no-files-found: error
 
-  attest:
-    # Waits for `validate` and `binaries`, which verified `RELEASE.json`, source `origin/main` ancestry, `Cargo.toml`, and `RELEASE_PUBLIC_KEY_HEX`.
+  installers:
+    # Packages prebuilt thin-CLI binaries into native macOS (.pkg, .dmg) and Windows (.msi) installers.
     needs: [validate, binaries]
+    if: ${{ github.repository_id == '1511715584' && github.repository_owner_id == '326639785' && !github.event.repository.private }}
+    environment: release-source
+    strategy:
+      fail-fast: true
+      matrix:
+        include:
+          - {platform: macos, arch: arm64, target: aarch64-apple-darwin, os: macos-15, exe: ""}
+          - {platform: macos, arch: x86_64, target: x86_64-apple-darwin, os: macos-15, exe: ""}
+          - {platform: windows, arch: x86_64, target: x86_64-pc-windows-msvc, os: windows-2025, exe: ".exe"}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    env:
+      PLATFORM: ${{ matrix.platform }}
+      ARCH: ${{ matrix.arch }}
+      TARGET: ${{ matrix.target }}
+      EXE: ${{ matrix.exe }}
+      VERSION: ${{ needs.validate.outputs.version }}
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Require the source repository secret
+        env:
+          ISSUE_REPO: ${{ secrets.RELEASE_ISSUE_REPO }}
+        run: |
+          [[ "$ISSUE_REPO" =~ ^[A-Za-z0-9._-]+$ ]] || { echo "::error::The Actions secret RELEASE_ISSUE_REPO must be the development repository's bare name, without the owner (letters, digits, '.', '_' or '-'); it is unset or malformed"; exit 1; }
+      - name: Create read-only source token
+        id: source-token
+        uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
+        with:
+          client-id: Iv23limrY6AmFXL04l0c # AgentSCM Releases (agentscm-releases)
+          private-key: ${{ secrets.RELEASE_APP_PRIVATE_KEY }}
+          owner: ${{ github.repository_owner }}
+          repositories: ${{ secrets.RELEASE_ISSUE_REPO }}
+          permission-contents: read
+      - name: Fetch pinned packaging tools
+        env:
+          GH_TOKEN: ${{ steps.source-token.outputs.token }}
+          REPO_OWNER: ${{ github.repository_owner }}
+          ISSUE_REPO: ${{ secrets.RELEASE_ISSUE_REPO }}
+          SOURCE_COMMIT: ${{ needs.validate.outputs.source_commit }}
+        run: |
+          # `binaries` already verified `$SOURCE_COMMIT` ancestry, `Cargo.toml` version, and `RELEASE_PUBLIC_KEY_HEX`.
+          gh api "repos/$REPO_OWNER/$ISSUE_REPO/tarball/$SOURCE_COMMIT" > "$RUNNER_TEMP/src.tar.gz"
+          prefix=$(tar -tzf "$RUNNER_TEMP/src.tar.gz" | awk -F/ 'NR==1 { print $1 }')
+          [ -n "$prefix" ] || { echo "empty source tarball for $SOURCE_COMMIT" >&2; exit 1; }
+          mkdir _src
+          tar -xzf "$RUNNER_TEMP/src.tar.gz" -C _src --strip-components=1 "$prefix/engine/tools"
+          rm -f "$RUNNER_TEMP/src.tar.gz"
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: agentscm-${{ matrix.target }}
+          path: _bin
+      - name: Configure macOS signing and notarization
+        if: ${{ matrix.platform == 'macos' }}
+        env:
+          APPLE_DEVELOPER_ID_CERT_BASE64: ${{ secrets.APPLE_DEVELOPER_ID_CERT_BASE64 }}
+          APPLE_DEVELOPER_ID_CERT_PASSWORD: ${{ secrets.APPLE_DEVELOPER_ID_CERT_PASSWORD }}
+          APPLE_DEVELOPER_ID_APP_IDENTITY: ${{ secrets.APPLE_DEVELOPER_ID_APP_IDENTITY || vars.APPLE_DEVELOPER_ID_APP_IDENTITY }}
+          APPLE_DEVELOPER_ID_INSTALLER_IDENTITY: ${{ secrets.APPLE_DEVELOPER_ID_INSTALLER_IDENTITY || vars.APPLE_DEVELOPER_ID_INSTALLER_IDENTITY }}
+          APPLE_NOTARY_KEY_BASE64: ${{ secrets.APPLE_NOTARY_KEY_BASE64 }}
+          APPLE_NOTARY_KEY_ID: ${{ secrets.APPLE_NOTARY_KEY_ID }}
+          APPLE_NOTARY_ISSUER_ID: ${{ secrets.APPLE_NOTARY_ISSUER_ID }}
+        run: |
+          cert_count=0
+          [ -n "$APPLE_DEVELOPER_ID_CERT_BASE64" ] && cert_count=$((cert_count + 1))
+          [ -n "$APPLE_DEVELOPER_ID_CERT_PASSWORD" ] && cert_count=$((cert_count + 1))
+          if [ "$cert_count" -eq 1 ]; then
+            echo "::error::APPLE_DEVELOPER_ID_CERT_BASE64 and APPLE_DEVELOPER_ID_CERT_PASSWORD must both be set together" >&2
+            exit 1
+          fi
+
+          app_id=""
+          inst_id=""
+          if [ "$cert_count" -eq 2 ]; then
+            kc_path="$RUNNER_TEMP/release-signing.keychain-db"
+            kc_pass=$(openssl rand -hex 32)
+            p12_path="$RUNNER_TEMP/signing.p12"
+            (umask 077 && printf '%s' "$APPLE_DEVELOPER_ID_CERT_BASE64" | base64 --decode > "$p12_path")
+            rm -f "$kc_path"
+            security create-keychain -p "$kc_pass" "$kc_path"
+            security set-keychain-settings -lut 21600 "$kc_path"
+            security unlock-keychain -p "$kc_pass" "$kc_path"
+            security import "$p12_path" -P "$APPLE_DEVELOPER_ID_CERT_PASSWORD" -A -t cert -f pkcs12 -k "$kc_path"
+            rm -f "$p12_path"
+
+            existing_kcs=()
+            while IFS= read -r line; do
+              trimmed="${line#"${line%%[![:space:]]*}"}"
+              trimmed="${trimmed%\"}"
+              trimmed="${trimmed#\"}"
+              [ -n "$trimmed" ] && existing_kcs+=("$trimmed")
+            done < <(security list-keychains -d user)
+            security list-keychains -d user -s "$kc_path" "${existing_kcs[@]}"
+            security set-key-partition-list -S apple-tool:,apple:,codesign:,productsign: -s -k "$kc_pass" "$kc_path" >/dev/null
+
+            app_id="$APPLE_DEVELOPER_ID_APP_IDENTITY"
+            if [ -z "$app_id" ]; then
+              app_id=$(security find-identity -v -p codesigning "$kc_path" | sed -n 's/.*"\(Developer ID Application:[^"]*\)".*/\1/p' | head -n 1)
+            fi
+            if [ -z "$app_id" ] || [ "$app_id" = "-" ] || [[ "$app_id" == *$'\n'* ]] || [[ "$app_id" == *$'\r'* ]]; then
+              echo "::error::Valid Developer ID Application identity not found in imported certificate" >&2
+              exit 1
+            fi
+            echo "AGENTSCM_CODESIGN_IDENTITY=$app_id" >> "$GITHUB_ENV"
+
+            inst_id="$APPLE_DEVELOPER_ID_INSTALLER_IDENTITY"
+            if [ -z "$inst_id" ]; then
+              inst_id=$(security find-identity -v "$kc_path" | sed -n 's/.*"\(Developer ID Installer:[^"]*\)".*/\1/p' | head -n 1)
+            fi
+            if [ -n "$inst_id" ] && [ "$inst_id" != "-" ]; then
+              if [[ "$inst_id" == *$'\n'* ]] || [[ "$inst_id" == *$'\r'* ]]; then
+                echo "::error::Malformed Developer ID Installer identity" >&2
+                exit 1
+              fi
+              echo "AGENTSCM_INSTALLER_SIGN_IDENTITY=$inst_id" >> "$GITHUB_ENV"
+            fi
+          fi
+
+          notary_count=0
+          [ -n "$APPLE_NOTARY_KEY_BASE64" ] && notary_count=$((notary_count + 1))
+          [ -n "$APPLE_NOTARY_KEY_ID" ] && notary_count=$((notary_count + 1))
+          [ -n "$APPLE_NOTARY_ISSUER_ID" ] && notary_count=$((notary_count + 1))
+          if [ "$notary_count" -gt 0 ]; then
+            if [ "$notary_count" -lt 3 ]; then
+              echo "::error::APPLE_NOTARY_KEY_BASE64, APPLE_NOTARY_KEY_ID, and APPLE_NOTARY_ISSUER_ID must all be set together" >&2
+              exit 1
+            fi
+            if [ -z "$app_id" ] || [ "$app_id" = "-" ] || [ -z "$inst_id" ] || [ "$inst_id" = "-" ]; then
+              echo "::error::Apple notarization requires non-ad-hoc Developer ID Application and Developer ID Installer signing identities" >&2
+              exit 1
+            fi
+            if [[ "$APPLE_NOTARY_KEY_ID" == *$'\n'* ]] || [[ "$APPLE_NOTARY_KEY_ID" == *$'\r'* ]] || [[ "$APPLE_NOTARY_ISSUER_ID" == *$'\n'* ]] || [[ "$APPLE_NOTARY_ISSUER_ID" == *$'\r'* ]]; then
+              echo "::error::Malformed APPLE_NOTARY_KEY_ID or APPLE_NOTARY_ISSUER_ID" >&2
+              exit 1
+            fi
+            notary_path="$RUNNER_TEMP/notary.p8"
+            (umask 077 && printf '%s' "$APPLE_NOTARY_KEY_BASE64" | base64 --decode > "$notary_path")
+            chmod 600 "$notary_path"
+            {
+              echo "AGENTSCM_NOTARY_KEY_PATH=$notary_path"
+              echo "AGENTSCM_NOTARY_KEY_ID=$APPLE_NOTARY_KEY_ID"
+              echo "AGENTSCM_NOTARY_ISSUER_ID=$APPLE_NOTARY_ISSUER_ID"
+            } >> "$GITHUB_ENV"
+          fi
+      - name: Build macOS app bundle, pkg, and dmg
+        if: ${{ matrix.platform == 'macos' }}
+        run: |
+          chmod +x "_bin/agentscm-$TARGET"
+          (./_src/engine/tools/build-macos-app.sh \
+            --binary "_bin/agentscm-$TARGET" \
+            --arch "$ARCH" \
+            --version "$VERSION" \
+            --no-lsregister \
+            --output "$RUNNER_TEMP/AgentSCM.app" &&
+          ./_src/engine/tools/packaging/macos/build-macos-pkg-dmg.sh \
+            --app "$RUNNER_TEMP/AgentSCM.app" \
+            --version "$VERSION" \
+            --arch "$ARCH" \
+            --out-dir dist-installers) >"$RUNNER_TEMP/installer-build.log" 2>&1 || {
+            echo "macOS installer packaging failed for $ARCH (build output withheld on public runner)" >&2
+            exit 1
+          }
+      - name: Build Windows MSI
+        if: ${{ matrix.platform == 'windows' }}
+        env:
+          WINDOWS_SIGNING_PFX_BASE64: ${{ secrets.WINDOWS_SIGNING_PFX_BASE64 }}
+          WINDOWS_SIGNING_PFX_PASSWORD: ${{ secrets.WINDOWS_SIGNING_PFX_PASSWORD }}
+        run: |
+          pfx_count=0
+          [ -n "$WINDOWS_SIGNING_PFX_BASE64" ] && pfx_count=$((pfx_count + 1))
+          [ -n "$WINDOWS_SIGNING_PFX_PASSWORD" ] && pfx_count=$((pfx_count + 1))
+          if [ "$pfx_count" -eq 1 ]; then
+            echo "::error::WINDOWS_SIGNING_PFX_BASE64 and WINDOWS_SIGNING_PFX_PASSWORD must both be set together" >&2
+            exit 1
+          fi
+          win_pfx_path=""
+          if [ "$pfx_count" -eq 2 ]; then
+            pfx_path="$RUNNER_TEMP/signing.pfx"
+            (umask 077 && printf '%s' "$WINDOWS_SIGNING_PFX_BASE64" | base64 --decode > "$pfx_path")
+            win_pfx_path="$pfx_path"
+            if command -v cygpath >/dev/null 2>&1; then
+              win_pfx_path=$(cygpath -w "$pfx_path")
+            fi
+          fi
+          unset WINDOWS_SIGNING_PFX_BASE64
+          wix_dir="$RUNNER_TEMP/wix-tools"
+          wix_path_entry="$wix_dir"
+          if command -v cygpath >/dev/null 2>&1; then
+            wix_path_entry=$(cygpath -u "$wix_dir")
+          fi
+          (dotnet tool install --tool-path "$wix_dir" wix --version 5.0.2 &&
+          AGENTSCM_WINDOWS_PFX_PATH="$win_pfx_path" \
+          AGENTSCM_WINDOWS_PFX_PASSWORD="$WINDOWS_SIGNING_PFX_PASSWORD" \
+          PATH="$wix_path_entry:$PATH" pwsh -NoLogo -NoProfile \
+            -File ./_src/engine/tools/packaging/windows/build-windows-msi.ps1 \
+            -Binary "_bin/agentscm-$TARGET$EXE" \
+            -Version "$VERSION" \
+            -OutDir dist-installers) >"$RUNNER_TEMP/installer-build.log" 2>&1 || {
+            echo "Windows MSI packaging failed for $ARCH (build output withheld on public runner)" >&2
+            exit 1
+          }
+      - name: Clean private source and signing material
+        if: ${{ always() }}
+        run: |
+          if [ "$PLATFORM" = "macos" ] && [ -f "$RUNNER_TEMP/release-signing.keychain-db" ]; then
+            security delete-keychain "$RUNNER_TEMP/release-signing.keychain-db" >/dev/null 2>&1 || true
+          fi
+          rm -rf _src _bin \
+            "$RUNNER_TEMP/src.tar.gz" \
+            "$RUNNER_TEMP/installer-build.log" \
+            "$RUNNER_TEMP/AgentSCM.app" \
+            "$RUNNER_TEMP/notary.p8" \
+            "$RUNNER_TEMP/signing.pfx" \
+            "$RUNNER_TEMP/signing.p12" \
+            "$RUNNER_TEMP/release-signing.keychain-db" \
+            "$RUNNER_TEMP/wix-tools"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: installer-${{ matrix.platform }}-${{ matrix.arch }}
+          path: dist-installers/AgentSCM-*
+          if-no-files-found: error
+
+  attest:
+    # Waits for `validate`, `binaries`, and `installers`, which verified `RELEASE.json`, source `origin/main` ancestry, `Cargo.toml`, and `RELEASE_PUBLIC_KEY_HEX`.
+    needs: [validate, binaries, installers]
     if: ${{ github.repository_id == '1511715584' && github.repository_owner_id == '326639785' && !github.event.repository.private }}
     runs-on: ubuntu-latest
     timeout-minutes: 10
@@ -226,6 +456,11 @@ jobs:
           pattern: agentscm-*
           merge-multiple: true
           path: dist
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: installer-*
+          merge-multiple: true
+          path: dist
       - name: Pin install.sh to this release
         env:
           VERSION: ${{ needs.validate.outputs.version }}
@@ -233,16 +468,39 @@ jobs:
           node .github/pin-release-installers.js
       # Made here, before the attestation, so SHA256SUMS is attested with the binaries and the
       # release and npm jobs both take it from this artifact, never from the release assets.
+      # Keep SHA256SUMS strictly limited to thin-CLI `agentscm-*` assets for backwards compatibility.
       - name: Write SHA256SUMS
-        run: (cd dist && sha256sum agentscm-* > SHA256SUMS)
+        run: |
+          (cd dist && sha256sum agentscm-* > SHA256SUMS)
+          ! grep -qv -E '^[0-9a-f]{64}  agentscm-[a-z0-9_-]+(\.exe)?$' dist/SHA256SUMS
       - name: Sign SHA256SUMS
         env:
           VERSION: ${{ needs.validate.outputs.version }}
           RELEASE_SIGNING_KEY: ${{ secrets.RELEASE_SIGNING_KEY }}
         run: node .github/sign-release-sums.js --pub-source RELEASE.json
+      - name: Write INSTALLER_SHA256SUMS and render package manifests
+        env:
+          VERSION: ${{ needs.validate.outputs.version }}
+          REPO: ${{ github.repository }}
+        run: |
+          (cd dist && sha256sum AgentSCM-*.dmg AgentSCM-*.pkg AgentSCM-*.msi > INSTALLER_SHA256SUMS)
+          node .github/render-package-manifests.js \
+            --version "$VERSION" \
+            --repo "$REPO" \
+            --sums dist/SHA256SUMS \
+            --installer-sums dist/INSTALLER_SHA256SUMS \
+            --out-dir dist/manifests
+          tar --sort=name --mtime='@0' --owner=0 --group=0 --numeric-owner \
+            -czf "dist/AgentSCM-${VERSION}-package-manifests.tar.gz" -C dist manifests
       - uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
         with:
-          subject-path: dist/*
+          subject-path: |
+            dist/agentscm-*
+            dist/AgentSCM-*
+            dist/SHA256SUMS
+            dist/SHA256SUMS.sig
+            dist/INSTALLER_SHA256SUMS
+            dist/install.sh
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: release-dist
@@ -283,11 +541,11 @@ jobs:
           if gh release view "$TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
             # A previous attempt created the release; attach only qualified artifacts.
             gh release upload "$TAG" --repo "$GITHUB_REPOSITORY" --clobber \
-              dist/agentscm-* dist/SHA256SUMS dist/SHA256SUMS.sig dist/install.sh LICENSE NOTICE THIRD_PARTY_NOTICES.md
+              dist/agentscm-* dist/AgentSCM-* dist/SHA256SUMS dist/SHA256SUMS.sig dist/INSTALLER_SHA256SUMS dist/install.sh LICENSE NOTICE THIRD_PARTY_NOTICES.md
             gh release edit "$TAG" --repo "$GITHUB_REPOSITORY" --notes-file notes.md "${release_flags[@]}"
           else
             gh release create "$TAG" --repo "$GITHUB_REPOSITORY" --title "$TAG" --notes-file notes.md "${release_flags[@]}" --verify-tag \
-              dist/agentscm-* dist/SHA256SUMS dist/SHA256SUMS.sig dist/install.sh LICENSE NOTICE THIRD_PARTY_NOTICES.md
+              dist/agentscm-* dist/AgentSCM-* dist/SHA256SUMS dist/SHA256SUMS.sig dist/INSTALLER_SHA256SUMS dist/install.sh LICENSE NOTICE THIRD_PARTY_NOTICES.md
           fi
 
   npm:

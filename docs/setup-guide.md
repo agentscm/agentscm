@@ -39,31 +39,24 @@ If the Hub isn't answering, quickstart reports the failure. Explicitly requested
 
 Quickstart and uninstall share one lock for the user configuration directory. An overlapping run stops with a retry message before changing installed state. The private `quickstart.lock` file remains after uninstall so later runs use the same lock.
 
-## Optional change-record capture
+## Conversation sharing controls
 
-Quickstart's coordination hooks do not enable the experimental change-capture path. It needs a
-checkout-bound client connection: on Unix, quickstart's agent step and `agentscm client setup`
-save one, or save a write-capable connection with `agentscm client connect`. Then an operator may
-configure Claude Code capture once:
+A connected checkout follows the repository's conversation sharing setting, with nothing to
+configure. These commands, on macOS and Linux from 0.22.0, change what you share:
 
 ```sh
-agentscm change-capture configure \
-  --root /absolute/repository \
-  --spool /absolute/private/spool \
-  --worktree-id checkout_example \
-  --setup-digest 0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef \
-  --action-rule Bash=execution:partial:process_exit_code
+agentscm change-capture opt-out   # stop sharing your own conversations in this repository
+agentscm change-capture opt-in    # share them again, while the repository shares
+agentscm change-capture set-mode --root /absolute/repository --mode metadata-only
+agentscm change-capture unconfigure --root /absolute/repository   # turn this checkout's capture off
+agentscm change-capture forget --root /absolute/repository       # undo that: follow the repository again
 ```
 
-Choose the absolute spool outside public repository source. `metadata-only` is the default; do not
-choose `local-conversation` until its local retention and access policy are deliberate. The command
-adds only marked capture hooks and preserves unrelated hooks. Disable capture with
-`agentscm change-capture unconfigure --root /absolute/repository`; this removes AgentSCM's marked
-hooks but retains the checkout's private spool safety identity.
-Use `agentscm change-capture status --root /absolute/repository` and the read-only `inspect` or
-non-resumable `export` commands to diagnose retained evidence. Reconfiguring that checkout to a
-different spool identity is unavailable in this version. `agentscm uninstall` does
-not own this separate configuration. See local change capture.
+`forget` works only after `unconfigure`. In a repository that shares conversations, the next session
+then sets capture up again, so leave it out to keep capture off.
+
+The released CLI has no other `change-capture` commands. Manual capture setup and inspection are
+experimental and not released. See local change capture.
 
 ## Other flags
 

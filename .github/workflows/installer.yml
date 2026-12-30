@@ -6,6 +6,7 @@ on:
     paths:
       - "install.sh"
       - ".github/pin-release-installers.js"
+      - ".github/render-package-manifests.js"
       - ".github/workflows/release.yml"
       - "packages/npm/**"
       - ".github/workflows/installer.yml"
@@ -14,6 +15,7 @@ on:
     paths:
       - "install.sh"
       - ".github/pin-release-installers.js"
+      - ".github/render-package-manifests.js"
       - ".github/workflows/release.yml"
       - "packages/npm/**"
       - ".github/workflows/installer.yml"

@@ -2,6 +2,34 @@
 
 All notable changes are listed here, newest first. AgentSCM is in public beta (`0.x`): CLI flags and HTTP APIs may evolve between `0.x` releases.
 
+## [0.22.0](https://github.com/agentscm/agentscm/compare/v0.21.0...v0.22.0) - 2026-12-30
+
+### Added
+
+- *(install)* Native installers for macOS (`.pkg`, `.dmg`) and Windows (`.msi`). They are not signed yet, so the operating system warns when you open one.
+- *(client)* `agentscm client setup --non-interactive`, so setup never waits for terminal input when a coding agent runs it.
+- *(client)* `agentscm init-repo --dry-run`, to preview changes without asking or writing.
+- *(client)* When a repository is not connected, `client connect` and `client setup` name other remotes on the same forge that may be your fork.
+- *(skills)* The built-in `pr-gate` skill builds compact review packets without helper scripts in the repository.
+- *(client)* `agentscm change-capture` with `opt-out`, `opt-in`, `set-mode`, `unconfigure` and `forget` on macOS and Linux, so you can stop sharing your agent conversations from the CLI.
+
+### Changed
+
+- *(skills)* `agentscm skill stop` holds an agent for at most 4 rounds, and `agentscm skill status` shows when it let go.
+- *(savings)* `agentscm savings` uses plainer labels, and internal commands no longer show in `--help`.
+
+### Fixed
+
+- *(client)* T3 Code setup writes the settings format T3 Code reads.
+- *(client)* Codex setup and updates work when its online marketplace is slow or unreachable.
+- *(client)* Cline setup writes to the folder current Cline reads.
+- *(client)* The last `client remove` also cleans up agents connected only through MCP.
+- *(hooks)* Quiet test runs respect the agent's approval settings when those are stricter.
+
+### Other
+
+- *(deps)* update `libc`, `tokio` and `mio`
+
 ## [0.21.0](https://github.com/agentscm/agentscm/compare/v0.20.1...v0.21.0) - 2026-12-28
 
 ### Added

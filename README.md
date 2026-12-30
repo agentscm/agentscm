@@ -100,7 +100,7 @@ or `AGENTSCM_HUB`).
 | Coordinate concurrent edits | Shared file intents, overlap notices and handoff requests across machines; read-only Git branch/worktree collision checks | Coordination · Collision checks |
 | Inspect what an agent changed and checked | Source-bound action records with separate outcome, coverage, freshness and evidence availability | Change capture |
 | Connect code and context | Read-only committed Git files, history and diffs beside available local conversations and recorded actions | Repository explorer · [Open this computer](docs/connect-this-computer.md) |
-| Make a team's PR process visible | Experimental `pr-gate` v1: adopted steps, head-bound evidence, findings and next actions; opt-in Claude Code/Codex Stop hooks | Supported skills |
+| Make a team's PR process visible | Experimental `pr-gate` v1: adopted steps, head-bound evidence, findings and next actions; Claude Code/Codex/Cursor Stop hooks | Supported skills |
 | Continue a managed task with another agent | Experimental local Claude Code/Codex continuation of enrolled Work, with bounded source edits, artifacts and retained context | Portable responsibility |
 | Run reviewed team rules | Experimental owner-reviewed contracts, rehearsal and guarded post-merge artifact workflows | Operating policy |
 | Retain an owner's commitment | Living Promises keep versioned requests, criteria and constraints; agent proposals and reports remain advisory | Living Promises |
@@ -118,7 +118,7 @@ ran. Only announced work is visible, and
 same-file overlap is not proof of conflict. See [support boundaries](docs/agents.md).
 
 `pr-gate` evidence is **self-reported**. A recorded test, independent review or approval is
-not proof that it happened. Its opt-in Stop hook gates session completion; it does not own
+not proof that it happened. Its workflow Stop hook gates session completion; it does not own
 GitHub merge permissions or replace branch protection.
 
 ## Source and evidence you can inspect

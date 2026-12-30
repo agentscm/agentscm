@@ -180,7 +180,7 @@ pinned when you need a reproducible install.
 These docs follow the `main` branch, so a command described here may not be in a published binary
 yet. Use the documentation at the matching release tag when working with an older release.
 
-Stable releases installed in `~/.agentscm/bin` (`%USERPROFILE%\.agentscm\bin` on Windows) check GitHub Releases automatically for a newer plain stable SemVer release, verify `SHA256SUMS.sig` with Ed25519 against the compiled-in release public key plus the binary SHA-256 checksum, and update `~/.agentscm/bin`: every 6 hours while the Unix resident runs, or every 24 hours via a detached background check triggered by CLI and `client mcp` activity when no resident is active. Executables outside `~/.agentscm/bin` (such as Docker or source builds) and development or commit builds (`+dev`, `+<commit>`) skip self-updates; to move one to the latest stable release, rerun the `install.sh` one-liner (`npx agentscm` on Windows). Run `agentscm update` to check and update immediately. Disable automatic checks for one environment with `AGENTSCM_NO_AUTO_UPDATE=1`, or persist the preference with `agentscm client service auto-update off` (`on` re-enables it).
+Stable releases installed in `~/.agentscm/bin` (`%USERPROFILE%\.agentscm\bin` on Windows) check GitHub Releases automatically for a newer plain stable SemVer release, verify `SHA256SUMS.sig` with Ed25519 against the compiled-in release public key plus the binary SHA-256 checksum, and update `~/.agentscm/bin`: every 6 hours while the Unix resident runs, or every 24 hours via a detached background check triggered by CLI and `client mcp` activity when no resident is active. Native installer and package-manager locations (`/Applications/AgentSCM.app/Contents/MacOS/agentscm`, `/opt/homebrew/bin/agentscm`, `/usr/local/bin/agentscm`, `C:\Program Files\AgentSCM\agentscm.exe`, and WinGet package paths) skip binary self-replacement and refresh user-scope agent integrations in place when upgraded through their installer or package manager. Other executables outside `~/.agentscm/bin` (such as source builds) and development or commit builds (`+dev`, `+<commit>`) skip self-updates; to move one to the latest stable release, rerun the `install.sh` one-liner (`npx agentscm` on Windows). Run `agentscm update` to check and update immediately. Disable automatic checks for one environment with `AGENTSCM_NO_AUTO_UPDATE=1`, or persist the preference with `agentscm client service auto-update off` (`on` re-enables it).
 
 Replacing the AgentSCM executable alone leaves installed plugins and agent configuration in place. On macOS and Linux, automatic updates and `agentscm update` refresh installed user-scope agent integrations once per version (recording `refreshed_version` and any `manual_attention` items such as Codex `/hooks` trust changes or CLI errors). A full quickstart also refreshes the integrations it sets up. For checkout-scoped setups or any `manual_attention` item, refresh one agent with `agentscm client setup --agent AGENT` in a connected checkout, using one of the 18 agent names above (or `mcp`).
 
@@ -215,6 +215,8 @@ the updated binary is loaded.
 
 `install.sh` (macOS and Linux) and `npx agentscm` (Node.js 18+ convenience alias, including Windows PowerShell) download the release binary, check it, keep it in `~/.agentscm/bin` (`%USERPROFILE%\.agentscm\bin` on Windows) and start the setup (`agentscm quickstart`). `install.sh` passes the same flags: `curl -fsSL https://agentscm.ai/install.sh | sh -s -- --hub-url URL`.
 
+GitHub Releases also attach native installer packages (`AgentSCM-<version>-macos-arm64.{dmg,pkg}`, `AgentSCM-<version>-macos-x86_64.{dmg,pkg}`, and `AgentSCM-<version>-windows-x86_64.msi`), a separate `INSTALLER_SHA256SUMS` checksum manifest, and a rendered Homebrew/Winget manifest archive (`AgentSCM-<version>-package-manifests.tar.gz`); see [Native installers (macOS and Windows)](#native-installers-macos-and-windows) for current signing and external tap publication status.
+
 The download and verification steps do not send product telemetry. After verification, the installers invoke the binary to record one installation indicator only when telemetry was already configured and permitted for this user. Pass `--no-telemetry`, set `AGENTSCM_TELEMETRY=off`, or set `DO_NOT_TRACK=1` before installing to suppress it. The [telemetry controls](telemetry.md) say how to turn it on. No event can be sent until an HTTPS endpoint and data-handling profile are configured.
 
 ## Shell script
@@ -240,6 +242,16 @@ npx agentscm
 ```
 
 See [Windows](#windows) for what the Windows build supports.
+
+## Native installers (macOS and Windows)
+
+The release workflow builds native installer assets from the verified thin-CLI release binaries and records their SHA-256 digests in `INSTALLER_SHA256SUMS` (keeping `SHA256SUMS` strictly limited to the five `agentscm-<target>` / `.exe` CLI binaries):
+
+- **macOS (`.pkg` and `.dmg`, `arm64` and `x86_64`, macOS 13 Ventura or later):** packages `/Applications/AgentSCM.app` (`dev.agentscm.sentinel`), bundling the menu bar Sentinel app, the `agentscm` CLI at `/Applications/AgentSCM.app/Contents/MacOS/agentscm`, and the `agentscm://` URL handler. The `.pkg` installer places `/Applications/AgentSCM.app` and creates `/usr/local/bin/agentscm -> /Applications/AgentSCM.app/Contents/MacOS/agentscm` without editing `~/.zshrc` or other user shell files (leaving any unmanaged `/usr/local/bin/agentscm` untouched). Managed macOS deployments can set an HTTPS `HubURL` string key in `/Library/Managed Preferences/dev.agentscm.sentinel.plist` (or `/Library/Preferences/dev.agentscm.sentinel.plist`) to preconfigure Sentinel's default Hub and Connect Hub flow as well as `agentscm://` MDM origin trust.
+- **Migrating from `~/.agentscm/bin` on macOS:** if you previously installed via `install.sh` or `npx agentscm`, remove the older standalone binaries with `rm -f "$HOME/.agentscm/bin/agentscm" "$HOME/.agentscm/bin/agentscm-"*` so your `PATH` and the menu bar Sentinel resolve `/Applications/AgentSCM.app/Contents/MacOS/agentscm` without binary-mismatch warnings (`agentscm uninstall` removes shared checkout connections and user-scope hooks as well as the standalone binary, so do not run it if you want `AgentSCM.app` to keep your existing setup).
+- **Windows (`.msi`, `x86_64`):** CLI-only WiX installer (`AgentSCM-<version>-windows-x86_64.msi`) that installs `C:\Program Files\AgentSCM\agentscm.exe`, adds `C:\Program Files\AgentSCM` to Machine `PATH`, adds a Start Menu CLI shortcut, and registers the `agentscm://` URL protocol (`"C:\Program Files\AgentSCM\agentscm.exe" client connect-uri "%1"`). No Windows system-tray GUI is included.
+- **Package-manager manifests (`AgentSCM-<version>-package-manifests.tar.gz`):** each release renders deterministic Homebrew (`homebrew/Casks/agentscm.rb`, `homebrew/Formula/agentscm.rb`) and Winget 1.6.0 (`winget/AgentSCM.AgentSCM.{yaml,installer.yaml,locale.en-US.yaml}`) manifests from `SHA256SUMS` and `INSTALLER_SHA256SUMS`.
+- **Signing and channel status:** live Apple Developer ID code-signing/notarization, Windows Authenticode certificate signing, and external publication to a public Homebrew tap or `microsoft/winget-pkgs` are gated on operator credential and repository provisioning. Until live signing credentials are configured in the release environment, browser-downloaded `.dmg`/`.pkg`/`.msi` packages are ad-hoc/unsigned and trigger the OS prompts described in [Downloaded in a browser](#downloaded-in-a-browser), and rendered Homebrew/Winget manifests are attached to the GitHub release rather than pushed automatically to external package repositories.
 
 ## Docker
 
@@ -288,11 +300,11 @@ controls and recovery are in the CLI.
 To remove everything,
 delete the folder when no AgentSCM command is running.
 
-Earlier versions on macOS had a menu bar app and could leave two things behind: a Start at Login
-entry (`~/Library/LaunchAgents/com.counterbranch.agentscm.tray.plist`) and a launcher app
-(`~/Applications/AgentSCM.app`). Setup no longer writes the launcher app. `agentscm uninstall`
-removes both. So does `agentscm tray`, which opens nothing now and exists only for this cleanup on
-macOS, and the next setup run (`agentscm quickstart`) removes the launcher app.
+Earlier `0.x` versions on macOS had an older user-home launcher (`~/Applications/AgentSCM.app`) and
+Start at Login entry (`~/Library/LaunchAgents/com.counterbranch.agentscm.tray.plist`). `agentscm uninstall`,
+`agentscm tray`, and `agentscm quickstart` clean up those legacy `~/Applications` / `com.counterbranch`
+entries without touching a system `/Applications/AgentSCM.app` (`dev.agentscm.sentinel`) installed from a
+`.pkg` or `.dmg`.
 
 For an optional Slack app in your own workspace, follow Slack setup. The same preparation commands support an installation agent, the official Slack CLI and manual app settings. A prepared private bundle can be supplied to `quickstart --hub local --slack-config-file ABSOLUTE_PATH`; installing the AgentSCM binary alone does not connect Slack.
 
@@ -381,7 +393,9 @@ default scope. All of this was read from VS Code's documentation on 2026-11-09 a
 VS Code.
 
 `agentscm client remove` and `agentscm uninstall` take the user-scope entries out once no other
-connected checkout uses that agent. The `--checkout-only` flag, which writes the entries into a
+connected checkout uses that agent. MCP-only agents are not recorded per checkout, so `client
+remove` takes their entries out only with the last connection, including entries a `quickstart`
+for all your projects added. The `--checkout-only` flag, which writes the entries into a
 checkout instead, is for special cases; see [member onboarding](team-member-onboarding.md).
 
 Agents without native setup (for example Kiro and Aider) use `--agent mcp` or manual recipes;
@@ -395,7 +409,7 @@ The CLI platform and the managed local Hub runtime are separate. Quickstart conn
 
 ## Windows
 
-The Windows binary (`x86_64-pc-windows-msvc`) is statically linked to the C runtime, so it needs no Visual C++ redistributable. Install it with `npx agentscm` in PowerShell, or download it by hand as described below (`install.sh` is POSIX shell only).
+The Windows binary (`x86_64-pc-windows-msvc`) is statically linked to the C runtime, so it needs no Visual C++ redistributable. Install it with `npx agentscm` in PowerShell, via the CLI-only `AgentSCM-<version>-windows-x86_64.msi` installer (`C:\Program Files\AgentSCM\agentscm.exe` + Machine `PATH` + `agentscm://` protocol registration), or download the standalone `.exe` by hand as described below (`install.sh` is POSIX shell only).
 
 `agentscm login`, `agentscm quickstart`, `agentscm client setup` / `connect` / `check` / `doctor` / `status` / `mcp` / `remove`, `agentscm hook`, `agentscm init-repo`, `agentscm update`, `agentscm uninstall`, and `agentscm hub login|token` all run on Windows. `agentscm client setup` and `quickstart` wire all 18 supported CLI/MCP harnesses (`CLIENTS` and `MCP_CLIENTS`, plus `--agent mcp`) and save checkout connections. The `client mcp` proxy and on-demand daemon (`agentscm client run --on-demand`) host the same-user `hook_relay` over Windows named pipes. Stable releases installed in `%USERPROFILE%\.agentscm\bin` verify Ed25519-signed updates automatically (every 24 hours, unless `AGENTSCM_NO_AUTO_UPDATE=1` or `agentscm client service auto-update off` is set) and on `agentscm update` (`status: "updated_locked"` if `agentscm.exe` is locked in use).
 
@@ -405,9 +419,9 @@ Windows builds are cross-checked and tested in CI, though few people have exerci
 
 ## Downloaded in a browser
 
-If you download a binary from the release page instead of using `install.sh` or `npx agentscm`, check it first (see below). The binaries are not yet code-signed or notarized, so the operating system warns about them.
+If you download a binary or installer (`.dmg`, `.pkg`, `.msi`) from the release page instead of using `install.sh` or `npx agentscm`, check its checksum (`SHA256SUMS` for `agentscm-<target>`, `INSTALLER_SHA256SUMS` for `AgentSCM-*` installers) and GitHub build-provenance attestation first (see [Verify by hand](#verify-by-hand)). Until live Apple Developer ID / notarization and Windows Authenticode signing credentials are provisioned in the release environment, release binaries and installers are unsigned (or ad-hoc signed on macOS), so the operating system warns about browser downloads:
 
-- macOS: Gatekeeper blocks a quarantined, unsigned binary. After checking the checksum and attestation, remove the quarantine mark: `xattr -d com.apple.quarantine agentscm`.
+- macOS: Gatekeeper blocks a quarantined, unsigned binary or installer. After checking the checksum and attestation, remove the quarantine mark (`xattr -d com.apple.quarantine <downloaded-file>`).
 - Windows: SmartScreen may show "Windows protected your PC". Choose "More info", then "Run anyway", only after you have checked the checksum and attestation.
 
 `install.sh` and `npx agentscm` verify the checksum, and the provenance when `gh` is installed and signed in, before running anything. A file written by `curl` or Node does not get the mark a browser adds (quarantine on macOS, mark-of-the-web on Windows), so a browser-less install normally does not hit these prompts. Antivirus software can still scan or block a new unsigned executable.
